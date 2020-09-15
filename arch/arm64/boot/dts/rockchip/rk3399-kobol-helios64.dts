@@ -667,28 +667,28 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
-		hub@1 {
+		int_hub: hub@1 {
 			compatible = "usb2109,0815";
 			reg = <1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			port@1 {
+			int_hub_port1: port@1 {
 				reg = <1>;
 				#trigger-source-cells = <0>;
 			};
 
-			port@2 {
+			int_hub_port2: port@2 {
 				reg = <2>;
 				#trigger-source-cells = <0>;
 			};
 
-			port@3 {
+			int_hub_port3: port@3 {
 				reg = <3>;
 				#trigger-source-cells = <0>;
 			};
 
-			device@4 {
+			usb_lan: device@4 {
 				compatible = "usbbda,8156";
 				reg = <4>;
 				#address-cells = <2>;
