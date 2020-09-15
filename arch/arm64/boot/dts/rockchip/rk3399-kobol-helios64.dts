@@ -78,6 +78,7 @@
 		/* fan connected to P7 */
 		compatible = "pwm-fan";
 		pwms = <&pwm0 0 40000 0>;
+		#cooling-cells = <2>;
 		cooling-levels = <0 80 170 255>;
 		interrupt-parent = <&gpio4>;
 		interrupts = <RK_PC5 IRQ_TYPE_EDGE_FALLING>;
@@ -89,6 +90,7 @@
 		/* fan connected to P6 */
 		compatible = "pwm-fan";
 		pwms = <&pwm1 0 40000 0>;
+		#cooling-cells = <2>;
 		cooling-levels = <0 80 170 255>;
 		interrupt-parent = <&gpio4>;
 		interrupts = <RK_PC7 IRQ_TYPE_EDGE_FALLING>;
