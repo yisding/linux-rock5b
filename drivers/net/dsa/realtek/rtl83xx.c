@@ -226,14 +226,15 @@ rtl83xx_probe(struct device *dev,
 			return dev_err_ptr_probe(dev, ret, "failed to enable supplies\n");
 	}
 
-	priv->reset_ctl = devm_reset_control_get_optional(dev, NULL);
-	if (IS_ERR(priv->reset_ctl))
-		return dev_err_cast_probe(dev, priv->reset_ctl,
-					  "failed to get reset control\n");
-
 	priv->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(priv->reset))
 		return dev_err_cast_probe(dev, priv->reset, "failed to get RESET GPIO\n");
+
+	if (!priv->reset)
+		priv->reset_ctl = devm_reset_control_get_optional(dev, NULL);
+	if (IS_ERR(priv->reset_ctl))
+		return dev_err_cast_probe(dev, priv->reset_ctl,
+					  "failed to get reset control\n");
 
 	dev_set_drvdata(dev, priv);
 
