@@ -49,6 +49,11 @@
 	status = "okay";
 };
 
+&gmac1 {
+	snps,reset-gpio = <&gpio4 RK_PC2 GPIO_ACTIVE_LOW>;
+	snps,reset-delays-us = <0 20000 100000>;
+};
+
 &led1 {
 	default-state = "on";
 	function = LED_FUNCTION_STATUS;
@@ -68,6 +73,14 @@
 			rockchip,pins = <4 RK_PB5 RK_FUNC_GPIO &pcfg_pull_none>;
 		};
 	};
+};
+
+&rgmii_phy {
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+	/delete-property/ reset-assert-us;
+	/delete-property/ reset-deassert-us;
+	/delete-property/ reset-gpios;
 };
 
 &usb_host0_ehci {
