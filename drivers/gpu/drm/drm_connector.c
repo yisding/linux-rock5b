@@ -614,7 +614,8 @@ int drmm_connector_hdmi_init(struct drm_device *dev,
 	     !hdmi_funcs->frl_set_ltp ||
 	     !hdmi_funcs->frl_tx_start ||
 	     !hdmi_funcs->frl_tx_stop ||
-	     !hdmi_funcs->frl_fallback_tmds)) {
+	     !hdmi_funcs->frl_fallback_tmds ||
+	     (!hdmi_funcs->frl_set_ffe_level && hdmi_funcs->supported_ffe_level))) {
 		drm_err(dev, "FRL callbacks missing for HDMI 2.1+\n");
 		return -EINVAL;
 	}
@@ -687,6 +688,18 @@ int drmm_connector_hdmi_init(struct drm_device *dev,
 				      connector->hdmi.max_frl_lanes)) {
 		drm_err(dev, "Invalid FRL rate/lanes configuration\n");
 		return -EINVAL;
+	}
+
+	if (hdmi_funcs->supported_ffe_level) {
+		if (hdmi_funcs->supported_hdmi_ver < HDMI_VERSION_2_1) {
+			drm_err(dev, "FFE level not allowed by spec\n");
+			return -EINVAL;
+		}
+
+		if (hdmi_funcs->supported_ffe_level > HDMI_2_1_FRL_FFE_LEVEL_MAX) {
+			drm_err(dev, "FFE level exceeds spec limit\n");
+			return -EINVAL;
+		}
 	}
 
 	/*
