@@ -609,6 +609,16 @@ int drmm_connector_hdmi_init(struct drm_device *dev,
 		return -EINVAL;
 	}
 
+	if (hdmi_funcs->supported_hdmi_ver >= HDMI_VERSION_2_1 &&
+	    (!hdmi_funcs->frl_configure ||
+	     !hdmi_funcs->frl_set_ltp ||
+	     !hdmi_funcs->frl_tx_start ||
+	     !hdmi_funcs->frl_tx_stop ||
+	     !hdmi_funcs->frl_fallback_tmds)) {
+		drm_err(dev, "FRL callbacks missing for HDMI 2.1+\n");
+		return -EINVAL;
+	}
+
 	if (!(connector_type == DRM_MODE_CONNECTOR_HDMIA ||
 	      connector_type == DRM_MODE_CONNECTOR_HDMIB))
 		return -EINVAL;
@@ -619,12 +629,13 @@ int drmm_connector_hdmi_init(struct drm_device *dev,
 
 	/*
 	 * The supported HDMI version can be used to determine the maximum
-	 * TMDS character rate allowed by the specification. Some controllers,
+	 * TMDS and FRL rates allowed by the specification. Some controllers,
 	 * however, may support a lower rate than that version would imply.
 	 *
-	 * A non-zero hdmi_funcs->supported_tmds_char_rate lets drivers override
-	 * this default with the actual controller capability. A value of zero
-	 * keeps the limit inferred from supported_hdmi_ver.
+	 * A non-zero hdmi_funcs->supported_{tmds_char_rate,frl_rate_per_lane}
+	 * lets drivers override the defaults with the actual controller
+	 * capability. A value of zero keeps the limits inferred from
+	 * supported_hdmi_ver.
 	 */
 	if (hdmi_funcs->supported_hdmi_ver >= HDMI_VERSION_2_0)
 		connector->hdmi.max_tmds_char_rate = HDMI_2_0_TMDS_CHAR_RATE_MAX_HZ;
@@ -632,6 +643,13 @@ int drmm_connector_hdmi_init(struct drm_device *dev,
 		connector->hdmi.max_tmds_char_rate = HDMI_1_3_TMDS_CHAR_RATE_MAX_HZ;
 	else if (hdmi_funcs->supported_hdmi_ver >= HDMI_VERSION_1_0)
 		connector->hdmi.max_tmds_char_rate = HDMI_1_0_TMDS_CHAR_RATE_MAX_HZ;
+
+	if (hdmi_funcs->supported_hdmi_ver >= HDMI_VERSION_2_1) {
+		connector->hdmi.max_frl_rate_per_lane =
+			hdmi_frl_get_max_lane_rate_gbps(hdmi_funcs->supported_hdmi_ver);
+		connector->hdmi.max_frl_lanes =
+			hdmi_frl_get_max_lane_count(hdmi_funcs->supported_hdmi_ver);
+	}
 
 	if (hdmi_funcs->supported_tmds_char_rate) {
 		if (hdmi_funcs->supported_tmds_char_rate > connector->hdmi.max_tmds_char_rate) {
@@ -641,6 +659,34 @@ int drmm_connector_hdmi_init(struct drm_device *dev,
 		}
 
 		connector->hdmi.max_tmds_char_rate = hdmi_funcs->supported_tmds_char_rate;
+	}
+
+	if (hdmi_funcs->supported_frl_rate_per_lane) {
+		if (hdmi_funcs->supported_frl_rate_per_lane >
+				connector->hdmi.max_frl_rate_per_lane) {
+			drm_err(dev, "Enforced max_frl_rate_per_lane exceeds %u spec limit\n",
+				connector->hdmi.max_frl_rate_per_lane);
+			return -EINVAL;
+		}
+
+		connector->hdmi.max_frl_rate_per_lane = hdmi_funcs->supported_frl_rate_per_lane;
+	}
+
+	if (hdmi_funcs->supported_frl_lanes) {
+		if (hdmi_funcs->supported_frl_lanes > connector->hdmi.max_frl_lanes) {
+			drm_err(dev, "Enforced max_frl_lanes exceeds %u spec limit\n",
+				connector->hdmi.max_frl_lanes);
+			return -EINVAL;
+		}
+
+		connector->hdmi.max_frl_lanes = hdmi_funcs->supported_frl_lanes;
+	}
+
+	if (connector->hdmi.max_frl_lanes &&
+	    !hdmi_is_valid_frl_config(connector->hdmi.max_frl_rate_per_lane,
+				      connector->hdmi.max_frl_lanes)) {
+		drm_err(dev, "Invalid FRL rate/lanes configuration\n");
+		return -EINVAL;
 	}
 
 	/*
