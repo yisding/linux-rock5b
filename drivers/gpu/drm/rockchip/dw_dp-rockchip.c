@@ -198,9 +198,10 @@ static int dw_dp_rockchip_bind(struct device *dev, struct device *master, void *
 	}
 
 	ret = drm_connector_attach_max_bpc_property(connector, 6, 10);
-	if (ret) {
+	if (ret)
 		goto err_encoder_cleanup;
-	}
+
+	drm_connector_attach_hdr_output_metadata_property(connector);
 
 	return 0;
 
