@@ -53,4 +53,7 @@ drm_connector_hdmi_sync_scdc(struct drm_connector *connector, bool plugged,
 int drm_connector_hdmi_update_vrr_limits(struct drm_connector *conn,
 					 const struct drm_display_mode *mode);
 
+int drm_connector_hdmi_enable_frl(struct drm_connector *connector,
+				  const struct drm_connector_state *conn_state);
+int drm_connector_hdmi_disable_frl(struct drm_connector *connector);
 #endif
