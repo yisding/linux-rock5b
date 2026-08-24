@@ -897,7 +897,7 @@ int hantro_g2_vp9_dec_run(struct hantro_ctx *ctx)
 
 	ret = start_prepare_run(ctx, &decode_params);
 	if (ret) {
-		hantro_end_prepare_run(ctx);
+		hantro_abort_prepare_run(ctx);
 		/* Nothing was run, but keep the hw_run/hw_done events paired. */
 		trace_v4l2_hw_done(ctx->fh.client_id, 0);
 		return ret;
