@@ -12,6 +12,7 @@
 #include <linux/reset.h>
 
 #include "rocket_core.h"
+#include "rocket_device.h"
 #include "rocket_job.h"
 
 int rocket_core_init(struct rocket_core *core)
@@ -30,6 +31,20 @@ int rocket_core_init(struct rocket_core *core)
 	if (core->num_clks < 0)
 		return dev_err_probe(dev, core->num_clks,
 				     "failed to get clocks for core %d\n", core->index);
+
+	/* The clocks come from the devicetree: find the compute clock by name. */
+	for (int i = 0; i < core->num_clks; i++)
+		if (core->clks[i].id && !strcmp(core->clks[i].id, "npu"))
+			core->npu_clk = core->clks[i].clk;
+
+	/*
+	 * Record what the compute clock was running at before anything here
+	 * touched it, on the first core to probe. Reading it rather than
+	 * hardcoding a rate keeps this working on a SoC whose devicetree does
+	 * not pin the clock with assigned-clock-rates.
+	 */
+	if (!core->rdev->npu_boot_rate)
+		core->rdev->npu_boot_rate = clk_get_rate(core->npu_clk);
 
 	core->pc_iomem = devm_platform_ioremap_resource_byname(pdev, "pc");
 	if (IS_ERR(core->pc_iomem)) {

@@ -42,6 +42,8 @@ struct rocket_core {
 	void __iomem *core_iomem;
 	struct clk_bulk_data *clks;
 	int num_clks;
+	/* The compute clock ("npu" in clock-names), shared by all cores. */
+	struct clk *npu_clk;
 	struct reset_control *resets;
 
 	struct iommu_group *iommu_group;
