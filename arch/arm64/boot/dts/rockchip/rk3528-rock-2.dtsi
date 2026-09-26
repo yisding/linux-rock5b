@@ -311,3 +311,7 @@
 &usb_host0_ohci {
 	status = "okay";
 };
+
+&tsadc {
+	status = "okay";
+};
