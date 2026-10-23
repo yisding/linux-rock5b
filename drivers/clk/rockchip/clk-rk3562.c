@@ -233,7 +233,7 @@ static struct rockchip_clk_branch rk3562_clk_branches[] __initdata = {
 	COMPOSITE(ACLK_TOP, "aclk_top", gpll_cpll_p, CLK_IS_CRITICAL,
 			RK3562_CLKSEL_CON(5), 7, 1, MFLAGS, 0, 4, DFLAGS,
 			RK3562_CLKGATE_CON(1), 0, GFLAGS),
-	COMPOSITE(ACLK_TOP_VIO, "aclk_top_vio", gpll_cpll_p, 0,
+	COMPOSITE(ACLK_TOP_VIO, "aclk_top_vio", gpll_cpll_p, CLK_IS_CRITICAL,
 			RK3562_CLKSEL_CON(5), 15, 1, MFLAGS, 8, 4, DFLAGS,
 			RK3562_CLKGATE_CON(1), 1, GFLAGS),
 	COMPOSITE(CLK_24M_SSCSRC, "clk_24m_sscsrc", vpll_dmyhpll_gpll_cpll_p, 0,
