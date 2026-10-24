@@ -94,6 +94,9 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&usb_wifi_pwr>;
 		regulator-name = "vcc_wifi";
+		/* no consumer in the DT: keep the USB Wi-Fi module powered */
+		regulator-always-on;
+		regulator-boot-on;
 		regulator-min-microvolt = <3300000>;
 		regulator-max-microvolt = <3300000>;
 		vin-supply = <&vcc_3v3>;
