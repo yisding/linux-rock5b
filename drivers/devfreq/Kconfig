@@ -152,6 +152,18 @@ config ARM_RK3328_DMC_DEVFREQ
 	  It sets the frequency for the memory controller and reads the usage counts
 	  from hardware.
 
+config ARM_RK3562_DMC_DEVFREQ
+	tristate "Rockchip RK3562 DMC frequency scaling"
+	depends on (ARCH_ROCKCHIP || COMPILE_TEST) && HAVE_ARM_SMCCC
+	depends on REGULATOR
+	select DEVFREQ_EVENT_ROCKCHIP_DFI
+	select DEVFREQ_GOV_SIMPLE_ONDEMAND
+	select PM_DEVFREQ_EVENT
+	select PM_OPP
+	help
+	  Scale the RK3562 memory frequency through the Rockchip DDR firmware.
+	  Use DFI counters to measure memory utilization.
+
 config ARM_RK3399_DMC_DEVFREQ
 	tristate "ARM RK3399 DMC DEVFREQ Driver"
 	depends on (ARCH_ROCKCHIP && HAVE_ARM_SMCCC) || \
