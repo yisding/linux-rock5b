@@ -922,6 +922,8 @@ static struct rockchip_clk_branch rk3562_clk_branches[] __initdata = {
 	COMPOSITE(ACLK_RGA_PRE, "aclk_rga_pre", gpll_cpll_pvtpll_dmyapll_p, 0,
 			RK3562_CLKSEL_CON(32), 6, 2, MFLAGS, 0, 4, DFLAGS,
 			RK3562_CLKGATE_CON(14), 0, GFLAGS),
+	GATE(0, "aclk_rga_jdec", "aclk_rga_pre", CLK_SET_RATE_PARENT,
+			RK3562_CLKGATE_CON(14), 3, GFLAGS),
 	COMPOSITE_NOMUX(HCLK_RGA_PRE, "hclk_rga_pre", "aclk_rga_jdec", 0,
 			RK3562_CLKSEL_CON(32), 8, 3, DFLAGS,
 			RK3562_CLKGATE_CON(14), 1, GFLAGS),
