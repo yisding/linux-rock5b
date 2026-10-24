@@ -15,6 +15,9 @@
 #include "rkvdec-h264-common.h"
 #include "rkvdec-vdpu381-regs.h"
 
+#define VDPU382_REG_MODE			0x034
+#define VDPU382_H264_STREAM_REMOVE	BIT(8)
+
 struct rkvdec_sps {
 	u16 seq_parameter_set_id:			4;
 	u16 profile_idc:				8;
@@ -203,6 +206,12 @@ static void rkvdec_write_regs(struct rkvdec_ctx *ctx)
 	rkvdec_memcpy_toio(rkvdec->regs + OFFSET_POC_HIGHBIT_REGS,
 			   &h264_ctx->regs.h264_highpoc,
 			   sizeof(h264_ctx->regs.h264_highpoc));
+	if (rkvdec->variant->is_vdpu382) {
+		u32 mode = readl(rkvdec->regs + VDPU382_REG_MODE);
+
+		/* VDPU382 removes H.264 emulation-prevention bytes in hardware. */
+		writel(mode | VDPU382_H264_STREAM_REMOVE, rkvdec->regs + VDPU382_REG_MODE);
+	}
 }
 
 static void config_registers(struct rkvdec_ctx *ctx,
@@ -453,6 +462,14 @@ static int rkvdec_h264_run(struct rkvdec_ctx *ctx)
 
 static int rkvdec_h264_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
+	if (ctx->dev->variant->is_vdpu382 &&
+	    ctrl->id == V4L2_CID_STATELESS_H264_SPS) {
+		const struct v4l2_ctrl_h264_sps *sps = ctrl->p_new.p_h264_sps;
+
+		if (sps->chroma_format_idc != 1 || sps->bit_depth_luma_minus8 ||
+		    sps->bit_depth_chroma_minus8)
+			return -EINVAL;
+	}
 	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS)
 		return rkvdec_h264_validate_sps(ctx, ctrl->p_new.p_h264_sps);
 

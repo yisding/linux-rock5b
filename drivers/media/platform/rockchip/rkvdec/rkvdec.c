@@ -11,6 +11,7 @@
 
 #include <linux/hw_bitfield.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/genalloc.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
@@ -20,6 +21,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
+#include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/videodev2.h>
 #include <linux/workqueue.h>
@@ -33,6 +35,68 @@
 #include "rkvdec-vdpu381-regs.h"
 #include "rkvdec-vdpu383-regs.h"
 #include "rkvdec-rcb.h"
+
+#define VDPU382_CACHE_STRIDE	0x40
+#define VDPU382_CACHE_CLEAR	0x00
+#define VDPU382_CACHE_CONFIG	0x0c
+#define VDPU382_CACHE_ENABLE	(BIT(0) | BIT(1) | BIT(4))
+#define VDPU382_REG_RESET_CTRL	0x334
+#define VDPU382_DISABLE_ERROR_RESET	BIT(4)
+
+/* The decoder and its IOMMUs share reset state on RK3562. */
+static int vdpu382_reset(struct rkvdec_dev *rkvdec)
+{
+	int ret;
+
+	ret = iommu_attach_device(rkvdec->empty_domain, rkvdec->dev);
+	if (ret)
+		goto fail;
+
+	ret = reset_control_assert(rkvdec->resets);
+	if (!ret) {
+		udelay(5);
+		ret = reset_control_deassert(rkvdec->resets);
+	}
+
+	iommu_detach_device(rkvdec->empty_domain, rkvdec->dev);
+	if (ret)
+		goto fail;
+
+	writel(0, rkvdec->regs + VDPU381_REG_STA_INT);
+	rkvdec->needs_reset = false;
+	return 0;
+
+fail:
+	/* Do not submit another job with unknown translation or reset state. */
+	reset_control_assert(rkvdec->resets);
+	rkvdec->broken = true;
+	dev_err(rkvdec->dev, "VDPU382 reset failed: %d\n", ret);
+	return ret;
+}
+
+static int vdpu382_prepare(struct rkvdec_dev *rkvdec)
+{
+	unsigned int i;
+	int ret;
+
+	if (rkvdec->broken)
+		return -EIO;
+	if (rkvdec->needs_reset) {
+		ret = vdpu382_reset(rkvdec);
+		if (ret)
+			return ret;
+	}
+
+	for (i = 0; i < 3; i++) {
+		/* Cacheable reads, read allocation, and 64-byte cache lines. */
+		writel(VDPU382_CACHE_ENABLE,
+		       rkvdec->cache + i * VDPU382_CACHE_STRIDE + VDPU382_CACHE_CONFIG);
+		writel(1, rkvdec->cache + i * VDPU382_CACHE_STRIDE + VDPU382_CACHE_CLEAR);
+	}
+	/* Preserve success resets; recover errors with the IOMMU attached. */
+	writel(VDPU382_DISABLE_ERROR_RESET, rkvdec->regs + VDPU382_REG_RESET_CTRL);
+	return 0;
+}
 
 static bool rkvdec_image_fmt_match(enum rkvdec_image_fmt fmt1,
 				   enum rkvdec_image_fmt fmt2)
@@ -599,6 +663,71 @@ static const struct rkvdec_coded_fmt_desc vdpu381_coded_fmts[] = {
 		.num_decoded_fmts = ARRAY_SIZE(rkvdec_vdpu381_vp9_decoded_fmts),
 		.decoded_fmts = rkvdec_vdpu381_vp9_decoded_fmts,
 	}
+};
+
+static const struct rkvdec_decoded_fmt_desc vdpu382_decoded_fmts[] = {
+	{ .fourcc = V4L2_PIX_FMT_NV12, .image_fmt = RKVDEC_IMG_FMT_420_8BIT },
+};
+
+static const struct rkvdec_ctrl_desc vdpu382_vp9_ctrl_descs[] = {
+	{
+		.cfg.id = V4L2_CID_STATELESS_VP9_FRAME,
+		.cfg.ops = &rkvdec_ctrl_ops,
+	}, {
+		.cfg.id = V4L2_CID_STATELESS_VP9_COMPRESSED_HDR,
+	}, {
+		.cfg.id = V4L2_CID_MPEG_VIDEO_VP9_PROFILE,
+		.cfg.min = V4L2_MPEG_VIDEO_VP9_PROFILE_0,
+		.cfg.max = V4L2_MPEG_VIDEO_VP9_PROFILE_0,
+		.cfg.def = V4L2_MPEG_VIDEO_VP9_PROFILE_0,
+	}, {
+		.cfg.id = V4L2_CID_MPEG_VIDEO_VP9_LEVEL,
+		.cfg.min = V4L2_MPEG_VIDEO_VP9_LEVEL_1_0,
+		.cfg.max = V4L2_MPEG_VIDEO_VP9_LEVEL_5_0,
+	},
+};
+
+static const struct rkvdec_ctrls vdpu382_vp9_ctrls = {
+	.ctrls = vdpu382_vp9_ctrl_descs,
+	.num_ctrls = ARRAY_SIZE(vdpu382_vp9_ctrl_descs),
+};
+
+static const struct rkvdec_coded_fmt_desc vdpu382_coded_fmts[] = {
+	{
+		.fourcc = V4L2_PIX_FMT_VP9_FRAME,
+		.frmsize = {
+			.min_width = 64, .max_width = 4096, .step_width = 64,
+			.min_height = 64, .max_height = 2304, .step_height = 64,
+		},
+		.ctrls = &vdpu382_vp9_ctrls,
+		.ops = &rkvdec_vdpu381_vp9_fmt_ops,
+		.num_decoded_fmts = ARRAY_SIZE(vdpu382_decoded_fmts),
+		.decoded_fmts = vdpu382_decoded_fmts,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_HEVC_SLICE,
+		.frmsize = {
+			.min_width = 64, .max_width = 4096, .step_width = 64,
+			.min_height = 64, .max_height = 2304, .step_height = 16,
+		},
+		.ctrls = &vdpu38x_hevc_ctrls,
+		.ops = &rkvdec_vdpu381_hevc_fmt_ops,
+		.num_decoded_fmts = ARRAY_SIZE(vdpu382_decoded_fmts),
+		.decoded_fmts = vdpu382_decoded_fmts,
+		.subsystem_flags = VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_H264_SLICE,
+		.frmsize = {
+			.min_width = 64, .max_width = 1920, .step_width = 64,
+			.min_height = 64, .max_height = 1088, .step_height = 16,
+		},
+		.ctrls = &vdpu38x_h264_ctrls,
+		.ops = &rkvdec_vdpu381_h264_fmt_ops,
+		.num_decoded_fmts = ARRAY_SIZE(vdpu382_decoded_fmts),
+		.decoded_fmts = vdpu382_decoded_fmts,
+		.subsystem_flags = VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF,
+	},
 };
 
 static const struct rkvdec_coded_fmt_desc vdpu383_coded_fmts[] = {
@@ -1237,6 +1366,13 @@ static void rkvdec_device_run(void *priv)
 		return;
 	}
 
+	if (rkvdec->variant->is_vdpu382) {
+		ret = vdpu382_prepare(rkvdec);
+		if (ret) {
+			rkvdec_job_finish(ctx, VB2_BUF_STATE_ERROR);
+			return;
+		}
+	}
 	ret = desc->ops->run(ctx);
 	if (ret)
 		rkvdec_job_finish(ctx, VB2_BUF_STATE_ERROR);
@@ -1300,9 +1436,20 @@ static int rkvdec_add_ctrls(struct rkvdec_ctx *ctx,
 	unsigned int i;
 
 	for (i = 0; i < ctrls->num_ctrls; i++) {
-		const struct v4l2_ctrl_config *cfg = &ctrls->ctrls[i].cfg;
+		struct v4l2_ctrl_config cfg = ctrls->ctrls[i].cfg;
 
-		v4l2_ctrl_new_custom(&ctx->ctrl_hdl, cfg, ctx);
+		if (ctx->dev->variant->is_vdpu382) {
+			if (cfg.id == V4L2_CID_MPEG_VIDEO_HEVC_PROFILE) {
+				cfg.max = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN;
+				cfg.menu_skip_mask = 0;
+			} else if (cfg.id == V4L2_CID_MPEG_VIDEO_HEVC_LEVEL) {
+				cfg.max = V4L2_MPEG_VIDEO_HEVC_LEVEL_5;
+			} else if (cfg.id == V4L2_CID_MPEG_VIDEO_H264_PROFILE) {
+				cfg.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH;
+			}
+		}
+
+		v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &cfg, ctx);
 		if (ctx->ctrl_hdl.error)
 			return ctx->ctrl_hdl.error;
 	}
@@ -1584,6 +1731,22 @@ static irqreturn_t rkvdec_irq_handler(int irq, void *priv)
 	struct rkvdec_ctx *ctx = v4l2_m2m_get_curr_priv(rkvdec->m2m_dev);
 	const struct rkvdec_variant *variant = rkvdec->variant;
 
+	if (variant->is_vdpu382) {
+		u32 status = readl(rkvdec->regs + VDPU381_REG_STA_INT);
+		enum vb2_buffer_state state = VB2_BUF_STATE_ERROR;
+
+		writel(0, rkvdec->regs + VDPU381_REG_STA_INT);
+		if (!ctx || !cancel_delayed_work(&rkvdec->watchdog_work))
+			return IRQ_HANDLED;
+		if ((status & VDPU381_STA_INT_DEC_RDY_STA) &&
+		    !(status & GENMASK(7, 3)))
+			state = VB2_BUF_STATE_DONE;
+		else
+			vdpu382_reset(rkvdec);
+		rkvdec_job_finish(ctx, state);
+		return IRQ_HANDLED;
+	}
+
 	return variant->ops->irq_handler(ctx);
 }
 
@@ -1669,7 +1832,10 @@ static void rkvdec_watchdog_func(struct work_struct *work)
 	ctx = v4l2_m2m_get_curr_priv(rkvdec->m2m_dev);
 	if (ctx) {
 		dev_err(rkvdec->dev, "Frame processing timed out!\n");
-		writel(RKVDEC_IRQ_DIS, rkvdec->regs + RKVDEC_REG_INTERRUPT);
+		if (rkvdec->variant->is_vdpu382)
+			vdpu382_reset(rkvdec);
+		else
+			writel(RKVDEC_IRQ_DIS, rkvdec->regs + RKVDEC_REG_INTERRUPT);
 		rkvdec_job_finish(ctx, VB2_BUF_STATE_ERROR);
 	}
 }
@@ -1775,6 +1941,15 @@ static const struct rkvdec_variant vdpu381_variant = {
 	.ops = &vdpu381_variant_ops,
 };
 
+static const struct rkvdec_variant vdpu382_variant = {
+	.coded_fmts = vdpu382_coded_fmts,
+	.num_coded_fmts = ARRAY_SIZE(vdpu382_coded_fmts),
+	.rcb_sizes = vdpu381_rcb_sizes,
+	.num_rcb_sizes = ARRAY_SIZE(vdpu381_rcb_sizes),
+	.ops = &vdpu381_variant_ops,
+	.is_vdpu382 = true,
+};
+
 static const struct rcb_size_info vdpu383_rcb_sizes[] = {
 	{6,	PIC_WIDTH},	// streamd
 	{6,	PIC_WIDTH},	// streamd_tile
@@ -1803,6 +1978,10 @@ static const struct rkvdec_variant vdpu383_variant = {
 };
 
 static const struct of_device_id of_rkvdec_match[] = {
+	{
+		.compatible = "rockchip,rk3562-vdec",
+		.data = &vdpu382_variant,
+	},
 	{
 		.compatible = "rockchip,rk3288-vdec",
 		.data = &rk3288_rkvdec_variant,
@@ -1857,6 +2036,17 @@ static int rkvdec_probe(struct platform_device *pdev)
 
 	rkvdec->num_clocks = ret;
 	rkvdec->axi_clk = devm_clk_get(&pdev->dev, "axi");
+	if (variant->is_vdpu382) {
+		if (IS_ERR(rkvdec->axi_clk))
+			return PTR_ERR(rkvdec->axi_clk);
+		rkvdec->resets = devm_reset_control_array_get_exclusive(&pdev->dev);
+		if (IS_ERR(rkvdec->resets))
+			return PTR_ERR(rkvdec->resets);
+		rkvdec->cache = devm_platform_ioremap_resource_byname(pdev, "cache");
+		if (IS_ERR(rkvdec->cache))
+			return PTR_ERR(rkvdec->cache);
+		rkvdec->needs_reset = true;
+	}
 
 	if (rkvdec->variant->has_single_reg_region) {
 		rkvdec->regs = devm_platform_ioremap_resource(pdev, 0);
@@ -1912,6 +2102,11 @@ static int rkvdec_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (variant->is_vdpu382 && !rkvdec->empty_domain) {
+		ret = -ENODEV;
+		rkvdec_v4l2_cleanup(rkvdec);
+		goto err_disable_runtime_pm;
+	}
 	return 0;
 
 err_disable_runtime_pm:
@@ -1946,6 +2141,8 @@ static int rkvdec_runtime_suspend(struct device *dev)
 {
 	struct rkvdec_dev *rkvdec = dev_get_drvdata(dev);
 
+	if (rkvdec->variant->is_vdpu382)
+		rkvdec->needs_reset = true;
 	clk_bulk_disable_unprepare(rkvdec->num_clocks, rkvdec->clocks);
 	return 0;
 }

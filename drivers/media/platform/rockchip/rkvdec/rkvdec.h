@@ -85,6 +85,7 @@ struct rkvdec_variant {
 	size_t num_rcb_sizes;
 	const struct rkvdec_variant_ops *ops;
 	bool has_single_reg_region;
+	bool is_vdpu382;
 	unsigned int quirks;
 };
 
@@ -136,6 +137,10 @@ struct rkvdec_dev {
 	struct clk *axi_clk;
 	void __iomem *regs;
 	void __iomem *link;
+	void __iomem *cache;
+	struct reset_control *resets;
+	bool needs_reset;
+	bool broken;
 	struct mutex vdev_lock; /* serializes ioctls */
 	struct delayed_work watchdog_work;
 	struct gen_pool *sram_pool;

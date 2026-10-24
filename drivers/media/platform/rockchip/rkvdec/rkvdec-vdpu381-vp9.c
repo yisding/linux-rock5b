@@ -444,6 +444,8 @@ static void config_registers(struct rkvdec_ctx *ctx,
 	unsigned int i;
 
 	dec_params = run->decode_params;
+	if (ctx->dev->variant->is_vdpu382)
+		memset(regs, 0, sizeof(*regs));
 	dst = vb2_to_rkvdec_decoded_buf(&run->base.bufs.dst->vb2_buf);
 	ref_bufs[0] = get_ref_buf_vp9(ctx, &dst->base.vb, dec_params->last_frame_ts);
 	ref_bufs[1] = get_ref_buf_vp9(ctx, &dst->base.vb, dec_params->golden_frame_ts);
@@ -571,6 +573,10 @@ static void config_registers(struct rkvdec_ctx *ctx,
 		last->vp9.height == dst->vp9.height;
 
 	regs->vp9_param.reg78_vp9_stream_size = stream_len;
+	if (ctx->dev->variant->is_vdpu382)
+		regs->vp9_param.reg78_vp9_stream_size -=
+			dec_params->compressed_header_size +
+			dec_params->uncompressed_header_size;
 
 	for (i = 0; !intra_only && i < ARRAY_SIZE(ref_bufs); i++) {
 		unsigned int refw = ref_bufs[i]->vp9.width;
@@ -625,6 +631,31 @@ static void config_registers(struct rkvdec_ctx *ctx,
 	regs->vp9_addr.avp9_segidcur_base = vp9_ctx->priv_tbl.dma +
 		offsetof(struct rkvdec_vp9_priv_tbl, segmap) +
 		(RKVDEC_VP9_MAX_SEGMAP_SIZE * vp9_ctx->cur.segmapid);
+
+	if (ctx->dev->variant->is_vdpu382) {
+		bool update = intra_only || !vp9_ctx->last.valid ||
+			(dec_params->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) ||
+			((seg->flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED) &&
+			 (seg->flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP)) ||
+			last->vp9.width != dst->vp9.width ||
+			last->vp9.height != dst->vp9.height;
+		dma_addr_t base = vp9_ctx->priv_tbl.dma +
+			offsetof(struct rkvdec_vp9_priv_tbl, segmap);
+
+		/* Retain the last map until hardware writes its replacement. */
+		regs->vp9_param.reg75.vp9_segment_id_update = update;
+		if (dec_params->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) {
+			/* setup_past_independence() resets segment features. */
+			memset(regs->vp9_param.reg67_74, 0,
+			       sizeof(regs->vp9_param.reg67_74));
+			regs->vp9_param.reg75.segmentation_enable_lstframe = 0;
+		}
+		regs->vp9_addr.vp9_segidlast_base = base +
+			RKVDEC_VP9_MAX_SEGMAP_SIZE * vp9_ctx->last.segmapid;
+		regs->vp9_addr.avp9_segidcur_base = base +
+			RKVDEC_VP9_MAX_SEGMAP_SIZE * !vp9_ctx->last.segmapid;
+		vp9_ctx->cur.segmapid = vp9_ctx->last.segmapid ^ update;
+	}
 
 	if (!intra_only &&
 	    !(dec_params->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) &&
@@ -684,6 +715,11 @@ static int rkvdec_vp9_run_preamble(struct rkvdec_ctx *ctx,
 	ret = validate_dec_params(ctx, dec_params);
 	if (ret)
 		return ret;
+
+	if (ctx->dev->variant->is_vdpu382 &&
+	    dec_params->compressed_header_size + dec_params->uncompressed_header_size >
+	    vb2_get_plane_payload(&run->base.bufs.src->vb2_buf, 0))
+		return -EINVAL;
 
 	run->decode_params = dec_params;
 
@@ -937,8 +973,13 @@ static void rkvdec_init_v4l2_vp9_count_tbl(struct rkvdec_ctx *ctx)
 #undef INNERMOST_LOOP
 }
 
-static int rkvdec_vp9_validate_frame(const struct v4l2_ctrl_vp9_frame *frame)
+static int rkvdec_vp9_validate_frame(struct rkvdec_ctx *ctx,
+				     const struct v4l2_ctrl_vp9_frame *frame)
 {
+	if (ctx->dev->variant->is_vdpu382 &&
+	    (frame->profile != 0 || frame->bit_depth != 8))
+		return -EINVAL;
+
 	if (frame->profile == 1 || frame->profile == 3)
 		return -EINVAL;
 
@@ -951,7 +992,7 @@ static int rkvdec_vp9_validate_frame(const struct v4l2_ctrl_vp9_frame *frame)
 static int rkvdec_vp9_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
 	if (ctrl->id == V4L2_CID_STATELESS_VP9_FRAME)
-		return rkvdec_vp9_validate_frame(ctrl->p_new.p_vp9_frame);
+		return rkvdec_vp9_validate_frame(ctx, ctrl->p_new.p_vp9_frame);
 
 	return 0;
 }
@@ -970,7 +1011,7 @@ static int rkvdec_vp9_start(struct rkvdec_ctx *ctx)
 	if (!ctrl)
 		return -EINVAL;
 
-	ret = rkvdec_vp9_validate_frame(ctrl->p_new.p_vp9_frame);
+	ret = rkvdec_vp9_validate_frame(ctx, ctrl->p_new.p_vp9_frame);
 	if (ret)
 		return ret;
 
