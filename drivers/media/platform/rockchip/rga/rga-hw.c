@@ -156,6 +156,20 @@ static void rga_cmd_set_dst_addr(struct rga_ctx *ctx, dma_addr_t dma_addr)
 	dest[reg >> 2] |= 0x7 << 8;
 }
 
+static unsigned int rga_mirror_mode(struct rga_ctx *ctx)
+{
+	/* RGA2e mirror axes differ from the older command layout. */
+	bool rga2e = ctx->rga->hw == &rga2e_hw;
+	unsigned int mode = 0;
+
+	if (rga2e ? ctx->hflip : ctx->vflip)
+		mode |= RGA_SRC_MIRR_MODE_X;
+	if (rga2e ? ctx->vflip : ctx->hflip)
+		mode |= RGA_SRC_MIRR_MODE_Y;
+
+	return mode;
+}
+
 static void rga_cmd_set_trans_info(struct rga_ctx *ctx)
 {
 	u32 *dest = ctx->cmdbuf_virt;
@@ -221,11 +235,7 @@ static void rga_cmd_set_trans_info(struct rga_ctx *ctx)
 		}
 	}
 
-	if (ctx->vflip)
-		src_info.data.mir_mode |= RGA_SRC_MIRR_MODE_X;
-
-	if (ctx->hflip)
-		src_info.data.mir_mode |= RGA_SRC_MIRR_MODE_Y;
+	src_info.data.mir_mode = rga_mirror_mode(ctx);
 
 	switch (ctx->rotate) {
 	case 90:
@@ -353,10 +363,7 @@ static void rga_cmd_set_dst_info(struct rga_ctx *ctx,
 	dst_x = ctx->out.crop.left;
 	dst_y = ctx->out.crop.top;
 
-	if (ctx->vflip)
-		mir_mode |= RGA_SRC_MIRR_MODE_X;
-	if (ctx->hflip)
-		mir_mode |= RGA_SRC_MIRR_MODE_Y;
+	mir_mode = rga_mirror_mode(ctx);
 
 	switch (ctx->rotate) {
 	case 90:
@@ -604,4 +611,125 @@ const struct rga_hw rga2_hw = {
 	.get_version = rga_get_version,
 	.adjust_and_map_format = rga_adjust_and_map_format,
 	.enum_format = rga_enum_format,
+};
+
+static void rga2e_start(struct rockchip_rga *rga,
+		      struct rga_vb_buffer *src, struct rga_vb_buffer *dst)
+{
+	struct rga_ctx *ctx = rga->curr;
+	u32 *cmd = ctx->cmdbuf_virt;
+	unsigned int offset;
+
+	rga_cmd_set_src_info(ctx, &src->dma_addrs);
+	rga_cmd_set_dst_info(ctx, &dst->dma_addrs);
+
+	/* RGA2e uses the external IOMMU and slave command mode. */
+	rga_write(rga, RGA_SYS_CTRL, BIT(2));
+	rga_write(rga, RGA_CMD_BASE, 0);
+	rga_write(rga, RGA_CMD_CTRL, GENMASK(19, 14));
+	for (offset = RGA_MODE_BASE_REG; offset < RGA_MMU_CTRL1; offset += 4)
+		rga_write(rga, offset, cmd[(offset - RGA_MODE_BASE_REG) / 4]);
+
+	/* Set the output Y and UV clipping ranges to 0..255. */
+	rga_write(rga, 0x60, 0xff << 16);
+	rga_write(rga, 0x64, 0xff << 16);
+	rga_write(rga, RGA_INT, GENMASK(10, 8) | GENMASK(7, 4));
+	rga_write(rga, RGA_SYS_CTRL, BIT(2) | BIT(0));
+}
+
+static const unsigned int rga2e_format_indices[] = { 0, 1, 2, 7, 8, 10 };
+
+static void rga2e_setup_cmdbuf(struct rga_ctx *ctx)
+{
+	struct rga_fmt *src = ctx->in.fmt, *dst = ctx->out.fmt;
+	u32 *cmd = ctx->cmdbuf_virt;
+	u32 mode;
+	u32 enc = ctx->in.pix.ycbcr_enc;
+	u32 quant = ctx->in.pix.quantization;
+
+	rga_hw_setup_cmdbuf(ctx);
+	if (enc == V4L2_YCBCR_ENC_DEFAULT)
+		enc = V4L2_MAP_YCBCR_ENC_DEFAULT(ctx->in.pix.colorspace);
+	if (quant == V4L2_QUANTIZATION_DEFAULT)
+		quant = V4L2_MAP_QUANTIZATION_DEFAULT(false, ctx->in.pix.colorspace, enc);
+	if (RGA_COLOR_FMT_IS_RGB(src->hw_format) && RGA_COLOR_FMT_IS_YUV(dst->hw_format)) {
+		mode = ctx->out.pix.ycbcr_enc == V4L2_YCBCR_ENC_709 ? 3 :
+			ctx->out.pix.quantization == V4L2_QUANTIZATION_FULL_RANGE ? 1 : 2;
+		cmd[(RGA_DST_INFO - RGA_MODE_BASE_REG) / 4] &= ~GENMASK(17, 16);
+		cmd[(RGA_DST_INFO - RGA_MODE_BASE_REG) / 4] |= mode << 16;
+	} else if (RGA_COLOR_FMT_IS_YUV(src->hw_format) && RGA_COLOR_FMT_IS_RGB(dst->hw_format)) {
+		mode = enc == V4L2_YCBCR_ENC_709 ? 3 :
+			quant == V4L2_QUANTIZATION_FULL_RANGE ? 2 : 1;
+		cmd[(RGA_SRC_INFO - RGA_MODE_BASE_REG) / 4] &= ~GENMASK(9, 8);
+		cmd[(RGA_SRC_INFO - RGA_MODE_BASE_REG) / 4] |= mode << 8;
+	}
+}
+
+static int rga2e_enum_format(struct v4l2_fmtdesc *f)
+{
+	if (f->index >= ARRAY_SIZE(rga2e_format_indices))
+		return -EINVAL;
+	f->pixelformat = formats[rga2e_format_indices[f->index]].fourcc;
+	return 0;
+}
+
+static void *rga2e_adjust_and_map_format(struct rga_ctx *ctx,
+				       struct v4l2_pix_format_mplane *format,
+				       bool is_output)
+{
+	unsigned int i;
+
+	if (!format)
+		return &formats[0];
+	/* Input colorimetry describes supplied pixels and must not be changed. */
+	if (is_output)
+		goto map_format;
+	if (format->pixelformat == V4L2_PIX_FMT_NV12 ||
+	    format->pixelformat == V4L2_PIX_FMT_NV21) {
+		if (format->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
+			format->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(format->colorspace);
+		if (format->ycbcr_enc != V4L2_YCBCR_ENC_709)
+			format->ycbcr_enc = V4L2_YCBCR_ENC_601;
+		if (format->quantization != V4L2_QUANTIZATION_FULL_RANGE ||
+		    format->ycbcr_enc == V4L2_YCBCR_ENC_709)
+			format->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+		if (ctx->in.pix.pixelformat == V4L2_PIX_FMT_NV12 ||
+		    ctx->in.pix.pixelformat == V4L2_PIX_FMT_NV21) {
+			format->ycbcr_enc = ctx->in.pix.ycbcr_enc;
+			format->quantization = ctx->in.pix.quantization;
+		}
+	} else {
+		if (ctx->in.pix.pixelformat == V4L2_PIX_FMT_NV12 ||
+		    ctx->in.pix.pixelformat == V4L2_PIX_FMT_NV21)
+			format->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+		else
+			format->quantization = ctx->in.pix.quantization;
+	}
+map_format:
+	for (i = 0; i < ARRAY_SIZE(rga2e_format_indices); i++) {
+		struct rga_fmt *fmt = &formats[rga2e_format_indices[i]];
+
+		if (fmt->fourcc == format->pixelformat)
+			return fmt;
+	}
+	format->pixelformat = formats[0].fourcc;
+	return &formats[0];
+}
+
+const struct rga_hw rga2e_hw = {
+	.card_type = "rga2e",
+	.features = RGA_FEATURE_FLIP | RGA_FEATURE_ROTATE,
+	.has_internal_iommu = false,
+	.cmdbuf_size = RGA_CMDBUF_SIZE,
+	.min_width = MIN_WIDTH,
+	.min_height = MIN_HEIGHT,
+	.max_width = 1920,
+	.max_height = 1920,
+	.max_scaling_factor = MAX_SCALING_FACTOR,
+	.stride_alignment = 8,
+	.setup_cmdbuf = rga2e_setup_cmdbuf,
+	.start = rga2e_start,
+	.get_version = rga_get_version,
+	.adjust_and_map_format = rga2e_adjust_and_map_format,
+	.enum_format = rga2e_enum_format,
 };

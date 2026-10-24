@@ -13,6 +13,8 @@
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/iommu.h>
+#include <linux/iopoll.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/timer.h>
@@ -27,9 +29,165 @@
 #include <media/videobuf2-v4l2.h>
 
 #include "rga.h"
+#include "rga-hw.h"
+
+static void rga2e_finish(struct rga_ctx *ctx, enum vb2_buffer_state state)
+{
+	struct vb2_v4l2_buffer *src, *dst;
+
+	src = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	if (src && dst) {
+		v4l2_m2m_buf_copy_metadata(src, dst);
+		dst->sequence = ctx->csequence++;
+	}
+	if (src)
+		v4l2_m2m_buf_done(src, state);
+	if (dst)
+		v4l2_m2m_buf_done(dst, state);
+	v4l2_m2m_job_finish(ctx->rga->m2m_dev, ctx->fh.m2m_ctx);
+}
+
+static int rga2e_soft_reset(struct rockchip_rga *rga,
+			  struct iommu_domain *dma_domain)
+{
+	u32 value;
+	int ret;
+
+	rga_write(rga, RGA_INT, GENMASK(7, 4));
+	/* Protect outstanding bus transactions during the soft reset. */
+	rga_write(rga, RGA_SYS_CTRL, BIT(6) | BIT(4) | BIT(3));
+	ret = readl_poll_timeout(rga->regs + RGA_SYS_CTRL, value,
+				 !(value & BIT(0)), 1, 1000);
+	if (ret)
+		return ret;
+
+	/* The soft reset also clears the external IOMMU registers. */
+	ret = iommu_attach_device(rga->empty_domain, rga->dev);
+	if (ret)
+		return ret;
+	iommu_detach_device(rga->empty_domain, rga->dev);
+	/* Detach has no return value; verify that the DMA domain was restored. */
+	return iommu_get_domain_for_dev(rga->dev) == dma_domain ? 0 : -EIO;
+}
+
+static int rga2e_reset(struct rockchip_rga *rga)
+{
+	struct iommu_domain *dma_domain = iommu_get_domain_for_dev(rga->dev);
+	int ret, reset_ret;
+
+	rga->needs_reset = true;
+	if (!dma_domain || dma_domain == rga->empty_domain) {
+		ret = -ENODEV;
+		goto fail;
+	}
+	ret = rga2e_soft_reset(rga, dma_domain);
+	if (ret) {
+		dev_warn(rga->dev, "RGA2e soft reset failed: %d, trying hard reset\n", ret);
+		ret = reset_control_assert(rga->resets);
+		if (ret)
+			goto fail;
+		udelay(1);
+		ret = reset_control_deassert(rga->resets);
+		if (ret)
+			goto fail;
+		/* Verify the reset and restore the IOMMU before accepting more jobs. */
+		ret = rga2e_soft_reset(rga, dma_domain);
+		if (ret)
+			goto fail;
+	}
+	rga->needs_reset = false;
+	return 0;
+
+fail:
+	rga->broken = true;
+	reset_ret = reset_control_assert(rga->resets);
+	if (reset_ret)
+		dev_err(rga->dev, "Failed to hold RGA2e in reset: %d\n", reset_ret);
+	dev_err(rga->dev, "RGA2e reset failed: %d\n", ret);
+	return ret;
+}
+
+static void rga2e_watchdog(struct work_struct *work)
+{
+	struct rockchip_rga *rga = container_of(to_delayed_work(work),
+					      struct rockchip_rga, watchdog);
+	struct rga_ctx *ctx = xchg(&rga->curr, NULL);
+
+	if (!ctx)
+		return;
+	dev_err(rga->dev, "RGA2e task failed: interrupt=%#x status=%#x\n",
+		rga_read(rga, RGA_INT), rga_read(rga, 0x1c));
+	rga2e_reset(rga);
+	rga2e_finish(ctx, VB2_BUF_STATE_ERROR);
+}
+
+static void rga2e_abort(void *priv)
+{
+	struct rga_ctx *ctx = priv;
+	struct rockchip_rga *rga = ctx->rga;
+
+	cancel_delayed_work_sync(&rga->watchdog);
+	if (cmpxchg(&rga->curr, ctx, NULL) != ctx)
+		return;
+	rga2e_reset(rga);
+	rga2e_finish(ctx, VB2_BUF_STATE_ERROR);
+}
+
+static irqreturn_t rga2e_isr(int irq, void *priv)
+{
+	struct rockchip_rga *rga = priv;
+	struct rga_ctx *ctx;
+	u32 status;
+
+	if (!pm_runtime_active(rga->dev))
+		return IRQ_NONE;
+	status = rga_read(rga, RGA_INT) & GENMASK(3, 0);
+	if (!status)
+		return IRQ_NONE;
+	rga_write(rga, RGA_INT, status << 4);
+	if (status & GENMASK(1, 0)) {
+		mod_delayed_work(system_dfl_wq, &rga->watchdog, 0);
+		return IRQ_HANDLED;
+	}
+	if (!(status & BIT(2)))
+		return IRQ_HANDLED;
+	ctx = xchg(&rga->curr, NULL);
+	if (!ctx)
+		return IRQ_HANDLED;
+	cancel_delayed_work(&rga->watchdog);
+	/* Discard command state before the next slave-mode job. */
+	rga->needs_reset = true;
+	rga2e_finish(ctx, VB2_BUF_STATE_DONE);
+	return IRQ_HANDLED;
+}
+
+static void rga2e_free_domain(void *data)
+{
+	iommu_domain_free(data);
+}
 
 static int debug;
 module_param(debug, int, 0644);
+
+static bool rga2e_colorimetry_supported(struct rga_ctx *ctx)
+{
+	bool src_yuv = v4l2_is_format_yuv(v4l2_format_info(ctx->in.pix.pixelformat));
+	bool dst_yuv = v4l2_is_format_yuv(v4l2_format_info(ctx->out.pix.pixelformat));
+	u32 enc = ctx->in.pix.ycbcr_enc;
+	u32 quant = ctx->in.pix.quantization;
+
+	if (src_yuv == dst_yuv)
+		return true;
+	if (enc == V4L2_YCBCR_ENC_DEFAULT)
+		enc = V4L2_MAP_YCBCR_ENC_DEFAULT(ctx->in.pix.colorspace);
+	if (quant == V4L2_QUANTIZATION_DEFAULT)
+		quant = V4L2_MAP_QUANTIZATION_DEFAULT(!src_yuv, ctx->in.pix.colorspace, enc);
+	if (!src_yuv)
+		return quant == V4L2_QUANTIZATION_FULL_RANGE;
+	return enc == V4L2_YCBCR_ENC_601 ||
+	       (enc == V4L2_YCBCR_ENC_709 && quant == V4L2_QUANTIZATION_LIM_RANGE);
+}
 
 static void device_run(void *prv)
 {
@@ -45,6 +203,10 @@ static void device_run(void *prv)
 	}
 	spin_unlock_irqrestore(&rga->ctrl_lock, flags);
 
+	/* Drain the previous watchdog before publishing another RGA2e job. */
+	if (rga->hw == &rga2e_hw)
+		cancel_delayed_work_sync(&rga->watchdog);
+
 	rga->curr = ctx;
 
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
@@ -52,6 +214,16 @@ static void device_run(void *prv)
 
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 
+	if (rga->hw == &rga2e_hw) {
+		if (!rga2e_colorimetry_supported(ctx) || rga->broken ||
+		    (rga->needs_reset && rga2e_reset(rga))) {
+			rga->curr = NULL;
+			rga2e_finish(ctx, VB2_BUF_STATE_ERROR);
+			return;
+		}
+		mod_delayed_work(system_dfl_wq, &rga->watchdog,
+				 msecs_to_jiffies(RGA_TIMEOUT));
+	}
 	rga->hw->start(rga, vb_to_rga(src), vb_to_rga(dst));
 }
 
@@ -87,6 +259,11 @@ static irqreturn_t rga_isr(int irq, void *prv)
 
 static const struct v4l2_m2m_ops rga_m2m_ops = {
 	.device_run = device_run,
+};
+
+static const struct v4l2_m2m_ops rga2e_m2m_ops = {
+	.device_run = device_run,
+	.job_abort = rga2e_abort,
 };
 
 static int
@@ -671,6 +848,17 @@ static int rga_parse_dt(struct rockchip_rga *rga)
 	struct reset_control *core_rst, *axi_rst, *ahb_rst;
 	int ret;
 
+	if (rga->hw == &rga2e_hw) {
+		rga->resets = devm_reset_control_array_get_exclusive(rga->dev);
+		if (IS_ERR(rga->resets))
+			return PTR_ERR(rga->resets);
+		ret = reset_control_deassert(rga->resets);
+		if (ret)
+			return dev_err_probe(rga->dev, ret, "Cannot release RGA2e reset\n");
+		rga->needs_reset = true;
+		goto get_clocks;
+	}
+
 	core_rst = devm_reset_control_get(rga->dev, "core");
 	if (IS_ERR(core_rst)) {
 		dev_err(rga->dev, "failed to get core reset controller\n");
@@ -701,6 +889,7 @@ static int rga_parse_dt(struct rockchip_rga *rga)
 	udelay(1);
 	reset_control_deassert(ahb_rst);
 
+get_clocks:
 	ret = devm_clk_bulk_get_all(rga->dev, &rga->clks);
 	if (ret < 0) {
 		dev_err(rga->dev, "failed to get clocks\n");
@@ -779,6 +968,18 @@ static int rga_probe(struct platform_device *pdev)
 	rga->dev = &pdev->dev;
 	spin_lock_init(&rga->ctrl_lock);
 	mutex_init(&rga->mutex);
+	if (rga->hw == &rga2e_hw) {
+		INIT_DELAYED_WORK(&rga->watchdog, rga2e_watchdog);
+		if (!iommu_get_domain_for_dev(rga->dev))
+			return -ENODEV;
+		rga->empty_domain = iommu_paging_domain_alloc(rga->dev);
+		if (IS_ERR(rga->empty_domain))
+			return PTR_ERR(rga->empty_domain);
+		ret = devm_add_action_or_reset(rga->dev, rga2e_free_domain,
+					      rga->empty_domain);
+		if (ret)
+			return ret;
+	}
 
 	ret = rga_parse_dt(rga);
 	if (ret)
@@ -799,7 +1000,8 @@ static int rga_probe(struct platform_device *pdev)
 	}
 	rga->irq = irq;
 
-	ret = devm_request_irq(rga->dev, irq, rga_isr,
+	ret = devm_request_irq(rga->dev, irq,
+			       rga->hw == &rga2e_hw ? rga2e_isr : rga_isr,
 			       rga_has_internal_iommu(rga) ? 0 : IRQF_SHARED,
 			       dev_name(rga->dev), rga);
 	if (ret < 0) {
@@ -830,7 +1032,8 @@ static int rga_probe(struct platform_device *pdev)
 	rga->vfd = vfd;
 
 	platform_set_drvdata(pdev, rga);
-	rga->m2m_dev = v4l2_m2m_init(&rga_m2m_ops);
+	rga->m2m_dev = v4l2_m2m_init(rga->hw == &rga2e_hw ?
+				    &rga2e_m2m_ops : &rga_m2m_ops);
 	if (IS_ERR(rga->m2m_dev)) {
 		v4l2_err(&rga->v4l2_dev, "Failed to init mem2mem device\n");
 		ret = PTR_ERR(rga->m2m_dev);
@@ -877,6 +1080,8 @@ static void rga_remove(struct platform_device *pdev)
 
 	v4l2_info(&rga->v4l2_dev, "Removing\n");
 
+	if (rga->hw == &rga2e_hw)
+		cancel_delayed_work_sync(&rga->watchdog);
 	video_unregister_device(rga->vfd);
 	devm_free_irq(rga->dev, rga->irq, rga);
 	v4l2_m2m_release(rga->m2m_dev);
@@ -889,6 +1094,8 @@ static int rga_runtime_suspend(struct device *dev)
 {
 	struct rockchip_rga *rga = dev_get_drvdata(dev);
 
+	if (rga->hw == &rga2e_hw)
+		rga->needs_reset = true;
 	clk_bulk_disable_unprepare(rga->num_clks, rga->clks);
 
 	return 0;
@@ -906,6 +1113,10 @@ static const struct dev_pm_ops rga_pm = {
 };
 
 static const struct of_device_id rockchip_rga_match[] = {
+	{
+		.compatible = "rockchip,rk3562-rga",
+		.data = &rga2e_hw,
+	},
 	{
 		.compatible = "rockchip,rk3288-rga",
 		.data = &rga2_hw,

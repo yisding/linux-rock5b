@@ -9,6 +9,7 @@
 #include <linux/bits.h>
 #include <linux/clk.h>
 #include <linux/platform_device.h>
+#include <linux/workqueue.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -86,6 +87,11 @@ struct rockchip_rga {
 	struct rga_ctx *curr;
 
 	const struct rga_hw *hw;
+	struct delayed_work watchdog;
+	struct iommu_domain *empty_domain;
+	struct reset_control *resets;
+	bool needs_reset;
+	bool broken;
 };
 
 struct rga_addrs {
@@ -170,6 +176,7 @@ static inline bool rga_has_internal_iommu(const struct rockchip_rga *rga)
 }
 
 extern const struct rga_hw rga2_hw;
+extern const struct rga_hw rga2e_hw;
 extern const struct rga_hw rga3_hw;
 
 #endif
