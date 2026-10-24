@@ -856,6 +856,12 @@
 			status = "disabled";
 		};
 
+		dfi: dfi@ff4c0000 {
+			compatible = "rockchip,rk3562-dfi";
+			reg = <0x0 0xff4c0000 0x0 0x400>;
+			rockchip,pmu = <&pmu_grf>;
+		};
+
 		spi1: spi@ff640000 {
 			compatible = "rockchip,rk3066-spi";
 			reg = <0x0 0xff640000 0x0 0x1000>;
