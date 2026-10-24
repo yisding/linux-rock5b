@@ -1457,6 +1457,15 @@
 			status = "disabled";
 		};
 
+		wdt: watchdog@ffa60000 {
+			compatible = "snps,dw-wdt";
+			reg = <0x0 0xffa60000 0x0 0x100>;
+			interrupts = <GIC_SPI 102 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&cru CLK_WDTNS>, <&cru PCLK_WDTNS>;
+			clock-names = "tclk", "pclk";
+			resets = <&cru SRST_P_WDTNS>;
+		};
+
 		tsadc: tsadc@ffa70000 {
 			compatible = "rockchip,rk3562-tsadc";
 			reg = <0x0 0xffa70000 0x0 0x400>;
