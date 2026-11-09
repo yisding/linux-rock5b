@@ -324,6 +324,7 @@ struct rockchip_pcie {
 	void    __iomem *msg_region;
 	phys_addr_t msg_bus_addr;
 	bool is_rc;
+	bool link_ok;
 	struct resource *mem_res;
 	/* Bus scan delay is a workaround for some pcie devices causing crashes */
 	u32 bus_scan_delay;
