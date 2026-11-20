@@ -99,10 +99,12 @@ struct khadas_mcu {
  * enum khadas_mcu_type - Khadas MCU hardware variant
  * @KHADAS_MCU_GENERIC: VIM1, VIM2, VIM3, Edge, Edge-V (shared register map)
  * @KHADAS_MCU_VIM4: VIM4 (extended register map, distinct fan/LED/WDT regs)
+ * @KHADAS_MCU_EDGE2: Edge2 (VIM4 register map)
  */
 enum khadas_mcu_type {
 	KHADAS_MCU_GENERIC = 1,
 	KHADAS_MCU_VIM4,
+	KHADAS_MCU_EDGE2,
 };
 
 #endif /* MFD_KHADAS_MCU_H */

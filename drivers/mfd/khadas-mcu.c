@@ -126,6 +126,28 @@ static const struct mfd_cell khadas_mcu_vim4_fan_cells[] = {
 	MFD_CELL_NAME("khadas-mcu-vim4-fan"),
 };
 
+static bool khadas_mcu_edge2_reg_volatile(struct device *dev, unsigned int reg)
+{
+	if (reg == KHADAS_MCU_MCU_SLEEP_MODE_REG)
+		return true;
+
+	return khadas_mcu_vim4_reg_volatile(dev, reg);
+}
+
+static const struct regmap_config khadas_mcu_edge2_regmap_config = {
+	.reg_bits	= 8,
+	.reg_stride	= 1,
+	.val_bits	= 8,
+	.max_register	= KHADAS_MCU_VIM4_SYS_RST_REG,
+	.volatile_reg	= khadas_mcu_edge2_reg_volatile,
+	.writeable_reg	= khadas_mcu_vim4_reg_writeable,
+	.cache_type	= REGCACHE_MAPLE,
+};
+
+static const struct mfd_cell khadas_mcu_edge2_fan_cells[] = {
+	MFD_CELL_NAME("khadas-mcu-edge2-fan"),
+};
+
 static int khadas_mcu_probe(struct i2c_client *client)
 {
 	const struct mfd_cell *cells, *fan_cells;
@@ -157,6 +179,13 @@ static int khadas_mcu_probe(struct i2c_client *client)
 		ncells		= 0;
 		fan_cells	= khadas_mcu_vim4_fan_cells;
 		nfan_cells	= ARRAY_SIZE(khadas_mcu_vim4_fan_cells);
+		break;
+	case KHADAS_MCU_EDGE2:
+		regmap_cfg	= &khadas_mcu_edge2_regmap_config;
+		cells		= NULL;
+		ncells		= 0;
+		fan_cells	= khadas_mcu_edge2_fan_cells;
+		nfan_cells	= ARRAY_SIZE(khadas_mcu_edge2_fan_cells);
 		break;
 	default:
 		return -ENODEV;
@@ -193,6 +222,7 @@ static int khadas_mcu_probe(struct i2c_client *client)
 #ifdef CONFIG_OF
 static const struct of_device_id khadas_mcu_of_match[] = {
 	{ .compatible = "khadas,mcu", .data = (void *)KHADAS_MCU_GENERIC },
+	{ .compatible = "khadas,edge2-mcu", .data = (void *)KHADAS_MCU_EDGE2 },
 	{ .compatible = "khadas,vim4-mcu", .data = (void *)KHADAS_MCU_VIM4 },
 	{},
 };
