@@ -121,6 +121,7 @@ static int khadas_mcu_fan_probe(struct platform_device *pdev)
 		ctx->nlevels = ARRAY_SIZE(khadas_mcu_fan_levels);
 		break;
 	case KHADAS_MCU_VIM4:
+	case KHADAS_MCU_EDGE2:
 		ctx->fan_reg = KHADAS_MCU_VIM4_FAN_CTRL_REG;
 		ctx->levels = khadas_mcu_vim4_fan_levels;
 		ctx->nlevels = ARRAY_SIZE(khadas_mcu_vim4_fan_levels);
@@ -205,6 +206,7 @@ static SIMPLE_DEV_PM_OPS(khadas_mcu_fan_pm, khadas_mcu_fan_suspend,
 static const struct platform_device_id khadas_mcu_fan_id_table[] = {
 	{ .name = "khadas-mcu-fan-ctrl", .driver_data = KHADAS_MCU_GENERIC },
 	{ .name = "khadas-mcu-vim4-fan", .driver_data = KHADAS_MCU_VIM4 },
+	{ .name = "khadas-mcu-edge2-fan", .driver_data = KHADAS_MCU_EDGE2 },
 	{},
 };
 MODULE_DEVICE_TABLE(platform, khadas_mcu_fan_id_table);
