@@ -2519,7 +2519,14 @@ static void clk_change_rate(struct clk_core *core)
 	if (core->flags & CLK_OPS_PARENT_ENABLE)
 		clk_core_disable_unprepare(parent);
 
-	if (core->notifier_count && old_rate != core->rate)
+	/*
+	 * PRE_RATE_CHANGE was sent if the predicted new_rate differed from the
+	 * old rate. Send POST_RATE_CHANGE in that case too, even if the rate
+	 * the hardware ended up at is the old one, so that notifiers can undo
+	 * what they did on PRE_RATE_CHANGE.
+	 */
+	if (core->notifier_count &&
+	    (old_rate != core->rate || old_rate != core->new_rate))
 		__clk_notify(core, POST_RATE_CHANGE, old_rate, core->rate);
 
 	if (core->flags & CLK_RECALC_NEW_RATES)
