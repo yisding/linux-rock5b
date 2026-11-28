@@ -1217,6 +1217,62 @@ static void rkvenc2_check_split_task(struct mpp_dev *mpp, struct rkvenc_task *ta
 		INIT_KFIFO(task->slice_info);
 }
 
+/*
+ * H.264 and HEVC source-frame address registers.  Every VEPU generation this
+ * driver serves keeps adr_src0..2 at these offsets.
+ */
+#define RKVENC2_REG_ADR_SRC0		0x0280
+#define RKVENC2_REG_ADR_SRC2		0x0288
+
+/*
+ * Write the CPU's view of the source frame back to memory before the encoder
+ * reads it.
+ *
+ * The session import cache maps a dma-buf, and so cleans the CPU cache for
+ * it, only on first import.  A frame pool reuses the same few buffers, so a
+ * later frame written through a cached CPU mapping reached the hardware with
+ * lines still dirty in the cache, and the encoder read the previous contents.
+ * The vendor kernel hides this behind uncached heaps; mainline has only
+ * cached ones, and userspace is not required to bracket its writes with
+ * DMA_BUF_IOCTL_SYNC for a buffer it never asked to be cacheable.
+ *
+ * @first_mem is the task's memory-region count before the picture class was
+ * translated: reg_idx is relative to its class, so only the regions that
+ * call added may be compared against the source registers.
+ */
+static void rkvenc2_sync_src_frame(struct rkvenc_task *task, u32 class,
+				   u32 first_mem)
+{
+	struct mpp_task *mpp_task = &task->mpp_task;
+	u32 base_s = task->hw_info->reg_msg[class].base_s;
+	struct mpp_dma_buffer *done[3] = { NULL };
+	u32 i, j, n = 0;
+
+	if (class != RKVENC_CLASS_PIC ||
+	    (task->fmt != RKVENC_FMT_H264E && task->fmt != RKVENC_FMT_H265E))
+		return;
+
+	for (i = first_mem; i < mpp_task->mem_count; i++) {
+		struct mpp_mem_region *mem = &mpp_task->mem_regions[i];
+		struct mpp_dma_buffer *buffer = mem->hdl;
+		u32 off = base_s + mem->reg_idx * sizeof(u32);
+
+		if (off < RKVENC2_REG_ADR_SRC0 || off > RKVENC2_REG_ADR_SRC2 ||
+		    !buffer)
+			continue;
+
+		/* The planes are normally offsets into one buffer. */
+		for (j = 0; j < n; j++)
+			if (done[j] == buffer)
+				break;
+		if (j < n)
+			continue;
+		done[n++] = buffer;
+
+		mpp_dma_buf_sync(buffer, 0, buffer->size, DMA_TO_DEVICE, false);
+	}
+}
+
 static void *rkvenc_alloc_task(struct mpp_session *session,
 			       struct mpp_task_msgs *msgs)
 {
@@ -1260,6 +1316,7 @@ static void *rkvenc_alloc_task(struct mpp_session *session,
 			u32 ss = hw->reg_msg[class].base_s / sizeof(u32);
 			u32 reg_cnt = task->reg[class].size / sizeof(u32);
 			struct mpp_trans_info *trans_info;
+			u32 first_mem;
 
 			if (!reg)
 				continue;
@@ -1291,10 +1348,12 @@ static void *rkvenc_alloc_task(struct mpp_session *session,
 									    bs_index + ss);
 			}
 
+			first_mem = mpp_task->mem_count;
 			ret = mpp_translate_reg_address(session, mpp_task, fmt, reg,
 							reg_cnt, NULL);
 			if (ret)
 				goto fail;
+			rkvenc2_sync_src_frame(task, class, first_mem);
 
 			cnt = trans_info->count;
 			tbl = trans_info->table;
