@@ -20,8 +20,15 @@
 
 #define rga_log(fmt, args...) \
 	pr_info("%-6d %-6d: " fmt, get_current()->tgid, get_current()->pid, ##args)
+/*
+ * Every error below can be reached by any /dev/rga user, and one rejected
+ * request walks a chain of eight or nine of them.  A client that retries per
+ * frame (the GStreamer plugin does, for an unaligned userptr source) logged
+ * about 540 lines a second per 60 fps stream.  Limit each call site on its
+ * own, so the first failures still print the whole chain.
+ */
 #define rga_err(fmt, args...) \
-	pr_err("%-6d %-6d: " fmt, get_current()->tgid, get_current()->pid, ##args)
+	pr_err_ratelimited("%-6d %-6d: " fmt, get_current()->tgid, get_current()->pid, ##args)
 
 #define rga_dev_log(dev, fmt, args...) \
 	dev_info(dev, "%-6d %-6d: " fmt, current->tgid, current->pid, ##args)
@@ -31,19 +38,21 @@
 #define rga_job_log(job, fmt, args...) \
 	pr_info("%-6d %-6d: ID[%d]: " fmt, job->session->tgid, job->pid, job->request_id, ##args)
 #define rga_job_err(job, fmt, args...) \
-	pr_err("%-6d %-6d: ID[%d]: " fmt, job->session->tgid, job->pid, job->request_id, ##args)
+	pr_err_ratelimited("%-6d %-6d: ID[%d]: " fmt, \
+	job->session->tgid, job->pid, job->request_id, ##args)
 
 #define rga_req_log(request, fmt, args...) \
 	pr_info("%-6d %-6d: ID[%d]: " fmt, \
 	request->session->tgid, request->pid, request->id, ##args)
 #define rga_req_err(request, fmt, args...) \
-	pr_err("%-6d %-6d: ID[%d]: " fmt, request->session->tgid, request->pid, request->id, ##args)
+	pr_err_ratelimited("%-6d %-6d: ID[%d]: " fmt, \
+	request->session->tgid, request->pid, request->id, ##args)
 
 #define rga_buf_log(buf, fmt, args...) \
 	pr_info("%-6d %-6d: handle[%d]: " fmt, \
 	buf->session ? buf->session->tgid : -1, current->pid, buf->handle, ##args)
 #define rga_buf_err(buf, fmt, args...) \
-	pr_err("%-6d %-6d: handle[%d]: " fmt, \
+	pr_err_ratelimited("%-6d %-6d: handle[%d]: " fmt, \
 	buf->session ? buf->session->tgid : -1, current->pid, buf->handle, ##args)
 
 #define RGA_GET_PAGE_COUNT(size) (((size) >> PAGE_SHIFT) + (((size) & (~PAGE_MASK)) ? 1 : 0))
