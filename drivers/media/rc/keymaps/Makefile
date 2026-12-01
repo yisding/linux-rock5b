@@ -56,6 +56,7 @@ obj-$(CONFIG_RC_MAP) += \
 			rc-geekbox.o \
 			rc-genius-tvgo-a11mce.o \
 			rc-gotview7135.o \
+			rc-h96-max-v58.o \
 			rc-hauppauge.o \
 			rc-hisi-poplar.o \
 			rc-hisi-tv-demo.o \
