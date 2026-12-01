@@ -13,4 +13,7 @@
  /* enter fastboot mode */
 #define BOOT_FASTBOOT		(REBOOT_FLAG + 9)
 
+/* Return to BootROM USB download mode. */
+#define BOOT_BROM_DOWNLOAD	0xef08a53c
+
 #endif

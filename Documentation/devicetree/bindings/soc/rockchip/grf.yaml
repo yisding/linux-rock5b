@@ -99,6 +99,7 @@ properties:
               - rockchip,rk3576-ioc-grf
               - rockchip,rk3576-pmu0-grf
               - rockchip,rk3576-usb2phy-grf
+              - rockchip,rk3588-pmu0-grf
               - rockchip,rk3588-usb2phy-grf
               - rockchip,rv1103b-pmu-grf
               - rockchip,rv1108-grf
@@ -174,6 +175,22 @@ allOf:
           $ref: /schemas/phy/rockchip-usb-phy.yaml#
 
           unevaluatedProperties: false
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: rockchip,rk3588-pmu0-grf
+
+    then:
+      properties:
+        reboot-mode:
+          type: object
+          $ref: /schemas/power/reset/syscon-reboot-mode.yaml#
+          unevaluatedProperties: false
+
+          patternProperties:
+            "^mode-(?!(maskrom$|normal$))": false
 
   - if:
       properties:
