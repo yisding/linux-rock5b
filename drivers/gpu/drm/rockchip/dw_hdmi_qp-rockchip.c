@@ -561,6 +561,10 @@ static int dw_hdmi_qp_rockchip_bind(struct device *dev, struct device *master,
 		return ret;
 	}
 
+	ret = drm_connector_attach_encoder(connector, encoder);
+	if (ret)
+		return ret;
+
 	platform_set_drvdata(pdev, hdmi);
 
 	return drm_connector_attach_encoder(connector, encoder);
