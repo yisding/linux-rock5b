@@ -51,12 +51,14 @@
 		led-0 {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_LAN;
+			label = "lan_led";
 			gpios = <&gpio2 RK_PB0 GPIO_ACTIVE_HIGH>;
 		};
 
 		led-1 {
 			color = <LED_COLOR_ID_RED>;
 			function = LED_FUNCTION_POWER;
+			label = "sys_led";
 			gpios = <&gpio2 RK_PB3 GPIO_ACTIVE_HIGH>;
 			linux,default-trigger = "heartbeat";
 		};
@@ -64,6 +66,7 @@
 		led-2 {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WAN;
+			label = "wan_led";
 			gpios = <&gpio4 RK_PC5 GPIO_ACTIVE_HIGH>;
 		};
 	};
