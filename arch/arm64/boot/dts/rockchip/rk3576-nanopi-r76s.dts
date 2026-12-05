@@ -20,6 +20,8 @@
 	compatible = "friendlyarm,nanopi-r76s", "rockchip,rk3576";
 
 	aliases {
+		ethernet0 = &r8125_b;
+		ethernet1 = &r8125_a;
 		mmc0 = &sdhci;
 		mmc1 = &sdmmc;
 		mmc2 = &sdio;
@@ -236,6 +238,24 @@
 	cpu-supply = <&vdd_cpu_lit_s0>;
 };
 
+&gpio4 {
+	gpio-line-names =
+		/* GPIO4 A0-A7 */
+		"", "",
+		"", "PIN_03",
+		"PIN_04 [UART6_TX_M0]", "PIN_05",
+		"PIN_06 [UART6_RX_M0]", "PIN_07",
+		/* GPIO4 B0-B7 */
+		"", "", "", "",
+		"", "", "", "",
+		/* GPIO4 C0-C7 */
+		"", "", "", "",
+		"", "", "", "",
+		/* GPIO4 D0-D7 */
+		"", "", "", "",
+		"", "", "", "";
+};
+
 &gpu {
 	mali-supply = <&vdd_gpu_s0>;
 	status = "okay";
@@ -265,6 +285,11 @@
 };
 
 &hdptxphy {
+	status = "okay";
+};
+
+&i2c0 {
+	pinctrl-0 = <&i2c0m1_xfer>;
 	status = "okay";
 };
 
@@ -658,12 +683,34 @@
 	};
 };
 
+&i2c5 {
+	clock-frequency = <200000>;
+	pinctrl-0 = <&i2c5m3_xfer>;
+	status = "okay";
+};
+
+&i2c8 {
+	clock-frequency = <200000>;
+	pinctrl-0 = <&i2c8m2_xfer>;
+};
+
 &pcie0 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pcie0_perstn>;
 	reset-gpios = <&gpio2 RK_PB4 GPIO_ACTIVE_HIGH>;
 	vpcie3v3-supply = <&vcc_3v3_s3>;
 	status = "okay";
+
+	pcie@0,0 {
+		reg = <0x00000000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+
+		r8125_a: pcie@0,0 {
+			reg = <0x000000 0 0 0 0>;
+			local-mac-address = [ 00 00 00 00 00 00 ];
+		};
+	};
 };
 
 &pcie1 {
@@ -672,6 +719,21 @@
 	reset-gpios = <&gpio0 RK_PC7 GPIO_ACTIVE_HIGH>;
 	vpcie3v3-supply = <&vcc_3v3_s3>;
 	status = "okay";
+
+	pcie@0,0 {
+		reg = <0x00200000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+
+		r8125_b: pcie@20,0 {
+			reg = <0x000000 0 0 0 0>;
+			local-mac-address = [ 00 00 00 00 00 00 ];
+		};
+	};
+};
+
+&pd_npu {
+	domain-supply = <&vdd_npu_s0>;
 };
 
 &pinctrl {
@@ -752,6 +814,24 @@
 			rockchip,pins = <1 RK_PC2 RK_FUNC_GPIO &pcfg_pull_none>;
 		};
 	};
+};
+
+&rknn_core_0 {
+	npu-supply = <&vdd_npu_s0>;
+	status = "okay";
+};
+
+&rknn_core_1 {
+	npu-supply = <&vdd_npu_s0>;
+	status = "okay";
+};
+
+&rknn_mmu_0 {
+	status = "okay";
+};
+
+&rknn_mmu_1 {
+	status = "okay";
 };
 
 &sai6 {
@@ -845,6 +925,10 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&bt_wake_host_h &host_wake_bt_h &bt_reg_on_h>;
 	};
+};
+
+&uart6 {
+	status = "okay";
 };
 
 &usbdp_phy {
