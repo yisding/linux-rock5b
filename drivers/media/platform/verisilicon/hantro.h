@@ -183,6 +183,7 @@ hantro_vdev_to_func(struct video_device *vdev)
  *			dev_ macros.
  * @clocks:		Array of clock handles.
  * @resets:		Array of reset handles.
+ * @core_resets:	AXI and APB resets of the core, without the bus interfaces.
  * @reg_base:		Mapped address of VPU registers.
  * @enc_base:		Mapped address of VPU encoder register for convenience.
  * @dec_base:		Mapped address of VPU decoder register for convenience.
@@ -193,7 +194,9 @@ hantro_vdev_to_func(struct video_device *vdev)
  * @watchdog_work:	Delayed work for hardware timeout handling.
  * @empty_domain:	Empty IOMMU domain, used to reinitialize the IOMMU after
  *			a reset of the core. NULL if not needed.
- * @iommu_lost:		The IOMMU couldn't be reinitialized, no job can run.
+ * @iommu_lost:		The IOMMU couldn't be reinitialized, or the bus of the
+ *			core hangs: no job can run.
+ * @error_reset:	The watchdog was queued by hantro_irq_reset().
  */
 struct hantro_dev {
 	struct v4l2_device v4l2_dev;
@@ -205,6 +208,7 @@ struct hantro_dev {
 	struct device *dev;
 	struct clk_bulk_data *clocks;
 	struct reset_control *resets;
+	struct reset_control_bulk_data core_resets[2];
 	void __iomem *reg_base;
 	void __iomem *enc_base;
 	void __iomem *dec_base;
@@ -215,6 +219,7 @@ struct hantro_dev {
 	struct delayed_work watchdog_work;
 	struct iommu_domain *empty_domain;
 	bool iommu_lost;
+	bool error_reset;
 };
 
 /**
