@@ -731,7 +731,8 @@ static void rockchip_usb2phy_otg_sm_work(struct work_struct *work)
 					break;
 				case POWER_SUPPLY_TYPE_USB_DCP:
 					dev_dbg(&rport->phy->dev, "dcp cable is connected\n");
-					rockchip_usb2phy_power_off(rport->phy);
+					if (rport->mode != USB_DR_MODE_PERIPHERAL)
+						rockchip_usb2phy_power_off(rport->phy);
 					sch_work = true;
 					cable = EXTCON_CHG_USB_DCP;
 					break;
