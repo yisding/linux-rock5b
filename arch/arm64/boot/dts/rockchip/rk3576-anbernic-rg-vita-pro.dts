@@ -479,7 +479,7 @@
 	#size-cells = <0>;
 
 	panel: panel@0 {
-		compatible = "anbernic,panel-vita-pro", "anbernic,td4310";
+		compatible = "rocknix,generic-dsi";
 		reg = <0>;
 		backlight = <&backlight>;
 		enable-gpios = <&gpio0 RK_PB1 GPIO_ACTIVE_HIGH>;
@@ -488,6 +488,10 @@
 		reset-gpios = <&gpio0 RK_PB5 GPIO_ACTIVE_LOW>;
 		rotation = <270>;
 		vdd-supply = <&vdd_lcd>;
+		iovcc-supply = <&vcc_1v8_s0>;
+		panel_description =
+			"G size=229,143 delays=50,220,50,120,20 format=rgb888 lanes=4 flags=0xe03",
+			"M clock=152000 horizontal=1080,100,4,100 vertical=1920,15,5,32 default=1";
 
 		port {
 			mipi_in_panel: endpoint {
@@ -1320,6 +1324,10 @@
 };
 
 &vop {
+	/* VPLL at 12 x the 152 MHz panel clock, as the DSI pixel clock source */
+	assigned-clocks = <&cru PLL_VPLL>, <&cru DCLK_VP1_SRC>;
+	assigned-clock-parents = <0>, <&cru PLL_VPLL>;
+	assigned-clock-rates = <1824000000>, <0>;
 	status = "okay";
 };
 
