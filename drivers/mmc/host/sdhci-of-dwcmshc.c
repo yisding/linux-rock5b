@@ -102,8 +102,10 @@
 #define DWCMSHC_EMMC_DLL_INC		8
 #define DWCMSHC_EMMC_DLL_BYPASS		BIT(24)
 #define DWCMSHC_EMMC_DLL_DLYENA		BIT(27)
+/* DLL tap number N delays the signal by N/32 of the card clock cycle */
 #define DLL_TXCLK_TAPNUM_DEFAULT	0x10
-#define DLL_TXCLK_TAPNUM_90_DEGREES	0xA
+#define DLL_TXCLK_TAPNUM_RK3576_HS400	0xA
+#define DLL_TXCLK_TAPNUM_RK3588_HS400	0x9
 #define DLL_TXCLK_TAPNUM_FROM_SW	BIT(24)
 #define DLL_STRBIN_TAPNUM_DEFAULT	0x4
 #define DLL_STRBIN_TAPNUM_FROM_SW	BIT(24)
@@ -362,6 +364,8 @@ struct rockchip_pltfm_data {
 	 * than on revision == 1 (which is shared by all revision-1 SoCs).
 	 */
 	bool needs_hs400_dll_calibration;
+	/* TX DLL tap for HS400, revision 1 only */
+	u8 hs400_txclk_tapnum;
 };
 
 static void dwcmshc_enable_card_clk(struct sdhci_host *host)
@@ -954,7 +958,7 @@ static void dwcmshc_rk3568_set_clock(struct sdhci_host *host, unsigned int clock
 				dll_lock_value << DLL_TAP_VALUE_OFFSET;
 		} else {
 			/* rk3588 and other revision-1 SoCs: original fixed taps */
-			txclk_tapnum = DLL_TXCLK_TAPNUM_90_DEGREES;
+			txclk_tapnum = rockchip_pdata->hs400_txclk_tapnum;
 
 			extra = DLL_CMDOUT_SRC_CLK_NEG |
 				DLL_CMDOUT_EN_SRC_CLK_NEG |
@@ -2306,6 +2310,7 @@ static const struct rockchip_pltfm_data sdhci_dwcmshc_rk3576_pdata = {
 		.postinit = dwcmshc_rk3576_postinit,
 	},
 	.revision = 1,
+	.hs400_txclk_tapnum = DLL_TXCLK_TAPNUM_RK3576_HS400,
 	.needs_hs400_dll_calibration = true,
 };
 
@@ -2323,6 +2328,7 @@ static const struct rockchip_pltfm_data sdhci_dwcmshc_rk3588_pdata = {
 		.postinit = dwcmshc_rk35xx_postinit,
 	},
 	.revision = 1,
+	.hs400_txclk_tapnum = DLL_TXCLK_TAPNUM_RK3588_HS400,
 };
 
 static const struct dwcmshc_pltfm_data sdhci_dwcmshc_th1520_pdata = {
