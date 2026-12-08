@@ -269,6 +269,25 @@
 	reset-gpios = <&gpio1 RK_PA2 GPIO_ACTIVE_HIGH>;
 	vpcie3v3-supply = <&vcc_3v3>;
 	status = "okay";
+
+	pcie@0,0 {
+		reg = <0x000000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+
+		pcie-eth@10,0 {
+			compatible = "pci10ec,8168";
+			reg = <0x000000 0 0 0 0>;
+
+			/*
+			 * LED_CTRL has 4 bits per LED. Bits 0 to 2 light the
+			 * LED at a 10, 100 or 1000M link. Bit 3 adds blinking
+			 * on activity. LED0 is the green lamp. LED1 is the
+			 * yellow lamp. LED2 is not wired.
+			 */
+			realtek,led-data = <0x00ca>;
+		};
+	};
 };
 
 &pinctrl {
