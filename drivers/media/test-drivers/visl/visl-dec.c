@@ -12,7 +12,6 @@
 #include <linux/workqueue.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/tpg/v4l2-tpg.h>
-#include <trace/events/v4l2_controls.h>
 
 #define LAST_BUF_IDX (V4L2_AV1_REF_LAST_FRAME - V4L2_AV1_REF_LAST_FRAME)
 #define LAST2_BUF_IDX (V4L2_AV1_REF_LAST2_FRAME - V4L2_AV1_REF_LAST_FRAME)
@@ -486,77 +485,6 @@ static void visl_tpg_fill(struct visl_ctx *ctx, struct visl_run *run)
 	}
 }
 
-static void visl_trace_ctrls(struct visl_ctx *ctx, struct visl_run *run)
-{
-	int i;
-	struct v4l2_fh *fh = &ctx->fh;
-
-	switch (ctx->current_codec) {
-	default:
-	case VISL_CODEC_NONE:
-		break;
-	case VISL_CODEC_FWHT:
-		trace_v4l2_ctrl_fwht_params(fh->client_id, run->fwht.params);
-		break;
-	case VISL_CODEC_MPEG2:
-		trace_v4l2_ctrl_mpeg2_sequence(fh->client_id, run->mpeg2.seq);
-		trace_v4l2_ctrl_mpeg2_picture(fh->client_id, run->mpeg2.pic);
-		trace_v4l2_ctrl_mpeg2_quantisation(fh->client_id, run->mpeg2.quant);
-		break;
-	case VISL_CODEC_VP8:
-		trace_v4l2_ctrl_vp8_frame(fh->client_id, run->vp8.frame);
-		trace_v4l2_ctrl_vp8_entropy(fh->client_id, run->vp8.frame);
-		break;
-	case VISL_CODEC_VP9:
-		trace_v4l2_ctrl_vp9_frame(fh->client_id, run->vp9.frame);
-		trace_v4l2_ctrl_vp9_compressed_hdr(fh->client_id, run->vp9.probs);
-		trace_v4l2_ctrl_vp9_compressed_coeff(fh->client_id, run->vp9.probs);
-		trace_v4l2_vp9_mv_probs(fh->client_id, &run->vp9.probs->mv);
-		break;
-	case VISL_CODEC_H264:
-		trace_v4l2_ctrl_h264_sps(fh->client_id, run->h264.sps);
-		trace_v4l2_ctrl_h264_pps(fh->client_id, run->h264.pps);
-		trace_v4l2_ctrl_h264_scaling_matrix(fh->client_id, run->h264.sm);
-		trace_v4l2_ctrl_h264_slice_params(fh->client_id, run->h264.spram);
-
-		for (i = 0; i < ARRAY_SIZE(run->h264.spram->ref_pic_list0); i++)
-			trace_v4l2_h264_ref_pic_list0(fh->client_id,
-						      &run->h264.spram->ref_pic_list0[i], i);
-		for (i = 0; i < ARRAY_SIZE(run->h264.spram->ref_pic_list0); i++)
-			trace_v4l2_h264_ref_pic_list1(fh->client_id,
-						      &run->h264.spram->ref_pic_list1[i], i);
-
-		trace_v4l2_ctrl_h264_decode_params(fh->client_id, run->h264.dpram);
-
-		for (i = 0; i < ARRAY_SIZE(run->h264.dpram->dpb); i++)
-			trace_v4l2_h264_dpb_entry(fh->client_id, &run->h264.dpram->dpb[i], i);
-
-		trace_v4l2_ctrl_h264_pred_weights(fh->client_id, run->h264.pwht);
-		break;
-	case VISL_CODEC_HEVC:
-		trace_v4l2_ctrl_hevc_sps(fh->client_id, run->hevc.sps);
-		trace_v4l2_ctrl_hevc_pps(fh->client_id, run->hevc.pps);
-		trace_v4l2_ctrl_hevc_slice_params(fh->client_id, run->hevc.spram);
-		trace_v4l2_ctrl_hevc_scaling_matrix(fh->client_id, run->hevc.sm);
-		trace_v4l2_ctrl_hevc_decode_params(fh->client_id, run->hevc.dpram);
-
-		for (i = 0; i < ARRAY_SIZE(run->hevc.dpram->dpb); i++)
-			trace_v4l2_hevc_dpb_entry(fh->client_id, &run->hevc.dpram->dpb[i], i);
-
-		trace_v4l2_hevc_pred_weight_table(fh->client_id,
-						  &run->hevc.spram->pred_weight_table);
-		trace_v4l2_ctrl_hevc_ext_sps_lt_rps(fh->client_id, run->hevc.rps_lt);
-		trace_v4l2_ctrl_hevc_ext_sps_st_rps(fh->client_id, run->hevc.rps_st);
-		break;
-	case VISL_CODEC_AV1:
-		trace_v4l2_ctrl_av1_sequence(fh->client_id, run->av1.seq);
-		trace_v4l2_ctrl_av1_frame(fh->client_id, run->av1.frame);
-		trace_v4l2_ctrl_av1_film_grain(fh->client_id, run->av1.grain);
-		trace_v4l2_ctrl_av1_tile_group_entry(fh->client_id, run->av1.tge);
-		break;
-	}
-}
-
 void visl_device_run(void *priv)
 {
 	struct visl_ctx *ctx = priv;
@@ -585,42 +513,22 @@ void visl_device_run(void *priv)
 		run.fwht.params = visl_find_control_data(ctx, V4L2_CID_STATELESS_FWHT_PARAMS);
 		break;
 	case VISL_CODEC_MPEG2:
-		run.mpeg2.seq = visl_find_control_data(ctx, V4L2_CID_STATELESS_MPEG2_SEQUENCE);
 		run.mpeg2.pic = visl_find_control_data(ctx, V4L2_CID_STATELESS_MPEG2_PICTURE);
-		run.mpeg2.quant = visl_find_control_data(ctx,
-							 V4L2_CID_STATELESS_MPEG2_QUANTISATION);
 		break;
 	case VISL_CODEC_VP8:
 		run.vp8.frame = visl_find_control_data(ctx, V4L2_CID_STATELESS_VP8_FRAME);
 		break;
 	case VISL_CODEC_VP9:
 		run.vp9.frame = visl_find_control_data(ctx, V4L2_CID_STATELESS_VP9_FRAME);
-		run.vp9.probs = visl_find_control_data(ctx, V4L2_CID_STATELESS_VP9_COMPRESSED_HDR);
 		break;
 	case VISL_CODEC_H264:
-		run.h264.sps = visl_find_control_data(ctx, V4L2_CID_STATELESS_H264_SPS);
-		run.h264.pps = visl_find_control_data(ctx, V4L2_CID_STATELESS_H264_PPS);
-		run.h264.sm = visl_find_control_data(ctx, V4L2_CID_STATELESS_H264_SCALING_MATRIX);
-		run.h264.spram = visl_find_control_data(ctx, V4L2_CID_STATELESS_H264_SLICE_PARAMS);
 		run.h264.dpram = visl_find_control_data(ctx, V4L2_CID_STATELESS_H264_DECODE_PARAMS);
-		run.h264.pwht = visl_find_control_data(ctx, V4L2_CID_STATELESS_H264_PRED_WEIGHTS);
 		break;
 	case VISL_CODEC_HEVC:
-		run.hevc.sps = visl_find_control_data(ctx, V4L2_CID_STATELESS_HEVC_SPS);
-		run.hevc.pps = visl_find_control_data(ctx, V4L2_CID_STATELESS_HEVC_PPS);
-		run.hevc.spram = visl_find_control_data(ctx, V4L2_CID_STATELESS_HEVC_SLICE_PARAMS);
-		run.hevc.sm = visl_find_control_data(ctx, V4L2_CID_STATELESS_HEVC_SCALING_MATRIX);
 		run.hevc.dpram = visl_find_control_data(ctx, V4L2_CID_STATELESS_HEVC_DECODE_PARAMS);
-		run.hevc.rps_lt = visl_find_control_data(ctx,
-							 V4L2_CID_STATELESS_HEVC_EXT_SPS_LT_RPS);
-		run.hevc.rps_st = visl_find_control_data(ctx,
-							 V4L2_CID_STATELESS_HEVC_EXT_SPS_ST_RPS);
 		break;
 	case VISL_CODEC_AV1:
-		run.av1.seq = visl_find_control_data(ctx, V4L2_CID_STATELESS_AV1_SEQUENCE);
 		run.av1.frame = visl_find_control_data(ctx, V4L2_CID_STATELESS_AV1_FRAME);
-		run.av1.tge = visl_find_control_data(ctx, V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY);
-		run.av1.grain = visl_find_control_data(ctx, V4L2_CID_STATELESS_AV1_FILM_GRAIN);
 		break;
 	}
 
@@ -633,7 +541,6 @@ void visl_device_run(void *priv)
 		      run.dst->sequence, run.dst->vb2_buf.timestamp);
 
 	visl_tpg_fill(ctx, &run);
-	visl_trace_ctrls(ctx, &run);
 
 	if (bitstream_trace_frame_start > -1 &&
 	    run.dst->sequence >= bitstream_trace_frame_start &&

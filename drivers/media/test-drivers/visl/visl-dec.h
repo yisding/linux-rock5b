@@ -15,9 +15,7 @@ struct visl_fwht_run {
 };
 
 struct visl_mpeg2_run {
-	const struct v4l2_ctrl_mpeg2_sequence *seq;
 	const struct v4l2_ctrl_mpeg2_picture *pic;
-	const struct v4l2_ctrl_mpeg2_quantisation *quant;
 };
 
 struct visl_vp8_run {
@@ -26,33 +24,18 @@ struct visl_vp8_run {
 
 struct visl_vp9_run {
 	const struct v4l2_ctrl_vp9_frame *frame;
-	const struct v4l2_ctrl_vp9_compressed_hdr *probs;
 };
 
 struct visl_h264_run {
-	const struct v4l2_ctrl_h264_sps *sps;
-	const struct v4l2_ctrl_h264_pps *pps;
-	const struct v4l2_ctrl_h264_scaling_matrix *sm;
-	const struct v4l2_ctrl_h264_slice_params *spram;
 	const struct v4l2_ctrl_h264_decode_params *dpram;
-	const struct v4l2_ctrl_h264_pred_weights *pwht;
 };
 
 struct visl_hevc_run {
-	const struct v4l2_ctrl_hevc_sps *sps;
-	const struct v4l2_ctrl_hevc_pps *pps;
-	const struct v4l2_ctrl_hevc_slice_params *spram;
-	const struct v4l2_ctrl_hevc_scaling_matrix *sm;
 	const struct v4l2_ctrl_hevc_decode_params *dpram;
-	const struct v4l2_ctrl_hevc_ext_sps_lt_rps *rps_lt;
-	const struct v4l2_ctrl_hevc_ext_sps_st_rps *rps_st;
 };
 
 struct visl_av1_run {
-	const struct v4l2_ctrl_av1_sequence *seq;
 	const struct v4l2_ctrl_av1_frame *frame;
-	const struct v4l2_ctrl_av1_tile_group_entry *tge;
-	const struct v4l2_ctrl_av1_film_grain *grain;
 };
 
 struct visl_run {

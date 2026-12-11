@@ -10,7 +10,10 @@
 #include <linux/slab.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-event.h>
+#include <media/v4l2-fh.h>
 #include <media/v4l2-fwnode.h>
+
+#include <trace/events/v4l2_controls.h>
 
 #include "v4l2-ctrls-priv.h"
 
@@ -1546,12 +1549,160 @@ int v4l2_ctrl_type_op_validate(const struct v4l2_ctrl *ctrl,
 }
 EXPORT_SYMBOL(v4l2_ctrl_type_op_validate);
 
+void v4l2_ctrl_type_op_trace(const struct v4l2_fh *fh,
+			     const struct v4l2_ctrl *ctrl, union v4l2_ctrl_ptr ptr)
+{
+	int i;
+
+	switch ((u32)ctrl->type) {
+	case V4L2_CTRL_TYPE_FWHT_PARAMS:
+		trace_v4l2_ctrl_fwht_params(fh->client_id, ptr.p_fwht_params);
+		break;
+	case V4L2_CTRL_TYPE_MPEG2_SEQUENCE:
+		trace_v4l2_ctrl_mpeg2_sequence(fh->client_id, ptr.p_mpeg2_sequence);
+		break;
+	case V4L2_CTRL_TYPE_MPEG2_PICTURE:
+		trace_v4l2_ctrl_mpeg2_picture(fh->client_id, ptr.p_mpeg2_picture);
+		break;
+	case V4L2_CTRL_TYPE_MPEG2_QUANTISATION:
+		trace_v4l2_ctrl_mpeg2_quantisation(fh->client_id, ptr.p_mpeg2_quantisation);
+		break;
+	case V4L2_CTRL_TYPE_VP8_FRAME:
+		trace_v4l2_ctrl_vp8_frame(fh->client_id, ptr.p_vp8_frame);
+		trace_v4l2_ctrl_vp8_entropy(fh->client_id, ptr.p_vp8_frame);
+		break;
+	case V4L2_CTRL_TYPE_VP9_FRAME:
+		trace_v4l2_ctrl_vp9_frame(fh->client_id, ptr.p_vp9_frame);
+		break;
+	case V4L2_CTRL_TYPE_VP9_COMPRESSED_HDR:
+		trace_v4l2_ctrl_vp9_compressed_hdr(fh->client_id, ptr.p_vp9_compressed_hdr_probs);
+		trace_v4l2_ctrl_vp9_compressed_coeff(fh->client_id,
+						     ptr.p_vp9_compressed_hdr_probs);
+		trace_v4l2_vp9_mv_probs(fh->client_id, &ptr.p_vp9_compressed_hdr_probs->mv);
+		break;
+	case V4L2_CTRL_TYPE_H264_SPS:
+		trace_v4l2_ctrl_h264_sps(fh->client_id, ptr.p_h264_sps);
+		break;
+	case V4L2_CTRL_TYPE_H264_PPS:
+		trace_v4l2_ctrl_h264_pps(fh->client_id, ptr.p_h264_pps);
+		break;
+	case V4L2_CTRL_TYPE_H264_SCALING_MATRIX:
+		trace_v4l2_ctrl_h264_scaling_matrix(fh->client_id, ptr.p_h264_scaling_matrix);
+		break;
+	case V4L2_CTRL_TYPE_H264_SLICE_PARAMS:
+	{
+		struct v4l2_ctrl_h264_slice_params *sp = ptr.p_h264_slice_params;
+		int num_l0 = 0, num_l1 = 0;
+
+		trace_v4l2_ctrl_h264_slice_params(fh->client_id, sp);
+
+		/*
+		 * Active counts are bounded by std_validate_compound(). List 0 is
+		 * only used by P, SP and B slices, list 1 only by B slices.
+		 */
+		if (sp->slice_type != V4L2_H264_SLICE_TYPE_I &&
+		    sp->slice_type != V4L2_H264_SLICE_TYPE_SI)
+			num_l0 = sp->num_ref_idx_l0_active_minus1 + 1;
+		if (sp->slice_type == V4L2_H264_SLICE_TYPE_B)
+			num_l1 = sp->num_ref_idx_l1_active_minus1 + 1;
+
+		for (i = 0; i < num_l0; i++)
+			trace_v4l2_h264_ref_pic_list0(fh->client_id, &sp->ref_pic_list0[i], i);
+		for (i = 0; i < num_l1; i++)
+			trace_v4l2_h264_ref_pic_list1(fh->client_id, &sp->ref_pic_list1[i], i);
+
+		break;
+	}
+	case V4L2_CTRL_TYPE_H264_DECODE_PARAMS:
+	{
+		struct v4l2_ctrl_h264_decode_params *dp = ptr.p_h264_decode_params;
+
+		trace_v4l2_ctrl_h264_decode_params(fh->client_id, dp);
+
+		for (i = 0; i < ARRAY_SIZE(dp->dpb); i++) {
+			if (dp->dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_VALID)
+				trace_v4l2_h264_dpb_entry(fh->client_id, &dp->dpb[i], i);
+		}
+
+		break;
+	}
+	case V4L2_CTRL_TYPE_H264_PRED_WEIGHTS:
+		trace_v4l2_ctrl_h264_pred_weights(fh->client_id, ptr.p_h264_pred_weights);
+		break;
+	case V4L2_CTRL_TYPE_HEVC_SPS:
+		trace_v4l2_ctrl_hevc_sps(fh->client_id, ptr.p_hevc_sps);
+		break;
+	case V4L2_CTRL_TYPE_HEVC_PPS:
+		trace_v4l2_ctrl_hevc_pps(fh->client_id, ptr.p_hevc_pps);
+		break;
+	case V4L2_CTRL_TYPE_HEVC_SLICE_PARAMS:
+	{
+		const struct v4l2_ctrl_hevc_slice_params *sp = ptr.p_hevc_slice_params;
+
+		for (i = 0; i < ctrl->new_elems; i++) {
+			trace_v4l2_ctrl_hevc_slice_params(fh->client_id, &sp[i]);
+			trace_v4l2_hevc_pred_weight_table(fh->client_id, &sp[i].pred_weight_table);
+		}
+
+		break;
+	}
+	case V4L2_CTRL_TYPE_HEVC_SCALING_MATRIX:
+		trace_v4l2_ctrl_hevc_scaling_matrix(fh->client_id, ptr.p_hevc_scaling_matrix);
+		break;
+	case V4L2_CTRL_TYPE_HEVC_DECODE_PARAMS:
+	{
+		struct v4l2_ctrl_hevc_decode_params *dp = ptr.p_hevc_decode_params;
+
+		trace_v4l2_ctrl_hevc_decode_params(fh->client_id, dp);
+
+		for (i = 0; i < dp->num_active_dpb_entries; i++)
+			trace_v4l2_hevc_dpb_entry(fh->client_id, &dp->dpb[i], i);
+
+		break;
+	}
+	case V4L2_CTRL_TYPE_HEVC_EXT_SPS_ST_RPS:
+	{
+		const struct v4l2_ctrl_hevc_ext_sps_st_rps *st = ptr.p_hevc_ext_sps_st_rps;
+
+		for (i = 0; i < ctrl->new_elems; i++)
+			trace_v4l2_ctrl_hevc_ext_sps_st_rps(fh->client_id, &st[i]);
+
+		break;
+	}
+	case V4L2_CTRL_TYPE_HEVC_EXT_SPS_LT_RPS:
+	{
+		const struct v4l2_ctrl_hevc_ext_sps_lt_rps *lt = ptr.p_hevc_ext_sps_lt_rps;
+
+		for (i = 0; i < ctrl->new_elems; i++)
+			trace_v4l2_ctrl_hevc_ext_sps_lt_rps(fh->client_id, &lt[i]);
+
+		break;
+	}
+	case V4L2_CTRL_TYPE_AV1_SEQUENCE:
+		trace_v4l2_ctrl_av1_sequence(fh->client_id, ptr.p_av1_sequence);
+		break;
+	case V4L2_CTRL_TYPE_AV1_FRAME:
+		trace_v4l2_ctrl_av1_frame(fh->client_id, ptr.p_av1_frame);
+		break;
+	case V4L2_CTRL_TYPE_AV1_FILM_GRAIN:
+		trace_v4l2_ctrl_av1_film_grain(fh->client_id, ptr.p_av1_film_grain);
+		break;
+	case V4L2_CTRL_TYPE_AV1_TILE_GROUP_ENTRY:
+		for (i = 0; i < ctrl->new_elems; i++)
+			trace_v4l2_ctrl_av1_tile_group_entry(fh->client_id,
+							     &ptr.p_av1_tile_group_entry[i]);
+		break;
+	}
+}
+EXPORT_SYMBOL(v4l2_ctrl_type_op_trace);
+
 static const struct v4l2_ctrl_type_ops std_type_ops = {
 	.equal = v4l2_ctrl_type_op_equal,
 	.init = v4l2_ctrl_type_op_init,
 	.minimum = v4l2_ctrl_type_op_minimum,
 	.maximum = v4l2_ctrl_type_op_maximum,
 	.log = v4l2_ctrl_type_op_log,
+	.trace = v4l2_ctrl_type_op_trace,
 	.validate = v4l2_ctrl_type_op_validate,
 };
 
