@@ -83,24 +83,28 @@ The following codecs are supported:
 
 visl trace events
 -----------------
-The trace events are defined on a per-codec basis, e.g.:
+visl uses the generic V4L2 stateless controls trace events defined in
+include/trace/events/v4l2_controls.h. They are all grouped under the
+v4l2_controls trace system, with one event per control, e.g.:
 
 .. code-block:: bash
 
-        $ ls /sys/kernel/tracing/events/ | grep visl
-        visl_av1_controls
-        visl_fwht_controls
-        visl_h264_controls
-        visl_hevc_controls
-        visl_mpeg2_controls
-        visl_vp8_controls
-        visl_vp9_controls
+        $ ls /sys/kernel/tracing/events/v4l2_controls/
+        enable
+        filter
+        v4l2_ctrl_av1_film_grain
+        v4l2_ctrl_av1_frame
+        v4l2_ctrl_av1_sequence
+        v4l2_ctrl_av1_tile_group_entry
+        v4l2_ctrl_fwht_params
+        v4l2_ctrl_h264_decode_params
+        ...
 
 For example, in order to dump HEVC SPS data:
 
 .. code-block:: bash
 
-        $ echo 1 >  /sys/kernel/tracing/events/visl_hevc_controls/v4l2_ctrl_hevc_sps/enable
+        $ echo 1 >  /sys/kernel/tracing/events/v4l2_controls/v4l2_ctrl_hevc_sps/enable
 
 The SPS data will be dumped to the trace buffer, i.e.:
 
@@ -131,7 +135,7 @@ The SPS data will be dumped to the trace buffer, i.e.:
         num_long_term_ref_pics_sps 0
         chroma_format_idc 1
         sps_max_sub_layers_minus1 0
-        flags AMP_ENABLED|SAMPLE_ADAPTIVE_OFFSET|TEMPORAL_MVP_ENABLED|STRONG_INTRA_SMOOTHING_ENABLED
+        flags AMP_ENABLED|SAMPLE_ADAPTIVE_OFFSET|SPS_TEMPORAL_MVP_ENABLED|STRONG_INTRA_SMOOTHING_ENABLED
 
 
 Dumping OUTPUT buffer data through debugfs
