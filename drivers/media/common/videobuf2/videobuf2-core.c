@@ -2331,6 +2331,9 @@ static void __vb2_queue_cancel(struct vb2_queue *q)
 		WARN_ON(atomic_read(&q->owned_by_drv_count));
 	}
 
+	if (q->streaming)
+		call_void_bufop(q, trace_streamoff, q);
+
 	q->streaming = 0;
 	q->start_streaming_called = 0;
 	q->queued_count = 0;
@@ -2408,6 +2411,7 @@ int vb2_core_streamon(struct vb2_queue *q, unsigned int type)
 	}
 
 	q->streaming = 1;
+	call_void_bufop(q, trace_streamon, q);
 
 	dprintk(q, 3, "successful\n");
 	return 0;

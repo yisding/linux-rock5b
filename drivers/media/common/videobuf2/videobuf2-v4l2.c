@@ -33,6 +33,8 @@
 
 #include <media/videobuf2-v4l2.h>
 
+#include <trace/events/v4l2.h>
+
 static int debug;
 module_param(debug, int, 0644);
 
@@ -604,12 +606,34 @@ static int __fill_vb2_buffer(struct vb2_buffer *vb, struct vb2_plane *planes)
 	return 0;
 }
 
+/*
+ * q->owner is the struct v4l2_fh that allocated the buffers or started the
+ * file I/O emulator. Queues without an owner are not traced.
+ */
+static void __trace_streamon(struct vb2_queue *q)
+{
+	struct v4l2_fh *fh = q->owner;
+
+	if (fh)
+		trace_v4l2_streamon(fh->client_id, q->type);
+}
+
+static void __trace_streamoff(struct vb2_queue *q)
+{
+	struct v4l2_fh *fh = q->owner;
+
+	if (fh)
+		trace_v4l2_streamoff(fh->client_id, q->type);
+}
+
 static const struct vb2_buf_ops v4l2_buf_ops = {
 	.verify_planes_array	= __verify_planes_array_core,
 	.init_buffer		= __init_vb2_v4l2_buffer,
 	.fill_user_buffer	= __fill_v4l2_buffer,
 	.fill_vb2_buffer	= __fill_vb2_buffer,
 	.copy_timestamp		= __copy_timestamp,
+	.trace_streamon		= __trace_streamon,
+	.trace_streamoff	= __trace_streamoff,
 };
 
 struct vb2_buffer *vb2_find_buffer(struct vb2_queue *q, u64 timestamp)

@@ -262,6 +262,44 @@ DEFINE_EVENT(vb2_v4l2_event_class, vb2_v4l2_qbuf,
 	TP_ARGS(q, vb)
 );
 
+/* Events for stream on/off.
+ *
+ * These events will be fired every time a vb2 queue starts or stops streaming:
+ * on VIDIOC_STREAMON/VIDIOC_STREAMOFF, with the read()/write() emulation, or
+ * when the queue is released while streaming (e.g. on file close).
+ * client_id is the unique identifier of the struct v4l2_fh owning the queue.
+ * Queues without an owner (see &vb2_queue.owner) are not traced.
+ * type is the &enum v4l2_buf_type of the queue being started or stopped.
+ *
+ * Note that this event can be fired multiple times for a given client_id.
+ * E.g.: mem2mem drivers expect stream on/off on both output and capture queues.
+ */
+DECLARE_EVENT_CLASS(v4l2_stream_class,
+	TP_PROTO(u64 client_id, u32 type),
+	TP_ARGS(client_id, type),
+
+	TP_STRUCT__entry(__field(u64, client_id)
+			 __field(u32, type)
+	),
+
+	TP_fast_assign(__entry->client_id = client_id;
+		       __entry->type = type;
+	),
+
+	TP_printk("client_id = %llu, type = %s",
+		  __entry->client_id, show_type(__entry->type))
+);
+
+DEFINE_EVENT(v4l2_stream_class, v4l2_streamon,
+	TP_PROTO(u64 client_id, u32 type),
+	TP_ARGS(client_id, type)
+);
+
+DEFINE_EVENT(v4l2_stream_class, v4l2_streamoff,
+	TP_PROTO(u64 client_id, u32 type),
+	TP_ARGS(client_id, type)
+);
+
 #endif /* if !defined(_TRACE_V4L2_H) || defined(TRACE_HEADER_MULTI_READ) */
 
 /* This part must be outside protection */

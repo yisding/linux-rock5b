@@ -461,6 +461,11 @@ struct vb2_ops {
  *			will return an error.
  * @copy_timestamp:	copy the timestamp from a userspace structure to
  *			the &struct vb2_buffer.
+ * @trace_streamon:	called when the queue starts streaming, to emit the
+ *			framework specific trace event.
+ * @trace_streamoff:	called when a streaming queue stops streaming, either
+ *			on streamoff or when the queue is released, to emit
+ *			the framework specific trace event.
  */
 struct vb2_buf_ops {
 	int (*verify_planes_array)(struct vb2_buffer *vb, const void *pb);
@@ -468,6 +473,8 @@ struct vb2_buf_ops {
 	void (*fill_user_buffer)(struct vb2_buffer *vb, void *pb);
 	int (*fill_vb2_buffer)(struct vb2_buffer *vb, struct vb2_plane *planes);
 	void (*copy_timestamp)(struct vb2_buffer *vb, const void *pb);
+	void (*trace_streamon)(struct vb2_queue *q);
+	void (*trace_streamoff)(struct vb2_queue *q);
 };
 
 /**

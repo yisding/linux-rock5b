@@ -7,6 +7,9 @@
 #include <trace/events/v4l2.h>
 #include <trace/events/v4l2_controls.h>
 
+EXPORT_TRACEPOINT_SYMBOL_GPL(v4l2_streamon);
+EXPORT_TRACEPOINT_SYMBOL_GPL(v4l2_streamoff);
+
 EXPORT_TRACEPOINT_SYMBOL_GPL(vb2_v4l2_buf_done);
 EXPORT_TRACEPOINT_SYMBOL_GPL(vb2_v4l2_buf_queue);
 EXPORT_TRACEPOINT_SYMBOL_GPL(vb2_v4l2_dqbuf);
