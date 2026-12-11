@@ -538,7 +538,7 @@ static void visl_trace_ctrls(struct visl_ctx *ctx, struct visl_run *run)
 		trace_v4l2_ctrl_hevc_decode_params(run->hevc.dpram);
 
 		for (i = 0; i < ARRAY_SIZE(run->hevc.dpram->dpb); i++)
-			trace_v4l2_hevc_dpb_entry(&run->hevc.dpram->dpb[i]);
+			trace_v4l2_hevc_dpb_entry(&run->hevc.dpram->dpb[i], i);
 
 		trace_v4l2_hevc_pred_weight_table(&run->hevc.spram->pred_weight_table);
 		trace_v4l2_ctrl_hevc_ext_sps_lt_rps(run->hevc.rps_lt);
