@@ -111,6 +111,7 @@ The SPS data will be dumped to the trace buffer, i.e.:
 .. code-block:: bash
 
         $ cat /sys/kernel/tracing/trace
+        client_id = 1
         video_parameter_set_id 0
         seq_parameter_set_id 0
         pic_width_in_luma_samples 1920
@@ -136,6 +137,9 @@ The SPS data will be dumped to the trace buffer, i.e.:
         chroma_format_idc 1
         sps_max_sub_layers_minus1 0
         flags AMP_ENABLED|SAMPLE_ADAPTIVE_OFFSET|SPS_TEMPORAL_MVP_ENABLED|STRONG_INTRA_SMOOTHING_ENABLED
+
+The client_id field identifies the file handle that set the control. It matches
+the v4l2-client-id field in the fdinfo of the corresponding file descriptor.
 
 
 Dumping OUTPUT buffer data through debugfs
