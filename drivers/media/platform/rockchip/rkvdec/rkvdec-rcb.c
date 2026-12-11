@@ -11,7 +11,6 @@
 
 #include <linux/dma-mapping.h>
 #include <linux/genalloc.h>
-#include <linux/iommu.h>
 #include <linux/sizes.h>
 #include <linux/types.h>
 
@@ -76,7 +75,7 @@ void rkvdec_free_rcb(struct rkvdec_dev *rkvdec, struct rkvdec_core *core)
 
 		switch (cfg->rcb_bufs[i].type) {
 		case RKVDEC_ALLOC_SRAM:
-			dma_unmap_resource(core->dev, cfg->rcb_bufs[i].dma,
+			dma_unmap_resource(rkvdec->main_core->dev, cfg->rcb_bufs[i].dma,
 					   rcb_size, DMA_BIDIRECTIONAL, 0);
 			gen_pool_free(core->sram_pool,
 				      (unsigned long)cfg->rcb_bufs[i].cpu,
@@ -135,7 +134,7 @@ int rkvdec_allocate_rcb(struct rkvdec_dev *rkvdec, struct rkvdec_core *core,
 
 		/* Try allocating an SRAM buffer */
 		if (core->sram_pool) {
-			if (iommu_get_domain_for_dev(core->dev))
+			if (rkvdec->iommu_global_domain)
 				rcb_size = ALIGN(rcb_size, SZ_4K);
 
 			cpu = gen_pool_dma_zalloc_align(core->sram_pool,
@@ -148,9 +147,9 @@ int rkvdec_allocate_rcb(struct rkvdec_dev *rkvdec, struct rkvdec_core *core,
 		if (cpu) {
 			phys_addr_t phys_addr = dma;
 
-			dma = dma_map_resource(core->dev, phys_addr, rcb_size,
+			dma = dma_map_resource(rkvdec->main_core->dev, phys_addr, rcb_size,
 					       DMA_BIDIRECTIONAL, 0);
-			if (dma_mapping_error(core->dev, dma)) {
+			if (dma_mapping_error(rkvdec->main_core->dev, dma)) {
 				gen_pool_free(core->sram_pool,
 					      (unsigned long)cpu,
 					      rcb_size);
