@@ -300,6 +300,54 @@ DEFINE_EVENT(v4l2_stream_class, v4l2_streamoff,
 	TP_ARGS(client_id, type)
 );
 
+/* Events for hardware run/done.
+ *
+ * These events will be fired respectively when the hardware is run (v4l2_hw_run) and done
+ * (v4l2_hw_done).
+ * As for other events, client_id is used to identify the struct v4l2_fh of the video device.
+ *
+ * The v4l2_hw_done event also includes the number of hardware cycles taken by the hardware to
+ * process the command, or 0 if the driver cannot provide it.
+ */
+DECLARE_EVENT_CLASS(v4l2_client_class,
+	TP_PROTO(u64 client_id),
+	TP_ARGS(client_id),
+
+	TP_STRUCT__entry(__field(u64, client_id)
+	),
+
+	TP_fast_assign(__entry->client_id = client_id;
+	),
+
+	TP_printk("client_id = %llu", __entry->client_id)
+);
+
+DEFINE_EVENT(v4l2_client_class, v4l2_hw_run,
+	TP_PROTO(u64 client_id),
+	TP_ARGS(client_id)
+);
+
+DECLARE_EVENT_CLASS(v4l2_hw_done_class,
+	TP_PROTO(u64 client_id, u32 hw_cycles),
+	TP_ARGS(client_id, hw_cycles),
+
+	TP_STRUCT__entry(__field(u64, client_id)
+			 __field(u32, hw_cycles)
+	),
+
+	TP_fast_assign(__entry->client_id = client_id;
+		       __entry->hw_cycles = hw_cycles;
+	),
+
+	TP_printk("client_id = %llu, hw_cycles = %u",
+		  __entry->client_id, __entry->hw_cycles)
+);
+
+DEFINE_EVENT(v4l2_hw_done_class, v4l2_hw_done,
+	TP_PROTO(u64 client_id, u32 hw_cycles),
+	TP_ARGS(client_id, hw_cycles)
+);
+
 #endif /* if !defined(_TRACE_V4L2_H) || defined(TRACE_HEADER_MULTI_READ) */
 
 /* This part must be outside protection */
