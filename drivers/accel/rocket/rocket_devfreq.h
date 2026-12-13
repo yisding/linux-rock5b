@@ -59,7 +59,7 @@ struct rocket_devfreq {
 
 int rocket_devfreq_init(struct rocket_device *rdev);
 void rocket_devfreq_fini(struct rocket_device *rdev);
-void rocket_devfreq_suspend(struct rocket_device *rdev);
+int rocket_devfreq_suspend(struct rocket_device *rdev);
 int rocket_devfreq_set_boot_rate(struct rocket_device *rdev);
 void rocket_devfreq_record_busy(struct rocket_core *core);
 void rocket_devfreq_record_idle(struct rocket_core *core);

@@ -500,6 +500,7 @@ static int rocket_device_runtime_suspend(struct device *dev)
 static int rocket_device_suspend(struct device *dev)
 {
 	struct rocket_device *rdev = dev_get_drvdata(dev);
+	int ret;
 
 	/*
 	 * pm_runtime_force_suspend() below powers this core down whatever the
@@ -507,7 +508,9 @@ static int rocket_device_suspend(struct device *dev)
 	 * is raised do not hold it off. Put the rate back first; the call is a
 	 * no-op on every core after the first.
 	 */
-	rocket_devfreq_suspend(rdev);
+	ret = rocket_devfreq_suspend(rdev);
+	if (ret)
+		return ret;
 
 	return pm_runtime_force_suspend(dev);
 }

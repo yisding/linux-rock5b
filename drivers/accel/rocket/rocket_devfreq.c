@@ -2,6 +2,7 @@
 /* Copyright 2025 Igor Paunovic <royalnet026@gmail.com> */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/devfreq.h>
 #include <linux/devfreq_cooling.h>
 #include <linux/ktime.h>
@@ -85,6 +86,46 @@ static void rocket_devfreq_release_all(struct rocket_device *rdev)
 		pm_runtime_put_autosuspend(rdev->cores[i].dev);
 }
 
+/*
+ * Wait for every core to finish its job and keep new ones from starting,
+ * by returning with every core's job_lock held: rocket_job_run() sets
+ * in_flight_job under that lock. The firmware switches the NPU clock
+ * between GPLL and the PVTPLL by moving muxes under a running NPU; on the
+ * RK3566 a change in the middle of a job left that job with wrong output
+ * and the next one timing out.
+ */
+static int rocket_devfreq_quiesce(struct rocket_device *rdev)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(200);
+	unsigned int i;
+
+	for (i = 0; i < rdev->num_cores; i++) {
+		struct rocket_core *core = &rdev->cores[i];
+
+		mutex_lock(&core->job_lock);
+		while (core->in_flight_job) {
+			mutex_unlock(&core->job_lock);
+			if (time_after(jiffies, timeout)) {
+				while (i--)
+					mutex_unlock(&rdev->cores[i].job_lock);
+				return -EBUSY;
+			}
+			usleep_range(50, 100);
+			mutex_lock(&core->job_lock);
+		}
+	}
+
+	return 0;
+}
+
+static void rocket_devfreq_unquiesce(struct rocket_device *rdev)
+{
+	unsigned int i;
+
+	for (i = 0; i < rdev->num_cores; i++)
+		mutex_unlock(&rdev->cores[i].job_lock);
+}
+
 /* Caller holds rdev->devfreq.lock. */
 static int rocket_devfreq_set_rate(struct rocket_device *rdev, unsigned long freq)
 {
@@ -92,7 +133,14 @@ static int rocket_devfreq_set_rate(struct rocket_device *rdev, unsigned long fre
 	struct device *dev = rdevfreq->owner->dev;
 	int ret;
 
+	ret = rocket_devfreq_quiesce(rdev);
+	if (ret) {
+		dev_dbg(dev, "NPU busy, not changing the rate now\n");
+		return ret;
+	}
+
 	ret = dev_pm_opp_set_rate(dev, freq);
+	rocket_devfreq_unquiesce(rdev);
 	if (ret) {
 		dev_err(dev, "failed to set the NPU rate to %lu Hz: %d\n", freq, ret);
 		return ret;
@@ -281,21 +329,33 @@ int rocket_devfreq_set_boot_rate(struct rocket_device *rdev)
  * devfreq. That is also where this driver does get devfreq_suspend_device() -
  * from the PM core, on a path that holds no runtime PM lock of ours.
  */
-void rocket_devfreq_suspend(struct rocket_device *rdev)
+int rocket_devfreq_suspend(struct rocket_device *rdev)
 {
 	struct rocket_devfreq *rdevfreq = &rdev->devfreq;
+	int ret;
 
 	if (!rdevfreq->devfreq)
-		return;
+		return 0;
 
 	guard(mutex)(&rdevfreq->lock);
 
 	if (!rdevfreq->cores_held)
-		return;
+		return 0;
 
-	rocket_devfreq_set_rate(rdev, rdevfreq->boot_freq);
+	/*
+	 * A job still running after the quiesce timeout leaves the clock
+	 * raised. Keep the holds and abort the suspend then: powering the
+	 * islands down above the boot rate would leave them unable to come
+	 * back.
+	 */
+	ret = rocket_devfreq_set_rate(rdev, rdevfreq->boot_freq);
+	if (ret)
+		return ret;
+
 	rdevfreq->cores_held = false;
 	rocket_devfreq_release_all(rdev);
+
+	return 0;
 }
 
 int rocket_devfreq_init(struct rocket_device *rdev)
@@ -503,9 +563,18 @@ void rocket_devfreq_fini(struct rocket_device *rdev)
 	 */
 	scoped_guard(mutex, &rdevfreq->lock) {
 		if (rdevfreq->cores_held) {
-			rocket_devfreq_set_rate(rdev, rdevfreq->boot_freq);
-			rdevfreq->cores_held = false;
-			rocket_devfreq_release_all(rdev);
+			/*
+			 * If a job keeps the rate from coming down, keep the
+			 * cores held rather than let them suspend at the
+			 * raised rate.
+			 */
+			if (rocket_devfreq_set_rate(rdev, rdevfreq->boot_freq)) {
+				dev_warn(rdevfreq->owner->dev,
+					 "NPU still busy, cores kept powered at the raised rate\n");
+			} else {
+				rdevfreq->cores_held = false;
+				rocket_devfreq_release_all(rdev);
+			}
 		}
 	}
 
