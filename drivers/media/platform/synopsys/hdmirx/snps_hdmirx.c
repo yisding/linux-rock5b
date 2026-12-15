@@ -2804,6 +2804,12 @@ static void hdmirx_audio_setup(struct snps_hdmirx_dev *hdmirx_dev, u32 fs)
 
 	hdmirx_update_bits(hdmirx_dev, AUDIO_PROC_CONFIG0, I2S_EN, I2S_EN);
 	hdmirx_update_bits(hdmirx_dev, GLOBAL_SWENABLE, AUDIO_ENABLE, AUDIO_ENABLE);
+	/*
+	 * Reset the audio domain once it is enabled. Without this, after a
+	 * source is (re)plugged, the controller outputs no I2S bit clock
+	 * until a video stream has been started once, and capture fails.
+	 */
+	hdmirx_writel(hdmirx_dev, GLOBAL_SWRESET_REQUEST, AUDIO_SWRESETREQ);
 
 	hdmirx_dev->audio_pre_state = 0;
 }
