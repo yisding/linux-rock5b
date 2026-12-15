@@ -16992,6 +16992,48 @@ static void rk_rga_bitblt_hw_type_mask_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 }
 
+/*
+ * librga's legacy paths always send a clip. RgaBlit sends the dst canvas in
+ * canvas orientation, also for a 90 degree rotate whose act_w/act_h it
+ * pre-swaps; RgaCollorFill sends [0, act - 1] with no offset. Both must pass
+ * the ignored-semantics gate, and any narrower clip must still be refused.
+ */
+static void rk_rga_librga_clip_forms_kunit(struct kunit *test)
+{
+	struct rga_req rot =
+		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
+					  RK_RGA_FORMAT_RGBA_8888);
+	struct rga_req fill = rk_rga_fill_task(0);
+
+	rot.rotate_mode = 1;
+	rot.sina = 65536;
+	rot.dst.vir_w = 720;
+	rot.dst.vir_h = 1280;
+	rot.dst.act_w = 1280;
+	rot.dst.act_h = 720;
+	rot.clip.xmax = 719;
+	rot.clip.ymax = 1279;
+	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&rot), 0);
+	rot.clip.xmax = 718;
+	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&rot),
+			-EOPNOTSUPP);
+
+	fill.dst.vir_w = 128;
+	fill.dst.vir_h = 64;
+	fill.dst.x_offset = 16;
+	fill.dst.y_offset = 8;
+	fill.clip.xmax = fill.dst.act_w - 1;
+	fill.clip.ymax = fill.dst.act_h - 1;
+	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&fill), 0);
+	fill.clip.xmax = fill.dst.act_w - 2;
+	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&fill),
+			-EOPNOTSUPP);
+	fill.render_mode = RK_RGA_RENDER_BITBLT;
+	fill.clip.xmax = fill.dst.act_w - 1;
+	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&fill),
+			-EOPNOTSUPP);
+}
+
 static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 {
 	const u32 invalid_core = RK_RGA_CORE_MASK | BIT(4);
@@ -21781,6 +21823,7 @@ static struct kunit_case rk_rga_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_rga_mixed_task_hw_type_kunit),
 	KUNIT_CASE(rk_rga_mixed_task_core_handoff_kunit),
 	KUNIT_CASE(rk_rga_bitblt_hw_type_mask_kunit),
+	KUNIT_CASE(rk_rga_librga_clip_forms_kunit),
 	KUNIT_CASE(rk_rga_task_core_invalid_mask_kunit),
 	KUNIT_CASE(rk_rga_find_best_hw_for_job_kunit),
 	KUNIT_CASE(rk_rga_core_counter_kunit),
@@ -24960,15 +25003,42 @@ static bool rk_rga_task_clip_is_default(const struct rga_req *task)
 
 	if (!memchr_inv(&task->clip, 0, sizeof(task->clip)))
 		return true;
-	if (task->clip.xmin || task->clip.ymin ||
-	    check_add_overflow((u32)task->dst.x_offset,
+	if (task->clip.xmin || task->clip.ymin)
+		return false;
+
+	/*
+	 * The vendor driver never reads clip, and its uapi documents the
+	 * default as the destination canvas. librga's RgaBlit sends exactly
+	 * that, [0, vir_w - 1] x [0, vir_h - 1], in canvas orientation even
+	 * for a 90/270 degree rotate whose dst act_w/act_h it pre-swaps, so
+	 * the window check below would refuse every librga rotate. A clip
+	 * covering the whole canvas cannot cut an in-bounds window.
+	 */
+	if (task->dst.vir_w && task->dst.vir_h &&
+	    task->clip.xmax >= task->dst.vir_w - 1 &&
+	    task->clip.ymax >= task->dst.vir_h - 1)
+		return true;
+
+	/*
+	 * librga's RgaCollorFill sends [0, act_w - 1] x [0, act_h - 1] with no
+	 * offset, so imfill/imrectangle at a non-zero offset never cover the
+	 * window. The vendor driver fills the window unclipped; do the same
+	 * for this exact librga form only.
+	 */
+	if (task->render_mode == RK_RGA_RENDER_COLOR_FILL &&
+	    task->dst.act_w && task->dst.act_h &&
+	    task->clip.xmax == task->dst.act_w - 1 &&
+	    task->clip.ymax == task->dst.act_h - 1)
+		return true;
+
+	if (check_add_overflow((u32)task->dst.x_offset,
 			       (u32)task->dst.act_w, &right) ||
 	    check_add_overflow((u32)task->dst.y_offset,
 			       (u32)task->dst.act_h, &bottom) ||
 	    !right || !bottom)
 		return false;
 
-	/* Ignoring a full-canvas clip is equivalent for the emitted window. */
+	/* Ignoring a clip that covers the emitted window is equivalent. */
 	return task->clip.xmax >= right - 1 &&
 	       task->clip.ymax >= bottom - 1;
 }
