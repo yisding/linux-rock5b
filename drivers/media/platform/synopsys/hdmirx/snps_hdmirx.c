@@ -2581,7 +2581,7 @@ static __maybe_unused int hdmirx_resume(struct device *dev)
 	 */
 	if (READ_ONCE(hdmirx_dev->audio_streaming)) {
 		hdmirx_audio_setup(hdmirx_dev, hdmirx_dev->audio_fs);
-		mod_delayed_work(system_unbound_wq, &hdmirx_dev->audio_work,
+		mod_delayed_work(system_dfl_wq, &hdmirx_dev->audio_work,
 				 msecs_to_jiffies(200));
 	}
 
@@ -2862,7 +2862,7 @@ out:
 	 * audio_shutdown).
 	 */
 	if (READ_ONCE(hdmirx_dev->audio_streaming))
-		queue_delayed_work(system_unbound_wq, &hdmirx_dev->audio_work,
+		queue_delayed_work(system_dfl_wq, &hdmirx_dev->audio_work,
 				   msecs_to_jiffies(delay));
 }
 
@@ -2893,7 +2893,7 @@ static int hdmirx_audio_hw_params(struct device *dev, void *data,
 	hdmirx_audio_setup(hdmirx_dev, fs);
 
 	WRITE_ONCE(hdmirx_dev->audio_streaming, true);
-	mod_delayed_work(system_unbound_wq, &hdmirx_dev->audio_work,
+	mod_delayed_work(system_dfl_wq, &hdmirx_dev->audio_work,
 			 msecs_to_jiffies(200));
 
 	dev_dbg(dev, "audio hw_params: fs=%u\n", fs);
