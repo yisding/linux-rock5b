@@ -4410,10 +4410,26 @@ rk_rga_classify_direct_img(const struct rga_req *task,
 	return RK_RGA_DIRECT_IMG_INVALID;
 }
 
+/*
+ * True when the wire request rotates by 90 or 270 degrees, by the same rule
+ * rk_rga2_decode_transform() uses to set rot_90. Per-image rotate modes are
+ * refused by both validators; report no swap for them so the preflight
+ * checks the raw window and leaves the refusal to the validators.
+ */
+static bool rk_rga_task_rotates_90(const struct rga_req *task)
+{
+	if (task->src.rotate_mode || task->dst.rotate_mode)
+		return false;
+
+	return (task->rotate_mode & 0x0f) == 1 && task->cosa == 0 &&
+	       (task->sina == 65536 || task->sina == -65536);
+}
+
 static int rk_rga_preflight_direct_img(const struct rga_req *task,
 				       const struct rga_img_info_t *img,
 				       bool required)
 {
+	struct rga_img_info_t canvas = *img;
 	struct rk_rga_img_layout layout;
 	u32 right;
 	u32 bottom;
@@ -4428,6 +4444,19 @@ static int rk_rga_preflight_direct_img(const struct rga_req *task,
 	case RK_RGA_DIRECT_IMG_USERPTR:
 		break;
 	}
+
+	/*
+	 * librga's legacy transform path submits a 90/270-degree destination
+	 * window pre-swapped (act_w carries the canvas height) while
+	 * vir_w/vir_h stay in canvas orientation. The vendor driver and
+	 * rk_rga2_validate_bitblt() un-swap before checking act against vir;
+	 * do the same here, or every portrait rotate onto a raw dma-buf or
+	 * userptr destination is refused. The classification above needs the
+	 * caller's pointer; the geometry checks below use the canvas copy.
+	 */
+	if (img == &task->dst && rk_rga_task_rotates_90(task))
+		swap(canvas.act_w, canvas.act_h);
+	img = &canvas;
 
 	if (!img->act_w || !img->act_h || !img->vir_w || !img->vir_h ||
 	    img->vir_w > 8192 || img->vir_h > 8192 ||
@@ -17034,6 +17063,86 @@ static void rk_rga_librga_clip_forms_kunit(struct kunit *test)
 			-EOPNOTSUPP);
 }
 
+/*
+ * GStreamer, FFmpeg and librga's own smoke test pass raw dma-buf fds, so their
+ * 90/270-degree rotates reach the direct-fd preflight with the destination
+ * window pre-swapped against a canvas-oriented vir. The preflight must un-swap
+ * exactly where rk_rga2_decode_transform() reports rot_90, and nowhere else.
+ */
+static void rk_rga_direct_rotate_preswapped_dst_kunit(struct kunit *test)
+{
+	static const struct {
+		__s32 sina;
+		__s32 cosa;
+	} orients[] = {
+		{ 0, 65536 }, { 65536, 0 }, { 0, -65536 }, { -65536, 0 },
+	};
+	struct rk_rga2_transform transform;
+	struct rga_req task;
+	unsigned int i;
+
+	/* mppvideodec rotation=90: NV12 320x240 onto a 256x144 BGRx canvas. */
+	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
+					 RK_RGA_FORMAT_BGRX_8888);
+	task.mmu_info.mmu_flag = RK_RGA_MMU_SRC0 | RK_RGA_MMU_DST;
+	task.src = rk_rga_kunit_img(5, RK_RGA_FORMAT_YCBCR_420_SP, 320, 240);
+	task.dst = rk_rga_kunit_img(6, RK_RGA_FORMAT_BGRX_8888, 256, 144);
+	swap(task.dst.act_w, task.dst.act_h);
+	task.rotate_mode = 1;
+	task.sina = 65536;
+	task.cosa = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+	task.sina = -65536;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+
+	/* The window bound still holds where nothing rotates by 90. */
+	task.sina = 0;
+	task.cosa = -65536;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	task.rotate_mode = 0;
+	task.cosa = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	/* Per-image rotate modes are left to the validators to refuse. */
+	task.rotate_mode = 1;
+	task.sina = 65536;
+	task.dst.rotate_mode = 1;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	task.dst.rotate_mode = 0;
+	/* A swapped canvas that is too small is still refused. */
+	task.dst.vir_h = 143;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	task.dst.vir_h = 144;
+	/* Only the destination is un-swapped. */
+	swap(task.src.act_w, task.src.act_h);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+
+	/* vpp_rkrga crop+transpose: 960x540 at (160,90) onto 360x640/384. */
+	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
+					 RK_RGA_FORMAT_YCBCR_420_SP);
+	task.mmu_info.mmu_flag = RK_RGA_MMU_SRC0 | RK_RGA_MMU_DST;
+	task.src = rk_rga_kunit_img(14, RK_RGA_FORMAT_YCBCR_420_SP, 1920, 1088);
+	task.src.x_offset = 160;
+	task.src.y_offset = 90;
+	task.src.act_w = 960;
+	task.src.act_h = 540;
+	task.dst = rk_rga_kunit_img(33, RK_RGA_FORMAT_YCBCR_420_SP, 384, 640);
+	task.dst.act_w = 640;
+	task.dst.act_h = 360;
+	task.rotate_mode = 1;
+	task.sina = 65536;
+	task.cosa = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+
+	for (i = 0; i < ARRAY_SIZE(orients); i++) {
+		task.sina = orients[i].sina;
+		task.cosa = orients[i].cosa;
+		KUNIT_ASSERT_EQ(test,
+				rk_rga2_decode_transform(&task, &transform), 0);
+		KUNIT_EXPECT_EQ(test, rk_rga_task_rotates_90(&task),
+				transform.rot_90);
+	}
+}
+
 static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 {
 	const u32 invalid_core = RK_RGA_CORE_MASK | BIT(4);
@@ -21824,6 +21933,7 @@ static struct kunit_case rk_rga_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_rga_mixed_task_core_handoff_kunit),
 	KUNIT_CASE(rk_rga_bitblt_hw_type_mask_kunit),
 	KUNIT_CASE(rk_rga_librga_clip_forms_kunit),
+	KUNIT_CASE(rk_rga_direct_rotate_preswapped_dst_kunit),
 	KUNIT_CASE(rk_rga_task_core_invalid_mask_kunit),
 	KUNIT_CASE(rk_rga_find_best_hw_for_job_kunit),
 	KUNIT_CASE(rk_rga_core_counter_kunit),
