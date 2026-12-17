@@ -232,24 +232,29 @@ static int rocket_probe(struct platform_device *pdev)
 {
 	const struct rocket_soc_data *soc_data = device_get_match_data(&pdev->dev);
 	int index = rocket_core_hw_index(&pdev->dev);
-	u32 hw_version;
 	int ret;
 
 	if (!soc_data)
 		return -ENODEV;
 
-	hw_version = soc_data->hw_version;
-
 	if (index < 0)
 		return index;
 
 	if (rdev == NULL) {
+		unsigned int num_cores = rocket_count_cores(&pdev->dev);
+
+		/* The devicetree cannot describe more cores than the SoC has. */
+		if (num_cores > soc_data->num_cores) {
+			dev_err(&pdev->dev, "too many NPU core nodes (max %u)\n",
+				soc_data->num_cores);
+			return -EINVAL;
+		}
+
 		/* First core probing, initialize DRM device. */
 		rdev_group = devres_open_group(&drm_dev->dev, NULL, GFP_KERNEL);
 		if (!rdev_group)
 			return -ENOMEM;
-		rdev = rocket_device_init(drm_dev, &rocket_drm_driver,
-					  rocket_count_cores(&pdev->dev), hw_version);
+		rdev = rocket_device_init(drm_dev, &rocket_drm_driver, num_cores, soc_data);
 		if (IS_ERR(rdev)) {
 			int err = PTR_ERR(rdev);
 
@@ -261,7 +266,7 @@ static int rocket_probe(struct platform_device *pdev)
 		devres_close_group(&drm_dev->dev, rdev_group);
 	}
 
-	if (hw_version != rdev->hw_version)
+	if (soc_data != rdev->soc_data)
 		return -EINVAL;
 
 	unsigned int core;
@@ -282,6 +287,7 @@ static int rocket_probe(struct platform_device *pdev)
 	rdev->cores[core].rdev = rdev;
 	rdev->cores[core].dev = &pdev->dev;
 	rdev->cores[core].index = index;
+	rdev->cores[core].soc_data = soc_data;
 
 	rdev->num_cores++;
 
@@ -345,11 +351,13 @@ static void rocket_remove(struct platform_device *pdev)
 
 static const struct rocket_soc_data rk3576_soc_data = {
 	.hw_version = DRM_ROCKET_HW_RK3576,
+	.num_cores = 2,
 	.dma_bits = 40,
 };
 
 static const struct rocket_soc_data rk3588_soc_data = {
 	.hw_version = DRM_ROCKET_HW_RK3588,
+	.num_cores = 3,
 	.dma_bits = 40,
 };
 

@@ -11,7 +11,8 @@
 
 struct rocket_device *rocket_device_init(struct platform_device *pdev,
 					 const struct drm_driver *rocket_drm_driver,
-					 unsigned int num_cores, u32 hw_version)
+					 unsigned int num_cores,
+					 const struct rocket_soc_data *soc_data)
 {
 	struct device *dev = &pdev->dev;
 	struct rocket_device *rdev;
@@ -24,8 +25,9 @@ struct rocket_device *rocket_device_init(struct platform_device *pdev,
 
 	ddev = &rdev->ddev;
 	dev_set_drvdata(dev, rdev);
-	rdev->hw_version = hw_version;
 
+	rdev->soc_data = soc_data;
+	rdev->hw_version = soc_data->hw_version;
 	rdev->max_cores = num_cores;
 
 	rdev->cores = devm_kzalloc_objs(dev, *rdev->cores, num_cores);
@@ -34,7 +36,7 @@ struct rocket_device *rocket_device_init(struct platform_device *pdev,
 
 	dma_set_max_seg_size(dev, UINT_MAX);
 
-	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
+	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(soc_data->dma_bits));
 	if (err)
 		return ERR_PTR(err);
 
