@@ -6376,14 +6376,6 @@ static int rk_rga_prepare_tasks_locked(struct rk_rga_session *session,
 	size_t task_import_bytes;
 	int ret;
 
-	for (u32 i = 0; i < task_count; i++) {
-		if (tasks[i].handle_flag & 1)
-			continue;
-		ret = rk_rga_preflight_direct_task(&tasks[i]);
-		if (ret)
-			return ret;
-	}
-
 	import_bytes = array_size(task_count, 9 * sizeof(*imports));
 	if (import_bytes == SIZE_MAX)
 		return -EOVERFLOW;
@@ -6421,16 +6413,32 @@ static int rk_rga_prepare_tasks_locked(struct rk_rga_session *session,
 	if (ret)
 		goto err_put_resources;
 
+	/*
+	 * Take every acquire fd before anything can refuse the request: a
+	 * kernel-owned fd is closed on preparation failure too, which needs
+	 * it recorded first.
+	 */
 	for (u32 i = 0; i < task_count; i++) {
-		struct rga_req *task = &tasks[i];
-
-		ret = rk_rga_get_fence_fd(task->in_fence_fd,
-					  !task->feature.user_close_fence,
+		ret = rk_rga_get_fence_fd(tasks[i].in_fence_fd,
+					  !tasks[i].feature.user_close_fence,
 					  fences, &fence_count,
 					  acquire_fds, acquire_fd_count,
 					  RGA_TASK_NUM_MAX + 1);
 		if (ret)
 			goto err_put_resources;
+	}
+
+	/* Check every direct image before importing any of them. */
+	for (u32 i = 0; i < task_count; i++) {
+		if (tasks[i].handle_flag & 1)
+			continue;
+		ret = rk_rga_preflight_direct_task(&tasks[i]);
+		if (ret)
+			goto err_put_resources;
+	}
+
+	for (u32 i = 0; i < task_count; i++) {
+		struct rga_req *task = &tasks[i];
 
 		if (task->handle_flag & 1)
 			ret = rk_rga_resolve_task_handles_locked(session, task,
@@ -12008,14 +12016,24 @@ static void rk_rga_request_config_direct_phys_reject_kunit(struct kunit *test)
 	struct rk_rga_request *request;
 	struct rk_rga_import *src_import;
 	struct rk_rga_import *dst_import;
+	struct dma_fence *acquire_fence;
+	struct dma_fence *fd_fence;
 	void __user *task_user;
 	unsigned long uncopied;
+	int acquire_fd;
 	int ret;
 
 	task_user = rk_rga_kunit_user_buffer(test, sizeof(tasks));
 	KUNIT_ASSERT_NOT_NULL(test, task_user);
 	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, session);
+
+	/* user_close_fence is 0, so the driver owns and must close this fd. */
+	acquire_fence = rk_rga_kunit_alloc_fence(test);
+	KUNIT_ASSERT_NOT_NULL(test, acquire_fence);
+	acquire_fd = rk_rga_kunit_install_fence_fd(test, acquire_fence);
+	KUNIT_ASSERT_GE(test, acquire_fd, 0);
+	tasks[1].in_fence_fd = acquire_fd;
 
 	tasks[0].handle_flag = 1;
 	tasks[0].src.yrgb_addr = 81;
@@ -12066,6 +12084,13 @@ static void rk_rga_request_config_direct_phys_reject_kunit(struct kunit *test)
 
 	ret = rk_rga_request_config(session, &user, NULL);
 	KUNIT_EXPECT_EQ(test, ret, -EOPNOTSUPP);
+	fd_fence = sync_file_get_fence(acquire_fd);
+	KUNIT_EXPECT_PTR_EQ(test, fd_fence, NULL);
+	if (fd_fence)
+		dma_fence_put(fd_fence);
+	else
+		kunit_remove_action(test, rk_rga_kunit_close_fd,
+				    (void *)(unsigned long)(acquire_fd + 1));
 	KUNIT_EXPECT_PTR_EQ(test, idr_find(&session->requests, 8), request);
 	KUNIT_EXPECT_FALSE(test, request->configured);
 	KUNIT_EXPECT_PTR_EQ(test, request->tasks, NULL);
