@@ -349,6 +349,17 @@ static void rocket_remove(struct platform_device *pdev)
 	}
 }
 
+/*
+ * The RK3568 NPU is the same IP as the RK3588 one from the point of view of
+ * userspace, and the uAPI has no value of its own for it: report it as the
+ * RK3588 NPU.
+ */
+static const struct rocket_soc_data rk3568_soc_data = {
+	.hw_version = DRM_ROCKET_HW_RK3588,
+	.num_cores = 1,
+	.dma_bits = 32,
+};
+
 static const struct rocket_soc_data rk3576_soc_data = {
 	.hw_version = DRM_ROCKET_HW_RK3576,
 	.num_cores = 2,
@@ -362,6 +373,7 @@ static const struct rocket_soc_data rk3588_soc_data = {
 };
 
 static const struct of_device_id dt_match[] = {
+	{ .compatible = "rockchip,rk3568-rknn-core", .data = &rk3568_soc_data },
 	{ .compatible = "rockchip,rk3588-rknn-core", .data = &rk3588_soc_data },
 	{ .compatible = "rockchip,rk3576-rknn-core", .data = &rk3576_soc_data },
 	{}
