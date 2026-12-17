@@ -1184,12 +1184,27 @@ enum rk_rga2_mmu_channel {
 	RK_RGA2_MMU_CHANNEL_COUNT,
 };
 
+/*
+ * Every RGA2 page table is framed by guard entries on both sides. They point
+ * at per-channel sink pages instead of being left zero or absent, so an engine
+ * access that strays outside the computed extent lands in a page the driver
+ * owns and checks, not at physical page 0 or in whatever memory surrounds the
+ * table. The vendor drivers carve tables from a shared pool, where such an
+ * access would hit another table's valid entries instead.
+ */
+#define RK_RGA2_MMU_GUARD_ENTRIES	1024U
+#define RK_RGA2_MMU_SINK_SIDES		2
+#define RK_RGA2_MMU_SINK_PAGES \
+	(RK_RGA2_MMU_CHANNEL_COUNT * RK_RGA2_MMU_SINK_SIDES)
+#define RK_RGA2_MMU_SINK_POISON		0x6b
+
 struct rk_rga2_mmu_table {
 	struct device *dev;
 	void *vaddr;
 	dma_addr_t dma;
 	size_t size;
 	u32 page_count;
+	bool guarded;
 };
 
 struct rk_rga_img_layout {
@@ -1553,6 +1568,9 @@ struct rk_rga_hw {
 	struct device_node *iommu_node;
 	struct iommu_domain *iommu_domain;
 	void __iomem *regs;
+	/* RGA2 only: RK_RGA2_MMU_SINK_PAGES poisoned pages behind table guards */
+	void *rga2_mmu_sink;
+	dma_addr_t rga2_mmu_sink_dma;
 	struct clk_bulk_data *clks;
 	struct reset_control *resets;
 	int num_clks;
@@ -1810,6 +1828,7 @@ struct rk_rga_service {
 	atomic_t irq_error_count;
 	atomic_t irq_spurious_count;
 	atomic_t rga2_config_error_count;
+	atomic_t rga2_mmu_sink_hit_count;
 	atomic_t rga2_last_config_intr;
 	atomic_t rga2_last_parse_status;
 	atomic_t timeout_count;
@@ -5186,6 +5205,23 @@ static void rk_rga_task_exec_sync_userptr_for_cpu(
 	}
 }
 
+static void *rk_rga2_mmu_sink_page(const struct rk_rga_hw *hw, u32 channel,
+				   u32 side)
+{
+	return hw->rga2_mmu_sink +
+	       (size_t)(channel * RK_RGA2_MMU_SINK_SIDES + side) * PAGE_SIZE;
+}
+
+static dma_addr_t rk_rga2_mmu_sink_dma(const struct rk_rga_hw *hw, u32 channel,
+				       u32 side)
+{
+	return hw->rga2_mmu_sink_dma +
+	       (dma_addr_t)(channel * RK_RGA2_MMU_SINK_SIDES + side) * PAGE_SIZE;
+}
+
+static void rk_rga2_mmu_check_sinks(struct rk_rga_task_exec *exec, u32 channel,
+				    const struct rk_rga2_mmu_table *table);
+
 static void rk_rga_task_exec_release_rga2_mmu(struct rk_rga_task_exec *exec)
 {
 	if (!exec->rga2_mmu)
@@ -5194,6 +5230,8 @@ static void rk_rga_task_exec_release_rga2_mmu(struct rk_rga_task_exec *exec)
 	for (u32 i = 0; i < RK_RGA2_MMU_CHANNEL_COUNT; i++) {
 		struct rk_rga2_mmu_table *table = &exec->rga2_mmu[i];
 
+		if (table->vaddr)
+			rk_rga2_mmu_check_sinks(exec, i, table);
 		if (table->vaddr)
 			dma_free_coherent(table->dev, table->size, table->vaddr,
 					  table->dma);
@@ -5968,8 +6006,11 @@ static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
 	struct rk_rga_import *plane_imports[] = {
 		imports->yrgb, imports->uv, imports->v,
 	};
+	u32 guard = hw->rga2_mmu_sink ? RK_RGA2_MMU_GUARD_ENTRIES : 0;
 	u32 page_count = 0;
-	u32 filled = 0;
+	u32 filled;
+	u32 total;
+	u32 *entries;
 	size_t size;
 	bool required = false;
 	int ret;
@@ -6000,13 +6041,14 @@ static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
 				   U32_MAX, &page_count);
 	if (ret)
 		return ret;
-	if (!page_count || check_mul_overflow((size_t)page_count,
-					      sizeof(u32), &size))
+	if (!page_count || check_add_overflow(page_count, 2 * guard, &total) ||
+	    check_mul_overflow((size_t)total, sizeof(u32), &size))
 		return -EOVERFLOW;
 
 	table->dev = get_device(hw->dev);
 	table->size = size;
 	table->page_count = page_count;
+	table->guarded = guard != 0;
 	table->vaddr = dma_alloc_coherent(hw->dev, size, &table->dma,
 					  GFP_KERNEL);
 	if (!table->vaddr) {
@@ -6020,11 +6062,23 @@ static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
 		goto err_free_table;
 	}
 
+	/*
+	 * The image's entries start after the head guard, so its RGA2 virtual
+	 * addresses do too; anything the engine reaches below or above them
+	 * resolves to this channel's head or tail sink page.
+	 */
+	entries = table->vaddr;
+	for (u32 i = 0; i < guard; i++) {
+		entries[i] = lower_32_bits(rk_rga2_mmu_sink_dma(hw, channel, 0));
+		entries[guard + page_count + i] =
+			lower_32_bits(rk_rga2_mmu_sink_dma(hw, channel, 1));
+	}
+	filled = guard;
 	ret = rk_rga2_mmu_fill_img(job, img, imports, layout, hw,
-				   table->vaddr, page_count, &filled);
+				   table->vaddr, guard + page_count, &filled);
 	if (ret)
 		goto err_free_table;
-	if (filled != page_count) {
+	if (filled != guard + page_count) {
 		ret = -EINVAL;
 		goto err_free_table;
 	}
@@ -7921,6 +7975,62 @@ struct rk_rga_task_plan {
 		struct rk_rga2_palette_profile rga2_palette;
 	} profile;
 };
+
+/*
+ * Report and re-poison any sink page the engine wrote through a guard entry.
+ * Runs with the engine stopped; reads that strayed are harmless and unseen.
+ */
+static void rk_rga2_mmu_check_sinks(struct rk_rga_task_exec *exec, u32 channel,
+				    const struct rk_rga2_mmu_table *table)
+{
+	static const char * const channel_names[] = {
+		[RK_RGA2_MMU_SRC0] = "src0",
+		[RK_RGA2_MMU_SRC1] = "src1",
+		[RK_RGA2_MMU_DST] = "dst",
+		[RK_RGA2_MMU_ELS] = "els",
+	};
+	struct rk_rga_hw *hw = exec->hw;
+	const struct rk_rga_task_plan *task = exec->plan;
+
+	if (!hw || !hw->rga2_mmu_sink || !table->guarded)
+		return;
+
+	for (u32 side = 0; side < RK_RGA2_MMU_SINK_SIDES; side++) {
+		u8 *page = rk_rga2_mmu_sink_page(hw, channel, side);
+		u8 *first = memchr_inv(page, RK_RGA2_MMU_SINK_POISON,
+				       PAGE_SIZE);
+		u32 dirty = 0;
+		u32 last = 0;
+
+		if (!first)
+			continue;
+		for (u32 i = first - page; i < PAGE_SIZE; i++) {
+			if (page[i] != RK_RGA2_MMU_SINK_POISON) {
+				dirty++;
+				last = i;
+			}
+		}
+		atomic_inc(&hw->rga->rga2_mmu_sink_hit_count);
+		dev_err_ratelimited(hw->dev,
+			"RGA2 MMU %s %s guard written: %u bytes at sink offset %#tx..%#x, table %u pages; mode %u src %ux%u+%u+%u vir %ux%u fmt %#x rot %#x dst %ux%u+%u+%u vir %ux%u fmt %#x rot %#x\n",
+			channel_names[channel], side ? "tail" : "head", dirty,
+			first - page, last, table->page_count,
+			task ? task->render_mode : 0,
+			task ? task->src.act_w : 0, task ? task->src.act_h : 0,
+			task ? task->src.x_offset : 0,
+			task ? task->src.y_offset : 0,
+			task ? task->src.vir_w : 0, task ? task->src.vir_h : 0,
+			task ? task->src.format : 0,
+			task ? task->src.rotate_mode : 0,
+			task ? task->dst.act_w : 0, task ? task->dst.act_h : 0,
+			task ? task->dst.x_offset : 0,
+			task ? task->dst.y_offset : 0,
+			task ? task->dst.vir_w : 0, task ? task->dst.vir_h : 0,
+			task ? task->dst.format : 0,
+			task ? task->dst.rotate_mode : 0);
+		memset(page, RK_RGA2_MMU_SINK_POISON, PAGE_SIZE);
+	}
+}
 
 static const struct rga_pre_intr_info *
 rk_rga_task_exec_pre_intr(const struct rk_rga_task_exec *exec)
@@ -27821,6 +27931,20 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 		dma_set_min_align_mask(dev,
 				       rk_rga_hw_min_dma_align_mask(hw->type));
 
+	if (hw->type == RK_RGA_HW_RGA2) {
+		size_t sink_size = RK_RGA2_MMU_SINK_PAGES * PAGE_SIZE;
+
+		hw->rga2_mmu_sink = dmam_alloc_coherent(dev, sink_size,
+							&hw->rga2_mmu_sink_dma,
+							GFP_KERNEL);
+		if (!hw->rga2_mmu_sink)
+			return -ENOMEM;
+		if (upper_32_bits(hw->rga2_mmu_sink_dma + sink_size - 1))
+			return dev_err_probe(dev, -EOVERFLOW,
+					     "RGA2 MMU sink above 4 GiB\n");
+		memset(hw->rga2_mmu_sink, RK_RGA2_MMU_SINK_POISON, sink_size);
+	}
+
 	/*
 	 * Contiguous dma-buf imports routinely exceed the 64 KiB default
 	 * segment size; leaving it in place makes dma_map_sgtable() refuse to
@@ -28378,6 +28502,9 @@ static int rk_rga_runtime_register(void)
 				&rk_rga.irq_error_count);
 	debugfs_create_atomic_t("irq_spurious_count", 0444, rk_rga.debugfs_root,
 				&rk_rga.irq_spurious_count);
+	debugfs_create_atomic_t("rga2_mmu_sink_hit_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.rga2_mmu_sink_hit_count);
 	debugfs_create_atomic_t("rga2_config_error_count", 0444,
 				rk_rga.debugfs_root,
 				&rk_rga.rga2_config_error_count);
