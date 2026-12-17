@@ -230,12 +230,15 @@ static unsigned int rocket_count_cores(struct device *dev)
 
 static int rocket_probe(struct platform_device *pdev)
 {
-	u32 hw_version = (uintptr_t)device_get_match_data(&pdev->dev);
+	const struct rocket_soc_data *soc_data = device_get_match_data(&pdev->dev);
 	int index = rocket_core_hw_index(&pdev->dev);
+	u32 hw_version;
 	int ret;
 
-	if (!hw_version)
+	if (!soc_data)
 		return -ENODEV;
+
+	hw_version = soc_data->hw_version;
 
 	if (index < 0)
 		return index;
@@ -340,9 +343,19 @@ static void rocket_remove(struct platform_device *pdev)
 	}
 }
 
+static const struct rocket_soc_data rk3576_soc_data = {
+	.hw_version = DRM_ROCKET_HW_RK3576,
+	.dma_bits = 40,
+};
+
+static const struct rocket_soc_data rk3588_soc_data = {
+	.hw_version = DRM_ROCKET_HW_RK3588,
+	.dma_bits = 40,
+};
+
 static const struct of_device_id dt_match[] = {
-	{ .compatible = "rockchip,rk3588-rknn-core", .data = (void *)DRM_ROCKET_HW_RK3588 },
-	{ .compatible = "rockchip,rk3576-rknn-core", .data = (void *)DRM_ROCKET_HW_RK3576 },
+	{ .compatible = "rockchip,rk3588-rknn-core", .data = &rk3588_soc_data },
+	{ .compatible = "rockchip,rk3576-rknn-core", .data = &rk3576_soc_data },
 	{}
 };
 MODULE_DEVICE_TABLE(of, dt_match);
