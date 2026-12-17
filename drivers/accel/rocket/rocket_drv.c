@@ -386,18 +386,21 @@ static const struct rocket_soc_data rk3568_soc_data = {
 	.hw_version = DRM_ROCKET_HW_RK3588,
 	.num_cores = 1,
 	.dma_bits = 32,
+	.pc_data_amount_scale = 1,
 };
 
 static const struct rocket_soc_data rk3576_soc_data = {
 	.hw_version = DRM_ROCKET_HW_RK3576,
 	.num_cores = 2,
 	.dma_bits = 40,
+	.pc_data_amount_scale = 2,
 };
 
 static const struct rocket_soc_data rk3588_soc_data = {
 	.hw_version = DRM_ROCKET_HW_RK3588,
 	.num_cores = 3,
 	.dma_bits = 40,
+	.pc_data_amount_scale = 2,
 };
 
 static const struct of_device_id dt_match[] = {
