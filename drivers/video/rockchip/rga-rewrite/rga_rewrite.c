@@ -4458,8 +4458,12 @@ static int rk_rga_preflight_direct_img(const struct rga_req *task,
 		swap(canvas.act_w, canvas.act_h);
 	img = &canvas;
 
+	/*
+	 * vir_w is a byte stride for 10-bit raster and tile images, so it has
+	 * no pixel bound here: the row-stride check below applies the same
+	 * byte limit that handle-imported images get.
+	 */
 	if (!img->act_w || !img->act_h || !img->vir_w || !img->vir_h ||
-	    img->vir_w > 8192 || img->vir_h > 8192 ||
 	    check_add_overflow((u32)img->x_offset, (u32)img->act_w,
 			       &right) ||
 	    check_add_overflow((u32)img->y_offset, (u32)img->act_h,
@@ -11967,6 +11971,23 @@ static void rk_rga_direct_img_mem_type_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
 	task.src.vir_w = U16_MAX;
 	task.src.vir_h = U16_MAX;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+
+	/* 8K P010: vir_w is a 15360-byte stride, not a pixel count. */
+	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP_10B,
+					 RK_RGA_FORMAT_YCBCR_420_SP);
+	task.mmu_info.mmu_flag = RK_RGA_MMU_SRC0 | RK_RGA_MMU_DST;
+	task.src = rk_rga_kunit_img(5, RK_RGA_FORMAT_YCBCR_420_SP_10B,
+				    7680, 4320);
+	task.src.compact_mode = RK_RGA_10BIT_INCOMPACT;
+	rk_rga_kunit_img_10b_stride(&task.src);
+	task.dst = rk_rga_kunit_img(6, RK_RGA_FORMAT_YCBCR_420_SP, 3840, 2160);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+	task.src.vir_w = RK_RGA_MAX_BYTE_STRIDE + 16;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	/* The active window is still bounded by the 8192-pixel canvas. */
+	task.src.vir_w = RK_RGA_MAX_BYTE_STRIDE;
+	task.src.act_w = 8194;
 	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
 }
 
