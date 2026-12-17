@@ -17033,6 +17033,7 @@ static void rk_rga_librga_clip_forms_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	struct rga_req fill = rk_rga_fill_task(0);
+	struct rk_rga3_bitblt_profile profile;
 
 	rot.rotate_mode = 1;
 	rot.sina = 65536;
@@ -17060,6 +17061,33 @@ static void rk_rga_librga_clip_forms_kunit(struct kunit *test)
 	fill.render_mode = RK_RGA_RENDER_BITBLT;
 	fill.clip.xmax = fill.dst.act_w - 1;
 	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&fill),
+			-EOPNOTSUPP);
+
+	/* A LUT load has no dst, and librga leaves its clip uninitialized. */
+	memset(&fill.dst, 0, sizeof(fill.dst));
+	memset(&fill.clip, 0x5a, sizeof(fill.clip));
+	fill.render_mode = RK_RGA_RENDER_UPDATE_PALETTE;
+	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&fill), 0);
+
+	/* im2d's clip stays in pixels while a P010 dst.vir_w is in bytes. */
+	rot.yuv2rgb_mode = 0;
+	rot.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_YCBCR_420_SP_10B,
+				   1280, 720);
+	rot.src.compact_mode = RK_RGA_10BIT_INCOMPACT;
+	rk_rga_kunit_img_10b_stride(&rot.src);
+	rot.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YCBCR_420_SP_10B,
+				   720, 1280);
+	rot.dst.compact_mode = RK_RGA_10BIT_INCOMPACT;
+	rk_rga_kunit_img_10b_stride(&rot.dst);
+	swap(rot.dst.act_w, rot.dst.act_h);
+	rot.clip.xmax = 719;
+	rot.clip.ymax = 1279;
+	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&rot, &profile), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&rot), 0);
+	rot.sina = -65536;
+	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&rot), 0);
+	rot.clip.xmax = 718;
+	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&rot),
 			-EOPNOTSUPP);
 }
 
@@ -25108,8 +25136,17 @@ static int rk_rga_select_default_hw_type(u32 type_mask,
 
 static bool rk_rga_task_clip_is_default(const struct rga_req *task)
 {
+	u32 dst_w = task->dst.act_w;
+	u32 dst_h = task->dst.act_h;
 	u32 right;
 	u32 bottom;
+
+	/*
+	 * A LUT load writes no destination window for a clip to cut, and
+	 * librga's generate_update_lut_req() sends its clip uninitialized.
+	 */
+	if (task->render_mode == RK_RGA_RENDER_UPDATE_PALETTE)
+		return true;
 
 	if (!memchr_inv(&task->clip, 0, sizeof(task->clip)))
 		return true;
@@ -25141,10 +25178,16 @@ static bool rk_rga_task_clip_is_default(const struct rga_req *task)
 	    task->clip.ymax == task->dst.act_h - 1)
 		return true;
 
-	if (check_add_overflow((u32)task->dst.x_offset,
-			       (u32)task->dst.act_w, &right) ||
-	    check_add_overflow((u32)task->dst.y_offset,
-			       (u32)task->dst.act_h, &bottom) ||
+	/*
+	 * Compare the window in canvas orientation. The canvas test above
+	 * cannot accept a 10-bit raster dst: im2d keeps clip in pixels but
+	 * converts vir_w to a byte stride, so a 90/270 degree rotate, whose
+	 * act_w/act_h arrive pre-swapped, has to pass here.
+	 */
+	if (rk_rga_task_rotates_90(task))
+		swap(dst_w, dst_h);
+	if (check_add_overflow((u32)task->dst.x_offset, dst_w, &right) ||
+	    check_add_overflow((u32)task->dst.y_offset, dst_h, &bottom) ||
 	    !right || !bottom)
 		return false;
 
