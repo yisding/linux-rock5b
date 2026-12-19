@@ -1829,6 +1829,7 @@ struct rk_rga_service {
 	atomic_t irq_spurious_count;
 	atomic_t rga2_config_error_count;
 	atomic_t rga2_mmu_sink_hit_count;
+	atomic_t misaligned_base_reject_count;
 	atomic_t rga2_last_config_intr;
 	atomic_t rga2_last_parse_status;
 	atomic_t timeout_count;
@@ -6092,6 +6093,27 @@ err_free_table:
 	return ret;
 }
 
+/*
+ * RGA3 fetches a window base on a 16-byte granularity: the low four bits of
+ * its *_BASE registers are ignored. A buffer mapped at a base that is not
+ * 16-byte aligned (a USERPTR import keeps its sub-page offset in the IOVA)
+ * makes the engine read or write the wrong bytes; measured as all-zero output
+ * on 2026-12-17. The forward port refuses the same case (its patch 0071).
+ */
+#define RK_RGA3_BASE_ALIGN	16
+
+static int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
+					bool write);
+
+static int rk_rga_check_mapped_base(struct rk_rga_job *job,
+				    const struct rk_rga_hw *hw, dma_addr_t iova)
+{
+	if (hw->type != RK_RGA_HW_RGA3 || IS_ALIGNED(iova, RK_RGA3_BASE_ALIGN))
+		return 0;
+	atomic_inc(&job->rga->misaligned_base_reject_count);
+	return -EINVAL;
+}
+
 static int rk_rga_job_rebase_img_to_hw(struct rk_rga_job *job,
 				       struct rga_img_info_t *img,
 				       const struct rk_rga_img_imports *img_imports,
@@ -6109,6 +6131,9 @@ static int rk_rga_job_rebase_img_to_hw(struct rk_rga_job *job,
 		return ret;
 
 	ret = rk_rga_job_map_import(job, img_imports->yrgb, hw, &iova);
+	if (ret)
+		return ret;
+	ret = rk_rga_check_mapped_base(job, hw, iova);
 	if (ret)
 		return ret;
 	img->yrgb_addr = iova;
@@ -6138,6 +6163,9 @@ static int rk_rga_job_rebase_img_to_hw(struct rk_rga_job *job,
 		ret = rk_rga_job_map_import(job, img_imports->uv, hw, &iova);
 		if (ret)
 			return ret;
+		ret = rk_rga_check_mapped_base(job, hw, iova);
+		if (ret)
+			return ret;
 		img->uv_addr = iova;
 	}
 
@@ -6159,6 +6187,9 @@ static int rk_rga_job_rebase_img_to_hw(struct rk_rga_job *job,
 						    &iova);
 			if (ret)
 				return ret;
+			ret = rk_rga_check_mapped_base(job, hw, iova);
+			if (ret)
+				return ret;
 			img->v_addr = iova;
 		}
 	} else {
@@ -6175,6 +6206,13 @@ prepare_mmu:
 				      channel);
 	if (ret && rk_rga2_img_uses_userptr_mmu(job, img_imports, hw))
 		atomic_inc(&job->rga->userptr_rga2_mmu_prepare_failure_count);
+	if (ret)
+		return ret;
+
+	/* The plane addresses are final here, RGA2 MMU offsets included. */
+	ret = rk_rga2_check_img_base_align(img, channel == RK_RGA2_MMU_DST);
+	if (ret)
+		atomic_inc(&job->rga->misaligned_base_reject_count);
 
 	return ret;
 }
@@ -8625,6 +8663,36 @@ static int rk_rga2_format_info(u32 format, bool write,
 	default:
 		return -EOPNOTSUPP;
 	}
+}
+
+/*
+ * RGA2 cannot start a plane at an address that is not a multiple of the
+ * plane's sample size. Measured on RK3588 RGA2 on 2026-12-18 with scattered
+ * USERPTR copies: an RGBA 8888 source 1-3 bytes off a 4-byte boundary reads
+ * wrong pixels and reports success; such a destination fails with an error
+ * interrupt; with both misaligned the engine can write outside the
+ * destination. An NV12 destination at an odd base writes one wrong byte
+ * through its interleaved chroma plane. RGB 888 and 8-bit luma tolerate any
+ * base. The 2-byte formats follow the same rule by inference; they were not
+ * measured.
+ */
+static int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
+					bool write)
+{
+	struct rk_rga2_format_info info;
+	u32 align;
+
+	/* Unknown or refused formats are rejected by the format gates. */
+	if (rk_rga2_format_info(img->format, write, &info))
+		return 0;
+
+	align = is_power_of_2(info.pixel_width) ? info.pixel_width : 1;
+	if (!IS_ALIGNED(img->yrgb_addr, align))
+		return -EINVAL;
+	if (info.plane_width && !IS_ALIGNED(img->uv_addr, info.plane_width))
+		return -EINVAL;
+
+	return 0;
 }
 
 static int rk_rga2_fill_format_info(u32 format,
@@ -14069,6 +14137,40 @@ static void rk_rga_iova_span_kunit(struct kunit *test)
 					       "test", false),
 			-EOVERFLOW);
 
+}
+
+static void rk_rga2_img_base_align_kunit(struct kunit *test)
+{
+	static const struct {
+		u32 format;
+		bool write;
+		u64 yrgb;
+		u64 uv;
+		int ret;
+	} cases[] = {
+		{ RK_RGA_FORMAT_RGBA_8888, false, 0x400004, 0, 0 },
+		{ RK_RGA_FORMAT_RGBA_8888, false, 0x400001, 0, -EINVAL },
+		{ RK_RGA_FORMAT_RGBA_8888, true, 0x40003f, 0, -EINVAL },
+		{ RK_RGA_FORMAT_RGB_888, true, 0x400003, 0, 0 },
+		{ RK_RGA_FORMAT_RGB_565, false, 0x400001, 0, -EINVAL },
+		{ RK_RGA_FORMAT_YCBCR_400, true, 0x400001, 0, 0 },
+		{ RK_RGA_FORMAT_YCBCR_420_SP, true, 0x400002, 0x401402, 0 },
+		{ RK_RGA_FORMAT_YCBCR_420_SP, true, 0x400001, 0x401401, -EINVAL },
+		{ RK_RGA_FORMAT_YCBCR_420_P, true, 0x400001, 0x401401, 0 },
+	};
+
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct rga_img_info_t img = {
+			.format = cases[i].format,
+			.yrgb_addr = cases[i].yrgb,
+			.uv_addr = cases[i].uv,
+		};
+
+		KUNIT_EXPECT_EQ_MSG(test,
+				    rk_rga2_check_img_base_align(&img,
+								 cases[i].write),
+				    cases[i].ret, "case %u", i);
+	}
 }
 
 static void rk_rga2_mmu_sgt_kunit(struct kunit *test)
@@ -22067,6 +22169,7 @@ static struct kunit_case rk_rga_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_rga_legacy_noop_ioctls_kunit),
 	KUNIT_CASE(rk_rga_import_buffer_size_kunit),
 	KUNIT_CASE(rk_rga_iova_span_kunit),
+	KUNIT_CASE(rk_rga2_img_base_align_kunit),
 	KUNIT_CASE(rk_rga2_mmu_sgt_kunit),
 	KUNIT_CASE(rk_rga2_mmu_plane_layout_kunit),
 	KUNIT_CASE(rk_rga2_mmu_emit_kunit),
@@ -28502,6 +28605,9 @@ static int rk_rga_runtime_register(void)
 				&rk_rga.irq_error_count);
 	debugfs_create_atomic_t("irq_spurious_count", 0444, rk_rga.debugfs_root,
 				&rk_rga.irq_spurious_count);
+	debugfs_create_atomic_t("misaligned_base_reject_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.misaligned_base_reject_count);
 	debugfs_create_atomic_t("rga2_mmu_sink_hit_count", 0444,
 				rk_rga.debugfs_root,
 				&rk_rga.rga2_mmu_sink_hit_count);
