@@ -422,4 +422,13 @@ config JOYSTICK_SEESAW
 	  To compile this driver as a module, choose M here: the module will be
 	  called adafruit-seesaw.
 
+config JOYSTICK_GAMEFORCE_ACE
+	tristate "Gameforce Ace joypad"
+	depends on IIO
+	help
+	  Say Y here if you have a Gameforce Ace device.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called gameforce-joypad.
+
 endif
