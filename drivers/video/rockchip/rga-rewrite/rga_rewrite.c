@@ -9472,10 +9472,28 @@ static bool rk_rga2_task_uses_y4_lut_dst(const struct rga_req *task)
 	       task->dst.format == RK_RGA_FORMAT_Y8;
 }
 
+/*
+ * librga sets the dither-down flag on every bitblt whose destination is
+ * RGB565 or BGR565, and the vendor driver writes it to the destination's
+ * dither-down enable for any format, so plain 565 output must accept it.
+ */
+static bool rk_rga2_format_is_565(u32 format)
+{
+	return format == RK_RGA_FORMAT_RGB_565 ||
+	       format == RK_RGA_FORMAT_BGR_565;
+}
+
+static bool rk_rga2_task_uses_565_dst(const struct rga_req *task)
+{
+	return rk_rga2_format_is_565(task->dst.format);
+}
+
 static bool rk_rga2_dither_flags_allowed(const struct rga_req *task)
 {
 	u16 flags = task->alpha_rop_flag;
 
+	if (rk_rga2_task_uses_565_dst(task))
+		return !(flags & ~RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN);
 	if (!rk_rga2_task_uses_y4_lut_dst(task))
 		return !flags;
 	if (flags & ~(RK_RGA2_ALPHA_FLAG_ENABLE |
@@ -19956,6 +19974,60 @@ static void rk_rga2_librga_y4_dither_emit_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dst_info & RK_RGA2_DST_DITHER_DOWN_EN);
 }
 
+static void rk_rga2_librga_565_dither_emit_kunit(struct kunit *test)
+{
+	u32 cmd[RK_RGA2_CMD_REG_COUNT] = { };
+	struct rga_req task = {
+		.render_mode = RK_RGA_RENDER_BITBLT,
+		.core = BIT(2),
+		.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
+					80, 64),
+		.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGB_565,
+					80, 64),
+		.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN,
+	};
+	struct rk_rga_job job = {
+		.tasks = &task,
+		.task_count = 1,
+		.import_count = 2,
+		.exec_storage.cmd_vaddr = cmd,
+		.exec_storage.cmd_size = sizeof(cmd),
+	};
+	u32 dst_info;
+
+	/* librga's RGBA -> RGB565 copy: dither-down accepted and emitted. */
+	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
+	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
+	dst_info = cmd[RK_RGA2_DST_INFO_OFFSET / 4];
+	KUNIT_EXPECT_TRUE(test, dst_info & RK_RGA2_DST_DITHER_DOWN_EN);
+	KUNIT_EXPECT_FALSE(test, dst_info & RK_RGA2_DST_Y4_EN);
+
+	/* BGR565 takes the same path. */
+	memset(cmd, 0, sizeof(cmd));
+	job.exec_storage.cmd_ready = false;
+	task.dst.format = RK_RGA_FORMAT_BGR_565;
+	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
+	dst_info = cmd[RK_RGA2_DST_INFO_OFFSET / 4];
+	KUNIT_EXPECT_TRUE(test, dst_info & RK_RGA2_DST_DITHER_DOWN_EN);
+
+	/* Without the flag nothing is dithered. */
+	memset(cmd, 0, sizeof(cmd));
+	job.exec_storage.cmd_ready = false;
+	task.alpha_rop_flag = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
+	dst_info = cmd[RK_RGA2_DST_INFO_OFFSET / 4];
+	KUNIT_EXPECT_FALSE(test, dst_info & RK_RGA2_DST_DITHER_DOWN_EN);
+
+	/* Other flags on a 565 destination are still refused. */
+	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN | BIT(7);
+	KUNIT_EXPECT_FALSE(test, rk_rga2_dither_flags_allowed(&task));
+
+	/* The flag stays refused for a 32-bit destination. */
+	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
+	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	KUNIT_EXPECT_FALSE(test, rk_rga2_dither_flags_allowed(&task));
+}
+
 static void rk_rga2_librga_full_csc_emit_kunit(struct kunit *test)
 {
 	u32 cmd[RK_RGA3_CMD_REG_COUNT] = { };
@@ -22255,6 +22327,7 @@ static struct kunit_case rk_rga_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_rga2_librga_y400_uv_downsample_kunit),
 	KUNIT_CASE(rk_rga2_librga_gray256_cvtcolor_kunit),
 	KUNIT_CASE(rk_rga2_librga_y4_dither_emit_kunit),
+	KUNIT_CASE(rk_rga2_librga_565_dither_emit_kunit),
 	KUNIT_CASE(rk_rga2_librga_full_csc_emit_kunit),
 	KUNIT_CASE(rk_rga2_src_crop_emit_kunit),
 	KUNIT_CASE(rk_rga_ffmpeg_fbc_profiles_kunit),
@@ -24170,6 +24243,9 @@ static int rk_rga2_emit_dst(struct rk_rga_job *job,
 				   task->alpha_rop_flag >> 5) |
 			FIELD_PREP(RK_RGA2_DST_DITHER_MODE,
 				   task->dither_mode);
+	else if (rk_rga2_format_is_565(task->dst.format) &&
+		 (task->alpha_rop_flag & RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN))
+		dst_info |= RK_RGA2_DST_DITHER_DOWN_EN;
 	if (task->uses_quantize)
 		dst_info |= RK_RGA2_DST_NN_QUANTIZE_EN;
 	if (pat_fmt) {
