@@ -6105,6 +6105,100 @@ err_free_table:
 static int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
 					bool write);
 
+/*
+ * A USERPTR import's IOVA is a page-aligned mapping plus its page_offset, so
+ * whether RGA3 can fetch a plane is known before a core is chosen. RGA2 maps
+ * the same pages through its own byte-granular MMU.
+ */
+static bool rk_rga_img_imports_rga3_misaligned(
+	const struct rk_rga_img_imports *imports)
+{
+	const struct rk_rga_import *planes[] = {
+		imports->yrgb, imports->uv, imports->v,
+	};
+
+	for (u32 i = 0; i < ARRAY_SIZE(planes); i++) {
+		if (planes[i] && planes[i]->type == RK_RGA_IMPORT_USERPTR &&
+		    !IS_ALIGNED(planes[i]->page_offset, RK_RGA3_BASE_ALIGN))
+			return true;
+	}
+
+	return false;
+}
+
+/* The sub-page offset an import's first byte lands at on either engine. */
+static u64 rk_rga_import_base_offset(const struct rk_rga_import *import)
+{
+	return import->type == RK_RGA_IMPORT_USERPTR ? import->page_offset : 0;
+}
+
+/*
+ * Predict rk_rga2_check_img_base_align() before a core is chosen. An RGA2
+ * plane address is a page-aligned MMU address plus the import's sub-page
+ * offset, and a plane carried in the same import follows the previous one,
+ * as rk_rga2_mmu_fill_img() lays them out.
+ */
+static bool rk_rga2_img_imports_base_aligned(
+	const struct rga_img_info_t *img,
+	const struct rk_rga_img_imports *imports, bool write)
+{
+	struct rga_img_info_t probe;
+	struct rk_rga_img_layout layout;
+
+	if (!imports->yrgb)
+		return true;
+	if (rk_rga_img_layout(img, &layout))
+		return false;
+
+	probe = *img;
+	probe.yrgb_addr = rk_rga_import_base_offset(imports->yrgb);
+	if (!imports->uv || imports->uv == imports->yrgb) {
+		if (rk_rga_addr_add_size(probe.yrgb_addr, layout.yrgb_size,
+					 &probe.uv_addr))
+			return false;
+	} else {
+		probe.uv_addr = rk_rga_import_base_offset(imports->uv);
+	}
+
+	return !rk_rga2_check_img_base_align(&probe, write);
+}
+
+/*
+ * A task RGA3 cannot fetch moves to RGA2 only if RGA2 will accept every one
+ * of its plane bases; otherwise both engines refuse it and RGA3 keeps it.
+ */
+static bool rk_rga2_task_bases_aligned(const struct rk_rga_job *job,
+				       const struct rga_req *task,
+				       u32 task_index)
+{
+	const struct rk_rga_task_imports *imports;
+
+	if (!job->task_imports || task_index >= job->task_count)
+		return true;
+	imports = &job->task_imports[task_index];
+
+	return rk_rga2_img_imports_base_aligned(&task->src, &imports->src,
+						false) &&
+	       rk_rga2_img_imports_base_aligned(&task->dst, &imports->dst,
+						true) &&
+	       rk_rga2_img_imports_base_aligned(&task->pat, &imports->pat,
+						false);
+}
+
+static bool rk_rga_task_rga3_misaligned(const struct rk_rga_job *job,
+					u32 task_index)
+{
+	const struct rk_rga_task_imports *imports;
+
+	if (!job->task_imports || task_index >= job->task_count)
+		return false;
+	imports = &job->task_imports[task_index];
+
+	return rk_rga_img_imports_rga3_misaligned(&imports->src) ||
+	       rk_rga_img_imports_rga3_misaligned(&imports->dst) ||
+	       rk_rga_img_imports_rga3_misaligned(&imports->pat);
+}
+
 static int rk_rga_check_mapped_base(struct rk_rga_job *job,
 				    const struct rk_rga_hw *hw, dma_addr_t iova)
 {
@@ -16258,6 +16352,94 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA3);
 }
 
+static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
+	struct kunit *test)
+{
+	struct rga_req task = {
+		.render_mode = RK_RGA_RENDER_BITBLT,
+		.src = rk_rga_kunit_img(0, RK_RGA_FORMAT_YCBCR_420_SP, 320, 240),
+		.dst = rk_rga_kunit_img(0, RK_RGA_FORMAT_YCBCR_420_SP, 320, 240),
+	};
+	struct rk_rga_import src = {
+		.type = RK_RGA_IMPORT_USERPTR,
+		.page_offset = 0x4c0,
+	};
+	struct rk_rga_import dst = {
+		.type = RK_RGA_IMPORT_DMABUF,
+	};
+	struct rk_rga_task_imports task_imports = {
+		.src = { .yrgb = &src, .uv = &src },
+		.dst = { .yrgb = &dst, .uv = &dst },
+	};
+	struct rk_rga_job job = {
+		.tasks = &task,
+		.task_imports = &task_imports,
+		.task_count = 1,
+		.import_count = 2,
+	};
+	u32 type_mask;
+
+	/* A 16-byte aligned USERPTR source may run on either engine. */
+	KUNIT_ASSERT_EQ(test,
+			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA3);
+	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA2);
+
+	/* videotestsrc's 8-byte aligned NV12 frame goes to RGA2 only. */
+	src.page_offset = 0x4c8;
+	KUNIT_ASSERT_EQ(test,
+			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, type_mask, (u32)RK_RGA_HW_TYPE_MASK_RGA2);
+
+	/* The same holds for a misaligned USERPTR destination. */
+	src.page_offset = 0;
+	dst.type = RK_RGA_IMPORT_USERPTR;
+	dst.page_offset = 0x8;
+	KUNIT_ASSERT_EQ(test,
+			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, type_mask, (u32)RK_RGA_HW_TYPE_MASK_RGA2);
+
+	/* A DMA-BUF's page_offset is not an IOVA offset and is ignored. */
+	dst.type = RK_RGA_IMPORT_DMABUF;
+	KUNIT_ASSERT_EQ(test,
+			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA3);
+
+	/*
+	 * RGA2 needs NV12 chroma on an even address, so an odd base is
+	 * refused by both engines and stays with RGA3.
+	 */
+	src.page_offset = 0x4c9;
+	KUNIT_ASSERT_EQ(test,
+			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA3);
+
+	/* RGBA on RGA2 needs a 4-byte aligned base. */
+	task.src.format = RK_RGA_FORMAT_RGBA_8888;
+	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
+	task_imports.src.uv = NULL;
+	task_imports.dst.uv = NULL;
+	src.page_offset = 0x4c4;
+	KUNIT_ASSERT_EQ(test,
+			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, type_mask, (u32)RK_RGA_HW_TYPE_MASK_RGA2);
+	src.page_offset = 0x4c2;
+	KUNIT_ASSERT_EQ(test,
+			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA3);
+
+	/* A task pinned to RGA3 keeps it and is refused at map time. */
+	task.src.format = RK_RGA_FORMAT_YCBCR_420_SP;
+	task.dst.format = RK_RGA_FORMAT_YCBCR_420_SP;
+	task_imports.src.uv = &src;
+	task_imports.dst.uv = &dst;
+	src.page_offset = 0x4c8;
+	task.core = RK_RGA_CORE_RGA3_MASK;
+	KUNIT_ASSERT_EQ(test,
+			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, type_mask, (u32)RK_RGA_HW_TYPE_MASK_RGA3);
+}
+
 static void rk_rga_task_import_alias_kunit(struct kunit *test)
 {
 	struct dma_buf *object_a;
@@ -22271,6 +22453,7 @@ static struct kunit_case rk_rga_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_rga_explicit_plane_distinct_kunit),
 	KUNIT_CASE(rk_rga_iova_import_identity_kunit),
 	KUNIT_CASE(rk_rga_zero_iova_import_binding_kunit),
+	KUNIT_CASE(rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit),
 	KUNIT_CASE(rk_rga_task_import_alias_kunit),
 	KUNIT_CASE(rk_rga_dma_mapping_hw_lifetime_kunit),
 	KUNIT_CASE(rk_rga_direct_import_reuse_kunit),
@@ -25594,6 +25777,19 @@ static int rk_rga_task_hw_type_mask(struct rk_rga_job *job, u32 task_index,
 			if (!rga2_ret)
 				*type_mask |= RK_RGA_HW_TYPE_MASK_RGA2;
 		}
+
+		/*
+		 * RGA3 would refuse a USERPTR plane that is not 16-byte
+		 * aligned when it maps it, so leave such a task to RGA2 when
+		 * RGA2 can run it: its validator above accepted the task and
+		 * its own per-format base alignment will hold. Otherwise RGA3
+		 * keeps the task and refuses it at map time.
+		 */
+		if ((*type_mask & RK_RGA_HW_TYPE_MASK_RGA3) &&
+		    (*type_mask & RK_RGA_HW_TYPE_MASK_RGA2) &&
+		    rk_rga_task_rga3_misaligned(job, task_index) &&
+		    rk_rga2_task_bases_aligned(job, task, task_index))
+			*type_mask &= ~RK_RGA_HW_TYPE_MASK_RGA3;
 
 		if (*type_mask)
 			return 0;
