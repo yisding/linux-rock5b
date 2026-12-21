@@ -1132,7 +1132,7 @@ static int rockchip_pcie_resume(struct device *dev)
 		goto err_reassert_rst;
 	}
 
-	rockchip_pcie_unmask_dll_interrupts(rockchip, false);
+	rockchip_pcie_rc_unmask_link_down(rockchip);
 
 	return 0;
 
