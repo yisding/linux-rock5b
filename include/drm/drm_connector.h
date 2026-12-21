@@ -1552,8 +1552,8 @@ struct drm_connector_hdmi_funcs {
 	u8 supported_frl_lanes;
 
 	/**
-	 * @supported_ffe_level: Maximum TxFFE (Transmitter Feed-Forward 
-	 * Equalization) level supported by the source for the advertised FRL 
+	 * @supported_ffe_level: Maximum TxFFE (Transmitter Feed-Forward
+	 * Equalization) level supported by the source for the advertised FRL
 	 * rate.
 	 *
 	 * Valid range is 0..3, as defined by HDMI 2.1 spec. Only meaningful
