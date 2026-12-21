@@ -2224,8 +2224,16 @@ rk_mpp_debug_record_values(struct rk_mpp_service *srv, struct rk_mpp_hw *hw,
 		return;
 
 	if (hw) {
-		strscpy(event.hw_name, hw->match->name, sizeof(event.hw_name));
-		strscpy(event.dev_name, dev_name(hw->dev),
+		/*
+		 * A debug event must not fault on a core that is still being
+		 * set up: it may have no match data, no device, or a device
+		 * whose name is not set yet.
+		 */
+		const char *name = hw->dev ? dev_name(hw->dev) : NULL;
+
+		strscpy(event.hw_name, hw->match && hw->match->name ?
+			hw->match->name : "none", sizeof(event.hw_name));
+		strscpy(event.dev_name, name ?: "none",
 			sizeof(event.dev_name));
 	} else {
 		strscpy(event.hw_name, "none", sizeof(event.hw_name));
@@ -13456,9 +13464,12 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	struct rk_mpp_session session = {
 		.active_job_count = 2,
 	};
+	struct rk_mpp_debug_event *done = NULL;
+	struct device *hw_dev;
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_job *queued;
 	struct rk_mpp_job *active;
+	u32 i;
 	int ret;
 
 	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
@@ -13558,8 +13569,36 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
 	KUNIT_EXPECT_FALSE(test, completion_done(&hw->released));
 
+	/*
+	 * Give the core an identity and the service an event ring, so the
+	 * completion below shows which core its DONE event names.
+	 */
+	hw_dev = kunit_kzalloc(test, sizeof(*hw_dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hw_dev);
+	device_initialize(hw_dev);
+	hw_dev->init_name = "kunit-done-core";
+	hw_dev->release = rk_mpp_kunit_device_release;
+	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_put_device, hw_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	hw->match = &rk_mpp_rkvdec2_core;
+	hw->dev = hw_dev;
+	hw->core_id = 1;
+	srv->debug_events = kunit_kcalloc(test, RK_MPP_DEBUG_EVENT_COUNT,
+					  sizeof(*srv->debug_events),
+					  GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, srv->debug_events);
+	raw_spin_lock_init(&srv->debug_lock);
+	WRITE_ONCE(srv->debug_ready, true);
+
 	/* The worker's submit fails on the canceled job; it completes it. */
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_complete(active, -ECANCELED));
+	for (i = 0; i < srv->debug_event_count; i++)
+		if (srv->debug_events[i].type == RK_MPP_DEBUG_DONE)
+			done = &srv->debug_events[i];
+	KUNIT_ASSERT_NOT_NULL(test, done);
+	KUNIT_EXPECT_EQ(test, done->core_id, 1);
+	KUNIT_EXPECT_STREQ(test, done->dev_name, "kunit-done-core");
+	KUNIT_EXPECT_EQ(test, done->result, -ECANCELED);
 	KUNIT_EXPECT_EQ(test, active->result, -ECANCELED);
 	KUNIT_EXPECT_EQ(test, active->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
@@ -16998,6 +17037,13 @@ static bool rk_mpp_job_complete(struct rk_mpp_job *job, int result)
 		return false;
 	if (WARN_ON_ONCE(!rk_mpp_activation_drain_resources(activation)))
 		return false;
+	/*
+	 * Record DONE while the activation still holds its core: releasing it
+	 * clears selected_hw and drops the core reference, after which the
+	 * event could name no core.
+	 */
+	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_DONE, final_result, 0,
+				hw_elapsed_ns);
 	if (WARN_ON_ONCE(!rk_mpp_activation_release_selected_hw(activation)))
 		return false;
 	rk_mpp_scheduler_release_session(job);
@@ -17005,8 +17051,6 @@ static bool rk_mpp_job_complete(struct rk_mpp_job *job, int result)
 	atomic_inc(&session->srv->completed_job_count);
 	if (final_result)
 		atomic_inc(&session->srv->failed_job_count);
-	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_DONE, final_result, 0,
-				hw_elapsed_ns);
 	rk_mpp_session_poll_notify(session);
 	schedule_work(&session->srv->sched_work);
 	rk_mpp_activation_try_reclaim(activation);
@@ -23303,17 +23347,17 @@ rk_mpp_av1_afbc_required_span(u32 width, u32 height, u32 bits_per_pixel,
 	 * Which model the silicon follows is a hardware question that source
 	 * reading cannot settle -- two reviewers reached opposite conclusions.
 	 * Size the check by whichever is larger, which can only reject buffers
-	 * a smaller estimate would have accepted, and warn once when they
-	 * differ so a board run says which one is right. The value programmed
-	 * to hardware is unaffected: this only widens the extent demanded of
-	 * the imported buffer.
+	 * a smaller estimate would have accepted, and note once when they
+	 * differ so a board run says which one is right. The note is not a
+	 * WARN: this runs under the validation ioctl, so userspace geometry
+	 * alone reaches it. The value programmed to hardware is unaffected:
+	 * this only widens the extent demanded of the imported buffer.
 	 */
 	grid_header_size = ALIGN(div_u64(pixels, 16),
 				 RK_MPP_AV1_AFBC_HEADER_ALIGN);
 	if (grid_header_size > header_size) {
-		WARN_ONCE(1,
-			  KBUILD_MODNAME ": AV1 AFBC header models disagree (bsp=%llu grid=%llu for %ux%u); using the larger\n",
-			  header_size, grid_header_size, width, height);
+		pr_info_once(KBUILD_MODNAME ": AV1 AFBC header models disagree (bsp=%llu grid=%llu for %ux%u); using the larger\n",
+			     header_size, grid_header_size, width, height);
 		header_size = grid_header_size;
 	}
 	payload_block_size =
