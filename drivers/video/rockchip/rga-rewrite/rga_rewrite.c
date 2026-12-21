@@ -9598,11 +9598,27 @@ static bool rk_rga2_dither_flags_allowed(const struct rga_req *task)
 	       (flags & RK_RGA2_ALPHA_FLAG_ENABLE);
 }
 
+/*
+ * librga sets the dither-down bit on every RGB565/BGR565 destination,
+ * whatever else the request asks for, and rk_rga2_emit_dst() programs it for
+ * any 565 destination. The feature checks below compare the rest of the flag
+ * word exactly, so take that bit out before they look at it.
+ */
+static u16 rk_rga2_feature_flags(const struct rga_req *task)
+{
+	u16 flags = task->alpha_rop_flag;
+
+	if (rk_rga2_task_uses_565_dst(task))
+		flags &= ~RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+
+	return flags;
+}
+
 static bool rk_rga2_task_uses_rop(const struct rga_req *task)
 {
 	return task->rop_code ||
 	       (!rk_rga2_dither_flags_allowed(task) &&
-		(task->alpha_rop_flag & ~BIT(8))) ||
+		(rk_rga2_feature_flags(task) & ~BIT(8))) ||
 	       task->alpha_rop_mode;
 }
 
@@ -9691,7 +9707,7 @@ static int rk_rga2_validate_rop(const struct rga_req *task)
 
 	if (!rk_rga2_task_uses_rop(task))
 		return 0;
-	if (task->alpha_rop_flag != (BIT(0) | BIT(1)))
+	if (rk_rga2_feature_flags(task) != (BIT(0) | BIT(1)))
 		return -EOPNOTSUPP;
 	if (task->alpha_rop_mode != 0x1)
 		return -EOPNOTSUPP;
@@ -9772,7 +9788,7 @@ static int rk_rga2_validate_quantize(const struct rga_req *task)
 {
 	if (!rk_rga2_task_uses_quantize(task))
 		return 0;
-	if (task->alpha_rop_flag != BIT(8))
+	if (rk_rga2_feature_flags(task) != BIT(8))
 		return -EOPNOTSUPP;
 	if (task->PD_mode || task->feature.global_alpha_en ||
 	    task->rop_code || task->alpha_rop_mode)
@@ -9829,7 +9845,7 @@ static int rk_rga2_validate_alpha_bitmap(const struct rga_req *task)
 		return -EINVAL;
 	if (task->bsfilter_flag != 1)
 		return -EOPNOTSUPP;
-	if (task->alpha_rop_flag != supported_flags)
+	if (rk_rga2_feature_flags(task) != supported_flags)
 		return -EOPNOTSUPP;
 	if (task->alpha_rop_mode != 0x1)
 		return -EOPNOTSUPP;
@@ -9957,9 +9973,9 @@ static int rk_rga2_validate_osd(const struct rga_req *task)
 		return -EINVAL;
 	if (task->bsfilter_flag != 1)
 		return -EOPNOTSUPP;
-	if (task->alpha_rop_flag != (RK_RGA2_ALPHA_FLAG_ENABLE |
-				     RK_RGA2_ALPHA_FLAG_PD_ENABLE |
-				     RK_RGA2_ALPHA_FLAG_CAL_MODE))
+	if (rk_rga2_feature_flags(task) != (RK_RGA2_ALPHA_FLAG_ENABLE |
+					    RK_RGA2_ALPHA_FLAG_PD_ENABLE |
+					    RK_RGA2_ALPHA_FLAG_CAL_MODE))
 		return -EOPNOTSUPP;
 	if (task->alpha_rop_mode != 0x1)
 		return -EOPNOTSUPP;
@@ -20210,6 +20226,116 @@ static void rk_rga2_librga_565_dither_emit_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, rk_rga2_dither_flags_allowed(&task));
 }
 
+static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
+{
+	struct rga_req task = {
+		.render_mode = RK_RGA_RENDER_BITBLT,
+		.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGB_565,
+					80, 64),
+		.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGB_565,
+					80, 64),
+		.alpha_rop_flag = BIT(0) | BIT(1) |
+				  RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN,
+		.alpha_rop_mode = 0x1,
+		.rop_code = RK_RGA_ROP_AND,
+	};
+
+	/* librga's imrop word plus the dither bit it sets for 565 output. */
+	KUNIT_EXPECT_TRUE(test, rk_rga2_task_uses_rop(&task));
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_rop(&task), 0);
+	task.alpha_rop_flag |= BIT(7);
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_rop(&task), -EOPNOTSUPP);
+
+	/* The bit stays significant for a 32-bit destination. */
+	task.alpha_rop_flag = BIT(0) | BIT(1) |
+			      RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	task.src.format = RK_RGA_FORMAT_RGBA_8888;
+	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_rop(&task), -EOPNOTSUPP);
+
+	/* Quantize on 565 with the bit: not mistaken for ROP, and accepted. */
+	task.src.format = RK_RGA_FORMAT_RGB_565;
+	task.dst.format = RK_RGA_FORMAT_RGB_565;
+	task.alpha_rop_flag = BIT(8) | RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	task.alpha_rop_mode = 0;
+	task.rop_code = 0;
+	KUNIT_EXPECT_FALSE(test, rk_rga2_task_uses_rop(&task));
+	KUNIT_EXPECT_TRUE(test, rk_rga2_task_uses_quantize(&task));
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_quantize(&task), 0);
+	task.alpha_rop_flag |= BIT(7);
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_quantize(&task), -EOPNOTSUPP);
+
+	/* Alpha-bitmap and OSD compare the same masked word. */
+	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_ENABLE |
+			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
+			      RK_RGA2_ALPHA_FLAG_CAL_MODE |
+			      RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	KUNIT_EXPECT_EQ(test, rk_rga2_feature_flags(&task),
+			(u16)(RK_RGA2_ALPHA_FLAG_ENABLE |
+			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
+			      RK_RGA2_ALPHA_FLAG_CAL_MODE));
+	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
+	KUNIT_EXPECT_EQ(test, rk_rga2_feature_flags(&task),
+			task.alpha_rop_flag);
+}
+
+static int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp);
+static int rk_rga2_check_scale(const struct rga_req *task);
+static int rk_rga2_scale_factor(u32 src, u32 dst, u8 interp, u32 *mode,
+				u32 *factor, bool *filter, u32 *active_src);
+
+static void rk_rga2_bilinear_downscale_gate_kunit(struct kunit *test)
+{
+	struct rga_req task = {
+		.src = { .act_w = 1280, .act_h = 64 },
+		.dst = { .act_w = 80, .act_h = 64 },
+		.interp = { .horiz = RK_RGA2_INTERP_LINEAR },
+	};
+	bool filter;
+	u32 active;
+	u32 factor;
+	u32 mode;
+
+	/* 16x bilinear: the emitter cannot program it, so the gate refuses. */
+	KUNIT_EXPECT_EQ(test, rk_rga2_scale_factor(1280, 80,
+						   RK_RGA2_INTERP_LINEAR,
+						   &mode, &factor, &filter,
+						   &active), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale_axis(1280, 80,
+						       RK_RGA2_INTERP_LINEAR),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale(&task), -EOPNOTSUPP);
+
+	/* Just under 16x, both accept it. */
+	KUNIT_EXPECT_EQ(test, rk_rga2_scale_factor(1279, 80,
+						   RK_RGA2_INTERP_LINEAR,
+						   &mode, &factor, &filter,
+						   &active), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale_axis(1279, 80,
+						       RK_RGA2_INTERP_LINEAR),
+			0);
+
+	/* The average filter keeps the BSP's exact-16x acceptance. */
+	KUNIT_EXPECT_EQ(test, rk_rga2_scale_factor(1280, 80, 0, &mode,
+						   &factor, &filter, &active),
+			0);
+	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale_axis(1280, 80, 0), 0);
+	task.interp.horiz = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale(&task), 0);
+
+	/* The vertical axis uses its own filter. */
+	task.src.act_w = 80;
+	task.src.act_h = 1280;
+	task.dst.act_h = 80;
+	task.interp.verti = RK_RGA2_INTERP_LINEAR;
+	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale(&task), -EOPNOTSUPP);
+
+	/* A bilinear upscale is not affected. */
+	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale_axis(80, 1280,
+						       RK_RGA2_INTERP_LINEAR),
+			0);
+}
+
 static void rk_rga2_librga_full_csc_emit_kunit(struct kunit *test)
 {
 	u32 cmd[RK_RGA3_CMD_REG_COUNT] = { };
@@ -22511,6 +22637,8 @@ static struct kunit_case rk_rga_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_rga2_librga_gray256_cvtcolor_kunit),
 	KUNIT_CASE(rk_rga2_librga_y4_dither_emit_kunit),
 	KUNIT_CASE(rk_rga2_librga_565_dither_emit_kunit),
+	KUNIT_CASE(rk_rga2_565_dither_feature_flags_kunit),
+	KUNIT_CASE(rk_rga2_bilinear_downscale_gate_kunit),
 	KUNIT_CASE(rk_rga2_librga_full_csc_emit_kunit),
 	KUNIT_CASE(rk_rga2_src_crop_emit_kunit),
 	KUNIT_CASE(rk_rga_ffmpeg_fbc_profiles_kunit),
@@ -22895,16 +23023,20 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img,
 /*
  * RGA2E's scaler covers 1/16x..16x per axis.  Mirror the BSP
  * rga_check_scale() policy gate so an out-of-range request drops the RGA2
- * bit from the eligible type mask instead of reaching rk_rga2_scale_factor(),
- * which programs X/Y_FACTOR for any ratio except a bilinear downscale.  The
- * comparisons are strict so an exact 16x ratio stays accepted, matching the
- * BSP.
+ * bit from the eligible type mask instead of reaching rk_rga2_scale_factor().
+ * The comparisons are strict so an exact 16x ratio stays accepted, matching
+ * the BSP, except for a bilinear downscale: rk_rga2_scale_factor() refuses
+ * one whose 4.12 step does not fit 16 bits, which is 16x and beyond, so the
+ * gate refuses it too rather than letting the emitter fail the job later.
  */
-static int rk_rga2_check_scale_axis(u32 src, u32 dst)
+static int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp)
 {
 	if (src > dst && (src >> RK_RGA2_SCALE_SHIFT) > dst)
 		return -EOPNOTSUPP;
 	if (dst > src && (src << RK_RGA2_SCALE_SHIFT) < dst)
+		return -EOPNOTSUPP;
+	if (src > dst && dst && interp == RK_RGA2_INTERP_LINEAR &&
+	    div_u64((u64)src << RK_RGA2_BILINEAR_PREC, dst) > 0xffff)
 		return -EOPNOTSUPP;
 
 	return 0;
@@ -22921,11 +23053,13 @@ static int rk_rga2_check_scale(const struct rga_req *task)
 {
 	int ret;
 
-	ret = rk_rga2_check_scale_axis(task->src.act_w, task->dst.act_w);
+	ret = rk_rga2_check_scale_axis(task->src.act_w, task->dst.act_w,
+				       task->interp.horiz);
 	if (ret)
 		return ret;
 
-	return rk_rga2_check_scale_axis(task->src.act_h, task->dst.act_h);
+	return rk_rga2_check_scale_axis(task->src.act_h, task->dst.act_h,
+					task->interp.verti);
 }
 
 static int rk_rga2_validate_bitblt(const struct rga_req *task,
