@@ -5067,15 +5067,20 @@ static bool rk_rga_update_acquire_fd(struct rk_rga_acquire_fd *acquire_fds,
 	return false;
 }
 
-static void rk_rga_close_kernel_acquire_fds(const struct rk_rga_acquire_fd *fds,
+/* Returns whether any fd was closed: the ioctl must not be restarted then. */
+static bool rk_rga_close_kernel_acquire_fds(const struct rk_rga_acquire_fd *fds,
 					    u32 fd_count)
 {
-	u32 i;
+	bool closed = false;
 
-	for (i = 0; i < fd_count; i++) {
-		if (fds[i].kernel_close)
+	for (u32 i = 0; i < fd_count; i++) {
+		if (fds[i].kernel_close) {
 			close_fd(fds[i].fd);
+			closed = true;
+		}
 	}
+
+	return closed;
 }
 
 static int rk_rga_get_fence_fd(int fd, bool kernel_close_fd,
@@ -9487,26 +9492,36 @@ static bool rk_rga_mirror_only_rotate_mode(u16 rotate_mode)
 	}
 }
 
+/*
+ * Source and destination windows of equal size on one raster surface: the
+ * precondition every in-place operation shares.  Each caller adds only what
+ * its own operation needs on top.
+ */
+static bool rk_rga_same_surface_and_size(const struct rga_img_info_t *src,
+					 const struct rga_img_info_t *dst)
+{
+	return src->yrgb_addr && src->yrgb_addr == dst->yrgb_addr &&
+	       src->uv_addr == dst->uv_addr && src->v_addr == dst->v_addr &&
+	       src->format == dst->format && src->rd_mode == dst->rd_mode &&
+	       (!src->rd_mode || src->rd_mode == RK_RGA_RASTER_MODE) &&
+	       src->vir_w == dst->vir_w && src->vir_h == dst->vir_h &&
+	       src->act_w == dst->act_w && src->act_h == dst->act_h;
+}
+
+static bool rk_rga_same_window(const struct rga_img_info_t *src,
+			       const struct rga_img_info_t *dst)
+{
+	return rk_rga_same_surface_and_size(src, dst) &&
+	       src->x_offset == dst->x_offset && src->y_offset == dst->y_offset;
+}
+
 static bool rk_rga_in_place_bitblt_allowed(const struct rga_req *task)
 {
 	if (!task->src.yrgb_addr)
 		return false;
 	if (task->src.yrgb_addr != task->dst.yrgb_addr)
 		return true;
-	if (task->src.uv_addr != task->dst.uv_addr ||
-	    task->src.v_addr != task->dst.v_addr)
-		return false;
-	if (task->src.format != task->dst.format)
-		return false;
-	if (task->src.rd_mode != task->dst.rd_mode)
-		return false;
-	if (task->src.rd_mode && task->src.rd_mode != RK_RGA_RASTER_MODE)
-		return false;
-	if (task->src.vir_w != task->dst.vir_w ||
-	    task->src.vir_h != task->dst.vir_h)
-		return false;
-	if (task->src.act_w != task->dst.act_w ||
-	    task->src.act_h != task->dst.act_h)
+	if (!rk_rga_same_surface_and_size(&task->src, &task->dst))
 		return false;
 	if (task->src.rotate_mode || task->dst.rotate_mode)
 		return false;
@@ -9529,27 +9544,7 @@ static bool rk_rga2_in_place_mosaic_allowed(const struct rga_req *task)
 		return false;
 	if (task->mosaic_info.mode > 4)
 		return false;
-	if (!task->src.yrgb_addr)
-		return false;
-	if (task->src.yrgb_addr != task->dst.yrgb_addr)
-		return false;
-	if (task->src.uv_addr != task->dst.uv_addr ||
-	    task->src.v_addr != task->dst.v_addr)
-		return false;
-	if (task->src.format != task->dst.format)
-		return false;
-	if (task->src.rd_mode != task->dst.rd_mode)
-		return false;
-	if (task->src.rd_mode && task->src.rd_mode != RK_RGA_RASTER_MODE)
-		return false;
-	if (task->src.vir_w != task->dst.vir_w ||
-	    task->src.vir_h != task->dst.vir_h)
-		return false;
-	if (task->src.x_offset != task->dst.x_offset ||
-	    task->src.y_offset != task->dst.y_offset)
-		return false;
-	if (task->src.act_w != task->dst.act_w ||
-	    task->src.act_h != task->dst.act_h)
+	if (!rk_rga_same_window(&task->src, &task->dst))
 		return false;
 	if (task->src.rotate_mode || task->dst.rotate_mode ||
 	    task->rotate_mode || task->sina || task->cosa)
@@ -9652,27 +9647,22 @@ static bool rk_rga2_alpha_bitmap_format(u32 format)
 
 static bool rk_rga2_rop_bitblt_allowed(const struct rga_req *task)
 {
+	struct rk_rga2_transform transform;
+	struct rga_img_info_t dst;
+
 	if (!task->src.yrgb_addr)
 		return false;
 	if (task->src.yrgb_addr != task->dst.yrgb_addr)
 		return true;
-	if (task->src.uv_addr != task->dst.uv_addr ||
-	    task->src.v_addr != task->dst.v_addr)
-		return false;
-	if (task->src.format != task->dst.format)
-		return false;
-	if (task->src.rd_mode != task->dst.rd_mode)
-		return false;
-	if (task->src.rd_mode && task->src.rd_mode != RK_RGA_RASTER_MODE)
-		return false;
-	if (task->src.vir_w != task->dst.vir_w ||
-	    task->src.vir_h != task->dst.vir_h)
-		return false;
-	if (task->src.act_w != task->dst.act_w ||
-	    task->src.act_h != task->dst.act_h)
+	if (!rk_rga_same_surface_and_size(&task->src, &task->dst))
 		return false;
 
-	return rk_rga_img_rects_disjoint(&task->src, &task->dst);
+	/* The request carries a 90/270 window pre-swapped; test what is written. */
+	if (rk_rga2_decode_transform(task, &transform))
+		return false;
+	rk_rga2_normalized_dst(task, &transform, &dst);
+
+	return rk_rga_img_rects_disjoint(&task->src, &dst);
 }
 
 static int rk_rga2_rop_ctrl(u16 rop_code, u32 *rop_ctrl)
@@ -9914,30 +9904,7 @@ static bool rk_rga2_osd_format(u32 format)
 
 static bool rk_rga2_osd_in_place_allowed(const struct rga_req *task)
 {
-	if (!task->src.yrgb_addr)
-		return false;
-	if (task->src.yrgb_addr != task->dst.yrgb_addr)
-		return false;
-	if (task->src.uv_addr != task->dst.uv_addr ||
-	    task->src.v_addr != task->dst.v_addr)
-		return false;
-	if (task->src.format != task->dst.format)
-		return false;
-	if (task->src.rd_mode != task->dst.rd_mode)
-		return false;
-	if (task->src.rd_mode && task->src.rd_mode != RK_RGA_RASTER_MODE)
-		return false;
-	if (task->src.vir_w != task->dst.vir_w ||
-	    task->src.vir_h != task->dst.vir_h)
-		return false;
-	if (task->src.x_offset != task->dst.x_offset ||
-	    task->src.y_offset != task->dst.y_offset)
-		return false;
-	if (task->src.act_w != task->dst.act_w ||
-	    task->src.act_h != task->dst.act_h)
-		return false;
-
-	return true;
+	return rk_rga_same_window(&task->src, &task->dst);
 }
 
 static int rk_rga2_validate_osd_info(const struct rga_osd_info *osd)
@@ -11292,6 +11259,25 @@ static void rk_rga2_rop_emit_kunit(struct kunit *test)
 			FIELD_PREP(RK_RGA2_ALPHA_ROP_MODE, 1));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_ROP_CTRL0_OFFSET / 4],
 			0x00000070U);
+
+	/*
+	 * In place, the engine writes the canvas window, not the pre-swapped
+	 * one on the wire: here only the canvas window touches the source...
+	 */
+	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
+				    256, 256);
+	task.src.x_offset = 64;
+	task.src.y_offset = 64;
+	task.src.act_w = 64;
+	task.src.act_h = 32;
+	task.dst = task.src;
+	task.dst.y_offset = 32;
+	KUNIT_EXPECT_FALSE(test, rk_rga2_rop_bitblt_allowed(&task));
+
+	/* ... and here only the wire window does. */
+	task.dst = task.src;
+	task.dst.x_offset = 32;
+	KUNIT_EXPECT_TRUE(test, rk_rga2_rop_bitblt_allowed(&task));
 }
 
 static void rk_rga2_colorkey_emit_kunit(struct kunit *test)
@@ -13713,7 +13699,8 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, READ_ONCE(ioctl->done));
 		KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 2);
 		KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 2);
-		KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 2);
+		/* The queued job's, plus the dispatcher's until it returns. */
+		KUNIT_EXPECT_GE(test, refcount_read(&hw->refs), 2);
 		KUNIT_EXPECT_TRUE(test,
 			  rk_rga_hw_abort_session_jobs(hw, &session,
 						       0, NULL));
@@ -19866,6 +19853,17 @@ static void rk_rga2_compact_10bit_profile_kunit(struct kunit *test)
 			FIELD_PREP(RK_RGA2_SRC_VSCL_MODE,
 				   RK_RGA2_SCALE_FORCE_TILE));
 
+	/* Four pixels share five bytes: other starts have no byte address. */
+	task.src.x_offset = 2;
+	task.src.act_w = 1912;
+	type = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), -EINVAL);
+	task.src.x_offset = 4;
+	type = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	task.src.x_offset = 0;
+	task.src.act_w = 1920;
+
 	task.src.compact_mode = RK_RGA_10BIT_INCOMPACT;
 	task.src.vir_w = 3840; /* 1920 incompact pixels, byte stride */
 	job.exec_storage.cmd_ready = false;
@@ -23003,6 +23001,14 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img,
 	ret = rk_rga2_validate_virtual_row_strides(img, fmt);
 	if (ret)
 		return ret;
+
+	/*
+	 * Four compact 10-bit pixels share five bytes, so a window can only
+	 * start on a multiple of four; rk_rga2_image_offsets() would round any
+	 * other start down and fetch shifted samples.
+	 */
+	if (fmt->yuv10 && (img->x_offset & 3))
+		return -EINVAL;
 
 	if (fmt->plane_width) {
 		if ((img->x_offset % fmt->x_div) || (img->act_w % fmt->x_div) ||
@@ -26734,7 +26740,7 @@ static void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 						rk_rga_job_complete_queued(
 							job, replace_ret);
 						mutex_unlock(&hw->run_lock);
-						return;
+						continue;
 					}
 					mutex_unlock(&hw->run_lock);
 					rk_rga_job_queue_on_hw(job, fallback_hw, false);
@@ -26849,12 +26855,19 @@ static int rk_rga_job_queue_on_hw(struct rk_rga_job *job, struct rk_rga_hw *hw,
 		return ret;
 	}
 
+	/*
+	 * Once queued, the job owns the caller's hardware reference, and
+	 * another context can finish it and let an unbind free @hw before the
+	 * dispatch below touches it.  Hold a reference of our own across it.
+	 */
+	refcount_inc(&hw->refs);
 	rk_rga_hw_enqueue_job_locked(hw, job);
 	atomic_inc(&hw->rga->scheduled_job_count);
 	rk_rga_count_core(hw->rga->scheduled_core_count, hw);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
 	rk_rga_hw_dispatch(hw);
+	rk_rga_hw_put(hw);
 
 	return 0;
 }
@@ -26872,12 +26885,19 @@ static int rk_rga_job_queue_and_wait(struct rk_rga_job *job)
 	if (ret)
 		return ret;
 
-	/* Pairs with completion's release store before reading the result. */
-	wait_event(job->wait, smp_load_acquire(&job->done));
+	/*
+	 * A core whose reset failed keeps its job, so this wait may never end:
+	 * let a fatal signal break it.  The session still owns the job and
+	 * retires it on close, exactly as it does an asynchronous one.
+	 *
+	 * The acquire pairs with completion's release store before reading the
+	 * result.
+	 */
+	ret = wait_event_killable(job->wait, smp_load_acquire(&job->done));
+	if (ret)
+		return ret;
 
-	ret = READ_ONCE(job->result);
-
-	return ret;
+	return READ_ONCE(job->result);
 }
 
 static void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result)
@@ -28152,6 +28172,7 @@ static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
 	u32 fence_count = 0;
 	u32 import_count = 0;
 	bool close_acquire_fds = false;
+	bool acquire_fds_closed = false;
 	int ret;
 
 	task = memdup_user((void __user *)arg, sizeof(*task));
@@ -28229,8 +28250,9 @@ static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
 	}
 	mutex_unlock(&session->lock);
 	if (close_acquire_fds)
-		rk_rga_close_kernel_acquire_fds(acquire_fds,
-						acquire_fd_count);
+		acquire_fds_closed =
+			rk_rga_close_kernel_acquire_fds(acquire_fds,
+							acquire_fd_count);
 	rk_rga_put_import_array(imports, import_count);
 	rk_rga_put_fence_array(fences, fence_count);
 	kfree(task_imports);
@@ -28245,6 +28267,9 @@ static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
 	ret = rk_rga_job_submit(session, job, &release_fence_fd,
 				sync_mode == RGA_BLIT_ASYNC ?
 				&release_sync_file : NULL);
+	/* A restarted call would look its acquire fds up again. */
+	if (ret == -ERESTARTSYS && acquire_fds_closed)
+		ret = -EINTR;
 	if (!ret && sync_mode == RGA_BLIT_ASYNC) {
 		if (release_fence_fd < 0 || !release_sync_file) {
 			ret = -EIO;
