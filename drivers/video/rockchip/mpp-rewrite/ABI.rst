@@ -231,7 +231,10 @@ only when the ``u32`` value does not wrap.
 The driver neither waits on nor publishes DMA-BUF reservation fences and has
 no sync-file command.  External producers must finish before submission, and
 userspace must not reuse codec buffers until the corresponding consuming poll
-has established completion.
+has established completion.  An import is cleaned from the CPU cache when its
+fd is first mapped.  The driver additionally cleans an encoder's source frame
+before every encode, so a frame pool written through cached mappings needs no
+``DMA_BUF_IOCTL_SYNC``; all other CPU access follows the usual dma-buf rules.
 
 Register images
 ---------------
