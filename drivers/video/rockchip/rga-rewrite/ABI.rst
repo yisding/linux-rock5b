@@ -160,14 +160,11 @@ Asynchronous submission publishes its release fence while the acquire fence is
 pending and dispatches later.  An already-signaled successful acquire fence
 takes the ready path.  A negative acquire-fence result becomes the job result.
 Kernel-owned acquire fds are closed on both success and preparation failure.
-Legacy ``RGA_BLIT_SYNC``/``RGA_BLIT_ASYNC`` requests follow the BSP sentinel
-rule: ``in_fence_fd == 0`` means that no acquire fence was supplied.  Modern
-``REQUEST_*`` submissions apply the same rule to the request-level
-``acquire_fence_fd`` because zero is the public ``imendJob()`` default and the
-BSP imports only positive request-fence descriptors.  The normalization
-changes only the kernel-owned fence lookup; asynchronous replies preserve the
-caller's zero field.  Task-local ``in_fence_fd`` fields in a modern request
-retain normal fd-zero semantics.
+An acquire fd of zero means that no acquire fence was supplied, in the legacy
+``RGA_BLIT_SYNC``/``RGA_BLIT_ASYNC`` ``in_fence_fd``, in the request-level
+``acquire_fence_fd`` and in the task-local ``in_fence_fd`` of a modern request
+alike.  The BSP imports only positive descriptors, and librga leaves these
+fields zero-initialized.  Asynchronous replies preserve the caller's zero.
 
 Closing ``/dev/rga`` prevents new work, cancels acquire-blocked work, removes
 queued work, recovers active work, signals outstanding release fences, and

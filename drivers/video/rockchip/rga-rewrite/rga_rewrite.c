@@ -1361,7 +1361,7 @@ struct rk_rga_job {
 	u32 task_count;
 	u32 current_task;
 	u32 import_count;
-	u32 dmabuf_incompatible_hw_type_mask;
+	u32 unmappable_hw_type_mask;
 	u64 total_hw_elapsed_ns;
 	__u32 sync_mode;
 	u8 priority;
@@ -5092,7 +5092,11 @@ static int rk_rga_get_fence_fd(int fd, bool kernel_close_fd,
 	struct dma_fence *fence;
 	int ret;
 
-	if (fd < 0)
+	/*
+	 * Requests are zero-initialized, and the vendor driver takes only a
+	 * positive fd for a fence: zero is "none", never stdin.
+	 */
+	if (fd <= 0)
 		return 0;
 
 	if (rk_rga_update_acquire_fd(acquire_fds, *acquire_fd_count, fd,
@@ -5544,8 +5548,12 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 					     hw->type == RK_RGA_HW_RGA2,
 					     &rga2_mmu);
 		if (ret) {
-			if (hw->type == RK_RGA_HW_RGA2)
+			if (hw->type == RK_RGA_HW_RGA2) {
+				if (ret == -EIO)
+					job->unmappable_hw_type_mask |=
+						RK_RGA_HW_TYPE_MASK_RGA2;
 				atomic_inc(&job->rga->userptr_rga2_map_failure_count);
+			}
 			rk_rga_hw_put(hw);
 			return ret;
 		}
@@ -5608,7 +5616,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 	if (IS_ERR(sgt)) {
 		ret = PTR_ERR(sgt);
 		if (hw->type == RK_RGA_HW_RGA2 && ret == -EIO) {
-			job->dmabuf_incompatible_hw_type_mask |=
+			job->unmappable_hw_type_mask |=
 				RK_RGA_HW_TYPE_MASK_RGA2;
 			atomic_inc(&job->rga->dmabuf_rga2_map_failure_count);
 		}
@@ -7332,7 +7340,7 @@ static int rk_rga_job_advance_task(struct rk_rga_job *job, int result)
 	if (ret)
 		return ret;
 	job->current_task++;
-	job->dmabuf_incompatible_hw_type_mask = 0;
+	job->unmappable_hw_type_mask = 0;
 
 	return 1;
 }
@@ -7937,10 +7945,16 @@ static irqreturn_t rk_rga_hw_irq_status(struct rk_rga_hw *hw,
 		}
 		rk_rga2_clear_irq(hw);
 	}
-	exec->irq_result = rk_rga_irq_completion_result(hw->type, exec);
-
-	if (exec->irq_result)
-		atomic_inc(&hw->rga->irq_error_count);
+	/*
+	 * RGA3 keeps running after an error, and its shared line stays enabled
+	 * until the thread runs, so a DONE can follow.  It must not turn the
+	 * failed task into a good one or skip its recovery reset.
+	 */
+	if (!exec->irq_result) {
+		exec->irq_result = rk_rga_irq_completion_result(hw->type, exec);
+		if (exec->irq_result)
+			atomic_inc(&hw->rga->irq_error_count);
+	}
 
 	return IRQ_WAKE_THREAD;
 }
@@ -9289,6 +9303,28 @@ static bool rk_rga_img_has_addr(const struct rga_img_info_t *img)
 	return img->yrgb_addr || img->uv_addr || img->v_addr;
 }
 
+static bool rk_rga_format_is_565(u32 format)
+{
+	return format == RK_RGA_FORMAT_RGB_565 ||
+	       format == RK_RGA_FORMAT_BGR_565;
+}
+
+/*
+ * librga sets the dither-down bit on every RGB565/BGR565 destination,
+ * whatever else the request asks for.  RGA2 programs it for any 565 output and
+ * RGA3 has no such control, so it is never a feature request by itself: take
+ * it out before a feature check looks at the flag word.
+ */
+static u16 rk_rga_feature_flags(const struct rga_req *task)
+{
+	u16 flags = task->alpha_rop_flag;
+
+	if (rk_rga_format_is_565(task->dst.format))
+		flags &= ~RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+
+	return flags;
+}
+
 static bool rk_rga3_task_uses_alpha_blend(const struct rga_req *task)
 {
 	return task->alpha_rop_flag & BIT(0);
@@ -9305,7 +9341,7 @@ static int rk_rga3_validate_alpha_blend(const struct rga_req *task)
 		return 0;
 	if (!(task->alpha_rop_flag & BIT(3)))
 		return -EOPNOTSUPP;
-	if (task->alpha_rop_flag & ~RK_RGA3_ALPHA_SUPPORTED_FLAGS)
+	if (rk_rga_feature_flags(task) & ~RK_RGA3_ALPHA_SUPPORTED_FLAGS)
 		return -EOPNOTSUPP;
 
 	switch (task->PD_mode) {
@@ -9493,6 +9529,18 @@ static bool rk_rga_mirror_only_rotate_mode(u16 rotate_mode)
 }
 
 /*
+ * Raw rotation fields cannot answer this: librga leaves cosa at 1.0 (65536) in
+ * a request that does not rotate.
+ */
+static bool rk_rga2_transform_is_identity(const struct rga_req *task)
+{
+	struct rk_rga2_transform transform;
+
+	return !rk_rga2_decode_transform(task, &transform) &&
+	       !transform.src_rot_mode && !transform.src_mir_mode;
+}
+
+/*
  * Source and destination windows of equal size on one raster surface: the
  * precondition every in-place operation shares.  Each caller adds only what
  * its own operation needs on top.
@@ -9527,7 +9575,7 @@ static bool rk_rga_in_place_bitblt_allowed(const struct rga_req *task)
 		return false;
 	if (!rk_rga_mirror_only_rotate_mode(task->rotate_mode))
 		return false;
-	if (task->alpha_rop_flag || task->PD_mode ||
+	if (rk_rga_feature_flags(task) || task->PD_mode ||
 	    task->feature.global_alpha_en)
 		return false;
 	if (task->bsfilter_flag || rk_rga_img_has_addr(&task->pat))
@@ -9546,8 +9594,7 @@ static bool rk_rga2_in_place_mosaic_allowed(const struct rga_req *task)
 		return false;
 	if (!rk_rga_same_window(&task->src, &task->dst))
 		return false;
-	if (task->src.rotate_mode || task->dst.rotate_mode ||
-	    task->rotate_mode || task->sina || task->cosa)
+	if (!rk_rga2_transform_is_identity(task))
 		return false;
 	if (task->yuv2rgb_mode || task->full_csc.flag)
 		return false;
@@ -9561,27 +9608,11 @@ static bool rk_rga2_task_uses_y4_lut_dst(const struct rga_req *task)
 	       task->dst.format == RK_RGA_FORMAT_Y8;
 }
 
-/*
- * librga sets the dither-down flag on every bitblt whose destination is
- * RGB565 or BGR565, and the vendor driver writes it to the destination's
- * dither-down enable for any format, so plain 565 output must accept it.
- */
-static bool rk_rga2_format_is_565(u32 format)
-{
-	return format == RK_RGA_FORMAT_RGB_565 ||
-	       format == RK_RGA_FORMAT_BGR_565;
-}
-
-static bool rk_rga2_task_uses_565_dst(const struct rga_req *task)
-{
-	return rk_rga2_format_is_565(task->dst.format);
-}
-
 static bool rk_rga2_dither_flags_allowed(const struct rga_req *task)
 {
 	u16 flags = task->alpha_rop_flag;
 
-	if (rk_rga2_task_uses_565_dst(task))
+	if (rk_rga_format_is_565(task->dst.format))
 		return !(flags & ~RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN);
 	if (!rk_rga2_task_uses_y4_lut_dst(task))
 		return !flags;
@@ -9593,27 +9624,11 @@ static bool rk_rga2_dither_flags_allowed(const struct rga_req *task)
 	       (flags & RK_RGA2_ALPHA_FLAG_ENABLE);
 }
 
-/*
- * librga sets the dither-down bit on every RGB565/BGR565 destination,
- * whatever else the request asks for, and rk_rga2_emit_dst() programs it for
- * any 565 destination. The feature checks below compare the rest of the flag
- * word exactly, so take that bit out before they look at it.
- */
-static u16 rk_rga2_feature_flags(const struct rga_req *task)
-{
-	u16 flags = task->alpha_rop_flag;
-
-	if (rk_rga2_task_uses_565_dst(task))
-		flags &= ~RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
-
-	return flags;
-}
-
 static bool rk_rga2_task_uses_rop(const struct rga_req *task)
 {
 	return task->rop_code ||
 	       (!rk_rga2_dither_flags_allowed(task) &&
-		(rk_rga2_feature_flags(task) & ~BIT(8))) ||
+		(rk_rga_feature_flags(task) & ~BIT(8))) ||
 	       task->alpha_rop_mode;
 }
 
@@ -9697,7 +9712,7 @@ static int rk_rga2_validate_rop(const struct rga_req *task)
 
 	if (!rk_rga2_task_uses_rop(task))
 		return 0;
-	if (rk_rga2_feature_flags(task) != (BIT(0) | BIT(1)))
+	if (rk_rga_feature_flags(task) != (BIT(0) | BIT(1)))
 		return -EOPNOTSUPP;
 	if (task->alpha_rop_mode != 0x1)
 		return -EOPNOTSUPP;
@@ -9778,7 +9793,7 @@ static int rk_rga2_validate_quantize(const struct rga_req *task)
 {
 	if (!rk_rga2_task_uses_quantize(task))
 		return 0;
-	if (rk_rga2_feature_flags(task) != BIT(8))
+	if (rk_rga_feature_flags(task) != BIT(8))
 		return -EOPNOTSUPP;
 	if (task->PD_mode || task->feature.global_alpha_en ||
 	    task->rop_code || task->alpha_rop_mode)
@@ -9799,8 +9814,7 @@ static int rk_rga2_validate_quantize(const struct rga_req *task)
 	if (task->src.act_w != task->dst.act_w ||
 	    task->src.act_h != task->dst.act_h)
 		return -EOPNOTSUPP;
-	if (task->src.rotate_mode || task->dst.rotate_mode ||
-	    task->rotate_mode || task->sina || task->cosa)
+	if (!rk_rga2_transform_is_identity(task))
 		return -EOPNOTSUPP;
 	if (task->interp.horiz || task->interp.verti)
 		return -EOPNOTSUPP;
@@ -9835,7 +9849,7 @@ static int rk_rga2_validate_alpha_bitmap(const struct rga_req *task)
 		return -EINVAL;
 	if (task->bsfilter_flag != 1)
 		return -EOPNOTSUPP;
-	if (rk_rga2_feature_flags(task) != supported_flags)
+	if (rk_rga_feature_flags(task) != supported_flags)
 		return -EOPNOTSUPP;
 	if (task->alpha_rop_mode != 0x1)
 		return -EOPNOTSUPP;
@@ -9867,9 +9881,7 @@ static int rk_rga2_validate_alpha_bitmap(const struct rga_req *task)
 	    task->pat.act_w != task->dst.act_w ||
 	    task->pat.act_h != task->dst.act_h)
 		return -EOPNOTSUPP;
-	if (task->src.rotate_mode || task->dst.rotate_mode ||
-	    task->pat.rotate_mode || task->rotate_mode ||
-	    task->sina || task->cosa)
+	if (task->pat.rotate_mode || !rk_rga2_transform_is_identity(task))
 		return -EOPNOTSUPP;
 	if (task->interp.horiz || task->interp.verti)
 		return -EOPNOTSUPP;
@@ -9940,7 +9952,7 @@ static int rk_rga2_validate_osd(const struct rga_req *task)
 		return -EINVAL;
 	if (task->bsfilter_flag != 1)
 		return -EOPNOTSUPP;
-	if (rk_rga2_feature_flags(task) != (RK_RGA2_ALPHA_FLAG_ENABLE |
+	if (rk_rga_feature_flags(task) != (RK_RGA2_ALPHA_FLAG_ENABLE |
 					    RK_RGA2_ALPHA_FLAG_PD_ENABLE |
 					    RK_RGA2_ALPHA_FLAG_CAL_MODE))
 		return -EOPNOTSUPP;
@@ -9954,9 +9966,7 @@ static int rk_rga2_validate_osd(const struct rga_req *task)
 	if (task->rop_code || task->color_key_min || task->color_key_max ||
 	    task->rgba5551_alpha.flags)
 		return -EOPNOTSUPP;
-	if (task->src.rotate_mode || task->dst.rotate_mode ||
-	    task->pat.rotate_mode || task->rotate_mode ||
-	    task->sina || task->cosa)
+	if (task->pat.rotate_mode || !rk_rga2_transform_is_identity(task))
 		return -EOPNOTSUPP;
 	if (task->interp.horiz || task->interp.verti)
 		return -EOPNOTSUPP;
@@ -9996,8 +10006,7 @@ static int rk_rga2_validate_gauss(const struct rga_req *task)
 	if (task->src.act_w != task->dst.act_w ||
 	    task->src.act_h != task->dst.act_h)
 		return -EOPNOTSUPP;
-	if (task->src.rotate_mode || task->dst.rotate_mode ||
-	    task->rotate_mode || task->sina || task->cosa)
+	if (!rk_rga2_transform_is_identity(task))
 		return -EOPNOTSUPP;
 	if (task->interp.horiz || task->interp.verti)
 		return -EOPNOTSUPP;
@@ -10830,6 +10839,17 @@ static void rk_rga2_fill_yuv_emit_kunit(struct kunit *test)
 	task.yuv2rgb_mode = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_color_fill(&job), -EOPNOTSUPP);
 	KUNIT_EXPECT_FALSE(test, job.exec_storage.cmd_ready);
+
+	/* librga asks for BT.709 through full CSC, with or without a mode. */
+	task.full_csc.flag = RK_RGA_FULL_CSC_ENABLE;
+	job.exec_storage.cmd_ready = false;
+	KUNIT_EXPECT_EQ(test, rk_rga2_emit_color_fill(&job), 0);
+	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4] &
+			  RK_RGA2_DST_FULL_CSC_EN);
+	task.yuv2rgb_mode = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga2_emit_color_fill(&job), 0);
+	task.full_csc.flag = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga2_emit_color_fill(&job), -EOPNOTSUPP);
 }
 
 static void rk_rga2_fill_packed_yuv_emit_kunit(struct kunit *test)
@@ -11527,6 +11547,7 @@ static void rk_rga2_quantize_emit_kunit(struct kunit *test)
 				    1280, 720);
 	task.yuv2rgb_mode = 0;
 	task.alpha_rop_flag = BIT(8);
+	task.cosa = 65536; /* librga's value for no rotation */
 	task.gr_color.gr_x_r = 0x100;
 	task.gr_color.gr_x_g = 0x080;
 	task.gr_color.gr_x_b = 0x3ff;
@@ -17205,6 +17226,8 @@ static void rk_rga_userptr_shadow_zeroed_kunit(struct kunit *test)
 
 static void rk_rga_irq_completion_result_kunit(struct kunit *test)
 {
+	struct rk_rga_hw *hw;
+	u32 *regs;
 	struct rk_rga_job job = { };
 
 	job.exec_storage.intr_status = RK_RGA3_INT_FRM_DONE;
@@ -17251,6 +17274,26 @@ static void rk_rga_irq_completion_result_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_task_exec_terminal_result(&job.exec_storage, 0),
 			-EIO);
+
+	/* A DONE that follows an error does not undo it. */
+	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	hw->rga = kunit_kzalloc(test, sizeof(*hw->rga), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hw->rga);
+	regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	hw->regs = (void __iomem *)regs;
+	hw->type = RK_RGA_HW_RGA3;
+	memset(&job, 0, sizeof(job));
+	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_RGA_MI_RD_BUS_ERR;
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq_status(hw, &job.exec_storage),
+			IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, job.exec_storage.irq_result, -EFAULT);
+	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_FRM_DONE;
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq_status(hw, &job.exec_storage),
+			IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, job.exec_storage.irq_result, -EFAULT);
+	KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->irq_error_count), 1);
 }
 
 static void rk_rga_pending_multitask_core_mask_kunit(struct kunit *test)
@@ -17373,13 +17416,13 @@ static void rk_rga_mixed_task_core_handoff_kunit(struct kunit *test)
 	old_exec = job.current_exec;
 	job.current_exec->hw = selected;
 	job.current_exec->state = RK_RGA_TASK_EXEC_RECLAIMABLE;
-	job.dmabuf_incompatible_hw_type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
+	job.unmappable_hw_type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
 	rk_rga_job_release_hw(&job);
 	KUNIT_EXPECT_TRUE(test, rk_rga_kunit_advance_task(&job, 0));
 	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(&job), NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&rga3->refs), 1);
 	KUNIT_EXPECT_EQ(test, job.current_task, 1U);
-	KUNIT_EXPECT_EQ(test, job.dmabuf_incompatible_hw_type_mask, 0U);
+	KUNIT_EXPECT_EQ(test, job.unmappable_hw_type_mask, 0U);
 	KUNIT_EXPECT_PTR_NE(test, job.current_exec, old_exec);
 	KUNIT_EXPECT_EQ(test, old_exec->state,
 			RK_RGA_TASK_EXEC_RECLAIMABLE);
@@ -17435,12 +17478,12 @@ static void rk_rga_bitblt_hw_type_mask_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&task),
 			-EOPNOTSUPP);
 	memset(&task.clip, 0, sizeof(task.clip));
-	job.dmabuf_incompatible_hw_type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
+	job.unmappable_hw_type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
 	type_mask = 0;
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_job_sched_hw_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA3);
-	job.dmabuf_incompatible_hw_type_mask = 0;
+	job.unmappable_hw_type_mask = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
@@ -17449,13 +17492,13 @@ static void rk_rga_bitblt_hw_type_mask_kunit(struct kunit *test)
 	type = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA2);
-	job.dmabuf_incompatible_hw_type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
+	job.unmappable_hw_type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
 	type_mask = U32_MAX;
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_job_sched_hw_type_mask(&job, &type_mask),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
-	job.dmabuf_incompatible_hw_type_mask = 0;
+	job.unmappable_hw_type_mask = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 
@@ -20268,13 +20311,24 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
 			      RK_RGA2_ALPHA_FLAG_CAL_MODE |
 			      RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
-	KUNIT_EXPECT_EQ(test, rk_rga2_feature_flags(&task),
+	KUNIT_EXPECT_EQ(test, rk_rga_feature_flags(&task),
 			(u16)(RK_RGA2_ALPHA_FLAG_ENABLE |
 			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
 			      RK_RGA2_ALPHA_FLAG_CAL_MODE));
 	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
-	KUNIT_EXPECT_EQ(test, rk_rga2_feature_flags(&task),
+	KUNIT_EXPECT_EQ(test, rk_rga_feature_flags(&task),
 			task.alpha_rop_flag);
+
+	/* RGA3 has no dither control and must not take the bit for a feature. */
+	task.src.format = RK_RGA_FORMAT_RGBA_8888;
+	task.dst.format = RK_RGA_FORMAT_RGB_565;
+	task.alpha_rop_flag = BIT(0) | BIT(3) | BIT(9) |
+			      RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	task.PD_mode = RK_RGA_ALPHA_BLEND_SRC_OVER;
+	KUNIT_EXPECT_EQ(test, rk_rga3_validate_alpha_blend(&task), 0);
+	task.alpha_rop_flag |= BIT(7);
+	KUNIT_EXPECT_EQ(test, rk_rga3_validate_alpha_blend(&task),
+			-EOPNOTSUPP);
 }
 
 static int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp);
@@ -20332,6 +20386,17 @@ static void rk_rga2_bilinear_downscale_gate_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale_axis(80, 1280,
 						       RK_RGA2_INTERP_LINEAR),
 			0);
+
+	/*
+	 * At 2.5x the last point lands on a source pixel, so the step drops by
+	 * one more; the vendor driver programs 10239 here too.
+	 */
+	KUNIT_EXPECT_EQ(test, rk_rga2_scale_factor(1280, 512,
+						   RK_RGA2_INTERP_LINEAR,
+						   &mode, &factor, &filter,
+						   &active), 0);
+	KUNIT_EXPECT_EQ(test, factor & 0xffff, 10239U);
+	KUNIT_EXPECT_EQ(test, active, 1279U);
 }
 
 static void rk_rga2_librga_full_csc_emit_kunit(struct kunit *test)
@@ -22687,9 +22752,9 @@ rk_rga2_validate_fill_csc(const struct rga_req *task,
 	u8 mode = task->yuv2rgb_mode;
 
 	if (!dst_fmt->yuv)
-		return mode ? -EOPNOTSUPP : 0;
+		return mode || task->full_csc.flag ? -EOPNOTSUPP : 0;
 	if (!mode)
-		return -EOPNOTSUPP;
+		return task->full_csc.flag ? 0 : -EOPNOTSUPP;
 	if (mode & ~GENMASK(4, 2))
 		return -EOPNOTSUPP;
 	if (!((mode >> 2) & 0x3))
@@ -22717,12 +22782,14 @@ static int rk_rga2_validate_color_fill(const struct rga_req *task,
 	if (task->alpha_rop_flag || task->PD_mode ||
 	    task->feature.global_alpha_en)
 		return -EOPNOTSUPP;
-	if (task->src.rotate_mode || task->dst.rotate_mode ||
-	    task->rotate_mode || task->sina || task->cosa)
+	if (!rk_rga2_transform_is_identity(task))
 		return -EOPNOTSUPP;
-	if (task->full_csc.flag || task->mosaic_info.enable ||
-	    task->osd_info.enable || task->gauss_config.size)
+	if (task->mosaic_info.enable || task->osd_info.enable ||
+	    task->gauss_config.size)
 		return -EOPNOTSUPP;
+	ret = rk_rga2_validate_full_csc(task);
+	if (ret)
+		return ret;
 	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
 		return -EOPNOTSUPP;
 
@@ -22823,8 +22890,7 @@ static int rk_rga2_validate_color_palette(const struct rga_req *task,
 		return -EOPNOTSUPP;
 	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
 		return -EOPNOTSUPP;
-	if (task->src.rotate_mode || task->dst.rotate_mode ||
-	    task->rotate_mode || task->sina || task->cosa)
+	if (!rk_rga2_transform_is_identity(task))
 		return -EOPNOTSUPP;
 	if (task->interp.horiz || task->interp.verti)
 		return -EOPNOTSUPP;
@@ -24263,9 +24329,14 @@ static void rk_rga2_scale_down_bilinear_protect(u32 src, u32 dst,
 	u64 final_limit = (u64)(src - 1) << RK_RGA2_BILINEAR_PREC;
 	u32 final_steps;
 
+	/*
+	 * The last destination point must fall strictly between two source
+	 * pixels, and inside the source; land on one and the step is too big.
+	 */
 	for (;;) {
 		final_coor = offset + (u64)param * (dst - 1);
-		if (final_coor < final_limit)
+		if (final_coor < final_limit &&
+		    (final_coor & ((1 << RK_RGA2_BILINEAR_PREC) - 1)))
 			break;
 		param--;
 	}
@@ -24566,7 +24637,7 @@ static int rk_rga2_emit_dst(struct rk_rga_job *job,
 				   task->alpha_rop_flag >> 5) |
 			FIELD_PREP(RK_RGA2_DST_DITHER_MODE,
 				   task->dither_mode);
-	else if (rk_rga2_format_is_565(task->dst.format) &&
+	else if (rk_rga_format_is_565(task->dst.format) &&
 		 (task->alpha_rop_flag & RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN))
 		dst_info |= RK_RGA2_DST_DITHER_DOWN_EN;
 	if (task->uses_quantize)
@@ -26034,7 +26105,7 @@ static int rk_rga_job_sched_hw_type_mask(struct rk_rga_job *job,
 	if (ret)
 		return ret;
 
-	*type_mask &= ~job->dmabuf_incompatible_hw_type_mask;
+	*type_mask &= ~job->unmappable_hw_type_mask;
 
 	return *type_mask ? 0 : -EOPNOTSUPP;
 }
@@ -26715,7 +26786,7 @@ static void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 		ret = retirement.result;
 
 		if (ret == -EIO && hw->type == RK_RGA_HW_RGA2 &&
-		    (job->dmabuf_incompatible_hw_type_mask &
+		    (job->unmappable_hw_type_mask &
 		     RK_RGA_HW_TYPE_MASK_RGA2)) {
 			dispatch_session = READ_ONCE(job->session);
 			if (dispatch_session &&
@@ -27273,7 +27344,6 @@ static int rk_rga_request_config(struct rk_rga_session *session,
 	u32 fence_count = 0;
 	u32 import_count = 0;
 	bool close_acquire_fds = false;
-	__s32 acquire_fence_fd;
 	int ret;
 
 	ret = rk_rga_copy_user_tasks(user, &tasks);
@@ -27301,18 +27371,8 @@ static int rk_rga_request_config(struct rk_rga_session *session,
 		goto out_unlock;
 	}
 
-	/*
-	 * librga's public imendJob() default leaves acquire_fence_fd at zero,
-	 * and the BSP request path imports only positive descriptors. Preserve
-	 * the caller's field for an asynchronous reply, but apply that sentinel
-	 * rule to the kernel-owned fence lookup.
-	 */
-	acquire_fence_fd = (__s32)user->acquire_fence_fd;
-	if (!acquire_fence_fd)
-		acquire_fence_fd = -1;
-
 	ret = rk_rga_prepare_tasks_locked(session, tasks, user->task_num,
-					  acquire_fence_fd,
+					  (__s32)user->acquire_fence_fd,
 					  &imports, &import_count,
 					  &task_imports,
 					  &fences, &fence_count,
@@ -28195,18 +28255,6 @@ static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
 			return -ENOMEM;
 		}
 	}
-
-	/*
-	 * Legacy librga leaves in_fence_fd at zero in ordinary zero-initialized
-	 * rga_info requests.  The Rockchip driver considers only positive legacy
-	 * fds to be acquire fences; treating zero as a sync-file tries to import
-	 * stdin and rejects an otherwise valid synchronous blit with -EINVAL.
-	 * Normalize only the kernel-owned task copy, after preserving the async
-	 * reply, so modern REQUEST_* fd semantics and caller-visible fields stay
-	 * unchanged.
-	 */
-	if (!task->in_fence_fd)
-		task->in_fence_fd = -1;
 
 	ret = rk_rga_copy_gauss_coeffs(task, 1, &gauss_coeffs);
 	if (ret) {
