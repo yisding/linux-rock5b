@@ -306,9 +306,10 @@ A staged job accepts at most one poll command; a second ``POLL_HW_FINISH`` or
 A finish result is consumed before readback copyout, so ``-EFAULT`` loses that
 result and retry observes the next job or ``-EIO``.  A blocking poll may return
 restart semantics only when interrupted before it changes poll-visible state.
-After a batch submits work or any poll consumes a completion or slice record,
+After a batch submits work, any poll consumes a completion or slice record, or
+the ioctl carried a ``TRANS_FD_TO_IOVA``, ``RELEASE_FD`` or ``RESET_SESSION``,
 an interrupt is returned as ``-EINTR`` so ioctl restart cannot duplicate a
-submission or consume the following result.
+submission, consume the following result or repeat the command.
 
 For VEPU580 slice mode, ``POLL_HW_IRQ`` uses::
 

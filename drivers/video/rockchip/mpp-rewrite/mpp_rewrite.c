@@ -202,7 +202,6 @@ enum rk_mpp_reset_domain_state {
 	RK_MPP_RESET_DOMAIN_POWER_DEASSERT,
 	RK_MPP_RESET_DOMAIN_RESETTING,
 	RK_MPP_RESET_DOMAIN_FAILED,
-	RK_MPP_RESET_DOMAIN_QUARANTINED,
 };
 
 enum rk_mpp_reset_effect {
@@ -275,7 +274,6 @@ enum rk_mpp_activation_slot_state {
 	RK_MPP_ACTIVATION_CLAIMED,
 	RK_MPP_ACTIVATION_SUPERSEDED,
 	RK_MPP_ACTIVATION_RETIRED,
-	RK_MPP_ACTIVATION_RECLAIMABLE,
 	RK_MPP_ACTIVATION_QUARANTINED,
 };
 
@@ -648,7 +646,7 @@ struct rk_mpp_cluster_power_lease {
  * The logical register image and imports remain job-owned because a retry
  * consumes the same immutable request.  Publication moves this whole record
  * from a hard-CCU predecessor to its successor under the retry transaction;
- * terminal drain clears it before the activation can become RECLAIMABLE.
+ * terminal drain clears it before the activation's storage is released.
  *
  * rkvdec_ccu_node deliberately remains in struct rk_mpp_job: the coordinator
  * list stores the stable logical job identity while the listed bit below says
@@ -691,8 +689,6 @@ struct rk_mpp_activation {
 	refcount_t refs;
 	struct list_head job_link;
 	struct list_head quarantine_link;
-	u32 quarantine_ref_count;
-	u64 quarantine_generation;
 	struct rk_mpp_job *job;
 	struct rk_mpp_hw *selected_hw;
 	enum rk_mpp_activation_slot_state slot_state;
@@ -701,7 +697,6 @@ struct rk_mpp_activation {
 	u32 reason_mask;
 	u32 reason_result_mask;
 	int reason_result[RK_MPP_TRANSITION_COUNT];
-	int final_result;
 	bool outcome_finalized;
 	u64 generation;
 	unsigned long watchdog_deadline;
@@ -824,7 +819,6 @@ struct rk_mpp_hw {
 	bool irq_registered;
 	bool aux_irqs_active;
 	bool online;
-	bool suspended;
 	bool suspend_was_online;
 	bool suspend_irq_disabled;
 	bool suspend_fault_handler_unregistered;
@@ -914,7 +908,6 @@ rk_mpp_activation_ref_move(struct rk_mpp_activation_ref *dst,
 static bool rk_mpp_activation_ref_put(struct rk_mpp_activation_ref *ref);
 static bool
 rk_mpp_activation_refs_released(const struct rk_mpp_activation *activation);
-static bool rk_mpp_activation_try_reclaim(struct rk_mpp_activation *activation);
 
 /*
  * The raw register lease is published immediately before a START doorbell and
@@ -1087,17 +1080,10 @@ struct rk_mpp_reset_domain {
 	void *backend_data;
 	struct mutex lock;
 	struct list_head members;
-	atomic_t reset_domain_operation_pending;
 	struct rk_mpp_hw *reset_domain_responsible;
 	enum rk_mpp_reset_domain_state reset_domain_state;
 	u64 reset_domain_epoch;
-	u64 reset_domain_pulse_count;
-	u64 reset_domain_deassert_count;
-	u64 reset_domain_refusal_count;
-	u64 reset_domain_overlap_count;
 	u32 reset_domain_member_count;
-	int reset_domain_last_core_id;
-	int reset_domain_last_error;
 };
 
 struct rk_mpp_service {
@@ -1470,8 +1456,6 @@ rk_mpp_activation_storage_init(struct rk_mpp_activation *activation,
 	refcount_set(&activation->refs, 1);
 	INIT_LIST_HEAD(&activation->job_link);
 	INIT_LIST_HEAD(&activation->quarantine_link);
-	activation->quarantine_ref_count = 0;
-	activation->quarantine_generation = 0;
 	activation->job = job;
 	activation->selected_hw = NULL;
 	activation->slot_state = RK_MPP_ACTIVATION_UNINSTALLED;
@@ -1481,7 +1465,6 @@ rk_mpp_activation_storage_init(struct rk_mpp_activation *activation,
 	activation->reason_result_mask = 0;
 	memset(activation->reason_result, 0,
 	       sizeof(activation->reason_result));
-	activation->final_result = 0;
 	activation->outcome_finalized = false;
 	activation->generation = 0;
 	activation->watchdog_deadline = 0;
@@ -1601,32 +1584,28 @@ rk_mpp_activation_retirement_released(const struct rk_mpp_activation *activation
 }
 
 static bool
+rk_mpp_activation_resources_released(const struct rk_mpp_activation *activation)
+{
+	if (!activation ||
+	    memchr_inv(&activation->resources, 0,
+		       sizeof(activation->resources)))
+		return false;
+
+	return activation->resource_state ==
+			RK_MPP_ACTIVATION_RESOURCES_PRISTINE ||
+	       activation->resource_state ==
+			RK_MPP_ACTIVATION_RESOURCES_HANDED_OFF ||
+	       activation->resource_state ==
+			RK_MPP_ACTIVATION_RESOURCES_DRAINED;
+}
+
+static bool
 rk_mpp_activation_storage_released(const struct rk_mpp_activation *activation)
 {
-	if (activation && activation->slot_state ==
-				  RK_MPP_ACTIVATION_RECLAIMABLE)
-		return rk_mpp_activation_refs_released(activation) &&
-		       !activation->selected_hw &&
-		       (activation->resource_state ==
-				RK_MPP_ACTIVATION_RESOURCES_PRISTINE ||
-			activation->resource_state ==
-				RK_MPP_ACTIVATION_RESOURCES_HANDED_OFF ||
-			activation->resource_state ==
-				RK_MPP_ACTIVATION_RESOURCES_DRAINED) &&
-		       !memchr_inv(&activation->resources, 0,
-				    sizeof(activation->resources));
-
 	return rk_mpp_activation_refs_released(activation) &&
 	       !activation->selected_hw &&
 	       rk_mpp_activation_retirement_released(activation) &&
-	       (activation->resource_state ==
-			RK_MPP_ACTIVATION_RESOURCES_PRISTINE ||
-		activation->resource_state ==
-			RK_MPP_ACTIVATION_RESOURCES_HANDED_OFF ||
-		activation->resource_state ==
-			RK_MPP_ACTIVATION_RESOURCES_DRAINED) &&
-	       !memchr_inv(&activation->resources, 0,
-			    sizeof(activation->resources));
+	       rk_mpp_activation_resources_released(activation);
 }
 
 static bool rk_mpp_job_activation_storage_released(struct rk_mpp_job *job)
@@ -1911,6 +1890,7 @@ struct rk_mpp_batch_state {
 	struct rk_mpp_job *cur_job;
 	u32 req_cnt;
 	bool skip_group;
+	bool restart_unsafe; /* a collected command must not run twice */
 };
 
 static const struct file_operations rk_mpp_fops;
@@ -5746,8 +5726,7 @@ rk_mpp_hw_restore_or_quarantine(struct rk_mpp_hw *hw,
 				const struct rk_mpp_cluster_recovery_result *core,
 				int group_status,
 				const struct rk_mpp_cluster_recovery_result *group);
-static bool
-rk_mpp_service_has_quarantined_activation(struct rk_mpp_service *srv);
+static bool rk_mpp_hw_has_quarantined_activation(struct rk_mpp_hw *hw);
 static bool rk_mpp_hw_job_is_quarantined(struct rk_mpp_hw *hw,
 					 const struct rk_mpp_job *job);
 static bool
@@ -5776,6 +5755,7 @@ rk_mpp_is_batch_server_wait_ioctl(void __user *msg_base,
 				  const struct rk_mpp_msg_v1 *first);
 static int rk_mpp_collect_msgs(struct rk_mpp_session *session,
 			       unsigned int cmd, void __user *arg);
+static bool rk_mpp_cmd_restart_unsafe(u32 cmd);
 static int rk_mpp_execute_jobs(struct rk_mpp_batch_state *batch);
 static int rk_mpp_job_store_reg_write(struct rk_mpp_job *job,
 				      const struct rk_mpp_job_req *job_req);
@@ -9232,6 +9212,7 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	int ret;
 	u64 generation;
 	u64 quarantine_generation;
+	struct rk_mpp_hw *peer;
 
 	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, srv);
@@ -9239,6 +9220,9 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, session);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
 	KUNIT_ASSERT_NOT_NULL(test, hw);
+	peer = rk_mpp_kunit_alloc_hw(test, false);
+	KUNIT_ASSERT_NOT_NULL(test, peer);
+	peer->srv = srv;
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
 	KUNIT_ASSERT_NOT_NULL(test, ccu);
 	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);
@@ -9387,9 +9371,6 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	quarantine_linked =
 		!list_empty(&quarantined_activation->quarantine_link);
 	KUNIT_EXPECT_TRUE(test, quarantine_linked);
-	KUNIT_EXPECT_EQ(test, quarantined_activation->quarantine_ref_count, 1U);
-	KUNIT_EXPECT_EQ(test, quarantined_activation->quarantine_generation,
-			quarantine_generation);
 	KUNIT_EXPECT_EQ(test, quarantined_activation->closure.terminal_scope,
 			(enum rk_mpp_activation_retirement_scope)
 			RK_MPP_ACTIVATION_RETIREMENT_CCU_GROUP);
@@ -9407,8 +9388,17 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_job_is_quarantined(hw,
 							     quarantined_job));
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_service_has_quarantined_activation(srv));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_has_quarantined_activation(hw));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_has_quarantined_activation(ccu));
+	/* Only a device that shares something with the core is held back. */
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_has_quarantined_activation(peer));
+	peer->dma_group = (struct rk_mpp_dma_group *)&peer->dma_group_link;
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_has_quarantined_activation(peer));
+	hw->dma_group = peer->dma_group;
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_has_quarantined_activation(peer));
+	hw->dma_group = NULL;
+	WRITE_ONCE(peer->cluster, cluster);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_has_quarantined_activation(peer));
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->quarantine_count), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&quarantined_job->refs), 2);
 	claimed_job = rk_mpp_hw_take_active_job(hw,
@@ -9427,10 +9417,8 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 
 	mutex_lock(&srv->quarantine_lock);
 	quarantine_ref.activation = quarantined_activation;
-	quarantine_ref.generation =
-		quarantined_activation->quarantine_generation;
+	quarantine_ref.generation = quarantine_generation;
 	list_del_init(&quarantined_activation->quarantine_link);
-	quarantined_activation->quarantine_ref_count--;
 	atomic_dec(&srv->quarantine_count);
 	mutex_unlock(&srv->quarantine_lock);
 	quarantined_activation->generation = quarantine_ref.generation;
@@ -9792,32 +9780,6 @@ static void rk_mpp_activation_reason_arbitration_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, reverse, -EIO);
 }
 
-static void rk_mpp_activation_reclaimable_kunit(struct kunit *test)
-{
-	struct rk_mpp_service *srv;
-	struct rk_mpp_session *session;
-	struct rk_mpp_job *job;
-
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	mutex_init(&srv->sched_lock);
-	mutex_init(&session->lock);
-	session->srv = srv;
-	job->session = session;
-	rk_mpp_activation_init(job);
-	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_try_reclaim(job->current_activation));
-	KUNIT_EXPECT_EQ(test, job->current_activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_RECLAIMABLE);
-	KUNIT_EXPECT_EQ(test,
-			refcount_read(&job->current_activation->refs), 1);
-}
-
 static void
 rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 {
@@ -10083,8 +10045,6 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, initial->slot_state,
 			(enum rk_mpp_activation_slot_state)
 			RK_MPP_ACTIVATION_QUARANTINED);
-	KUNIT_EXPECT_EQ(test, initial->quarantine_generation, generation);
-	KUNIT_EXPECT_EQ(test, initial->quarantine_ref_count, 1U);
 	KUNIT_EXPECT_FALSE(test, list_empty(&initial->quarantine_link));
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->quarantine_count), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 2);
@@ -10133,13 +10093,11 @@ out_unlock:
 
 	mutex_lock(&srv->quarantine_lock);
 	quarantine_ref.activation = initial;
-	quarantine_ref.generation = initial->quarantine_generation;
+	quarantine_ref.generation = initial->generation;
 	list_del_init(&initial->quarantine_link);
-	initial->quarantine_ref_count--;
 	atomic_dec(&srv->quarantine_count);
 	mutex_unlock(&srv->quarantine_lock);
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_ref_put(&quarantine_ref));
-	KUNIT_EXPECT_EQ(test, initial->quarantine_ref_count, 0U);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->quarantine_count), 0);
 	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&successor->refs), 1);
@@ -10429,10 +10387,10 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, initial->closure.core.result.reset_epoch, 42ULL);
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_put(&initial_inspection));
-	KUNIT_EXPECT_EQ(test, initial->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_RECLAIMABLE);
-	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 0);
+	/* The last external put leaves the job's own reference in place. */
+	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 1);
+	KUNIT_EXPECT_FALSE(test, list_empty(&initial->job_link));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_activation_storage_released(initial));
 
 	committed = rk_mpp_hw_commit_active_retry(hw, job0, successor,
 						  successor2, group, &token2);
@@ -10529,11 +10487,10 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	successor2->resource_state = RK_MPP_ACTIVATION_RESOURCES_DRAINED;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_release_selected_hw(successor2));
-	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_try_reclaim(successor2));
 	released = rk_mpp_activation_release_selected_hw(job1->current_activation);
 	KUNIT_ASSERT_TRUE(test, released);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 0);
-	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 0);
+	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&successor2->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job0->refs), 1);
 	KUNIT_EXPECT_TRUE(test,
@@ -11238,7 +11195,6 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	other = kunit_kzalloc(test, sizeof(*other), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, other);
 
-	/* Dropping a claim reclaims the activation under the session lock. */
 	mutex_init(&session_a->lock);
 	mutex_init(&session_b->lock);
 	session_a->srv = srv;
@@ -11911,6 +11867,14 @@ static void rk_mpp_poll_interrupt_result_kunit(struct kunit *test)
 			-EINTR);
 	KUNIT_EXPECT_EQ(test, rk_mpp_poll_interrupt_result(-EIO, true), -EIO);
 	KUNIT_EXPECT_EQ(test, rk_mpp_poll_interrupt_result(0, true), 0);
+
+	KUNIT_EXPECT_TRUE(test,
+			  rk_mpp_cmd_restart_unsafe(MPP_CMD_TRANS_FD_TO_IOVA));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_cmd_restart_unsafe(MPP_CMD_RELEASE_FD));
+	KUNIT_EXPECT_TRUE(test,
+			  rk_mpp_cmd_restart_unsafe(MPP_CMD_RESET_SESSION));
+	KUNIT_EXPECT_FALSE(test,
+			   rk_mpp_cmd_restart_unsafe(MPP_CMD_POLL_HW_FINISH));
 }
 
 static void rk_mpp_rkvenc_slice_mode_kunit(struct kunit *test)
@@ -13965,7 +13929,6 @@ static void rk_mpp_file_release_public_cleanup_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active->result, -EINPROGRESS);
 	KUNIT_EXPECT_EQ(test, active->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_ACTIVE);
-	KUNIT_EXPECT_EQ(test, active->current_activation->final_result, 0);
 	KUNIT_EXPECT_FALSE(test, active->current_activation->reason_mask &
 				 BIT(RK_MPP_TRANSITION_SESSION_CLOSE));
 
@@ -14562,8 +14525,6 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, result.epoch, 1ULL);
 	KUNIT_EXPECT_EQ(test, domain->reset_domain_epoch, 1ULL);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_pulse_count, 1ULL);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_deassert_count, 3ULL);
 	KUNIT_EXPECT_EQ(test, trace->count, 6U);
 	KUNIT_EXPECT_PTR_EQ(test, trace->targets[0], core0);
 	KUNIT_EXPECT_PTR_EQ(test, trace->targets[1], core1);
@@ -14600,7 +14561,6 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, domain->reset_domain_state,
 			(enum rk_mpp_reset_domain_state)
 			RK_MPP_RESET_DOMAIN_FAILED);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_last_error, -EIO);
 	KUNIT_EXPECT_EQ(test, trace->count, 5U);
 	KUNIT_EXPECT_PTR_EQ(test, trace->targets[0], core0);
 	KUNIT_EXPECT_PTR_EQ(test, trace->targets[1], core1);
@@ -14741,13 +14701,10 @@ static void rk_mpp_reset_domain_state_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	epoch = domain->reset_domain_epoch;
 	KUNIT_EXPECT_EQ(test, epoch, 1ULL);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_pulse_count, 1ULL);
 	rk_mpp_reset_domain_finish(owner, -EIO);
 	KUNIT_EXPECT_EQ(test, domain->reset_domain_state,
 			(enum rk_mpp_reset_domain_state)
 			RK_MPP_RESET_DOMAIN_FAILED);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_last_core_id, 2);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_last_error, -EIO);
 
 	/* FAILED records the last outcome; it does not refuse a safe retry. */
 	ret = rk_mpp_reset_domain_begin(peer,
@@ -14851,7 +14808,6 @@ static struct kunit_case rk_mpp_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_mpp_activation_observed_terminal_kunit),
 	KUNIT_CASE(rk_mpp_activation_ref_ownership_kunit),
 	KUNIT_CASE(rk_mpp_activation_reason_arbitration_kunit),
-	KUNIT_CASE(rk_mpp_activation_reclaimable_kunit),
 	KUNIT_CASE(rk_mpp_activation_selected_hw_release_kunit),
 	KUNIT_CASE(rk_mpp_hw_take_spurious_irq_kunit),
 	KUNIT_CASE(rk_mpp_irq_register_lease_kunit),
@@ -16547,68 +16503,11 @@ rk_mpp_activation_ref_move(struct rk_mpp_activation_ref *dst,
 	return true;
 }
 
-static bool
-rk_mpp_activation_resources_released(const struct rk_mpp_activation *activation)
-{
-	if (!activation ||
-	    memchr_inv(&activation->resources, 0,
-		       sizeof(activation->resources)))
-		return false;
-
-	return activation->resource_state ==
-			RK_MPP_ACTIVATION_RESOURCES_PRISTINE ||
-	       activation->resource_state ==
-			RK_MPP_ACTIVATION_RESOURCES_HANDED_OFF ||
-	       activation->resource_state ==
-			RK_MPP_ACTIVATION_RESOURCES_DRAINED;
-}
-
 /*
- * The current activation remains embedded in the logical job view until the
- * poll/reference owner releases the job.  Retained predecessors, however,
- * leave the list and release their base bias as soon as every typed external
- * reference, selected-core reference, backend lease, and dispatch identity is
- * gone.  A job reference paired with the caller's final activation reference
- * keeps both session and job alive across this transaction.
+ * Dropping a reference never frees the activation: every attempt stays on its
+ * job's list until the job is released, so the paired job reference dropped
+ * last here is what keeps it alive.
  */
-static bool rk_mpp_activation_try_reclaim(struct rk_mpp_activation *activation)
-{
-	struct rk_mpp_job *job = activation ? activation->job : NULL;
-	struct rk_mpp_session *session = job ? job->session : NULL;
-	bool free_activation = false;
-	bool reclaimed = false;
-
-	if (!session)
-		return false;
-	mutex_lock(&session->lock);
-	mutex_lock(&session->srv->sched_lock);
-	if (refcount_read(&activation->refs) != 1 ||
-	    list_empty(&activation->job_link) || activation->selected_hw ||
-	    session->rkvdec_dispatch_owner == activation ||
-	    !rk_mpp_activation_retirement_released(activation) ||
-	    !rk_mpp_activation_resources_released(activation))
-		goto unlock;
-
-	activation->slot_state = RK_MPP_ACTIVATION_RECLAIMABLE;
-	reclaimed = true;
-	if (activation == READ_ONCE(job->current_activation))
-		goto unlock;
-
-	list_del_init(&activation->job_link);
-	if (WARN_ON_ONCE(!refcount_dec_and_test(&activation->refs))) {
-		reclaimed = false;
-		goto unlock;
-	}
-	free_activation = activation != &job->activation_storage;
-unlock:
-	mutex_unlock(&session->srv->sched_lock);
-	mutex_unlock(&session->lock);
-	if (free_activation)
-		kfree(activation);
-
-	return reclaimed;
-}
-
 static bool rk_mpp_activation_ref_put(struct rk_mpp_activation_ref *ref)
 {
 	struct rk_mpp_activation *activation;
@@ -16624,7 +16523,6 @@ static bool rk_mpp_activation_ref_put(struct rk_mpp_activation_ref *ref)
 	if (WARN_ON_ONCE(!refcount_dec_not_one(&activation->refs)))
 		return false;
 	memset(ref, 0, sizeof(*ref));
-	rk_mpp_activation_try_reclaim(activation);
 	rk_mpp_job_put(job);
 
 	return true;
@@ -16982,7 +16880,6 @@ rk_mpp_activation_finalize_result(struct rk_mpp_job *job, int result,
 	if (!rk_mpp_job_note_terminal_reason_locked(job, reason, result) ||
 	    !rk_mpp_activation_arbitrate(activation, &result))
 		goto unlock;
-	activation->final_result = result;
 	activation->outcome_finalized = true;
 	*final_result = result;
 	finalized = true;
@@ -17053,7 +16950,6 @@ static bool rk_mpp_job_complete(struct rk_mpp_job *job, int result)
 		atomic_inc(&session->srv->failed_job_count);
 	rk_mpp_session_poll_notify(session);
 	schedule_work(&session->srv->sched_work);
-	rk_mpp_activation_try_reclaim(activation);
 
 	return true;
 }
@@ -17838,9 +17734,7 @@ rk_mpp_reset_domain_init(struct rk_mpp_reset_domain *domain,
 	domain->backend_ops = &rk_mpp_reset_control_backend_ops;
 	mutex_init(&domain->lock);
 	INIT_LIST_HEAD(&domain->members);
-	atomic_set(&domain->reset_domain_operation_pending, 0);
 	domain->reset_domain_state = RK_MPP_RESET_DOMAIN_IDLE;
-	domain->reset_domain_last_core_id = -1;
 }
 
 /* The caller transfers one OF-node reference only when a slot is added. */
@@ -17901,7 +17795,6 @@ static int rk_mpp_reset_domain_unregister_member(struct rk_mpp_hw *hw)
 	mutex_lock(&domain->lock);
 	if (WARN_ON_ONCE(domain->reset_domain_responsible == hw)) {
 		domain->reset_domain_responsible = NULL;
-		domain->reset_domain_last_error = -ENODEV;
 		WRITE_ONCE(domain->reset_domain_state,
 			   RK_MPP_RESET_DOMAIN_FAILED);
 	}
@@ -17930,8 +17823,7 @@ static void rk_mpp_reset_domain_unregister_action(void *data)
 /*
  * Begin one complete reset-domain transaction and return with the innermost
  * leaf mutex held. FAILED is an observed outcome, not a permanent admission
- * bar yet: a later operation may retry. QUARANTINED is reserved for the
- * cluster recovery migration and refuses all physical reset writes.
+ * bar: a later operation may retry.
  */
 static int
 rk_mpp_reset_domain_begin(struct rk_mpp_hw *hw,
@@ -17939,7 +17831,6 @@ rk_mpp_reset_domain_begin(struct rk_mpp_hw *hw,
 			  const struct rk_mpp_cluster_reset_request *request)
 {
 	struct rk_mpp_reset_domain *domain = READ_ONCE(hw->reset_domain);
-	bool overlapped;
 	int ret = 0;
 
 	if (WARN_ON_ONCE(!domain))
@@ -17948,53 +17839,36 @@ rk_mpp_reset_domain_begin(struct rk_mpp_hw *hw,
 			 operation != RK_MPP_RESET_DOMAIN_RESETTING))
 		return -EINVAL;
 
-	overlapped = atomic_inc_return(&domain->reset_domain_operation_pending) > 1;
 	mutex_lock(&domain->lock);
-	if (overlapped)
-		domain->reset_domain_overlap_count++;
 	if (READ_ONCE(hw->reset_domain) != domain ||
 	    list_empty(&hw->reset_domain_link)) {
-		domain->reset_domain_refusal_count++;
 		ret = -ENODEV;
 		goto out_unlock;
 	}
 
-	if (domain->reset_domain_state == RK_MPP_RESET_DOMAIN_QUARANTINED) {
-		domain->reset_domain_refusal_count++;
-		ret = -EIO;
-		goto out_unlock;
-	}
 	if (WARN_ON_ONCE(domain->reset_domain_responsible ||
 			 (domain->reset_domain_state != RK_MPP_RESET_DOMAIN_IDLE &&
 			  domain->reset_domain_state != RK_MPP_RESET_DOMAIN_FAILED))) {
-		domain->reset_domain_refusal_count++;
 		ret = -EBUSY;
 		goto out_unlock;
 	}
 	if (request) {
 		ret = rk_mpp_cluster_reset_valid_locked(domain, request);
-		if (ret) {
-			domain->reset_domain_refusal_count++;
+		if (ret)
 			goto out_unlock;
-		}
 	}
 
 	domain->reset_domain_responsible = hw;
-	domain->reset_domain_last_core_id =
-		READ_ONCE(hw->online) ? hw->core_id : -1;
-	domain->reset_domain_last_error = 0;
 	WRITE_ONCE(domain->reset_domain_state, operation);
 	if (operation == RK_MPP_RESET_DOMAIN_RESETTING) {
 		domain->reset_domain_epoch++;
 		if (!domain->reset_domain_epoch)
 			domain->reset_domain_epoch++;
-		domain->reset_domain_pulse_count++;
 	}
 
 	return 0;
 
 out_unlock:
-	atomic_dec(&domain->reset_domain_operation_pending);
 	mutex_unlock(&domain->lock);
 	return ret;
 }
@@ -18006,12 +17880,10 @@ static void rk_mpp_reset_domain_finish(struct rk_mpp_hw *hw, int error)
 	lockdep_assert_held(&domain->lock);
 	WARN_ON_ONCE(domain->reset_domain_responsible != hw);
 
-	domain->reset_domain_last_error = error;
 	WRITE_ONCE(domain->reset_domain_state,
 		   error ? RK_MPP_RESET_DOMAIN_FAILED :
 		   RK_MPP_RESET_DOMAIN_IDLE);
 	domain->reset_domain_responsible = NULL;
-	atomic_dec(&domain->reset_domain_operation_pending);
 	mutex_unlock(&domain->lock);
 }
 
@@ -18060,7 +17932,6 @@ static int rk_mpp_reset_domain_deassert(struct rk_mpp_hw *hw)
  */
 static int rk_mpp_reset_domain_power_deassert(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_reset_domain *domain;
 	int ret;
 
 	ret = rk_mpp_reset_domain_begin(hw,
@@ -18069,12 +17940,8 @@ static int rk_mpp_reset_domain_power_deassert(struct rk_mpp_hw *hw)
 	if (ret)
 		return ret;
 
-	domain = hw->reset_domain;
-	if (atomic_read(&hw->reset_pulse_active)) {
-		domain->reset_domain_overlap_count++;
+	if (atomic_read(&hw->reset_pulse_active))
 		atomic_inc(&hw->srv->reset_deassert_contended_count);
-	}
-	domain->reset_domain_deassert_count++;
 	ret = rk_mpp_reset_domain_deassert(hw);
 	rk_mpp_reset_domain_finish(hw, ret);
 
@@ -18102,7 +17969,6 @@ rk_mpp_reset_domain_recovery_pulse(struct rk_mpp_hw *hw, u64 *epoch)
 		goto out_finish;
 
 	fsleep(10);
-	domain->reset_domain_deassert_count++;
 	ret = rk_mpp_reset_domain_deassert(hw);
 out_finish:
 	atomic_dec(&hw->reset_pulse_active);
@@ -18785,6 +18651,31 @@ rk_mpp_activation_finish_observed_terminal(struct rk_mpp_hw *hw,
 	return finished;
 }
 
+/*
+ * Park an activation whose DMA was never proved stopped.  The list takes over
+ * the caller's reference and nothing drops it: the job, its imports and its
+ * core stay retained until reboot.
+ */
+static void
+rk_mpp_activation_quarantine_locked(struct rk_mpp_service *srv,
+				    struct rk_mpp_activation_ref *ref,
+				    enum rk_mpp_activation_transition_reason reason)
+{
+	struct rk_mpp_activation *activation = ref->activation;
+
+	lockdep_assert_held(&srv->quarantine_lock);
+	activation->closure.state = RK_MPP_ACTIVATION_CLOSURE_QUARANTINED;
+	activation->slot_state = RK_MPP_ACTIVATION_QUARANTINED;
+	activation->resource_state = RK_MPP_ACTIVATION_RESOURCES_QUARANTINED;
+	activation->transition_reason = reason;
+	if (list_empty(&activation->quarantine_link)) {
+		list_add_tail(&activation->quarantine_link,
+			      &srv->quarantined_activations);
+		atomic_inc(&srv->quarantine_count);
+	}
+	memset(ref, 0, sizeof(*ref));
+}
+
 static bool
 rk_mpp_activation_claim_quarantine(struct rk_mpp_hw *hw,
 				   struct rk_mpp_hw *ccu,
@@ -18843,19 +18734,7 @@ rk_mpp_activation_claim_quarantine(struct rk_mpp_hw *hw,
 				RK_MPP_ACTIVATION_RETIREMENT_CORE;
 		}
 	}
-	activation->closure.state = RK_MPP_ACTIVATION_CLOSURE_QUARANTINED;
-	activation->slot_state = RK_MPP_ACTIVATION_QUARANTINED;
-	activation->resource_state =
-		RK_MPP_ACTIVATION_RESOURCES_QUARANTINED;
-	activation->transition_reason = token->reason;
-	activation->quarantine_generation = token->ref.generation;
-	if (list_empty(&activation->quarantine_link)) {
-		list_add_tail(&activation->quarantine_link,
-			      &srv->quarantined_activations);
-		atomic_inc(&srv->quarantine_count);
-	}
-	activation->quarantine_ref_count++;
-	memset(&token->ref, 0, sizeof(token->ref));
+	rk_mpp_activation_quarantine_locked(srv, &token->ref, token->reason);
 	token->reason = RK_MPP_TRANSITION_NONE;
 	spin_unlock_irqrestore(&hw->lock, flags);
 	mutex_unlock(&srv->quarantine_lock);
@@ -18902,13 +18781,38 @@ rk_mpp_hw_restore_or_quarantine(struct rk_mpp_hw *hw,
 	return false;
 }
 
+/*
+ * A quarantined activation may still have live DMA on its core.  That DMA can
+ * reach only what the core shares with its cluster and its IOMMU group, so
+ * those devices must stay bound with it; every other one may go.
+ */
 static bool
-rk_mpp_service_has_quarantined_activation(struct rk_mpp_service *srv)
+rk_mpp_activation_involves_hw(const struct rk_mpp_activation *activation,
+			      const struct rk_mpp_hw *hw)
 {
-	bool found;
+	const struct rk_mpp_hw *owner = activation->selected_hw;
+
+	if (activation->resources.rkvdec_ccu == hw || !owner || owner == hw)
+		return true;
+
+	return (hw->cluster && READ_ONCE(owner->cluster) == hw->cluster) ||
+	       (hw->dma_group && READ_ONCE(owner->dma_group) == hw->dma_group);
+}
+
+static bool rk_mpp_hw_has_quarantined_activation(struct rk_mpp_hw *hw)
+{
+	struct rk_mpp_service *srv = hw->srv;
+	struct rk_mpp_activation *activation;
+	bool found = false;
 
 	mutex_lock(&srv->quarantine_lock);
-	found = !list_empty(&srv->quarantined_activations);
+	list_for_each_entry(activation, &srv->quarantined_activations,
+			    quarantine_link) {
+		if (rk_mpp_activation_involves_hw(activation, hw)) {
+			found = true;
+			break;
+		}
+	}
 	mutex_unlock(&srv->quarantine_lock);
 
 	return found;
@@ -19352,7 +19256,6 @@ rk_mpp_activation_retry_quarantine(struct rk_mpp_hw *hw,
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_service *srv = hw->srv;
 	unsigned long flags;
-	u64 generation;
 	int error = status ?: -EUCLEAN;
 
 	lockdep_assert_held(&hw->run_lock);
@@ -19363,7 +19266,6 @@ rk_mpp_activation_retry_quarantine(struct rk_mpp_hw *hw,
 	ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
 	if (ccu)
 		lockdep_assert_held(&ccu->ccu_recovery_lock);
-	generation = token->ref.generation;
 
 	mutex_lock(&srv->quarantine_lock);
 	spin_lock_irqsave(&hw->lock, flags);
@@ -19372,19 +19274,8 @@ rk_mpp_activation_retry_quarantine(struct rk_mpp_hw *hw,
 		activation->closure.core.status = status;
 		activation->closure.core.valid = true;
 	}
-	activation->closure.state = RK_MPP_ACTIVATION_CLOSURE_QUARANTINED;
-	activation->slot_state = RK_MPP_ACTIVATION_QUARANTINED;
-	activation->resource_state =
-		RK_MPP_ACTIVATION_RESOURCES_QUARANTINED;
-	activation->transition_reason = RK_MPP_TRANSITION_RETRY_REPLACED;
-	activation->quarantine_generation = generation;
-	if (list_empty(&activation->quarantine_link)) {
-		list_add_tail(&activation->quarantine_link,
-			      &srv->quarantined_activations);
-		atomic_inc(&srv->quarantine_count);
-	}
-	activation->quarantine_ref_count++;
-	memset(&token->ref, 0, sizeof(token->ref));
+	rk_mpp_activation_quarantine_locked(srv, &token->ref,
+					    RK_MPP_TRANSITION_RETRY_REPLACED);
 	spin_unlock_irqrestore(&hw->lock, flags);
 	mutex_unlock(&srv->quarantine_lock);
 
@@ -21079,14 +20970,12 @@ rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
 		if (!core->reset_asserted ||
 		    READ_ONCE(hw->terminally_stopped))
 			continue;
-		domain->reset_domain_deassert_count++;
 		core->reset_deassert_ret = rk_mpp_reset_domain_deassert(hw);
 		if (core->reset_deassert_ret && !transaction_error)
 			transaction_error = core->reset_deassert_ret;
 	}
 	if (result->ccu_reset_asserted &&
 	    !READ_ONCE(ccu->terminally_stopped)) {
-		domain->reset_domain_deassert_count++;
 		result->ccu_deassert_ret = rk_mpp_reset_domain_deassert(ccu);
 		if (result->ccu_deassert_ret && !transaction_error)
 			transaction_error = result->ccu_deassert_ret;
@@ -22799,10 +22688,13 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 			mutex_unlock(&hw->run_lock);
 			return IRQ_HANDLED;
 		}
-		if (!ret)
-			ret = reset_ret;
+	} else {
+		/*
+		 * Not after a reset: that cleared the status, and one that
+		 * ended in terminal isolation has gated the clocks as well.
+		 */
+		rk_mpp_rkvenc2_drain_int_status(hw);
 	}
-	rk_mpp_rkvenc2_drain_int_status(hw);
 	finished = rk_mpp_rkvenc2_irq_needs_reset(irq_status) ||
 		rk_mpp_activation_finish_observed_terminal(hw, NULL, &claim,
 							   observation, irq_status,
@@ -24878,8 +24770,8 @@ static int rk_mpp_execute_jobs(struct rk_mpp_batch_state *batch)
 	 * poll loses that result. Preserve restart semantics only while the whole
 	 * ioctl is still side-effect free.
 	 */
-	ret = rk_mpp_poll_interrupt_result(ret,
-					   submitted || poll_progress);
+	ret = rk_mpp_poll_interrupt_result(ret, submitted || poll_progress ||
+					   batch->restart_unsafe);
 
 	return ret;
 
@@ -24905,6 +24797,18 @@ static bool rk_mpp_session_initialized(struct rk_mpp_session *session)
 	mutex_unlock(&session->lock);
 
 	return initialized;
+}
+
+/*
+ * Commands that act while the batch is still being collected and do something
+ * else when they run again: TRANS_FD_TO_IOVA replaces the caller's fds with
+ * IOVAs, a repeated RELEASE_FD finds nothing to release, and a repeated reset
+ * aborts work queued since the first one.
+ */
+static bool rk_mpp_cmd_restart_unsafe(u32 cmd)
+{
+	return cmd == MPP_CMD_TRANS_FD_TO_IOVA || cmd == MPP_CMD_RELEASE_FD ||
+	       cmd == MPP_CMD_RESET_SESSION;
 }
 
 static int rk_mpp_process_request(struct rk_mpp_session *session,
@@ -25227,6 +25131,8 @@ static int rk_mpp_collect_msgs(struct rk_mpp_session *session,
 		ret = rk_mpp_process_request(session, &req, &batch);
 		if (ret)
 			break;
+		if (rk_mpp_cmd_restart_unsafe(req.cmd))
+			batch.restart_unsafe = true;
 		if (last)
 			break;
 	}
@@ -26110,7 +26016,7 @@ retry_stop:
 	 * With online already false, no new submit can pass after this drain.
 	 */
 	rk_mpp_hw_cancel_timeout_sync(hw);
-	if (rk_mpp_service_has_quarantined_activation(hw->srv)) {
+	if (rk_mpp_hw_has_quarantined_activation(hw)) {
 		dma_unquiesced = true;
 		if (!stop_ret)
 			stop_ret = -EUCLEAN;
@@ -26200,7 +26106,6 @@ static int rk_mpp_hw_suspend(struct device *dev)
 		return 0;
 
 	hw->suspend_was_online = READ_ONCE(hw->online);
-	WRITE_ONCE(hw->suspended, true);
 	rk_mpp_hw_set_suspend_online(hw, false);
 
 	mutex_lock(&hw->run_lock);
@@ -26274,7 +26179,6 @@ static int rk_mpp_hw_suspend(struct device *dev)
 	return 0;
 
 restore_online:
-	WRITE_ONCE(hw->suspended, false);
 	if (hw->suspend_was_online && !READ_ONCE(hw->recovery_failed) &&
 	    !READ_ONCE(hw->terminally_stopped)) {
 		rk_mpp_hw_set_suspend_online(hw, true);
@@ -26305,7 +26209,6 @@ static int rk_mpp_hw_resume(struct device *dev)
 	rk_mpp_hw_enable_irq(hw, hw->suspend_irq_disabled);
 	hw->suspend_irq_disabled = false;
 
-	WRITE_ONCE(hw->suspended, false);
 	if (hw->suspend_was_online && !READ_ONCE(hw->recovery_failed) &&
 	    !READ_ONCE(hw->terminally_stopped)) {
 		rk_mpp_hw_set_suspend_online(hw, true);
@@ -26393,7 +26296,7 @@ retry_stop:
 		stop_ret = rk_mpp_hw_abort_active(hw, -ESHUTDOWN,
 						  RK_MPP_TRANSITION_SHUTDOWN);
 	rk_mpp_hw_cancel_timeout_sync(hw);
-	if (rk_mpp_service_has_quarantined_activation(hw->srv)) {
+	if (rk_mpp_hw_has_quarantined_activation(hw)) {
 		dev_crit(hw->dev,
 			 "shutdown retaining quarantined DMA ownership until reboot\n");
 		rk_mpp_hw_disable_irq(hw);
