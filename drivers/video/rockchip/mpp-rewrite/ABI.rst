@@ -43,7 +43,9 @@ Without ``MPP_FLAGS_MULTI_MSG`` the argument contains one record.  With it,
 records are contiguous and ``MPP_FLAGS_LAST_MSG`` terminates the ioctl.  The
 hard limit is 64 records per ioctl and 16 staged send/poll requests per job.
 Register jobs in a batch are submitted before later polls are processed,
-matching libmpp's trigger-then-wait ordering.
+matching libmpp's trigger-then-wait ordering.  A job that is refused drops its
+own poll only: the other jobs are still submitted, their polls still run, and
+the ioctl returns the first error.
 
 Write-like payloads (register writes, address offsets, and RCB descriptors) are
 copied during ioctl collection.  A register-read pointer is retained until
@@ -157,9 +159,9 @@ ioctl.
 cancels queued/active work, and empties the import cache.  Work racing the reset
 is rejected with ``-ECANCELED``.  Closing the file performs the same cleanup.
 
-Reset and close do not preempt an executing frame.  No core has an engine-level
-stop, so preempting it would pulse the reset lines of an engine that is still
-issuing bus transactions.  Reset and close instead wait up to 1 s for an
+Reset and close do not preempt an executing frame.  This driver uses no
+engine-level stop, so preempting it would pulse the reset lines of an engine that
+is still issuing bus transactions.  Reset and close instead wait up to 1 s for an
 executing frame to retire through its interrupt or the software timeout, on
 every core, and reset the core only if it does neither.  The cancelled work is
 discarded either way.  The AV1 decoder's reset cannot be proven to retire its

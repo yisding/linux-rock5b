@@ -2938,8 +2938,9 @@ static bool rk_mpp_hw_usable(const struct rk_mpp_hw *hw)
 /*
  * Session close and RESET_SESSION cancel a healthy frame for administrative
  * reasons.  Preempting it means pulsing the reset lines of an engine that is
- * still issuing bus transactions: no backend has an engine-level stop to run
- * in front of the pulse, and nothing idles the core's bus port around it.  On
+ * still issuing bus transactions: this driver runs no engine-level stop in
+ * front of the pulse (the vendor has one for RKVENC2 and RKVDEC2), and nothing
+ * idles the core's bus port around it.  On
  * a core whose pulse cannot be proven to retire DMA the reset also ends in
  * terminal isolation, which costs every user that engine until reboot.  Such
  * an abort therefore lets the frame retire by itself first, on every core, so
@@ -11886,6 +11887,64 @@ static void rk_mpp_poll_interrupt_result_kunit(struct kunit *test)
 			   rk_mpp_cmd_restart_unsafe(MPP_CMD_POLL_HW_FINISH));
 }
 
+/*
+ * A refused job must leave the rest of its batch alone: the completion another
+ * session is waiting for is still collected, and the refusal is what the ioctl
+ * reports.
+ */
+static void rk_mpp_batch_refused_job_kunit(struct kunit *test)
+{
+	struct rk_mpp_batch_state batch = {};
+	struct rk_mpp_session *sessions[2];
+	struct rk_mpp_job *jobs[3];
+	struct rk_mpp_service *srv;
+	struct rk_mpp_job *refused, *poller, *finished;
+	u32 i;
+
+	srv = rk_mpp_kunit_alloc_service(test);
+	KUNIT_ASSERT_NOT_NULL(test, srv);
+	for (i = 0; i < ARRAY_SIZE(sessions); i++) {
+		sessions[i] = kunit_kzalloc(test, sizeof(*sessions[i]),
+					    GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, sessions[i]);
+		sessions[i]->srv = srv;
+		mutex_init(&sessions[i]->lock);
+		init_waitqueue_head(&sessions[i]->wait);
+		INIT_LIST_HEAD(&sessions[i]->active_jobs);
+	}
+	for (i = 0; i < ARRAY_SIZE(jobs); i++) {
+		jobs[i] = kunit_kzalloc(test, sizeof(*jobs[i]), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, jobs[i]);
+		jobs[i]->session = sessions[!!i];
+		jobs[i]->session_initialized = true;
+		refcount_set(&jobs[i]->refs, 2);
+		rk_mpp_activation_init(jobs[i]);
+	}
+	refused = jobs[0];
+	poller = jobs[1];
+	finished = jobs[2];
+
+	/* A session reset overtook this one while it was being collected. */
+	refused->set_cnt = 1;
+	refused->poll_cnt = 1;
+	sessions[0]->state_seq = 1;
+
+	poller->poll_cnt = 1;
+	finished->state = RK_MPP_JOB_DONE;
+	list_add_tail(&finished->session_link, &sessions[1]->active_jobs);
+	sessions[1]->active_job_count = 1;
+
+	INIT_LIST_HEAD(&batch.jobs);
+	list_add_tail(&refused->link, &batch.jobs);
+	list_add_tail(&poller->link, &batch.jobs);
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_execute_jobs(&batch), -ECANCELED);
+	KUNIT_EXPECT_TRUE(test, list_empty(&sessions[1]->active_jobs));
+	KUNIT_EXPECT_EQ(test, sessions[1]->active_job_count, 0U);
+	KUNIT_EXPECT_EQ(test, refcount_read(&finished->refs), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->rejected_job_count), 1);
+}
+
 static void rk_mpp_rkvenc_slice_mode_kunit(struct kunit *test)
 {
 	struct rk_mpp_session session = {
@@ -14858,6 +14917,7 @@ static struct kunit_case rk_mpp_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_mpp_poll_irq_check_size_kunit),
 	KUNIT_CASE(rk_mpp_poll_request_limit_kunit),
 	KUNIT_CASE(rk_mpp_poll_interrupt_result_kunit),
+	KUNIT_CASE(rk_mpp_batch_refused_job_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc_slice_mode_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc_slice_fifo_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc_bs_overflow_kunit),
@@ -18463,6 +18523,28 @@ rk_mpp_rkvdec2_reset_soft_ccu_job(struct rk_mpp_job *job,
 	return ret;
 }
 
+/*
+ * Stop the core running @job the way its mode needs.
+ *
+ * Resetting a soft-CCU core behind its coordinator's back leaves the
+ * coordinator holding the core registered as work-pending, with whatever
+ * CORE_ERR the reset latched.  Link-table release does no coordinator MMIO,
+ * so if a sibling job keeps the coordinator powered that state outlives the
+ * job, and the next one on this core stalls until its watchdog.  Such a core
+ * therefore gets the disconnect / reset / clear-error / reconnect bracket the
+ * vendor applies to every soft-CCU core reset.  The job must still own its
+ * coordinator power reference, and the caller holds @hw's run_lock.
+ */
+static int
+rk_mpp_hw_stop_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+		   struct rk_mpp_cluster_recovery_result *result)
+{
+	if (rk_mpp_rkvdec2_soft_ccu_enabled(hw))
+		return rk_mpp_rkvdec2_reset_soft_ccu_job(job, result);
+
+	return rk_mpp_hw_stop_and_recover(hw, job, result);
+}
+
 static int rk_mpp_hw_begin_active_job(struct rk_mpp_hw *hw,
 				      struct rk_mpp_job *job,
 				      u64 *generation)
@@ -19879,28 +19961,7 @@ rk_mpp_hw_abort_job(struct rk_mpp_job *job,
 	if (active_owned && rk_mpp_hw_clear_active_job(hw, job, reason, NULL,
 						       &claim)) {
 		dchs_lock = rk_mpp_rkvenc2_dchs_lifecycle_lock(job);
-		/*
-		 * Resetting a soft-CCU core behind its coordinator's back
-		 * leaves the coordinator holding this core registered as
-		 * work-pending, with whatever CORE_ERR the reset latched: the
-		 * link-table release does no coordinator MMIO, so if a sibling
-		 * job keeps the coordinator powered that state outlives the
-		 * session and the next job on this core stalls until its
-		 * watchdog reconnects the core.  Take the same disconnect /
-		 * reset / clear-error / reconnect bracket the timeout path
-		 * uses, which the vendor applies to every soft-CCU core reset.
-		 * The job still owns its coordinator power reference here --
-		 * rk_mpp_rkvdec2_release_link_table() drops it below -- and the
-		 * lock order matches rk_mpp_hw_recover_active(), which reaches
-		 * the same helper holding this same ccu_recovery_lock and
-		 * run_lock pair.
-		 */
-		if (rk_mpp_rkvdec2_soft_ccu_enabled(hw))
-			reset_ret =
-				rk_mpp_rkvdec2_reset_soft_ccu_job(job, &recovery);
-		else
-			reset_ret =
-				rk_mpp_hw_stop_and_recover(hw, job, &recovery);
+		reset_ret = rk_mpp_hw_stop_job(hw, job, &recovery);
 		if (reset_ret) {
 			rk_mpp_hw_restore_or_quarantine(hw,
 							hard_ccu_abort ? ccu : NULL,
@@ -20631,10 +20692,7 @@ rk_mpp_hw_recover_active(struct rk_mpp_hw *hw, bool iommu_fault,
 				    job->client_type, job->id);
 	}
 
-	if (rk_mpp_rkvdec2_soft_ccu_enabled(hw))
-		reset_ret = rk_mpp_rkvdec2_reset_soft_ccu_job(job, &recovery);
-	else
-		reset_ret = rk_mpp_hw_stop_and_recover(hw, job, &recovery);
+	reset_ret = rk_mpp_hw_stop_job(hw, job, &recovery);
 	if (reset_ret && !hard_ccu_recovery) {
 		rk_mpp_hw_restore_or_quarantine(hw, NULL, &claim, iommu_fault,
 						reset_ret, reset_ret, &recovery,
@@ -20759,7 +20817,7 @@ rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,
 	}
 
 	dchs_lock = rk_mpp_rkvenc2_dchs_lifecycle_lock(job);
-	stop_ret = rk_mpp_hw_stop_and_recover(hw, job, &recovery);
+	stop_ret = rk_mpp_hw_stop_job(hw, job, &recovery);
 	if (stop_ret) {
 		rk_mpp_hw_restore_or_quarantine(hw, NULL, &claim, false, stop_ret,
 						stop_ret, &recovery, 0, NULL);
@@ -20829,7 +20887,7 @@ rk_mpp_hw_abort_active_recovery_locked(struct rk_mpp_hw *hw,
 		 * RK3588 unbinding one encoder core reaches the other one too.
 		 */
 		dchs_lock = rk_mpp_rkvenc2_dchs_lifecycle_lock(job);
-		stop_ret = rk_mpp_hw_stop_and_recover(hw, job, &recovery);
+		stop_ret = rk_mpp_hw_stop_job(hw, job, &recovery);
 		if (stop_ret) {
 			rk_mpp_hw_restore_or_quarantine(hw, group ? ccu : NULL,
 							&claim, false, stop_ret,
@@ -24747,127 +24805,132 @@ static int rk_mpp_job_session_status(struct rk_mpp_job *job)
 	return ret;
 }
 
-static int rk_mpp_execute_jobs(struct rk_mpp_batch_state *batch)
+/*
+ * Turn one collected job into queued hardware work.  A failure is recorded
+ * with the detail that tells its causes apart, and leaves the job holding no
+ * core.
+ */
+static int rk_mpp_batch_submit_job(struct rk_mpp_job *job)
 {
-	struct rk_mpp_job *job;
-	bool poll_progress = false;
-	bool released;
-	bool selected_hw = false;
-	bool submitted = false;
+	struct rk_mpp_service *srv = job->session->srv;
 	int ret;
 
-	list_for_each_entry(job, &batch->jobs, link) {
-		selected_hw = false;
-		if (job->set_cnt) {
-			ret = rk_mpp_job_session_status(job);
-			if (ret) {
-				/*
-				 * The job was staged against an older session
-				 * epoch; record that epoch so the rejection can
-				 * be tied to the reset that superseded it.
-				 */
-				rk_mpp_debug_record_job(job,
-							RK_MPP_DEBUG_SUBMIT_FAIL,
-							ret, 0,
-							job->session_seq);
-				goto rejected;
-			}
-			ret = rk_mpp_job_select_hw(job);
-			if (ret) {
-				/*
-				 * Explicit-IOVA and ordinary selection both fail
-				 * with -ENODEV; the flags separate them.
-				 */
-				rk_mpp_debug_record_job(job, RK_MPP_DEBUG_SELECT_FAIL,
-							ret, 0, job->flags);
-				goto rejected;
-			}
-			selected_hw = true;
-			ret = rk_mpp_job_translate_reg_image(job);
-			if (ret) {
-				/*
-				 * Report the rejected register index when a
-				 * helper named one; a translate failure with no
-				 * index is a whole-image rejection.
-				 */
-				rk_mpp_debug_record_job(job,
-							RK_MPP_DEBUG_TRANSLATE_FAIL,
-							ret, 0,
-							(u32)job->reg_builder.image.fail_index);
-				goto rejected;
-			}
-			rk_mpp_job_sync_rkvenc_source(job);
-			ret = rk_mpp_job_submit(job);
-			if (ret) {
-				if (ret == -EOPNOTSUPP)
-					atomic_inc(&job->session->srv->unsupported_count);
-				rk_mpp_debug_record_job(job, RK_MPP_DEBUG_SUBMIT_FAIL,
-							ret, 0, job->req_cnt);
-				goto rejected;
-			}
-			submitted = true;
-		}
+	ret = rk_mpp_job_session_status(job);
+	if (ret) {
+		/* The epoch ties the refusal to the reset that superseded it. */
+		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_SUBMIT_FAIL, ret, 0,
+					job->session_seq);
+		goto refused;
 	}
 
-	ret = 0;
-	list_for_each_entry(job, &batch->jobs, link) {
-		if (job->poll_cnt) {
-			int poll_ret;
-
-			poll_ret = rk_mpp_job_session_status(job);
-			if (poll_ret) {
-				rk_mpp_debug_record_job(job, RK_MPP_DEBUG_POLL_FAIL,
-							poll_ret, 0,
-							job->poll_req.cmd);
-				return poll_ret;
-			}
-			if (job->poll_irq)
-				poll_ret = rk_mpp_session_poll_irq(job->session,
-								   &job->poll_req,
-								   job->flags);
-			else
-				poll_ret = rk_mpp_session_poll_job(job->session,
-								   job->flags);
-			if (poll_ret && poll_ret != -EAGAIN &&
-			    poll_ret != -ERESTARTSYS)
-				rk_mpp_debug_record_job(job, RK_MPP_DEBUG_POLL_FAIL,
-							poll_ret, 0,
-							job->poll_req.cmd);
-			if (poll_ret && !ret)
-				ret = poll_ret;
-			if (!poll_ret)
-				poll_progress = true;
-			if (poll_ret == -ERESTARTSYS || poll_ret == -EINTR)
-				break;
-		}
+	ret = rk_mpp_job_select_hw(job);
+	if (ret) {
+		/*
+		 * Explicit-IOVA and ordinary selection both fail with -ENODEV;
+		 * the flags separate them.
+		 */
+		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_SELECT_FAIL, ret, 0,
+					job->flags);
+		goto refused;
 	}
 
-	/*
-	 * -ERESTARTSYS restarts the whole ioctl, which re-materializes and
-	 * re-submits every job this batch already put on the hardware: the
-	 * frame gets encoded twice into the same bitstream buffer and the
-	 * duplicate is never reaped, permanently offsetting the session's
-	 * completion stream. Poll success is destructive too: it consumes a
-	 * completion or slice record, so restarting after an earlier successful
-	 * poll loses that result. Preserve restart semantics only while the whole
-	 * ioctl is still side-effect free.
-	 */
-	ret = rk_mpp_poll_interrupt_result(ret, submitted || poll_progress ||
-					   batch->restart_unsafe);
+	ret = rk_mpp_job_translate_reg_image(job);
+	if (ret) {
+		/* No register index means the whole image was refused. */
+		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_TRANSLATE_FAIL, ret,
+					0,
+					(u32)job->reg_builder.image.fail_index);
+		goto release_hw;
+	}
+	rk_mpp_job_sync_rkvenc_source(job);
 
-	return ret;
+	ret = rk_mpp_job_submit(job);
+	if (ret) {
+		if (ret == -EOPNOTSUPP)
+			atomic_inc(&srv->unsupported_count);
+		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_SUBMIT_FAIL, ret, 0,
+					job->req_cnt);
+		goto release_hw;
+	}
 
-rejected:
+	return 0;
+
+release_hw:
+	WARN_ON_ONCE(!rk_mpp_activation_release_selected_hw(job->current_activation));
+refused:
 	/*
 	 * One count per job refused during assembly, before any hardware work.
 	 * A conformance run can gate on this without parsing the event ring.
 	 */
-	atomic_inc(&job->session->srv->rejected_job_count);
-	if (selected_hw) {
-		released = rk_mpp_activation_release_selected_hw(job->current_activation);
-		WARN_ON_ONCE(!released);
-	}
+	atomic_inc(&srv->rejected_job_count);
 	return ret;
+}
+
+static int rk_mpp_batch_poll_job(struct rk_mpp_job *job)
+{
+	int ret;
+
+	ret = rk_mpp_job_session_status(job);
+	if (!ret)
+		ret = job->poll_irq ?
+			rk_mpp_session_poll_irq(job->session, &job->poll_req,
+						job->flags) :
+			rk_mpp_session_poll_job(job->session, job->flags);
+	if (ret && ret != -EAGAIN && ret != -ERESTARTSYS)
+		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_POLL_FAIL, ret, 0,
+					job->poll_req.cmd);
+
+	return ret;
+}
+
+/*
+ * Submit every job of the batch, then collect every completion it asked for,
+ * and report the first error.  One refused job does not end the batch: the
+ * jobs around it may belong to other sessions, and a submitted job whose poll
+ * is skipped leaves its completion at the head of its session, where the next
+ * poll takes it for a later frame's.
+ */
+static int rk_mpp_execute_jobs(struct rk_mpp_batch_state *batch)
+{
+	bool progressed = batch->restart_unsafe;
+	struct rk_mpp_job *job;
+	int first_error = 0;
+	int ret;
+
+	list_for_each_entry(job, &batch->jobs, link) {
+		if (!job->set_cnt)
+			continue;
+		ret = rk_mpp_batch_submit_job(job);
+		if (!ret)
+			progressed = true;
+		else if (!first_error)
+			first_error = ret;
+		/* A refused job has no completion of its own to wait for. */
+		if (ret)
+			job->poll_cnt = 0;
+	}
+
+	list_for_each_entry(job, &batch->jobs, link) {
+		if (!job->poll_cnt)
+			continue;
+		ret = rk_mpp_batch_poll_job(job);
+		if (!ret)
+			progressed = true;
+		else if (!first_error)
+			first_error = ret;
+		if (ret == -ERESTARTSYS || ret == -EINTR)
+			break;
+	}
+
+	/*
+	 * -ERESTARTSYS restarts the whole ioctl, which would submit every job
+	 * of this batch a second time: the frame is encoded twice into the same
+	 * buffer and the duplicate is never reaped, offsetting the session's
+	 * completion stream for good.  A successful poll cannot be repeated
+	 * either, because it consumed its completion or slice record.  Restart
+	 * only while the ioctl has had no effect.
+	 */
+	return rk_mpp_poll_interrupt_result(first_error, progressed);
 }
 
 static bool rk_mpp_session_initialized(struct rk_mpp_session *session)
@@ -26018,6 +26081,20 @@ err_unregister_fault_handler:
 			     "duplicate, invalid, or exhausted core identity\n");
 }
 
+/*
+ * Is a HARD-CCU descriptor chain in flight on this coordinator?  Only HARD
+ * jobs are ever listed on one, and a job stays listed until it is retired.
+ */
+static bool rk_mpp_hw_has_ccu_chain(struct rk_mpp_hw *ccu)
+{
+	struct rk_mpp_cluster *cluster = READ_ONCE(ccu->cluster);
+
+	lockdep_assert_held(&ccu->ccu_recovery_lock);
+
+	return !rk_mpp_cluster_validate_ccu(cluster, ccu) &&
+	       rk_mpp_cluster_ccu_has_jobs(cluster, ccu);
+}
+
 static void rk_mpp_hw_remove(struct platform_device *pdev)
 {
 	struct rk_mpp_hw *hw = platform_get_drvdata(pdev);
@@ -26073,13 +26150,21 @@ retry_stop:
 		}
 		mutex_unlock(&ccu->ccu_recovery_lock);
 	} else if (!hw->match->contributes_support) {
+		bool chain;
+
+		/*
+		 * Encoder and soft-CCU jobs run outside the coordinator and are
+		 * stopped core by core; only a chain has a group stop to prove.
+		 */
 		mutex_lock(&hw->ccu_recovery_lock);
-		stop_ret =
-			rk_mpp_rkvdec2_force_stop_ccu(hw, &ccu_recovery);
+		chain = rk_mpp_hw_has_ccu_chain(hw);
+		if (chain)
+			stop_ret = rk_mpp_rkvdec2_force_stop_ccu(hw,
+								 &ccu_recovery);
 		if (!stop_ret)
 			stop_ret = rk_mpp_hw_abort_ccu_dependents(hw,
-								  &ccu_recovery,
-								  -ENODEV,
+								  chain ? &ccu_recovery :
+								  NULL, -ENODEV,
 								  RK_MPP_TRANSITION_REMOVE);
 		if (stop_ret)
 			dma_unquiesced = true;
@@ -26318,7 +26403,6 @@ static int rk_mpp_hw_resume(struct device *dev)
 static int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_cluster_recovery_result group;
-	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *ccu = NULL;
 	int ret = 0;
 
@@ -26335,9 +26419,7 @@ static int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw)
 		return 0;
 
 	mutex_lock(&ccu->ccu_recovery_lock);
-	cluster = READ_ONCE(ccu->cluster);
-	if (!rk_mpp_cluster_validate_ccu(cluster, ccu) &&
-	    rk_mpp_cluster_ccu_has_jobs(cluster, ccu)) {
+	if (rk_mpp_hw_has_ccu_chain(ccu)) {
 		ret = rk_mpp_rkvdec2_force_stop_ccu(ccu, &group);
 		if (!ret)
 			ret = rk_mpp_hw_abort_ccu_dependents(ccu, &group,
