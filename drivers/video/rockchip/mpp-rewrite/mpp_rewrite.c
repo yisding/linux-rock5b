@@ -1358,6 +1358,7 @@ struct rk_mpp_job {
 	bool rkvenc_slice_mode;
 	bool rkvenc_slice_done;
 	bool rkvenc_slice_overflow;
+	bool rkvenc_bs_overflow; /* under the core's run_lock */
 	bool av1_afbc_enabled;
 	bool session_initialized;
 	u64 queued_ns;
@@ -2587,6 +2588,8 @@ MODULE_DEVICE_TABLE(of, rk_mpp_hw_of_match);
 #define RK_MPP_RKVDEC_CCU_TIMEOUT_DISABLE	BIT(1)
 #define RK_MPP_RKVENC_PIC_BASE_WORDS		(0x0280 / sizeof(u32))
 #define RK_MPP_RKVENC_OSD_BASE_WORDS		(0x3000 / sizeof(u32))
+#define RK_MPP_RKVENC_SRC0_WORD			RK_MPP_RKVENC_PIC_BASE_WORDS
+#define RK_MPP_RKVENC_SRC2_WORD			(RK_MPP_RKVENC_PIC_BASE_WORDS + 2)
 #define RK_MPP_RKVENC_ENC_PIC_WORD		(RK_MPP_RKVENC_PIC_BASE_WORDS + 32)
 #define RK_MPP_RKVENC_SLI_SPLIT_WORD		(RK_MPP_RKVENC_PIC_BASE_WORDS + 56)
 /* 0x02d8: external line buffer top address (VEPU580 ebuft_addr). */
@@ -2615,6 +2618,9 @@ MODULE_DEVICE_TABLE(of, rk_mpp_hw_of_match);
 #define RK_MPP_RKVENC_INT_BS_OVERFLOW		BIT(4)
 #define RK_MPP_RKVENC_INT_ERROR			(BIT(5) | BIT(6) | BIT(7) | BIT(8))
 #define RK_MPP_RKVENC_INT_WATCHDOG		BIT(8)
+/* The frame is over, one way or the other: no further slice will come. */
+#define RK_MPP_RKVENC_INT_END			(RK_MPP_RKVENC_INT_DONE | \
+						 RK_MPP_RKVENC_INT_ERROR)
 #define RK_MPP_RKVENC_RESET_MASK		0x03f0
 #define RK_MPP_RKVENC_ENC_PIC_SLEN_FIFO	BIT(30)
 #define RK_MPP_RKVENC_ENC_PIC_STND		BIT(0)	/* 0 = H.264, 1 = H.265 */
@@ -5756,6 +5762,9 @@ rk_mpp_is_batch_server_wait_ioctl(void __user *msg_base,
 static int rk_mpp_collect_msgs(struct rk_mpp_session *session,
 			       unsigned int cmd, void __user *arg);
 static bool rk_mpp_cmd_restart_unsafe(u32 cmd);
+static bool rk_mpp_rkvenc2_read_slice_len(struct rk_mpp_hw *hw,
+					  struct rk_mpp_job *job,
+					  u32 *irq_status);
 static int rk_mpp_execute_jobs(struct rk_mpp_batch_state *batch);
 static int rk_mpp_job_store_reg_write(struct rk_mpp_job *job,
 				      const struct rk_mpp_job_req *job_req);
@@ -11937,6 +11946,8 @@ static void rk_mpp_rkvenc_slice_fifo_kunit(struct kunit *test)
 {
 	struct rk_mpp_job *full_job;
 	struct rk_mpp_job *last_job;
+	struct rk_mpp_hw *hw;
+	u32 *regs;
 	u32 value = 0;
 	int i;
 
@@ -12004,6 +12015,26 @@ static void rk_mpp_rkvenc_slice_fifo_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_job_pop_rkvenc_slice(full_job, &value),
 			-ENODATA);
+
+	/* A frame that ends in an error still ends its slice stream. */
+	hw = rk_mpp_kunit_alloc_hw(test, false);
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	regs = kunit_kzalloc(test, RK_MPP_RKVENC_SLICE_LEN_BASE + sizeof(u32),
+			     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	hw->regs[0] = (void __iomem *)regs;
+	hw->reg_size[0] = RK_MPP_RKVENC_SLICE_LEN_BASE + sizeof(u32);
+	last_job->rkvenc_slice_mode = true;
+	last_job->rkvenc_slice_done = false;
+	value = RK_MPP_RKVENC_INT_SLICE_DONE;
+	KUNIT_EXPECT_FALSE(test, rk_mpp_rkvenc2_read_slice_len(hw, last_job,
+							       &value));
+	value = RK_MPP_RKVENC_INT_WATCHDOG;
+	KUNIT_EXPECT_TRUE(test, rk_mpp_rkvenc2_read_slice_len(hw, last_job,
+							      &value));
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_job_pop_rkvenc_slice(last_job, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, RK_MPP_RKVENC_SLICE_LAST);
 }
 
 static void rk_mpp_rkvenc_bs_overflow_kunit(struct kunit *test)
@@ -15688,6 +15719,47 @@ static int rk_mpp_job_translate_rkvenc(struct rk_mpp_job *job)
 
 	return rk_mpp_job_translate_table(job, &rk_mpp_rkvenc_osd_tables[fmt],
 					 RK_MPP_RKVENC_OSD_BASE_WORDS);
+}
+
+static void rk_mpp_import_sync_for_device(const struct rk_mpp_import *import)
+{
+	size_t offset;
+
+	/* One IOVA span over scattered pages, so clean them one by one. */
+	for (offset = 0; offset < import->dmabuf->size; offset += PAGE_SIZE)
+		dma_sync_single_for_device(import->dev, import->iova + offset,
+					   PAGE_SIZE, DMA_TO_DEVICE);
+}
+
+/*
+ * Write the CPU's view of the source frame back to memory for the encoder.
+ *
+ * An import is mapped, and so cleaned, only when its fd is first seen, but a
+ * frame pool rewrites the same few buffers for every frame.  Mainline heaps
+ * are cached, and a caller that never asked for a cacheable buffer has no
+ * reason to issue DMA_BUF_IOCTL_SYNC.
+ */
+static void rk_mpp_job_sync_rkvenc_source(const struct rk_mpp_job *job)
+{
+	const struct rk_mpp_reg_image *image = &job->reg_builder.image;
+	const struct rk_mpp_import *synced = NULL;
+	u32 i;
+
+	if (job->client_type != RK_MPP_DEVICE_RKVENC)
+		return;
+
+	for (i = 0; i < image->binding_count; i++) {
+		const struct rk_mpp_reg_binding *binding = &image->bindings[i];
+
+		if (binding->index < RK_MPP_RKVENC_SRC0_WORD ||
+		    binding->index > RK_MPP_RKVENC_SRC2_WORD)
+			continue;
+		/* The planes are normally offsets into one buffer. */
+		if (binding->import == synced)
+			continue;
+		synced = binding->import;
+		rk_mpp_import_sync_for_device(synced);
+	}
 }
 
 static int rk_mpp_job_translate_av1(struct rk_mpp_job *job)
@@ -22452,7 +22524,7 @@ static bool rk_mpp_rkvenc2_read_slice_len(struct rk_mpp_hw *hw,
 			       hw->regs[0] + RK_MPP_RKVENC_INT_CLR_BASE);
 	}
 
-	last = *irq_status & RK_MPP_RKVENC_INT_DONE;
+	last = *irq_status & RK_MPP_RKVENC_INT_END;
 	for (i = 0; i < sli_num; i++) {
 		u32 value = readl_relaxed(hw->regs[0] +
 					  RK_MPP_RKVENC_SLICE_LEN_BASE);
@@ -22627,19 +22699,28 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 	}
 
 	if (irq_status & (RK_MPP_RKVENC_INT_SLICE_DONE |
-			  RK_MPP_RKVENC_INT_DONE))
+			  RK_MPP_RKVENC_INT_END))
 		slice_ready = rk_mpp_rkvenc2_read_slice_len(hw, job, &irq_status);
-	if (irq_status & RK_MPP_RKVENC_INT_BS_OVERFLOW)
+	if (irq_status & RK_MPP_RKVENC_INT_BS_OVERFLOW) {
 		rk_mpp_rkvenc2_handle_bs_overflow(hw, job);
+		job->rkvenc_bs_overflow = true;
+	}
 	if (slice_ready)
 		rk_mpp_session_poll_notify(job->session);
 
-	if (!(irq_status & (RK_MPP_RKVENC_INT_DONE |
-			    RK_MPP_RKVENC_INT_ERROR))) {
+	if (!(irq_status & RK_MPP_RKVENC_INT_END)) {
 		rk_mpp_hw_take_irq_status(hw, NULL);
 		mutex_unlock(&hw->run_lock);
 		return IRQ_HANDLED;
 	}
+
+	/*
+	 * An overflow restarts the write at the bottom of the buffer, so the
+	 * head of this bitstream is gone.  It usually has an interrupt of its
+	 * own; report it with the one that ends the frame.
+	 */
+	if (job->rkvenc_bs_overflow)
+		irq_status |= RK_MPP_RKVENC_INT_BS_OVERFLOW;
 
 	job = rk_mpp_hw_take_irq_job(hw, NULL, &fault_pending, &claim);
 	if (!job) {
@@ -24715,6 +24796,7 @@ static int rk_mpp_execute_jobs(struct rk_mpp_batch_state *batch)
 							(u32)job->reg_builder.image.fail_index);
 				goto rejected;
 			}
+			rk_mpp_job_sync_rkvenc_source(job);
 			ret = rk_mpp_job_submit(job);
 			if (ret) {
 				if (ret == -EOPNOTSUPP)
