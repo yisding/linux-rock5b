@@ -178,8 +178,8 @@ Scheduling
 
 Tasks are validated against the selected backend before hardware starts.
 Without a forced mask, the exact compatible core choice is implementation
-defined; the current scheduler balances load and rotates equal-load ties.  BSP
-core-mask bits are honored:
+defined; the current scheduler balances load, prefers RGA3 on equal load, and
+rotates ties between cores of one class.  BSP core-mask bits are honored:
 
 =========  ================
 Bits       Class
