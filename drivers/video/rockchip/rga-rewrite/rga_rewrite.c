@@ -8174,6 +8174,7 @@ static int rk_rga_request_ioctl_ret(int ret);
 static int rk_rga_import_one(struct rk_rga_session *session,
 			     struct rga_external_buffer *buffer,
 			     struct rk_rga_import **import_out);
+static void rk_rga_hw_state_init(struct rk_rga_hw *hw);
 static struct rk_rga_hw *
 rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start);
 static u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
@@ -9979,6 +9980,16 @@ static void rk_rga_request_create_cancel_ioctl_kunit(struct kunit *test)
 	idr_destroy(&session.requests);
 }
 
+static struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test)
+{
+	struct rk_rga_hw *hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	rk_rga_hw_state_init(hw);
+
+	return hw;
+}
+
 /* Turn an address task into one that names two imported buffers. */
 static void rk_rga_kunit_use_handles(struct rga_req *task, u32 src, u32 dst)
 {
@@ -10498,8 +10509,7 @@ static void rk_rga_release_pending_acquire_job_kunit(struct kunit *test)
 	ret = kunit_add_action_or_reset(test, rk_rga_kunit_release_file,
 					&file);
 	KUNIT_ASSERT_EQ(test, ret, 0L);
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
+	hw = rk_rga_kunit_alloc_hw(test);
 
 	rk_rga_kunit_add_imports(test, session, 81, &src_import,
 				 82, &dst_import);
@@ -10509,12 +10519,6 @@ static void rk_rga_release_pending_acquire_job_kunit(struct kunit *test)
 	hw->rga = session->rga;
 	hw->type = RK_RGA_HW_RGA3;
 	hw->core_mask = BIT(0);
-	INIT_LIST_HEAD(&hw->node);
-	INIT_LIST_HEAD(&hw->job_queue);
-	spin_lock_init(&hw->job_lock);
-	mutex_init(&hw->run_lock);
-	init_waitqueue_head(&hw->idle);
-	refcount_set(&hw->refs, 1);
 	list_add_tail(&hw->node, &session->rga->hw_list);
 
 	rk_rga_kunit_use_handles(&task, 81, 82);
@@ -10596,8 +10600,7 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 	ret = kunit_add_action_or_reset(test, rk_rga_kunit_release_file,
 					&file);
 	KUNIT_ASSERT_EQ(test, ret, 0L);
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
+	hw = rk_rga_kunit_alloc_hw(test);
 
 	rk_rga_kunit_add_imports(test, session, 81, &src_import,
 				 82, &dst_import);
@@ -10607,12 +10610,6 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 	hw->rga = session->rga;
 	hw->type = RK_RGA_HW_RGA3;
 	hw->core_mask = BIT(0);
-	INIT_LIST_HEAD(&hw->node);
-	INIT_LIST_HEAD(&hw->job_queue);
-	spin_lock_init(&hw->job_lock);
-	mutex_init(&hw->run_lock);
-	init_waitqueue_head(&hw->idle);
-	refcount_set(&hw->refs, 1);
 	list_add_tail(&hw->node, &session->rga->hw_list);
 	rk_rga_session_link(session);
 
@@ -10834,8 +10831,7 @@ static void rk_rga_release_queued_job_kunit(struct kunit *test)
 	ret = kunit_add_action_or_reset(test, rk_rga_kunit_release_file,
 					&file);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
+	hw = rk_rga_kunit_alloc_hw(test);
 
 	job = kzalloc_obj(*job, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job);
@@ -10847,11 +10843,6 @@ static void rk_rga_release_queued_job_kunit(struct kunit *test)
 	dma_fence_get(release_fence);
 	job->release_fence = release_fence;
 
-	mutex_init(&hw->run_lock);
-	spin_lock_init(&hw->job_lock);
-	init_waitqueue_head(&hw->idle);
-	INIT_LIST_HEAD(&hw->node);
-	INIT_LIST_HEAD(&hw->job_queue);
 	refcount_set(&hw->refs, 2);
 
 	job->current_exec->hw = hw;
@@ -10974,11 +10965,10 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test,
 			      rk_rga_kunit_session_init(test, &session));
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
+	hw = rk_rga_kunit_alloc_hw(test);
 	active = kunit_kzalloc(test, sizeof(*active), GFP_KERNEL);
 	ioctl = kunit_kzalloc(test, sizeof(*ioctl), GFP_KERNEL);
 	cleanup = kunit_kzalloc(test, sizeof(*cleanup), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	KUNIT_ASSERT_NOT_NULL(test, active);
 	KUNIT_ASSERT_NOT_NULL(test, ioctl);
 	KUNIT_ASSERT_NOT_NULL(test, cleanup);
@@ -10986,13 +10976,6 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 	rk_rga_kunit_add_imports(test, &session, 11, &src_import,
 				 12, &dst_import);
 
-	mutex_init(&hw->run_lock);
-	spin_lock_init(&hw->job_lock);
-	init_waitqueue_head(&hw->idle);
-	INIT_LIST_HEAD(&hw->node);
-	INIT_LIST_HEAD(&hw->job_queue);
-	INIT_DELAYED_WORK(&hw->timeout_work, rk_rga_hw_timeout_work);
-	refcount_set(&hw->refs, 1);
 	hw->type = RK_RGA_HW_RGA3;
 	hw->core_mask = BIT(0);
 	rk_rga_job_init(active);
@@ -11247,10 +11230,8 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 
 	rga = rk_rga_kunit_alloc_service(test);
 	KUNIT_ASSERT_NOT_NULL(test, rga);
-	rga3 = kunit_kzalloc(test, sizeof(*rga3), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, rga3);
-	rga2 = kunit_kzalloc(test, sizeof(*rga2), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, rga2);
+	rga3 = rk_rga_kunit_alloc_hw(test);
+	rga2 = rk_rga_kunit_alloc_hw(test);
 	rga3->type = RK_RGA_HW_RGA3;
 	rga3->match = &rga3_match;
 	KUNIT_ASSERT_EQ(test,
@@ -11263,8 +11244,6 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 			rk_rga_validate_hw_version(&rga2_match, 0x03263318,
 						   &rga2->version), 0);
 	rga2->rga = rga;
-	INIT_LIST_HEAD(&rga3->node);
-	INIT_LIST_HEAD(&rga2->node);
 	list_add_tail(&rga3->node, &rga->hw_list);
 	list_add_tail(&rga2->node, &rga->hw_list);
 
@@ -13273,10 +13252,8 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 		rk_rga_kunit_img(0x50000000, RK_RGA_FORMAT_RGBA_8888,
 				  16, 16);
 
-	core_a = kunit_kzalloc(test, sizeof(*core_a), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, core_a);
-	core_b = kunit_kzalloc(test, sizeof(*core_b), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, core_b);
+	core_a = rk_rga_kunit_alloc_hw(test);
+	core_b = rk_rga_kunit_alloc_hw(test);
 	job->exec_storage.mappings = mappings;
 	job->exec_storage.mapping_count = ARRAY_SIZE(mappings);
 	core_a->dev = core_a_dev;
@@ -13287,8 +13264,6 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 
 	refcount_set(&import_a.refs, 1);
 	refcount_set(&import_b.refs, 1);
-	refcount_set(&core_a->refs, 1);
-	refcount_set(&core_b->refs, 1);
 
 	/*
 	 * The image address deliberately equals A's core-A IOVA. Rebase
@@ -13554,27 +13529,23 @@ static void rk_rga_task_import_alias_kunit(struct kunit *test)
 
 static void rk_rga_dma_mapping_hw_lifetime_kunit(struct kunit *test)
 {
-	struct rk_rga_hw hw = {};
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
 	struct rk_rga_job job = {};
 
-	spin_lock_init(&hw.job_lock);
-	hw.regs_live_count = 1;
-	refcount_set(&hw.refs, 1);
-	init_waitqueue_head(&hw.idle);
+	hw->regs_live_count = 1;
 	rk_rga_job_init_first_exec(&job);
 
 	job.exec_storage.mappings = kcalloc(1, sizeof(*job.exec_storage.mappings), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job.exec_storage.mappings);
 	job.exec_storage.mapping_count = 1;
-	job.exec_storage.mappings[0].hw = &hw;
+	job.exec_storage.mappings[0].hw = hw;
 	job.exec_storage.userptr_device_owned = true;
-	refcount_inc(&hw.refs);
-	mutex_init(&hw.run_lock);
-	job.current_exec->hw = &hw;
-	mutex_lock(&hw.run_lock);
-	rk_rga_task_exec_release_mappings_powered(job.current_exec, &hw);
-	mutex_unlock(&hw.run_lock);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw.refs), 1);
+	refcount_inc(&hw->refs);
+	job.current_exec->hw = hw;
+	mutex_lock(&hw->run_lock);
+	rk_rga_task_exec_release_mappings_powered(job.current_exec, hw);
+	mutex_unlock(&hw->run_lock);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
 	KUNIT_EXPECT_PTR_EQ(test, job.exec_storage.mappings, NULL);
 	KUNIT_EXPECT_EQ(test, job.exec_storage.mapping_count, 0U);
 	KUNIT_EXPECT_FALSE(test, job.exec_storage.userptr_device_owned);
@@ -13811,13 +13782,7 @@ static void rk_rga_hw_abort_queued_jobs_kunit(struct kunit *test)
 	struct dma_fence *fence1;
 
 	/* timeout_work uses INIT_DELAYED_WORK(), so keep its owner off-stack. */
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	mutex_init(&hw->run_lock);
-	spin_lock_init(&hw->job_lock);
-	init_waitqueue_head(&hw->idle);
-	INIT_LIST_HEAD(&hw->job_queue);
-	INIT_DELAYED_WORK(&hw->timeout_work, rk_rga_hw_timeout_work);
+	hw = rk_rga_kunit_alloc_hw(test);
 	refcount_set(&hw->refs, 3);
 
 	job0 = kzalloc_obj(*job0, GFP_KERNEL);
@@ -13872,15 +13837,12 @@ static void rk_rga_hw_abort_queued_jobs_kunit(struct kunit *test)
 
 static void rk_rga_queue_on_removing_hw_kunit(struct kunit *test)
 {
-	struct rk_rga_hw hw = { };
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
 	struct rk_rga_job *job;
 	struct dma_fence *fence;
 
-	spin_lock_init(&hw.job_lock);
-	INIT_LIST_HEAD(&hw.job_queue);
-	init_waitqueue_head(&hw.idle);
-	refcount_set(&hw.refs, 2);
-	hw.removing = true;
+	refcount_set(&hw->refs, 2);
+	hw->removing = true;
 
 	job = kzalloc_obj(*job, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job);
@@ -13891,16 +13853,16 @@ static void rk_rga_queue_on_removing_hw_kunit(struct kunit *test)
 	dma_fence_get(fence);
 	job->release_fence = fence;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_queue_on_hw(job, &hw, true),
+	KUNIT_EXPECT_EQ(test, rk_rga_job_queue_on_hw(job, hw, true),
 			-ENODEV);
-	KUNIT_EXPECT_TRUE(test, list_empty(&hw.job_queue));
-	KUNIT_EXPECT_EQ(test, hw.queued_jobs, 0U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
+	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
 	KUNIT_EXPECT_FALSE(test, job->queued);
 	KUNIT_EXPECT_TRUE(test, job->done);
 	KUNIT_EXPECT_EQ(test, job->result, -ENODEV);
 	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(job), NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw.refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
 	KUNIT_EXPECT_EQ(test, dma_fence_get_status(fence), -ENODEV);
 
 	rk_rga_job_put(job);
@@ -13916,13 +13878,8 @@ static void rk_rga_queue_on_suspended_hw_kunit(struct kunit *test)
 
 	rga = kunit_kzalloc(test, sizeof(*rga), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, rga);
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
+	hw = rk_rga_kunit_alloc_hw(test);
 	hw->rga = rga;
-	mutex_init(&hw->run_lock);
-	spin_lock_init(&hw->job_lock);
-	INIT_LIST_HEAD(&hw->job_queue);
-	init_waitqueue_head(&hw->idle);
 	refcount_set(&hw->refs, 2);
 	hw->suspended = true;
 
@@ -13987,15 +13944,12 @@ static void rk_rga_queue_on_suspended_hw_kunit(struct kunit *test)
 
 static void rk_rga_queue_on_recovery_failed_hw_kunit(struct kunit *test)
 {
-	struct rk_rga_hw hw = { };
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
 	struct rk_rga_job *job;
 	struct dma_fence *fence;
 
-	spin_lock_init(&hw.job_lock);
-	INIT_LIST_HEAD(&hw.job_queue);
-	init_waitqueue_head(&hw.idle);
-	refcount_set(&hw.refs, 2);
-	hw.recovery_failed = true;
+	refcount_set(&hw->refs, 2);
+	hw->recovery_failed = true;
 
 	job = kzalloc_obj(*job, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job);
@@ -14006,15 +13960,15 @@ static void rk_rga_queue_on_recovery_failed_hw_kunit(struct kunit *test)
 	dma_fence_get(fence);
 	job->release_fence = fence;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_queue_on_hw(job, &hw, true), -EIO);
-	KUNIT_EXPECT_TRUE(test, list_empty(&hw.job_queue));
-	KUNIT_EXPECT_EQ(test, hw.queued_jobs, 0U);
+	KUNIT_EXPECT_EQ(test, rk_rga_job_queue_on_hw(job, hw, true), -EIO);
+	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
+	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
 	KUNIT_EXPECT_FALSE(test, job->queued);
 	KUNIT_EXPECT_TRUE(test, job->done);
 	KUNIT_EXPECT_EQ(test, job->result, -EIO);
 	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(job), NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw.refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
 	KUNIT_EXPECT_EQ(test, dma_fence_get_status(fence), -EIO);
 
 	rk_rga_job_put(job);
@@ -14422,20 +14376,13 @@ static void rk_rga_mixed_task_core_handoff_kunit(struct kunit *test)
 	struct rk_rga_task_exec *old_exec;
 	LIST_HEAD(hw_list);
 
-	rga3 = kunit_kzalloc(test, sizeof(*rga3), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, rga3);
-	rga2 = kunit_kzalloc(test, sizeof(*rga2), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, rga2);
+	rga3 = rk_rga_kunit_alloc_hw(test);
+	rga2 = rk_rga_kunit_alloc_hw(test);
 	rga3->type = RK_RGA_HW_RGA3;
 	rga3->core_mask = BIT(0);
 	rga2->type = RK_RGA_HW_RGA2;
 	rga2->core_mask = BIT(2);
-	spin_lock_init(&rga3->job_lock);
-	spin_lock_init(&rga2->job_lock);
-	init_waitqueue_head(&rga3->idle);
-	init_waitqueue_head(&rga2->idle);
 	refcount_set(&rga3->refs, 2);
-	refcount_set(&rga2->refs, 1);
 	list_add_tail(&rga3->node, &hw_list);
 	list_add_tail(&rga2->node, &hw_list);
 
@@ -14733,14 +14680,10 @@ static void rk_rga_find_best_hw_kunit(struct kunit *test)
 
 	active = kunit_kzalloc(test, sizeof(*active), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, active);
-	busy = kunit_kzalloc(test, sizeof(*busy), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, busy);
-	idle = kunit_kzalloc(test, sizeof(*idle), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, idle);
-	rga2_idle = kunit_kzalloc(test, sizeof(*rga2_idle), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, rga2_idle);
-	rga2_other = kunit_kzalloc(test, sizeof(*rga2_other), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, rga2_other);
+	busy = rk_rga_kunit_alloc_hw(test);
+	idle = rk_rga_kunit_alloc_hw(test);
+	rga2_idle = rk_rga_kunit_alloc_hw(test);
+	rga2_other = rk_rga_kunit_alloc_hw(test);
 
 	rk_rga_job_init(active);
 	busy->type = RK_RGA_HW_RGA3;
@@ -14756,10 +14699,6 @@ static void rk_rga_find_best_hw_kunit(struct kunit *test)
 	rga2_other->core_mask = BIT(3);
 	rga2_other->index = 3;
 
-	spin_lock_init(&busy->job_lock);
-	spin_lock_init(&idle->job_lock);
-	spin_lock_init(&rga2_idle->job_lock);
-	spin_lock_init(&rga2_other->job_lock);
 	list_add_tail(&busy->node, &hw_list);
 	list_add_tail(&idle->node, &hw_list);
 	list_add_tail(&rga2_idle->node, &hw_list);
@@ -14947,7 +14886,7 @@ static void rk_rga_core_slot_reprobe_kunit(struct kunit *test)
 
 static void rk_rga_priority_enqueue_kunit(struct kunit *test)
 {
-	struct rk_rga_hw hw = { };
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
 	struct rk_rga_job *fixture;
 	struct rk_rga_job *low;
 	struct rk_rga_job *default_prio;
@@ -14964,19 +14903,18 @@ static void rk_rga_priority_enqueue_kunit(struct kunit *test)
 	low->priority = 1;
 	high->priority = 3;
 	equal->priority = 2;
-	INIT_LIST_HEAD(&hw.job_queue);
 	INIT_LIST_HEAD(&low->node);
 	INIT_LIST_HEAD(&default_prio->node);
 	INIT_LIST_HEAD(&high->node);
 	INIT_LIST_HEAD(&equal->node);
 
-	rk_rga_hw_enqueue_job_locked(&hw, low);
-	rk_rga_hw_enqueue_job_locked(&hw, default_prio);
-	rk_rga_hw_enqueue_job_locked(&hw, high);
-	rk_rga_hw_enqueue_job_locked(&hw, equal);
+	rk_rga_hw_enqueue_job_locked(hw, low);
+	rk_rga_hw_enqueue_job_locked(hw, default_prio);
+	rk_rga_hw_enqueue_job_locked(hw, high);
+	rk_rga_hw_enqueue_job_locked(hw, equal);
 
-	KUNIT_EXPECT_EQ(test, hw.queued_jobs, 4U);
-	pos = list_first_entry(&hw.job_queue, struct rk_rga_job, node);
+	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 4U);
+	pos = list_first_entry(&hw->job_queue, struct rk_rga_job, node);
 	KUNIT_EXPECT_PTR_EQ(test, pos, high);
 	pos = list_next_entry(pos, node);
 	KUNIT_EXPECT_PTR_EQ(test, pos, low);
@@ -15001,12 +14939,7 @@ static void rk_rga_iommu_fault_generation_kunit(struct kunit *test)
 	unsigned long flags;
 	bool matches;
 
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	spin_lock_init(&hw->job_lock);
-	init_waitqueue_head(&hw->idle);
-	mutex_init(&hw->run_lock);
-	INIT_LIST_HEAD(&hw->iommu_fault_events);
+	hw = rk_rga_kunit_alloc_hw(test);
 	/* A job embeds work items, so it cannot live on the stack. */
 	target = kunit_kzalloc(test, sizeof(*target), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, target);
@@ -15074,11 +15007,7 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 	unsigned long flags;
 	bool quarantined = false;
 
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	spin_lock_init(&hw->job_lock);
-	mutex_init(&hw->run_lock);
-	INIT_LIST_HEAD(&hw->iommu_fault_events);
+	hw = rk_rga_kunit_alloc_hw(test);
 	/* A job embeds work items, so it cannot live on the stack. */
 	target = kunit_kzalloc(test, sizeof(*target), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, target);
@@ -15136,8 +15065,7 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 
 	rga = rk_rga_kunit_alloc_service(test);
 	KUNIT_ASSERT_NOT_NULL(test, rga);
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
+	hw = rk_rga_kunit_alloc_hw(test);
 	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job);
 	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
@@ -15146,11 +15074,6 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	device_initialize(dev);
 	dev->release = rk_rga_kunit_device_release;
 	KUNIT_ASSERT_EQ(test, dev_set_name(dev, "rga-rewrite-kunit"), 0);
-	mutex_init(&hw->run_lock);
-	spin_lock_init(&hw->job_lock);
-	init_waitqueue_head(&hw->idle);
-	INIT_LIST_HEAD(&hw->job_queue);
-	INIT_DELAYED_WORK(&hw->timeout_work, rk_rga_hw_timeout_work);
 	hw->dev = dev;
 	hw->rga = rga;
 	hw->match = &match;
@@ -15211,17 +15134,12 @@ static void rk_rga_timeout_target_replacement_kunit(struct kunit *test)
 	int ret;
 
 	/* timeout_work uses INIT_DELAYED_WORK(), so keep its owner off-stack. */
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
+	hw = rk_rga_kunit_alloc_hw(test);
 	hw->type = RK_RGA_HW_RGA3;
 	hw->rga = rk_rga_kunit_alloc_service(test);
 	KUNIT_ASSERT_NOT_NULL(test, hw->rga);
 	hw->regs = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, (void __force *)hw->regs);
-	spin_lock_init(&hw->job_lock);
-	init_waitqueue_head(&hw->idle);
-	mutex_init(&hw->run_lock);
-	INIT_DELAYED_WORK(&hw->timeout_work, rk_rga_hw_timeout_work);
 	ret = kunit_add_action_or_reset(test,
 					rk_rga_kunit_cancel_delayed_work,
 					&hw->timeout_work);
@@ -23053,6 +22971,22 @@ static int rk_rga_hw_detect_version(struct rk_rga_hw *hw, u32 *raw_version)
 					  &hw->version);
 }
 
+/* What a core needs before it can take jobs, whatever hardware it has. */
+static void rk_rga_hw_state_init(struct rk_rga_hw *hw)
+{
+	refcount_set(&hw->refs, 1);
+	atomic_set(&hw->irq_disable_depth, 0);
+	init_waitqueue_head(&hw->idle);
+	spin_lock_init(&hw->job_lock);
+	mutex_init(&hw->run_lock);
+	INIT_DELAYED_WORK(&hw->timeout_work, rk_rga_hw_timeout_work);
+	INIT_WORK(&hw->iommu_fault_work, rk_rga_hw_iommu_fault_work);
+	INIT_LIST_HEAD(&hw->iommu_fault_events);
+	INIT_LIST_HEAD(&hw->fault_node);
+	INIT_LIST_HEAD(&hw->job_queue);
+	INIT_LIST_HEAD(&hw->node);
+}
+
 static int rk_rga_hw_probe(struct platform_device *pdev)
 {
 	const struct rk_rga_hw_match *match;
@@ -23153,16 +23087,7 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 	if (hw->type == RK_RGA_HW_RGA3)
 		rk_rga_set_iommu_dma_limit(dev);
 
-	refcount_set(&hw->refs, 1);
-	atomic_set(&hw->irq_disable_depth, 0);
-	init_waitqueue_head(&hw->idle);
-	spin_lock_init(&hw->job_lock);
-	mutex_init(&hw->run_lock);
-	INIT_DELAYED_WORK(&hw->timeout_work, rk_rga_hw_timeout_work);
-	INIT_WORK(&hw->iommu_fault_work, rk_rga_hw_iommu_fault_work);
-	INIT_LIST_HEAD(&hw->iommu_fault_events);
-	INIT_LIST_HEAD(&hw->fault_node);
-	INIT_LIST_HEAD(&hw->job_queue);
+	rk_rga_hw_state_init(hw);
 	platform_set_drvdata(pdev, hw);
 
 	hw->iommu_node = of_parse_phandle(dev->of_node, "iommus", 0);
