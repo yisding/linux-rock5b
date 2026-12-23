@@ -296,6 +296,9 @@ Format rules
 - Raster and tile semiplanar 10-bit ``vir_w`` is a byte stride.  FBC ``vir_w``
   remains a pixel count.  ``act_w`` and offsets are pixels.
 - YUV rectangles and plane offsets must obey the format's chroma alignment.
+  Packed 4:2:2 rectangles start and end on an even pixel.
+- RGA2E writes RGBA/BGRA 5551 and 4444 but cannot read them; it reads the
+  ARGB/ABGR forms.
 - RGA3 active windows must meet the RK3588 68x2 floor and per-axis 1/8x..8x
   scale range.  Eligible jobs may fall back to RGA2E, whose floor is 2x2 and
   range is 1/16x..16x.
