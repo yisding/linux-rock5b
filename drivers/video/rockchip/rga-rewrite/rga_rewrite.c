@@ -8021,6 +8021,7 @@ struct rk_rga3_bitblt_profile {
 	u32 rotate_flags;
 	bool alpha_blend;
 	bool pattern_blend;
+	bool swap_layers;
 	bool color_key;
 	bool overlap_copy;
 };
@@ -21295,17 +21296,76 @@ static void rk_rga3_librga_alpha_yuv_emit_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
-	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4] &
-			  RK_RGA3_WIN0_R2Y_EN);
-	KUNIT_EXPECT_FALSE(test, cmd[RK_RGA3_WIN1_RD_CTRL_OFFSET / 4] &
+	/*
+	 * Only the source has the destination's window, so it becomes the
+	 * bottom layer, read from the origin; the pattern lands at OVLP_OFF.
+	 */
+	KUNIT_EXPECT_FALSE(test, cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4] &
 			   (RK_RGA3_WIN0_R2Y_EN | RK_RGA3_WIN0_Y2R_EN));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN1_ACT_OFF_OFFSET / 4],
-			100U | (200U << 16));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_Y_BASE_OFFSET / 4],
+			lower_32_bits(task.src.yrgb_addr));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_OFF_OFFSET / 4], 0U);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_SIZE_OFFSET / 4],
+			1380U | (920U << 16));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_DST_SIZE_OFFSET / 4],
+			1380U | (920U << 16));
+	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA3_WIN1_RD_CTRL_OFFSET / 4] &
+			  RK_RGA3_WIN0_R2Y_EN);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN1_Y_BASE_OFFSET / 4],
+			lower_32_bits(task.pat.yrgb_addr));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN1_ACT_OFF_OFFSET / 4], 0U);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN1_DST_SIZE_OFFSET / 4],
+			1280U | (720U << 16));
+	/* DST_OVER with the layers exchanged is SRC_OVER. */
+	KUNIT_ASSERT_NOT_NULL(test, job.exec_storage.plan);
+	KUNIT_EXPECT_EQ(test, job.exec_storage.plan->PD_mode,
+			RK_RGA_ALPHA_BLEND_SRC_OVER);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(RK_RGA3_ALPHA_FACTOR,
+			cmd[RK_RGA3_OVLP_TOP_ALPHA_OFFSET / 4]),
+			RK_RGA3_ALPHA_ONE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(RK_RGA3_ALPHA_FACTOR,
+			cmd[RK_RGA3_OVLP_BOT_ALPHA_OFFSET / 4]),
+			RK_RGA3_ALPHA_OPPOSITE_INVERSE);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_OVLP_CTRL_OFFSET / 4],
 			FIELD_PREP(RK_RGA3_OVLP_MODE, 0) |
 			RK_RGA3_OVLP_FIELD | RK_RGA3_OVLP_TOP_ALPHA_EN);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_OVLP_OFF_OFFSET / 4],
 			100U | (200U << 16));
+
+	/* Both images fit: the blend mode names the bottom one. */
+	task.pat = rk_rga_kunit_img(0x30000000, RK_RGA_FORMAT_RGBA_8888,
+				    1920, 1080);
+	task.pat.x_offset = 100;
+	task.pat.y_offset = 200;
+	task.pat.act_w = 1280;
+	task.pat.act_h = 720;
+	/* A decoder's AFBC picture starts a few lines down; keep that offset. */
+	task.src.y_offset = 204;
+	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_Y_BASE_OFFSET / 4],
+			lower_32_bits(task.src.yrgb_addr));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_OFF_OFFSET / 4], 4U << 16);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_SIZE_OFFSET / 4],
+			1380U | (920U << 16));
+
+	task.PD_mode = RK_RGA_ALPHA_BLEND_SRC_OVER;
+	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_Y_BASE_OFFSET / 4],
+			lower_32_bits(task.pat.yrgb_addr));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_OFF_OFFSET / 4], 0U);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN1_ACT_OFF_OFFSET / 4],
+			100U | (204U << 16));
+	KUNIT_ASSERT_NOT_NULL(test, job.exec_storage.plan);
+	KUNIT_EXPECT_EQ(test, job.exec_storage.plan->PD_mode,
+			RK_RGA_ALPHA_BLEND_SRC_OVER);
+	task.PD_mode = RK_RGA_ALPHA_BLEND_DST_OVER;
+
+	/* Neither image reaches far enough up and left to be the bottom one. */
+	task.pat.x_offset = 0;
+	task.src.x_offset = 98;
+	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), -EOPNOTSUPP);
 
 	memset(cmd, 0, sizeof(cmd));
 	task.src = rk_rga_kunit_img(0x10000000,
@@ -21439,12 +21499,12 @@ static void rk_rga3_librga_slt_alpha_emit_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_Y_BASE_OFFSET / 4],
 			lower_32_bits(task.pat.yrgb_addr));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_OFF_OFFSET / 4],
-			100U | (100U << 16));
+	/* The pattern has the destination's window and stays at the bottom. */
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_OFF_OFFSET / 4], 0U);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_SIZE_OFFSET / 4],
-			720U | (540U << 16));
+			820U | (640U << 16));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_DST_SIZE_OFFSET / 4],
-			720U | (540U << 16));
+			820U | (640U << 16));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN1_Y_BASE_OFFSET / 4],
 			lower_32_bits(task.src.yrgb_addr));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN1_ACT_OFF_OFFSET / 4],
@@ -23338,6 +23398,47 @@ rk_rga3_full_csc_is_r2y_bt709l_compat(const struct rga_req *task,
 	       src_fmt->rgb && dst_fmt->yuv;
 }
 
+/*
+ * Whether @img, read from further up and left, can cover @dst's surface from
+ * the origin to the end of its window without being scaled.  Four pixels is a
+ * step every YUV layout can start at.
+ */
+static bool rk_rga3_img_can_be_bottom(const struct rga_img_info_t *img,
+				      const struct rga_img_info_t *dst)
+{
+	return img->act_w == dst->act_w && img->act_h == dst->act_h &&
+	       img->x_offset >= dst->x_offset &&
+	       img->y_offset >= dst->y_offset &&
+	       !((img->x_offset - dst->x_offset) & 3) &&
+	       !((img->y_offset - dst->y_offset) & 3);
+}
+
+/*
+ * A three-image blend writes the bottom layer's whole window from the surface
+ * origin; OVLP_OFF only places the top layer on it.  To reach a destination
+ * window that starts elsewhere, the bottom layer is read from as far above and
+ * left of its own window.  Take the image the blend mode puts underneath, as
+ * its surroundings are the ones worth keeping, and the other if it cannot.
+ */
+static int rk_rga3_choose_blend_layers(const struct rga_req *task,
+				       struct rk_rga3_bitblt_profile *profile)
+{
+	/* The DST modes, which put the source underneath, are the even ones. */
+	bool src_below = !(task->PD_mode & 1);
+	bool src_fits = rk_rga3_img_can_be_bottom(&task->src, &task->dst);
+	bool pat_fits = rk_rga3_img_can_be_bottom(&task->pat, &task->dst);
+
+	profile->swap_layers = false;
+	if (!profile->pattern_blend ||
+	    (!task->dst.x_offset && !task->dst.y_offset))
+		return 0;
+	if (!src_fits && !pat_fits)
+		return -EOPNOTSUPP;
+
+	profile->swap_layers = src_fits && (src_below || !pat_fits);
+	return 0;
+}
+
 static int rk_rga3_validate_bitblt(const struct rga_req *task,
 				   struct rk_rga3_bitblt_profile *profile)
 {
@@ -23381,6 +23482,9 @@ static int rk_rga3_validate_bitblt(const struct rga_req *task,
 		return -EOPNOTSUPP;
 	if (profile->pattern_blend && task->pat.rotate_mode)
 		return -EOPNOTSUPP;
+	ret = rk_rga3_choose_blend_layers(task, profile);
+	if (ret)
+		return ret;
 
 	ret = rk_rga3_rotate_flags(task, &profile->rotate_flags);
 	if (ret)
@@ -23621,6 +23725,24 @@ static void rk_rga_task_plan_free(struct rk_rga_task_plan *plan)
 	kfree(plan);
 }
 
+/*
+ * Make the source the bottom layer.  The global alphas stay where they are:
+ * they belong to the layers, not the images, in the vendor driver, and ffmpeg's
+ * overlay relies on the source's value fading the image that ends up on top.
+ */
+static void rk_rga3_swap_blend_layers(struct rk_rga_task_plan *plan)
+{
+	struct rk_rga3_bitblt_profile *profile = &plan->profile.rga3_bitblt;
+
+	swap(plan->src, plan->pat);
+	swap(profile->src_fmt, profile->bg_fmt);
+	swap(profile->src_mode, profile->bg_mode);
+	/* SRC/DST modes come in pairs; XOR and CLEAR treat both layers alike. */
+	if (plan->PD_mode >= RK_RGA_ALPHA_BLEND_SRC &&
+	    plan->PD_mode < RK_RGA_ALPHA_BLEND_XOR)
+		plan->PD_mode = ((plan->PD_mode - 1) ^ 1) + 1;
+}
+
 static int rk_rga_task_plan_build(struct rk_rga_job *job,
 				  enum rk_rga_hw_type hw_type)
 {
@@ -23652,6 +23774,8 @@ static int rk_rga_task_plan_build(struct rk_rga_job *job,
 		}
 		ret = rk_rga3_validate_bitblt(validate_task,
 					      &plan->profile.rga3_bitblt);
+		if (!ret && plan->profile.rga3_bitblt.swap_layers)
+			rk_rga3_swap_blend_layers(plan);
 	} else if (hw_type == RK_RGA_HW_RGA2) {
 		switch (task->render_mode) {
 		case RK_RGA_RENDER_BITBLT:
@@ -25365,26 +25489,24 @@ static int rk_rga3_emit_alpha_bitblt(struct rk_rga_job *job,
 				     const struct rk_rga_task_plan *task,
 				     const struct rk_rga3_bitblt_profile *profile)
 {
-	const struct rga_img_info_t *bg;
-	struct rga_img_info_t rotated_bg;
-	u32 bg_dst_w = task->dst.act_w;
-	u32 bg_dst_h = task->dst.act_h;
+	struct rga_img_info_t bg = profile->pattern_blend ? task->pat :
+							    task->dst;
 	int ret;
 
-	bg = profile->pattern_blend ? &task->pat : &task->dst;
-	if (!profile->pattern_blend &&
-	    (profile->rotate_flags & RK_RGA3_ROT_BIT_ROT_90)) {
-		rotated_bg = *bg;
-		rotated_bg.act_w = task->dst.act_h;
-		rotated_bg.act_h = task->dst.act_w;
-		bg = &rotated_bg;
-		bg_dst_w = task->dst.act_h;
-		bg_dst_h = task->dst.act_w;
+	if (profile->pattern_blend) {
+		/* See rk_rga3_choose_blend_layers(). */
+		bg.x_offset -= task->dst.x_offset;
+		bg.y_offset -= task->dst.y_offset;
+		bg.act_w += task->dst.x_offset;
+		bg.act_h += task->dst.y_offset;
+	} else if (profile->rotate_flags & RK_RGA3_ROT_BIT_ROT_90) {
+		swap(bg.act_w, bg.act_h);
 	}
 
-	ret = rk_rga3_emit_read_window(job, bg, &profile->bg_fmt,
+	/* The bottom layer is never scaled. */
+	ret = rk_rga3_emit_read_window(job, &bg, &profile->bg_fmt,
 				       &profile->dst_fmt, profile->bg_mode, 0,
-				       bg_dst_w, bg_dst_h,
+				       bg.act_w, bg.act_h,
 				       RK_RGA3_WIN0_RD_CTRL_OFFSET, true,
 				       task->yuv2rgb_mode, true);
 	if (ret)
