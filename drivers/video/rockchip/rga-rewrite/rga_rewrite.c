@@ -1105,6 +1105,7 @@ struct rk_rga_userptr_view {
 	struct rk_rga_service *rga;
 	struct page **pages;
 	struct rk_rga_userptr_shadow_page shadows[2];
+	enum dma_data_direction dma_dir;
 	u32 page_count;
 	u8 shadow_count;
 	bool shadow_head;
@@ -1165,15 +1166,6 @@ struct rk_rga_job_mapping {
 	bool userptr;
 	bool iommu_mapped;
 	bool rga2_mmu_required;
-	enum {
-		RK_RGA_EXEC_MAP_DIRECT,
-		RK_RGA_EXEC_MAP_STAGED,
-	} mode;
-	enum {
-		RK_RGA_EXEC_COPY_NONE,
-		RK_RGA_EXEC_COPY_DMA_API,
-		RK_RGA_EXEC_COPY_USERPTR_SHADOW,
-	} copy_owner;
 };
 
 enum rk_rga2_mmu_channel {
@@ -3096,7 +3088,9 @@ static void rk_rga_unmap_userptr_sgt(struct rk_rga_service *rga,
 		rk_rga_unmap_userptr_iommu(rga, domain, iova, iova_size,
 					   page_offset);
 	else
-		dma_unmap_sgtable(dev, sgt, DMA_BIDIRECTIONAL, attrs);
+		dma_unmap_sgtable(dev, sgt,
+				  view ? view->dma_dir : DMA_BIDIRECTIONAL,
+				  attrs);
 
 	sg_free_table(sgt);
 	kfree(sgt);
@@ -4366,8 +4360,6 @@ rk_rga_find_userptr_import(struct rk_rga_import **imports, u32 import_count,
 			*import_out = import;
 			return 0;
 		}
-		if (rk_rga_userptr_backing_overlaps(import, candidate))
-			return -EOPNOTSUPP;
 	}
 
 	return 0;
@@ -4883,6 +4875,37 @@ rk_rga_dmabuf_destination_copyback_safe(
 	return true;
 }
 
+/*
+ * Two USERPTR imports with equal backing are one import by now.  Any other
+ * overlap means two mappings, with their own bounce and shadow copies, of the
+ * same bytes.  Tasks map and unmap in turn and readers write nothing back, so
+ * that is only unsafe between a destination plane and another plane of the
+ * same task.
+ */
+static bool
+rk_rga_task_writes_overlapping_userptr(const struct rk_rga_task_imports *imports)
+{
+	const struct rk_rga_import *planes[] = {
+		imports->dst.yrgb, imports->dst.uv, imports->dst.v,
+		imports->src.yrgb, imports->src.uv, imports->src.v,
+		imports->pat.yrgb, imports->pat.uv, imports->pat.v,
+	};
+
+	for (u32 i = 0; i < 3; i++) {
+		if (!planes[i] || planes[i]->type != RK_RGA_IMPORT_USERPTR)
+			continue;
+		for (u32 j = i + 1; j < ARRAY_SIZE(planes); j++) {
+			if (planes[j] && planes[j] != planes[i] &&
+			    planes[j]->type == RK_RGA_IMPORT_USERPTR &&
+			    rk_rga_userptr_backing_overlaps(planes[i],
+							    planes[j]))
+				return true;
+		}
+	}
+
+	return false;
+}
+
 static int
 rk_rga_validate_task_import_aliases(const struct rga_req *task,
 				    const struct rk_rga_task_imports *imports)
@@ -4895,6 +4918,8 @@ rk_rga_validate_task_import_aliases(const struct rga_req *task,
 	 * duplicated fds canonicalized to it) has one mapping and copyback.
 	 */
 	if (!rk_rga_dmabuf_destination_copyback_safe(&imports->dst))
+		return -EOPNOTSUPP;
+	if (rk_rga_task_writes_overlapping_userptr(imports))
 		return -EOPNOTSUPP;
 
 	if (task->render_mode != RK_RGA_RENDER_BITBLT &&
@@ -5130,7 +5155,7 @@ static void rk_rga_put_import_array(struct rk_rga_import **imports,
 
 static void
 rk_rga_sync_raw_userptr_sgt(struct device *dev, struct sg_table *sgt,
-			    bool for_device)
+			    enum dma_data_direction dma_dir, bool for_device)
 {
 	struct scatterlist *sg;
 	unsigned int i;
@@ -5147,10 +5172,10 @@ rk_rga_sync_raw_userptr_sgt(struct device *dev, struct sg_table *sgt,
 	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
 		if (for_device)
 			arch_sync_dma_for_device(sg_phys(sg), sg->length,
-						 DMA_BIDIRECTIONAL);
+						 dma_dir);
 		else
 			arch_sync_dma_for_cpu(sg_phys(sg), sg->length,
-					      DMA_BIDIRECTIONAL);
+					      dma_dir);
 	}
 }
 
@@ -5172,18 +5197,20 @@ rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
 	if (for_device) {
 		rk_rga_userptr_view_copy(view, true);
 		if (iommu_mapped)
-			rk_rga_sync_raw_userptr_sgt(dev, sgt, true);
+			rk_rga_sync_raw_userptr_sgt(dev, sgt, view->dma_dir,
+						    true);
 		else
-			dma_sync_sgtable_for_device(dev, sgt,
-						    DMA_BIDIRECTIONAL);
+			dma_sync_sgtable_for_device(dev, sgt, view->dma_dir);
 		view->cpu_owned = false;
 	} else {
 		if (iommu_mapped)
-			rk_rga_sync_raw_userptr_sgt(dev, sgt, false);
+			rk_rga_sync_raw_userptr_sgt(dev, sgt, view->dma_dir,
+						    false);
 		else
-			dma_sync_sgtable_for_cpu(dev, sgt,
-						 DMA_BIDIRECTIONAL);
-		rk_rga_userptr_view_copy(view, false);
+			dma_sync_sgtable_for_cpu(dev, sgt, view->dma_dir);
+		/* A source's shadows only hold what the CPU put there. */
+		if (view->dma_dir != DMA_TO_DEVICE)
+			rk_rga_userptr_view_copy(view, false);
 		view->cpu_owned = true;
 	}
 }
@@ -5482,6 +5509,7 @@ static int rk_rga_task_exec_alloc_cmd(struct rk_rga_task_exec *exec,
 
 static int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 				  struct device *dev,
+				  enum dma_data_direction dma_dir,
 				  struct sg_table **sgt_out,
 				  struct rk_rga_userptr_view **view_out,
 				  dma_addr_t *iova_out,
@@ -5490,6 +5518,28 @@ static int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 				  bool *iommu_mapped_out,
 				  bool allow_rga2_mmu,
 				  bool *rga2_mmu_out);
+
+/*
+ * RGA may read destination pixels for blending and overlap handling, so every
+ * destination mapping is bidirectional.  A source mapping must not be: its
+ * bounce or shadow copy would be written back over memory that the CPU, or
+ * another mapping of the same pages, has changed since.
+ */
+static enum dma_data_direction
+rk_rga_job_import_dma_dir(const struct rk_rga_job *job,
+			  const struct rk_rga_import *import)
+{
+	const struct rk_rga_img_imports *dst;
+
+	if (!job->task_imports || job->current_task >= job->task_count)
+		return DMA_TO_DEVICE;
+	dst = &job->task_imports[job->current_task].dst;
+	if (dst->yrgb == import || dst->uv == import || dst->v == import)
+		return DMA_BIDIRECTIONAL;
+
+	return DMA_TO_DEVICE;
+}
+
 static int rk_rga_job_map_import(struct rk_rga_job *job,
 				 struct rk_rga_import *import,
 				 struct rk_rga_hw *hw,
@@ -5530,6 +5580,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		return -ENOMEM;
 	exec->mappings = mappings;
 	refcount_inc(&hw->refs);
+	dma_dir = rk_rga_job_import_dma_dir(job, import);
 
 	if (import->type == RK_RGA_IMPORT_USERPTR) {
 		dma_addr_t mapped_iova;
@@ -5541,7 +5592,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 
 		if (hw->type == RK_RGA_HW_RGA2)
 			atomic_inc(&job->rga->userptr_rga2_map_attempt_count);
-		ret = rk_rga_map_userptr_sgt(import, dev, &sgt,
+		ret = rk_rga_map_userptr_sgt(import, dev, dma_dir, &sgt,
 					     &view,
 					     &mapped_iova, &domain,
 					     &iova_size, &iommu_mapped,
@@ -5570,33 +5621,15 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 			.iova = mapped_iova,
 			.iova_size = iova_size,
 			.page_offset = import->page_offset,
+			.dma_dir = dma_dir,
 			.userptr = true,
 			.iommu_mapped = iommu_mapped,
 			.rga2_mmu_required = rga2_mmu,
-			.mode = RK_RGA_EXEC_MAP_DIRECT,
-			.copy_owner = view->shadow_count ?
-				RK_RGA_EXEC_COPY_USERPTR_SHADOW :
-				RK_RGA_EXEC_COPY_NONE,
 		};
 		*iova = exec->mappings[exec->mapping_count].iova;
 		exec->mapping_count = count;
 
 		return 0;
-	}
-
-	dma_dir = DMA_TO_DEVICE;
-	if (job->task_imports && job->current_task < job->task_count) {
-		struct rk_rga_img_imports *dst =
-			&job->task_imports[job->current_task].dst;
-
-		/*
-		 * RGA may read destination pixels for blending and overlap
-		 * handling, so every destination mapping is bidirectional.
-		 * Source-only mappings must not copy a stale bounce buffer back
-		 * over a destination that aliases through another DMA-BUF.
-		 */
-		if (dst->yrgb == import || dst->uv == import || dst->v == import)
-			dma_dir = DMA_BIDIRECTIONAL;
 	}
 
 	/*
@@ -5695,9 +5728,6 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		.dmabuf_extent_count = dmabuf_extent_count,
 		.dma_dir = dma_dir,
 		.rga2_mmu_required = rga2_mmu,
-		.mode = RK_RGA_EXEC_MAP_DIRECT,
-		.copy_owner = dma_dir == DMA_BIDIRECTIONAL ?
-			RK_RGA_EXEC_COPY_DMA_API : RK_RGA_EXEC_COPY_NONE,
 	};
 	exec->mapping_count = count;
 	mutex_unlock(&import->map_lock);
@@ -15642,6 +15672,10 @@ static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 	struct rk_rga_import *duplicate;
 	struct rk_rga_import *imports[1];
 	struct rk_rga_import *match = NULL;
+	struct rk_rga_task_imports planes = {};
+	struct rga_req task = {
+		.render_mode = RK_RGA_RENDER_BITBLT,
+	};
 
 	fixture = kunit_kcalloc(test, 6, sizeof(*fixture), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, fixture);
@@ -15707,37 +15741,58 @@ static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 			0);
 	KUNIT_EXPECT_PTR_EQ(test, match, NULL);
 
-	/* Any physical-byte overlap short of exact logical identity rejects. */
+	/*
+	 * A partial overlap is a separate import.  Tasks take turns, so one
+	 * task may write what another reads, and readers may share; only a task
+	 * that writes bytes it also maps through another import is refused.
+	 */
 	candidate->pages = partial_pages;
 	candidate->userptr_extents = partial_extents;
 	match = NULL;
-	KUNIT_EXPECT_EQ(test,
+	KUNIT_ASSERT_EQ(test,
 			rk_rga_find_userptr_import(imports,
 						   ARRAY_SIZE(imports),
 						   candidate, &match),
-			-EOPNOTSUPP);
+			0);
 	KUNIT_EXPECT_PTR_EQ(test, match, NULL);
+	planes.src.yrgb = first;
+	planes.dst.yrgb = candidate;
+	KUNIT_EXPECT_EQ(test,
+			rk_rga_validate_task_import_aliases(&task, &planes),
+			-EOPNOTSUPP);
+	planes.dst.yrgb = tail;
+	planes.pat.yrgb = candidate;
+	KUNIT_EXPECT_EQ(test,
+			rk_rga_validate_task_import_aliases(&task, &planes), 0);
+	planes.pat.yrgb = NULL;
+	planes.dst.yrgb = first;
+	planes.dst.uv = candidate;
+	planes.src.yrgb = tail;
+	KUNIT_EXPECT_EQ(test,
+			rk_rga_validate_task_import_aliases(&task, &planes),
+			-EOPNOTSUPP);
+	planes.dst.uv = NULL;
 
 	/* Equal coverage in a different logical page order is still unsafe. */
 	candidate->pages = reordered_pages;
 	candidate->userptr_extents = reordered_extents;
 	match = NULL;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_find_userptr_import(imports,
-						   ARRAY_SIZE(imports),
-						   candidate, &match),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_PTR_EQ(test, match, NULL);
-
-	/* Sharing a page is safe when the covered byte intervals are disjoint. */
-	imports[0] = head;
-	match = NULL;
 	KUNIT_ASSERT_EQ(test,
 			rk_rga_find_userptr_import(imports,
 						   ARRAY_SIZE(imports),
-						   tail, &match),
+						   candidate, &match),
 			0);
 	KUNIT_EXPECT_PTR_EQ(test, match, NULL);
+	planes.src.yrgb = candidate;
+	KUNIT_EXPECT_EQ(test,
+			rk_rga_validate_task_import_aliases(&task, &planes),
+			-EOPNOTSUPP);
+
+	/* Sharing a page is safe when the covered byte intervals are disjoint. */
+	planes.src.yrgb = head;
+	planes.dst.yrgb = tail;
+	KUNIT_EXPECT_EQ(test,
+			rk_rga_validate_task_import_aliases(&task, &planes), 0);
 
 	/* Extent construction preserves per-page byte coverage while sorting. */
 	KUNIT_ASSERT_EQ(test, rk_rga_userptr_build_extents(built), 0);
@@ -16342,6 +16397,19 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, img_imports.uv, y);
 	KUNIT_EXPECT_PTR_EQ(test, img_imports.v, NULL);
 	KUNIT_EXPECT_FALSE(test, rk_rga_img_has_addr(&img));
+
+	/* Only the running task's destination is mapped for writing. */
+	task_imports.src.yrgb = y;
+	task_imports.src.uv = uv;
+	task_imports.dst.yrgb = dst;
+	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(&job, uv),
+			DMA_TO_DEVICE);
+	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(&job, dst),
+			DMA_BIDIRECTIONAL);
+	task_imports.dst.uv = uv;
+	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(&job, uv),
+			DMA_BIDIRECTIONAL);
+	memset(&task_imports, 0, sizeof(task_imports));
 
 	/* An explicit UV plane mapped at address zero still has an identity. */
 	KUNIT_ASSERT_EQ(test,
@@ -17155,9 +17223,13 @@ static void rk_rga_userptr_shadow_copy_kunit(struct kunit *test)
 {
 	struct rk_rga_userptr_view view = { .shadow_count = 1 };
 	struct rk_rga_userptr_shadow_page *shadow = &view.shadows[0];
+	struct sg_table sgt = {};
+	struct device *dev;
 	u8 *original;
 	u8 *copy;
 
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
 	view.rga = rk_rga_kunit_alloc_service(test);
 	KUNIT_ASSERT_NOT_NULL(test, view.rga);
 	KUNIT_EXPECT_FALSE(test, rk_rga_userptr_sync_needed(&view, true));
@@ -17202,6 +17274,17 @@ static void rk_rga_userptr_shadow_copy_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, original[17], (u8)0xc3);
 	KUNIT_EXPECT_EQ(test, original[47], (u8)0xc3);
 	KUNIT_EXPECT_EQ(test, original[48], (u8)0xa5);
+	/* The CPU may have moved on by the time a source is handed back. */
+	memset(original + shadow->offset, 0x77, shadow->length);
+	kunmap_local(original);
+
+	view.dma_dir = DMA_TO_DEVICE;
+	view.cpu_owned = false;
+	rk_rga_sync_userptr_sgt(dev, &sgt, &view, true, false);
+	KUNIT_EXPECT_TRUE(test, view.cpu_owned);
+	original = kmap_local_page(shadow->original);
+	KUNIT_EXPECT_EQ(test, original[17], (u8)0x77);
+	KUNIT_EXPECT_EQ(test, original[47], (u8)0x77);
 	kunmap_local(original);
 
 	__free_page(shadow->shadow);
@@ -27528,6 +27611,7 @@ static int rk_rga_import_buffer_size(const struct rga_external_buffer *buffer,
 
 static int rk_rga_map_userptr_sgt_iommu(struct rk_rga_import *import,
 					struct device *dev,
+					enum dma_data_direction dma_dir,
 					struct sg_table *sgt,
 					dma_addr_t *iova_out,
 					struct iommu_domain **domain_out,
@@ -27555,7 +27639,7 @@ static int rk_rga_map_userptr_sgt_iommu(struct rk_rga_import *import,
 	if (ret)
 		goto err_free_aligned_sgt;
 
-	prot = rk_rga_iommu_prot(dev, DMA_BIDIRECTIONAL);
+	prot = rk_rga_iommu_prot(dev, dma_dir);
 	if (!prot) {
 		ret = -EINVAL;
 		goto err_free_iova;
@@ -27597,6 +27681,7 @@ err_free_aligned_sgt:
 
 static int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 				  struct device *dev,
+				  enum dma_data_direction dma_dir,
 				  struct sg_table **sgt_out,
 				  struct rk_rga_userptr_view **view_out,
 				  dma_addr_t *iova_out,
@@ -27621,6 +27706,7 @@ static int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 	ret = rk_rga_userptr_view_create(import, dev, &view);
 	if (ret)
 		return ret;
+	view->dma_dir = dma_dir;
 
 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
 	if (!sgt) {
@@ -27645,7 +27731,7 @@ static int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 	if (ret)
 		goto err_free_sgt;
 
-	ret = dma_map_sgtable(dev, sgt, DMA_BIDIRECTIONAL, 0);
+	ret = dma_map_sgtable(dev, sgt, dma_dir, 0);
 	if (ret)
 		goto err_free_table;
 
@@ -27653,7 +27739,7 @@ static int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 	ret = rk_rga_check_dma_sgt(sgt, "userptr", import->size, iova_out,
 				   false);
 	if (!ret && !force_iommu) {
-		dma_sync_sgtable_for_cpu(dev, sgt, DMA_BIDIRECTIONAL);
+		dma_sync_sgtable_for_cpu(dev, sgt, dma_dir);
 		view->cpu_owned = true;
 		*sgt_out = sgt;
 		*view_out = view;
@@ -27667,7 +27753,7 @@ static int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 		 * include SWIOTLB storage, and the internal RGA MMU page table
 		 * must point at exactly those device-visible addresses.
 		 */
-		dma_sync_sgtable_for_cpu(dev, sgt, DMA_BIDIRECTIONAL);
+		dma_sync_sgtable_for_cpu(dev, sgt, dma_dir);
 		view->cpu_owned = true;
 		*iova_out = 0;
 		*sgt_out = sgt;
@@ -27685,14 +27771,14 @@ static int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 	 * copy-back in dma_unmap_sgtable() would overwrite the device's output
 	 * with a pre-job snapshot.
 	 */
-	dma_unmap_sgtable(dev, sgt, DMA_BIDIRECTIONAL, 0);
+	dma_unmap_sgtable(dev, sgt, dma_dir, 0);
 	rk_rga_reset_sgt_dma_state(sgt);
 
 	if (ret && ret != -EOPNOTSUPP && ret != -EOVERFLOW)
 		goto err_free_table;
 
 	atomic_inc(&import->rga->route_b_attempt_count);
-	ret = rk_rga_map_userptr_sgt_iommu(import, dev, sgt, iova_out,
+	ret = rk_rga_map_userptr_sgt_iommu(import, dev, dma_dir, sgt, iova_out,
 					   domain_out, iova_size_out);
 	if (ret)
 		goto err_free_table;
