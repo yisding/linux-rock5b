@@ -21436,95 +21436,54 @@ static void rk_rga2_emit_update_palette(struct rk_rga_job *job,
 			 lower_32_bits(task->pat.yrgb_addr));
 }
 
-static u32 rk_rga2_alpha_bitmap_ctrl1(void)
+static u32 rk_rga2_alpha_ctrl0(const struct rga_req *task)
 {
-	u32 color_ctrl;
-	u32 alpha_ctrl;
-
-	color_ctrl = FIELD_PREP(GENMASK(0, 0),
-				RK_RGA2_ALPHA_NO_PRE_MULTIPLIED) |
-		     FIELD_PREP(GENMASK(1, 1),
-				RK_RGA2_ALPHA_NO_PRE_MULTIPLIED) |
-		     FIELD_PREP(GENMASK(4, 2), RK_RGA2_ALPHA_ONE) |
-		     FIELD_PREP(GENMASK(7, 5),
-				RK_RGA2_ALPHA_OPPOSITE_INVERSE) |
-		     FIELD_PREP(GENMASK(11, 10), RK_RGA2_ALPHA_PER_PIXEL) |
-		     FIELD_PREP(GENMASK(13, 12), RK_RGA2_ALPHA_PER_PIXEL) |
-		     FIELD_PREP(GENMASK(14, 14), RK_RGA2_ALPHA_STRAIGHT) |
-		     FIELD_PREP(GENMASK(15, 15), RK_RGA2_ALPHA_STRAIGHT);
-	alpha_ctrl = FIELD_PREP(GENMASK(2, 0), RK_RGA2_ALPHA_ONE) |
-		     FIELD_PREP(GENMASK(5, 3),
-				RK_RGA2_ALPHA_OPPOSITE_INVERSE) |
-		     FIELD_PREP(GENMASK(9, 8), RK_RGA2_ALPHA_PER_PIXEL) |
-		     FIELD_PREP(GENMASK(11, 10), RK_RGA2_ALPHA_PER_PIXEL) |
-		     FIELD_PREP(GENMASK(12, 12), RK_RGA2_ALPHA_STRAIGHT) |
-		     FIELD_PREP(GENMASK(13, 13), RK_RGA2_ALPHA_STRAIGHT);
-
-	return color_ctrl | (alpha_ctrl << 16);
+	return FIELD_PREP(RK_RGA2_ALPHA_ROP_0, task->alpha_rop_flag) |
+	       FIELD_PREP(RK_RGA2_ALPHA_ROP_SEL, task->alpha_rop_flag >> 1) |
+	       FIELD_PREP(RK_RGA2_ALPHA_ROP_MODE, task->alpha_rop_mode);
 }
 
-static u32 rk_rga2_osd_alpha_ctrl1(void)
+/* The engine blends colour (M0) and alpha (M1) by the same rule here. */
+static u32 rk_rga2_alpha_ctrl1(u32 src_color, u32 dst_factor, u32 src_factor,
+			       u32 dst_blend, u32 src_blend)
 {
-	u32 color_ctrl;
-	u32 alpha_ctrl;
-
-	color_ctrl = FIELD_PREP(GENMASK(0, 0),
-				RK_RGA2_ALPHA_NO_PRE_MULTIPLIED) |
-		     FIELD_PREP(GENMASK(1, 1), RK_RGA2_ALPHA_PRE_MULTIPLIED) |
-		     FIELD_PREP(GENMASK(4, 2), RK_RGA2_ALPHA_ONE) |
-		     FIELD_PREP(GENMASK(7, 5),
-				RK_RGA2_ALPHA_OPPOSITE_INVERSE) |
-		     FIELD_PREP(GENMASK(11, 10), RK_RGA2_ALPHA_PER_PIXEL) |
-		     FIELD_PREP(GENMASK(13, 12), RK_RGA2_ALPHA_PER_PIXEL) |
-		     FIELD_PREP(GENMASK(14, 14), RK_RGA2_ALPHA_STRAIGHT) |
-		     FIELD_PREP(GENMASK(15, 15), RK_RGA2_ALPHA_STRAIGHT);
-	alpha_ctrl = FIELD_PREP(GENMASK(2, 0), RK_RGA2_ALPHA_ONE) |
-		     FIELD_PREP(GENMASK(5, 3),
-				RK_RGA2_ALPHA_OPPOSITE_INVERSE) |
-		     FIELD_PREP(GENMASK(9, 8), RK_RGA2_ALPHA_PER_PIXEL) |
-		     FIELD_PREP(GENMASK(11, 10), RK_RGA2_ALPHA_PER_PIXEL) |
-		     FIELD_PREP(GENMASK(12, 12), RK_RGA2_ALPHA_STRAIGHT) |
-		     FIELD_PREP(GENMASK(13, 13), RK_RGA2_ALPHA_STRAIGHT);
-
-	return color_ctrl | (alpha_ctrl << 16);
-}
-
-static u32
-rk_rga2_color_key_alpha_ctrl1(const struct rk_rga2_bitblt_profile *profile)
-{
-	u32 src_blend = profile->src_fmt.alpha ? RK_RGA2_ALPHA_PER_PIXEL :
-			RK_RGA2_ALPHA_GLOBAL;
-	u32 dst_blend = profile->dst_fmt.alpha ? RK_RGA2_ALPHA_PER_PIXEL :
-			RK_RGA2_ALPHA_GLOBAL;
-
 	return FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_COLOR_M0,
 			  RK_RGA2_ALPHA_NO_PRE_MULTIPLIED) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_COLOR_M0,
-			  RK_RGA2_ALPHA_NO_PRE_MULTIPLIED) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_FACTOR_M0,
-			  RK_RGA2_ALPHA_ZERO) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_FACTOR_M0,
-			  RK_RGA2_ALPHA_ONE) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_ALPHA_CAL_M0, 0) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_ALPHA_CAL_M0, 0) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_COLOR_M0, src_color) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_FACTOR_M0, dst_factor) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_FACTOR_M0, src_factor) |
 	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_BLEND_M0, dst_blend) |
 	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_BLEND_M0, src_blend) |
 	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_ALPHA_M0,
 			  RK_RGA2_ALPHA_STRAIGHT) |
 	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_ALPHA_M0,
 			  RK_RGA2_ALPHA_STRAIGHT) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_FACTOR_M1,
-			  RK_RGA2_ALPHA_ZERO) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_FACTOR_M1,
-			  RK_RGA2_ALPHA_ONE) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_ALPHA_CAL_M1, 0) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_ALPHA_CAL_M1, 0) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_FACTOR_M1, dst_factor) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_FACTOR_M1, src_factor) |
 	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_BLEND_M1, dst_blend) |
 	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_BLEND_M1, src_blend) |
 	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_ALPHA_M1,
 			  RK_RGA2_ALPHA_STRAIGHT) |
 	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_ALPHA_M1,
 			  RK_RGA2_ALPHA_STRAIGHT);
+}
+
+static u32 rk_rga2_alpha_bitmap_ctrl1(void)
+{
+	return rk_rga2_alpha_ctrl1(RK_RGA2_ALPHA_NO_PRE_MULTIPLIED,
+				   RK_RGA2_ALPHA_ONE,
+				   RK_RGA2_ALPHA_OPPOSITE_INVERSE,
+				   RK_RGA2_ALPHA_PER_PIXEL,
+				   RK_RGA2_ALPHA_PER_PIXEL);
+}
+
+static u32 rk_rga2_osd_alpha_ctrl1(void)
+{
+	return rk_rga2_alpha_ctrl1(RK_RGA2_ALPHA_PRE_MULTIPLIED,
+				   RK_RGA2_ALPHA_ONE,
+				   RK_RGA2_ALPHA_OPPOSITE_INVERSE,
+				   RK_RGA2_ALPHA_PER_PIXEL,
+				   RK_RGA2_ALPHA_PER_PIXEL);
 }
 
 static void rk_rga2_emit_src1_base(struct rk_rga_job *job,
@@ -21542,18 +21501,16 @@ static void rk_rga2_emit_src1_base(struct rk_rga_job *job,
 
 static void
 rk_rga2_emit_color_key(struct rk_rga_job *job,
-		       const struct rga_req *task,
-		       const struct rk_rga2_bitblt_profile *profile)
+		       const struct rga_req *task)
 {
 	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
-			 FIELD_PREP(RK_RGA2_ALPHA_ROP_0,
-				    task->alpha_rop_flag) |
-			 FIELD_PREP(RK_RGA2_ALPHA_ROP_SEL,
-				    task->alpha_rop_flag >> 1) |
-			 FIELD_PREP(RK_RGA2_ALPHA_ROP_MODE,
-				    task->alpha_rop_mode));
+			 rk_rga2_alpha_ctrl0(task));
 	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
-			 rk_rga2_color_key_alpha_ctrl1(profile));
+			 rk_rga2_alpha_ctrl1(RK_RGA2_ALPHA_NO_PRE_MULTIPLIED,
+					     RK_RGA2_ALPHA_ZERO,
+					     RK_RGA2_ALPHA_ONE,
+					     RK_RGA2_ALPHA_PER_PIXEL,
+					     RK_RGA2_ALPHA_PER_PIXEL));
 }
 
 static void rk_rga2_emit_alpha_bitmap(struct rk_rga_job *job,
@@ -21568,12 +21525,7 @@ static void rk_rga2_emit_alpha_bitmap(struct rk_rga_job *job,
 	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET,
 			 (u32)task->rgba5551_alpha.alpha1 << 24);
 	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
-			 FIELD_PREP(RK_RGA2_ALPHA_ROP_0,
-				    task->alpha_rop_flag) |
-			 FIELD_PREP(RK_RGA2_ALPHA_ROP_SEL,
-				    task->alpha_rop_flag >> 1) |
-			 FIELD_PREP(RK_RGA2_ALPHA_ROP_MODE,
-				    task->alpha_rop_mode));
+			 rk_rga2_alpha_ctrl0(task));
 	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
 			 rk_rga2_alpha_bitmap_ctrl1());
 }
@@ -21621,12 +21573,7 @@ static void rk_rga2_emit_osd(struct rk_rga_job *job,
 			   mode->unfix_index);
 
 	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
-			 FIELD_PREP(RK_RGA2_ALPHA_ROP_0,
-				    task->alpha_rop_flag) |
-			 FIELD_PREP(RK_RGA2_ALPHA_ROP_SEL,
-				    task->alpha_rop_flag >> 1) |
-			 FIELD_PREP(RK_RGA2_ALPHA_ROP_MODE,
-				    task->alpha_rop_mode));
+			 rk_rga2_alpha_ctrl0(task));
 	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
 			 rk_rga2_osd_alpha_ctrl1());
 	rk_rga_cmd_write(job, RK_RGA2_OSD_CTRL0_OFFSET, ctrl0);
@@ -21701,16 +21648,11 @@ static void rk_rga2_emit_simple_bitblt(struct rk_rga_job *job,
 				 &profile->pat_layout);
 		break;
 	case RK_RGA2_FEATURE_COLOR_KEY:
-		rk_rga2_emit_color_key(job, task, profile);
+		rk_rga2_emit_color_key(job, task);
 		break;
 	case RK_RGA2_FEATURE_ROP:
 		rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
-				 FIELD_PREP(RK_RGA2_ALPHA_ROP_0,
-					    task->alpha_rop_flag) |
-				 FIELD_PREP(RK_RGA2_ALPHA_ROP_SEL,
-					    task->alpha_rop_flag >> 1) |
-				 FIELD_PREP(RK_RGA2_ALPHA_ROP_MODE,
-					    task->alpha_rop_mode) |
+				 rk_rga2_alpha_ctrl0(task) |
 				 FIELD_PREP(RK_RGA2_ALPHA_ROP_ENDIAN,
 					    (task->endian_mode >> 1) & 0x1));
 		rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);
