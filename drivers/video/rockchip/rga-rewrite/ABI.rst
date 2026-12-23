@@ -241,6 +241,12 @@ CSC                   Native limited/full-range selector modes.  Full-CSC
 Alpha                 A+B composition for the listed RGB and semiplanar paths.
                       Pattern blend requires alpha, equal pattern/destination
                       size, and no pattern-image or main-image transform.
+                      With a destination offset, the source or the pattern
+                      must have the destination's size and at least its
+                      offset, by a multiple of four pixels.  That image is
+                      read from as far above and left of its window, so the
+                      destination there is overwritten from it.  If both
+                      qualify, it is the one the blend mode puts underneath.
                       Porter-Duff:
                       SRC, DST, SRC_OVER, DST_OVER, SRC_IN, DST_IN, SRC_OUT,
                       DST_OUT, SRC_ATOP, DST_ATOP, XOR, and CLEAR.
