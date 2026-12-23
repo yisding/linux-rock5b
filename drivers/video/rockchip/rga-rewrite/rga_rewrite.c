@@ -1115,16 +1115,10 @@ struct rk_rga_userptr_view {
 	bool cpu_owned;
 };
 
-struct rk_rga_userptr_extent {
-	struct page *page;
-	u32 offset;
-	u32 length;
-};
-
-struct rk_rga_dmabuf_extent {
+/* One run of physically contiguous memory. */
+struct rk_rga_extent {
 	phys_addr_t start;
-	u32 logical_offset;
-	u32 length;
+	size_t length;
 };
 
 struct rk_rga_service;
@@ -1135,7 +1129,7 @@ struct rk_rga_import {
 	enum rk_rga_import_type type;
 	struct dma_buf *dmabuf;
 	struct page **pages;
-	struct rk_rga_userptr_extent *userptr_extents;
+	struct rk_rga_extent *userptr_extents;
 	dma_addr_t iova;
 	size_t size;
 	unsigned int page_count;
@@ -1151,7 +1145,7 @@ struct rk_rga_job_mapping {
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;
 	struct rk_rga_userptr_view *userptr_view;
-	struct rk_rga_dmabuf_extent *dmabuf_extents;
+	struct rk_rga_extent *dmabuf_extents;
 	struct iommu_domain *domain;
 	dma_addr_t iova;
 	size_t iova_size;
@@ -3717,35 +3711,50 @@ rk_rga_find_dmabuf_object_import(struct rk_rga_import **imports,
 	return NULL;
 }
 
-static int rk_rga_dmabuf_extent_cmp(const void *left, const void *right)
+static void rk_rga_extent_append(struct rk_rga_extent *extents, u32 *count,
+				 phys_addr_t start, size_t length)
 {
-	const struct rk_rga_dmabuf_extent *a = left;
-	const struct rk_rga_dmabuf_extent *b = right;
+	if (*count && extents[*count - 1].start +
+		      extents[*count - 1].length == start)
+		extents[*count - 1].length += length;
+	else
+		extents[(*count)++] = (struct rk_rga_extent) { start, length };
+}
 
-	if (a->start != b->start)
-		return a->start < b->start ? -1 : 1;
-	if (a->logical_offset != b->logical_offset)
-		return a->logical_offset < b->logical_offset ? -1 : 1;
-	if (a->length != b->length)
-		return a->length < b->length ? -1 : 1;
+static int rk_rga_extent_cmp(const void *left, const void *right)
+{
+	const struct rk_rga_extent *a = left;
+	const struct rk_rga_extent *b = right;
+
+	return cmp_int(a->start, b->start);
+}
+
+/* Sort the extents of one buffer; refuse one that repeats some memory. */
+static int rk_rga_extents_sort(struct rk_rga_extent *extents, u32 count)
+{
+	sort(extents, count, sizeof(*extents), rk_rga_extent_cmp, NULL);
+	for (u32 i = 1; i < count; i++) {
+		if (extents[i - 1].start + extents[i - 1].length >
+		    extents[i].start)
+			return -EOPNOTSUPP;
+	}
 
 	return 0;
 }
 
-static bool
-rk_rga_dmabuf_extents_self_overlap(
-	const struct rk_rga_dmabuf_extent *extents,
-	unsigned int extent_count)
+static bool rk_rga_extents_overlap(const struct rk_rga_extent *a, u32 a_count,
+				   const struct rk_rga_extent *b, u32 b_count)
 {
-	unsigned int i;
-
-	for (i = 1; i < extent_count; i++) {
-		const struct rk_rga_dmabuf_extent *previous = &extents[i - 1];
-		const struct rk_rga_dmabuf_extent *current_extent = &extents[i];
-		u64 previous_end = (u64)previous->start + previous->length;
-
-		if (previous_end > current_extent->start)
+	while (a_count && b_count) {
+		if (a->start + a->length <= b->start) {
+			a++;
+			a_count--;
+		} else if (b->start + b->length <= a->start) {
+			b++;
+			b_count--;
+		} else {
 			return true;
+		}
 	}
 
 	return false;
@@ -3753,28 +3762,9 @@ rk_rga_dmabuf_extents_self_overlap(
 
 static int
 rk_rga_dmabuf_build_extents(struct device *dev, struct sg_table *sgt,
-			    size_t size,
-			    struct rk_rga_dmabuf_extent **extents_out,
+			    size_t size, struct rk_rga_extent **extents_out,
 			    unsigned int *extent_count_out)
 {
-	struct rk_rga_dmabuf_extent *extents;
-	struct scatterlist *sg;
-	struct iommu_domain *domain;
-	size_t remaining;
-	size_t logical = 0;
-	size_t capacity;
-	size_t span;
-	unsigned int i;
-	u32 count = 0;
-
-	if (!dev || !sgt || !sgt->sgl || !sgt->nents || !size ||
-	    !extents_out || !extent_count_out)
-		return -EINVAL;
-	if (size > U32_MAX)
-		return -EOVERFLOW;
-	*extents_out = NULL;
-	*extent_count_out = 0;
-
 	/*
 	 * Record the targets of the exact attachment used by this job. They
 	 * remain stable until that attachment is unmapped, so they are sound
@@ -3783,177 +3773,58 @@ rk_rga_dmabuf_build_extents(struct device *dev, struct sg_table *sgt,
 	 * another attachment can use a different IOVA, bounce buffer, or
 	 * exporter-specific staging allocation for the same logical object.
 	 */
-	domain = iommu_get_domain_for_dev(dev);
-	if (!domain) {
-		extents = kvmalloc_array(sgt->nents, sizeof(*extents),
-					 GFP_KERNEL);
-		if (!extents)
-			return -ENOMEM;
-		remaining = size;
-		for_each_sgtable_dma_sg(sgt, sg, i) {
-			dma_addr_t addr = sg_dma_address(sg);
-			size_t dma_len = sg_dma_len(sg);
-			size_t length = min(remaining, dma_len);
-			u64 end;
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	struct rk_rga_extent *extents;
+	size_t remaining = size;
+	struct scatterlist *sg;
+	size_t capacity = 0;
+	unsigned int i;
+	u32 count = 0;
+	int ret;
 
-			if (!dma_len || !length ||
-			    check_add_overflow((u64)addr, (u64)length, &end) ||
-			    logical > U32_MAX || length > U32_MAX)
-				goto invalid;
-			if (count &&
-			    (u64)extents[count - 1].start +
-				    extents[count - 1].length == addr &&
-			    (u64)extents[count - 1].logical_offset +
-				    extents[count - 1].length == logical &&
-			    length <= U32_MAX - extents[count - 1].length) {
-				extents[count - 1].length += length;
-			} else {
-				extents[count++] = (struct rk_rga_dmabuf_extent) {
-					.start = addr,
-					.logical_offset = logical,
-					.length = length,
-				};
-			}
-			logical += length;
-			remaining -= length;
-			if (!remaining)
-				break;
-		}
-		if (remaining)
-			goto invalid;
-		sort(extents, count, sizeof(*extents),
-		     rk_rga_dmabuf_extent_cmp, NULL);
-		if (rk_rga_dmabuf_extents_self_overlap(extents, count))
-			goto unsupported;
-		*extents_out = extents;
-		*extent_count_out = count;
-		return 0;
-	}
-
-	remaining = size;
-	capacity = 0;
-	for_each_sgtable_dma_sg(sgt, sg, i) {
-		size_t dma_len = sg_dma_len(sg);
-		size_t length = min(remaining, dma_len);
-		size_t pages;
-
-		if (!dma_len || !length ||
-		    check_add_overflow((size_t)offset_in_page(
-					       sg_dma_address(sg)),
-				       length, &span))
-			return -EINVAL;
-		pages = DIV_ROUND_UP(span, PAGE_SIZE);
-		if (check_add_overflow(capacity, pages, &capacity))
-			return -EOVERFLOW;
-		remaining -= length;
-		if (!remaining)
-			break;
-	}
-	if (remaining || !capacity)
-		return -EINVAL;
-	if (capacity > UINT_MAX)
+	if (size > U32_MAX)
 		return -EOVERFLOW;
+	for_each_sgtable_dma_sg(sgt, sg, i)
+		capacity += DIV_ROUND_UP(offset_in_page(sg_dma_address(sg)) +
+					 (size_t)sg_dma_len(sg), PAGE_SIZE);
 	extents = kvmalloc_array(capacity, sizeof(*extents), GFP_KERNEL);
 	if (!extents)
 		return -ENOMEM;
 
-	remaining = size;
-	count = 0;
 	for_each_sgtable_dma_sg(sgt, sg, i) {
-		dma_addr_t target_iova = sg_dma_address(sg);
-		size_t sg_remaining = min(remaining, (size_t)sg_dma_len(sg));
+		size_t sg_remaining = min_t(size_t, remaining, sg_dma_len(sg));
+		dma_addr_t addr = sg_dma_address(sg);
 
+		remaining -= sg_remaining;
 		while (sg_remaining) {
-			phys_addr_t phys = iommu_iova_to_phys(domain, target_iova);
-			size_t length;
+			phys_addr_t phys = domain ?
+				iommu_iova_to_phys(domain, addr) : addr;
+			size_t length = min3(sg_remaining,
+					     PAGE_SIZE - offset_in_page(addr),
+					     PAGE_SIZE - offset_in_page(phys));
 
 			/* Zero is the IOMMU API's unmapped result. */
-			if (!phys)
-				goto unsupported;
-			length = min3(sg_remaining,
-				      (size_t)PAGE_SIZE -
-					      offset_in_page(target_iova),
-				      (size_t)PAGE_SIZE - offset_in_page(phys));
-			if (!length || logical > U32_MAX || length > U32_MAX)
-				goto invalid;
-
-			if (count &&
-			    (u64)extents[count - 1].start +
-				    extents[count - 1].length == phys &&
-			    (u64)extents[count - 1].logical_offset +
-				    extents[count - 1].length == logical &&
-			    length <= U32_MAX -
-				      extents[count - 1].length) {
-				extents[count - 1].length += length;
-			} else {
-				if (WARN_ON_ONCE(count >= capacity))
-					goto invalid;
-				extents[count++] =
-					(struct rk_rga_dmabuf_extent) {
-						.start = phys,
-						.logical_offset = logical,
-						.length = length,
-					};
+			if (domain && !phys) {
+				ret = -EOPNOTSUPP;
+				goto err_free;
 			}
-			logical += length;
-			remaining -= length;
+			rk_rga_extent_append(extents, &count, phys, length);
+			addr += length;
 			sg_remaining -= length;
-			target_iova += length;
 		}
-		if (!remaining)
-			break;
 	}
-	if (remaining)
-		goto invalid;
-
-	sort(extents, count, sizeof(*extents),
-	     rk_rga_dmabuf_extent_cmp, NULL);
-	if (rk_rga_dmabuf_extents_self_overlap(extents, count))
-		goto unsupported;
+	ret = remaining ? -EINVAL : rk_rga_extents_sort(extents, count);
+	if (ret)
+		goto err_free;
 
 	*extents_out = extents;
 	*extent_count_out = count;
 
 	return 0;
 
-invalid:
+err_free:
 	kvfree(extents);
-	return -EINVAL;
-unsupported:
-	kvfree(extents);
-	return -EOPNOTSUPP;
-}
-
-static bool
-rk_rga_dmabuf_extents_overlap(const struct rk_rga_dmabuf_extent *a_extents,
-			      unsigned int a_count,
-			      const struct rk_rga_dmabuf_extent *b_extents,
-			      unsigned int b_count)
-{
-	unsigned int a_index = 0;
-	unsigned int b_index = 0;
-
-	while (a_index < a_count && b_index < b_count) {
-		const struct rk_rga_dmabuf_extent *a_extent =
-			&a_extents[a_index];
-		const struct rk_rga_dmabuf_extent *b_extent =
-			&b_extents[b_index];
-		u64 a_end = (u64)a_extent->start + a_extent->length;
-		u64 b_end = (u64)b_extent->start + b_extent->length;
-
-		if (a_end <= b_extent->start) {
-			a_index++;
-			continue;
-		}
-		if (b_end <= a_extent->start) {
-			b_index++;
-			continue;
-		}
-
-		return true;
-	}
-
-	return false;
+	return ret;
 }
 
 static struct rk_rga_import *
@@ -3972,58 +3843,11 @@ rk_rga_find_dmabuf_import(struct rk_rga_import **imports, u32 import_count,
 	return NULL;
 }
 
-static int rk_rga_userptr_extent_cmp(const void *left, const void *right)
-{
-	const struct rk_rga_userptr_extent *a = left;
-	const struct rk_rga_userptr_extent *b = right;
-	unsigned long a_page = (unsigned long)a->page;
-	unsigned long b_page = (unsigned long)b->page;
-
-	if (a_page != b_page)
-		return a_page < b_page ? -1 : 1;
-	if (a->offset != b->offset)
-		return a->offset < b->offset ? -1 : 1;
-	if (a->length != b->length)
-		return a->length < b->length ? -1 : 1;
-
-	return 0;
-}
-
-static bool
-rk_rga_physical_extents_self_overlap(
-	const struct rk_rga_userptr_extent *extents,
-	unsigned int extent_count)
-{
-	unsigned int i;
-
-	for (i = 1; i < extent_count; i++) {
-		const struct rk_rga_userptr_extent *previous = &extents[i - 1];
-		const struct rk_rga_userptr_extent *current_extent = &extents[i];
-		u64 previous_end;
-
-		if (previous->page != current_extent->page)
-			continue;
-
-		previous_end = (u64)previous->offset + previous->length;
-		if (previous_end > current_extent->offset)
-			return true;
-	}
-
-	return false;
-}
-
 static int rk_rga_userptr_build_extents(struct rk_rga_import *import)
 {
-	struct rk_rga_userptr_extent *extents;
-	size_t remaining;
-	u32 offset;
-	u32 i;
-
-	if (import->type != RK_RGA_IMPORT_USERPTR || !import->pages ||
-	    !import->page_count || !import->size ||
-	    import->page_offset >= PAGE_SIZE || import->userptr_extents ||
-	    import->userptr_extent_count)
-		return -EINVAL;
+	size_t offset = import->page_offset;
+	size_t remaining = import->size;
+	u32 count = 0;
 
 	/*
 	 * One extent per pinned page, from a page count the caller's u32
@@ -4032,45 +3856,24 @@ static int rk_rga_userptr_build_extents(struct rk_rga_import *import)
 	 * that one already documents why a contiguous allocation here would
 	 * WARN rather than fail cleanly. Same reasoning, same fallback.
 	 */
-	extents = kvcalloc(import->page_count, sizeof(*extents), GFP_KERNEL);
-	if (!extents)
+	import->userptr_extents = kvcalloc(import->page_count,
+					   sizeof(*import->userptr_extents),
+					   GFP_KERNEL);
+	if (!import->userptr_extents)
 		return -ENOMEM;
 
-	remaining = import->size;
-	offset = import->page_offset;
-	for (i = 0; i < import->page_count; i++) {
-		size_t length;
+	for (u32 i = 0; i < import->page_count; i++) {
+		size_t length = min(remaining, PAGE_SIZE - offset);
 
-		if (!remaining)
-			goto invalid;
-		length = min_t(size_t, remaining, PAGE_SIZE - offset);
-		if (!length)
-			goto invalid;
-
-		extents[i].page = import->pages[i];
-		extents[i].offset = offset;
-		extents[i].length = length;
+		rk_rga_extent_append(import->userptr_extents, &count,
+				     page_to_phys(import->pages[i]) + offset,
+				     length);
 		remaining -= length;
 		offset = 0;
 	}
-	if (remaining)
-		goto invalid;
+	import->userptr_extent_count = count;
 
-	sort(extents, import->page_count, sizeof(*extents),
-	     rk_rga_userptr_extent_cmp, NULL);
-	if (rk_rga_physical_extents_self_overlap(extents,
-						 import->page_count)) {
-		kvfree(extents);
-		return -EOPNOTSUPP;
-	}
-	import->userptr_extents = extents;
-	import->userptr_extent_count = import->page_count;
-
-	return 0;
-
-invalid:
-	kvfree(extents);
-	return -EINVAL;
+	return rk_rga_extents_sort(import->userptr_extents, count);
 }
 
 static bool
@@ -4092,58 +3895,13 @@ rk_rga_userptr_backing_equal(const struct rk_rga_import *a,
 }
 
 static bool
-rk_rga_physical_extents_overlap(const struct rk_rga_userptr_extent *a_extents,
-				unsigned int a_extent_count,
-				const struct rk_rga_userptr_extent *b_extents,
-				unsigned int b_extent_count)
-{
-	unsigned int a_index = 0;
-	unsigned int b_index = 0;
-
-	while (a_index < a_extent_count && b_index < b_extent_count) {
-		const struct rk_rga_userptr_extent *a_extent =
-			&a_extents[a_index];
-		const struct rk_rga_userptr_extent *b_extent =
-			&b_extents[b_index];
-		unsigned long a_page = (unsigned long)a_extent->page;
-		unsigned long b_page = (unsigned long)b_extent->page;
-		u32 a_end;
-		u32 b_end;
-
-		if (a_page < b_page) {
-			a_index++;
-			continue;
-		}
-		if (a_page > b_page) {
-			b_index++;
-			continue;
-		}
-
-		a_end = a_extent->offset + a_extent->length;
-		b_end = b_extent->offset + b_extent->length;
-		if (a_end <= b_extent->offset) {
-			a_index++;
-			continue;
-		}
-		if (b_end <= a_extent->offset) {
-			b_index++;
-			continue;
-		}
-
-		return true;
-	}
-
-	return false;
-}
-
-static bool
 rk_rga_userptr_backing_overlaps(const struct rk_rga_import *a,
 				const struct rk_rga_import *b)
 {
-	return rk_rga_physical_extents_overlap(a->userptr_extents,
-					       a->userptr_extent_count,
-					       b->userptr_extents,
-					       b->userptr_extent_count);
+	return rk_rga_extents_overlap(a->userptr_extents,
+				      a->userptr_extent_count,
+				      b->userptr_extents,
+				      b->userptr_extent_count);
 }
 
 /*
@@ -5420,7 +5178,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 				 dma_addr_t *iova)
 {
 	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
-	struct rk_rga_dmabuf_extent *dmabuf_extents = NULL;
+	struct rk_rga_extent *dmabuf_extents = NULL;
 	struct dma_buf_attachment *attach;
 	struct rk_rga_job_mapping *mappings;
 	struct device *dev = hw->dev;
@@ -5572,7 +5330,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		if (mapping->userptr || mapping->hw != hw ||
 		    mapping->import->dmabuf == import->dmabuf)
 			continue;
-		if (rk_rga_dmabuf_extents_overlap(
+		if (rk_rga_extents_overlap(
 			    mapping->dmabuf_extents,
 			    mapping->dmabuf_extent_count,
 			    dmabuf_extents, dmabuf_extent_count)) {
@@ -14631,7 +14389,7 @@ static struct rk_rga_import *rk_rga_kunit_import(struct kunit *test)
 		return NULL;
 	}
 
-	import->userptr_extents[0].page = (struct page *)import;
+	import->userptr_extents[0].start = virt_to_phys(import);
 	import->userptr_extents[0].length = 1;
 	import->userptr_extent_count = 1;
 	return import;
@@ -15498,7 +15256,8 @@ static void rk_rga_direct_import_identity_kunit(struct kunit *test)
 
 static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 {
-	struct page backing[4] = {};
+	const phys_addr_t base = SZ_1M;
+	struct page *backing = alloc_pages(GFP_KERNEL, 2);
 	struct page *first_pages[] = { &backing[0], &backing[1] };
 	struct page *same_pages[] = { &backing[0], &backing[1] };
 	struct page *different_pages[] = { &backing[2], &backing[3] };
@@ -15508,34 +15267,29 @@ static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 	struct page *duplicate_pages[] = { &backing[0], &backing[0] };
 	struct page *head_pages[] = { &backing[3] };
 	struct page *tail_pages[] = { &backing[3] };
-	struct rk_rga_userptr_extent first_extents[] = {
-		{ .page = &backing[0], .length = PAGE_SIZE },
-		{ .page = &backing[1], .length = PAGE_SIZE },
+	struct rk_rga_extent first_extents[] = {
+		{ base, PAGE_SIZE },
+		{ base + PAGE_SIZE, PAGE_SIZE },
 	};
-	struct rk_rga_userptr_extent same_extents[] = {
-		{ .page = &backing[0], .length = PAGE_SIZE },
-		{ .page = &backing[1], .length = PAGE_SIZE },
+	struct rk_rga_extent same_extents[] = {
+		{ base, PAGE_SIZE },
+		{ base + PAGE_SIZE, PAGE_SIZE },
 	};
-	struct rk_rga_userptr_extent different_extents[] = {
-		{ .page = &backing[2], .length = PAGE_SIZE },
-		{ .page = &backing[3], .length = PAGE_SIZE },
+	struct rk_rga_extent different_extents[] = {
+		{ base + 2 * PAGE_SIZE, PAGE_SIZE },
+		{ base + 3 * PAGE_SIZE, PAGE_SIZE },
 	};
-	struct rk_rga_userptr_extent partial_extents[] = {
-		{ .page = &backing[1], .length = PAGE_SIZE },
-		{ .page = &backing[2], .length = PAGE_SIZE },
+	struct rk_rga_extent partial_extents[] = {
+		{ base + PAGE_SIZE, PAGE_SIZE },
+		{ base + 2 * PAGE_SIZE, PAGE_SIZE },
 	};
-	struct rk_rga_userptr_extent reordered_extents[] = {
-		{ .page = &backing[0], .length = PAGE_SIZE },
-		{ .page = &backing[1], .length = PAGE_SIZE },
+	struct rk_rga_extent reordered_extents[] = {
+		{ base, PAGE_SIZE },
+		{ base + PAGE_SIZE, PAGE_SIZE },
 	};
-	struct rk_rga_userptr_extent head_extent = {
-		.page = &backing[3],
-		.length = 512,
-	};
-	struct rk_rga_userptr_extent tail_extent = {
-		.page = &backing[3],
-		.offset = 512,
-		.length = 512,
+	struct rk_rga_extent head_extent = { base + 3 * PAGE_SIZE, 512 };
+	struct rk_rga_extent tail_extent = {
+		base + 3 * PAGE_SIZE + 512, 512
 	};
 	struct rk_rga_import *fixture;
 	struct rk_rga_import *first;
@@ -15551,6 +15305,7 @@ static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 		.render_mode = RK_RGA_RENDER_BITBLT,
 	};
 
+	KUNIT_ASSERT_NOT_NULL(test, backing);
 	fixture = kunit_kcalloc(test, 6, sizeof(*fixture), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, fixture);
 	first = &fixture[0];
@@ -15670,20 +15425,21 @@ static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 
 	/* Extent construction preserves per-page byte coverage while sorting. */
 	KUNIT_ASSERT_EQ(test, rk_rga_userptr_build_extents(built), 0);
-	KUNIT_EXPECT_PTR_EQ(test, built->userptr_extents[0].page, &backing[0]);
-	KUNIT_EXPECT_EQ(test, built->userptr_extents[0].offset, 0U);
-	KUNIT_EXPECT_EQ(test, built->userptr_extents[0].length, 100U);
-	KUNIT_EXPECT_PTR_EQ(test, built->userptr_extents[1].page, &backing[1]);
-	KUNIT_EXPECT_EQ(test, built->userptr_extents[1].offset, 100U);
+	KUNIT_ASSERT_EQ(test, built->userptr_extent_count, 2U);
+	KUNIT_EXPECT_EQ(test, built->userptr_extents[0].start,
+			page_to_phys(&backing[0]));
+	KUNIT_EXPECT_EQ(test, built->userptr_extents[0].length, (size_t)100);
+	KUNIT_EXPECT_EQ(test, built->userptr_extents[1].start,
+			page_to_phys(&backing[1]) + 100);
 	KUNIT_EXPECT_EQ(test, built->userptr_extents[1].length,
-			(u32)PAGE_SIZE - 100);
-	kfree(built->userptr_extents);
+			PAGE_SIZE - 100);
+	kvfree(built->userptr_extents);
 
 	/* One logical buffer may not map two ranges onto the same physical bytes. */
 	KUNIT_EXPECT_EQ(test, rk_rga_userptr_build_extents(duplicate),
 			-EOPNOTSUPP);
-	KUNIT_EXPECT_PTR_EQ(test, duplicate->userptr_extents, NULL);
-	KUNIT_EXPECT_EQ(test, duplicate->userptr_extent_count, 0U);
+	kvfree(duplicate->userptr_extents);
+	__free_pages(backing, 2);
 }
 
 static void rk_rga_cross_type_alias_kunit(struct kunit *test)
@@ -15757,44 +15513,20 @@ static void rk_rga_distinct_dmabuf_provenance_kunit(struct kunit *test)
 {
 	struct dma_buf object_a = {};
 	struct dma_buf object_b = {};
-	struct rk_rga_dmabuf_extent first_extents[] = {
-		{ .start = 0x100000, .logical_offset = 0, .length = PAGE_SIZE },
-		{
-			.start = 0x300000,
-			.logical_offset = PAGE_SIZE,
-			.length = PAGE_SIZE,
-		},
+	struct rk_rga_extent first_extents[] = {
+		{ 0x100000, PAGE_SIZE }, { 0x300000, PAGE_SIZE },
 	};
-	struct rk_rga_dmabuf_extent disjoint_extents[] = {
-		{ .start = 0x500000, .logical_offset = 0, .length = PAGE_SIZE },
-		{
-			.start = 0x700000,
-			.logical_offset = PAGE_SIZE,
-			.length = PAGE_SIZE,
-		},
+	struct rk_rga_extent disjoint_extents[] = {
+		{ 0x500000, PAGE_SIZE }, { 0x700000, PAGE_SIZE },
 	};
-	struct rk_rga_dmabuf_extent overlap_extents[] = {
-		{
-			.start = 0x100800,
-			.logical_offset = 0,
-			.length = PAGE_SIZE,
-		},
+	struct rk_rga_extent overlap_extents[] = {
+		{ 0x100800, PAGE_SIZE },
 	};
-	struct rk_rga_dmabuf_extent equal_extents[] = {
-		{ .start = 0x100000, .logical_offset = 0, .length = PAGE_SIZE },
-		{
-			.start = 0x300000,
-			.logical_offset = PAGE_SIZE,
-			.length = PAGE_SIZE,
-		},
+	struct rk_rga_extent equal_extents[] = {
+		{ 0x100000, PAGE_SIZE }, { 0x300000, PAGE_SIZE },
 	};
-	struct rk_rga_dmabuf_extent self_alias_extents[] = {
-		{ .start = 0x900000, .logical_offset = 0, .length = PAGE_SIZE },
-		{
-			.start = 0x900800,
-			.logical_offset = PAGE_SIZE,
-			.length = PAGE_SIZE,
-		},
+	struct rk_rga_extent self_alias_extents[] = {
+		{ 0x900800, PAGE_SIZE }, { 0x900000, PAGE_SIZE },
 	};
 	struct rk_rga_import first = {
 		.type = RK_RGA_IMPORT_DMABUF,
@@ -15822,17 +15554,17 @@ static void rk_rga_distinct_dmabuf_provenance_kunit(struct kunit *test)
 
 	/* Exact per-job targets accept disjoint mappings and reject any alias. */
 	KUNIT_EXPECT_FALSE(test,
-			   rk_rga_dmabuf_extents_overlap(
+			   rk_rga_extents_overlap(
 				   first_extents, ARRAY_SIZE(first_extents),
 				   disjoint_extents,
 				   ARRAY_SIZE(disjoint_extents)));
 	KUNIT_EXPECT_TRUE(test,
-			  rk_rga_dmabuf_extents_overlap(
+			  rk_rga_extents_overlap(
 				  first_extents, ARRAY_SIZE(first_extents),
 				  overlap_extents,
 				  ARRAY_SIZE(overlap_extents)));
 	KUNIT_EXPECT_TRUE(test,
-			  rk_rga_dmabuf_extents_overlap(
+			  rk_rga_extents_overlap(
 				  first_extents, ARRAY_SIZE(first_extents),
 				  equal_extents,
 				  ARRAY_SIZE(equal_extents)));
@@ -15846,10 +15578,13 @@ static void rk_rga_distinct_dmabuf_provenance_kunit(struct kunit *test)
 			    &first);
 
 	/* A single exported object may not alias itself internally either. */
-	KUNIT_EXPECT_TRUE(test,
-			  rk_rga_dmabuf_extents_self_overlap(
-				  self_alias_extents,
-				  ARRAY_SIZE(self_alias_extents)));
+	KUNIT_EXPECT_EQ(test,
+			rk_rga_extents_sort(self_alias_extents,
+					    ARRAY_SIZE(self_alias_extents)),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test,
+			rk_rga_extents_sort(disjoint_extents,
+					    ARRAY_SIZE(disjoint_extents)), 0);
 }
 
 static void rk_rga_handle_dmabuf_alias_kunit(struct kunit *test)
@@ -16011,14 +15746,8 @@ static void rk_rga_explicit_plane_userptr_alias_kunit(struct kunit *test)
 	struct page backing = {};
 	struct page *y_pages[] = { &backing };
 	struct page *uv_pages[] = { &backing };
-	struct rk_rga_userptr_extent y_extent = {
-		.page = &backing,
-		.length = PAGE_SIZE,
-	};
-	struct rk_rga_userptr_extent uv_extent = {
-		.page = &backing,
-		.length = PAGE_SIZE,
-	};
+	struct rk_rga_extent y_extent = { SZ_1M, PAGE_SIZE };
+	struct rk_rga_extent uv_extent = { SZ_1M, PAGE_SIZE };
 	struct rk_rga_import y = {
 		.type = RK_RGA_IMPORT_USERPTR,
 		.pages = y_pages,
