@@ -527,10 +527,6 @@
 #define RK_RGA3_ALPHA_SUPPORTED_FLAGS \
 	(BIT(0) | BIT(3) | BIT(4) | BIT(9))
 
-#define RK_RGA3_ROT_BIT_ROT_90			BIT(0)
-#define RK_RGA3_ROT_BIT_X_MIRROR		BIT(1)
-#define RK_RGA3_ROT_BIT_Y_MIRROR		BIT(2)
-
 #define RK_RGA3_WR_MODE				GENMASK(1, 0)
 #define RK_RGA3_WR_FBCE_SPARSE_EN		BIT(2)
 #define RK_RGA3_WR_PIC_FORMAT			GENMASK(7, 4)
@@ -3515,18 +3511,38 @@ rk_rga_userptr_backing_overlaps(const struct rk_rga_import *a,
 }
 
 /*
- * True when the wire request rotates by 90 or 270 degrees, by the same rule
- * rk_rga2_decode_transform() uses to set rot_90. Per-image rotate modes are
- * refused by both validators; report no swap for them so the preflight
- * checks the raw window and leaves the refusal to the validators.
+ * Clockwise quarter turns.  An angle that is none of the four means no
+ * rotation, as in the vendor driver.  Both validators refuse per-image rotate
+ * modes, so none is reported for them.
  */
-static bool rk_rga_task_rotates_90(const struct rga_req *task)
+static u8 rk_rga_quarter_turns(const struct rga_req *task)
 {
-	if (task->src.rotate_mode || task->dst.rotate_mode)
-		return false;
+	if ((task->rotate_mode & 0x0f) != 1 || task->src.rotate_mode ||
+	    task->dst.rotate_mode)
+		return 0;
+	if (task->sina == 65536 && !task->cosa)
+		return 1;
+	if (!task->sina && task->cosa == -65536)
+		return 2;
+	if (task->sina == -65536 && !task->cosa)
+		return 3;
 
-	return (task->rotate_mode & 0x0f) == 1 && task->cosa == 0 &&
-	       (task->sina == 65536 || task->sina == -65536);
+	return 0;
+}
+
+/*
+ * librga submits a 90/270-degree destination window pre-swapped (act_w carries
+ * the canvas height) while its offsets and vir_w/vir_h stay in canvas
+ * orientation.  Everything except the scale ratio needs the canvas form.
+ */
+static struct rga_img_info_t rk_rga_canvas_dst(const struct rga_req *task)
+{
+	struct rga_img_info_t dst = task->dst;
+
+	if (rk_rga_quarter_turns(task) & 1)
+		swap(dst.act_w, dst.act_h);
+
+	return dst;
 }
 
 static int rk_rga_preflight_direct_img(const struct rga_req *task,
@@ -3546,16 +3562,9 @@ static int rk_rga_preflight_direct_img(const struct rga_req *task,
 	if (!img->yrgb_addr && !img->uv_addr)
 		return -EINVAL;
 
-	/*
-	 * librga's legacy transform path submits a 90/270-degree destination
-	 * window pre-swapped (act_w carries the canvas height) while
-	 * vir_w/vir_h stay in canvas orientation. The vendor driver and
-	 * rk_rga2_validate_bitblt() un-swap before checking act against vir;
-	 * do the same here, or every portrait rotate onto a raw dma-buf or
-	 * userptr destination is refused.
-	 */
-	if (img == &task->dst && rk_rga_task_rotates_90(task))
-		swap(canvas.act_w, canvas.act_h);
+	/* The classification above needs the caller's pointer. */
+	if (img == &task->dst)
+		canvas = rk_rga_canvas_dst(task);
 	img = &canvas;
 
 	/*
@@ -6510,6 +6519,15 @@ enum rk_rga_alpha_blend_mode {
 	RK_RGA_ALPHA_BLEND_CLEAR,
 };
 
+struct rk_rga_transform {
+	u8 turns;	/* clockwise quarter turns */
+	u8 mirror;	/* before the turn: BIT(0) x, BIT(1) y */
+	/* the same as one optional 90-degree turn and mirrors */
+	bool rot_90;
+	bool x_mirror;
+	bool y_mirror;
+};
+
 struct rk_rga3_bitblt_profile {
 	struct rk_rga3_format_info src_fmt;
 	struct rk_rga3_format_info bg_fmt;
@@ -6517,7 +6535,7 @@ struct rk_rga3_bitblt_profile {
 	u32 src_mode;
 	u32 bg_mode;
 	u32 dst_mode;
-	u32 rotate_flags;
+	struct rk_rga_transform transform;
 	bool alpha_blend;
 	bool pattern_blend;
 	bool swap_layers;
@@ -6545,16 +6563,6 @@ struct rk_rga2_format_info {
 	bool planar_420;
 };
 
-struct rk_rga2_transform {
-	u8 src_rot_mode;
-	u8 src_mir_mode;
-	u16 dst_act_w;
-	u16 dst_act_h;
-	bool rot_90;
-	bool x_mirror;
-	bool y_mirror;
-};
-
 /* RGA2 runs at most one of these per task. */
 enum rk_rga2_feature {
 	RK_RGA2_FEATURE_NONE,
@@ -6574,7 +6582,7 @@ struct rk_rga2_bitblt_profile {
 	struct rk_rga_img_layout src_layout;
 	struct rk_rga_img_layout pat_layout;
 	struct rk_rga_img_layout dst_layout;
-	struct rk_rga2_transform transform;
+	struct rk_rga_transform transform;
 	enum rk_rga2_feature feature;
 };
 
@@ -7326,40 +7334,15 @@ static int rk_rga3_check_scale_axis(u32 src, u32 dst)
 	return 0;
 }
 
-static int rk_rga3_check_scale(const struct rga_req *task,
-			       const struct rk_rga3_bitblt_profile *profile)
+static int rk_rga3_check_scale(const struct rga_req *task)
 {
-	u32 src_w = task->src.act_w;
-	u32 src_h = task->src.act_h;
-	u32 dst_w = task->dst.act_w;
-	u32 dst_h = task->dst.act_h;
 	int ret;
 
-	/*
-	 * Match the pairing rk_rga3_emit_read_window() uses: ROT_90 swaps the
-	 * source window, and swaps the destination too except for the
-	 * pattern-blend source window (rotate_dst_size == false).  The WIN0
-	 * background/pattern window is always 1:1 because validation already
-	 * pins pat.act_* to dst.act_*, so only the source needs checking.
-	 */
-	if (profile->rotate_flags & RK_RGA3_ROT_BIT_ROT_90) {
-		u32 tmp = src_w;
-
-		src_w = src_h;
-		src_h = tmp;
-
-		if (!profile->pattern_blend) {
-			tmp = dst_w;
-			dst_w = dst_h;
-			dst_h = tmp;
-		}
-	}
-
-	ret = rk_rga3_check_scale_axis(src_w, dst_w);
+	ret = rk_rga3_check_scale_axis(task->src.act_w, task->dst.act_w);
 	if (ret)
 		return ret;
 
-	return rk_rga3_check_scale_axis(src_h, dst_h);
+	return rk_rga3_check_scale_axis(task->src.act_h, task->dst.act_h);
 }
 
 static u32 rk_rga3_y2r_mode(u8 yuv2rgb_mode)
@@ -7388,68 +7371,6 @@ static u32 rk_rga3_r2y_mode(u8 yuv2rgb_mode)
 	default:
 		return 0;
 	}
-}
-
-static int rk_rga3_rotate_flags(const struct rga_req *task, u32 *rotate_flags)
-{
-	u32 flags = 0;
-
-	if (task->src.rotate_mode || task->dst.rotate_mode)
-		return -EOPNOTSUPP;
-
-	switch (task->rotate_mode & 0x0f) {
-	case 0:
-		break;
-	case 1:
-		if (task->sina == 65536 && task->cosa == 0) {
-			flags = RK_RGA3_ROT_BIT_ROT_90;
-		} else if (task->sina == 0 && task->cosa == -65536) {
-			flags = RK_RGA3_ROT_BIT_X_MIRROR |
-				RK_RGA3_ROT_BIT_Y_MIRROR;
-		} else if (task->sina == -65536 && task->cosa == 0) {
-			flags = RK_RGA3_ROT_BIT_ROT_90 |
-				RK_RGA3_ROT_BIT_X_MIRROR |
-				RK_RGA3_ROT_BIT_Y_MIRROR;
-		} else if (task->sina == 0 && task->cosa == 65536) {
-			flags = 0;
-		} else {
-			flags = 0;
-		}
-		break;
-	case 2:
-		flags = RK_RGA3_ROT_BIT_X_MIRROR;
-		break;
-	case 3:
-		flags = RK_RGA3_ROT_BIT_Y_MIRROR;
-		break;
-	case 4:
-		flags = RK_RGA3_ROT_BIT_X_MIRROR |
-			RK_RGA3_ROT_BIT_Y_MIRROR;
-		break;
-	default:
-		flags = 0;
-		break;
-	}
-
-	switch ((task->rotate_mode & 0xf0) >> 4) {
-	case 0:
-		break;
-	case 2:
-		flags ^= RK_RGA3_ROT_BIT_X_MIRROR;
-		break;
-	case 3:
-		flags ^= RK_RGA3_ROT_BIT_Y_MIRROR;
-		break;
-	case 4:
-		flags ^= RK_RGA3_ROT_BIT_X_MIRROR |
-			 RK_RGA3_ROT_BIT_Y_MIRROR;
-		break;
-	default:
-		break;
-	}
-
-	*rotate_flags = flags;
-	return 0;
 }
 
 static void rk_rga_cmd_write(struct rk_rga_job *job, u32 offset, u32 value)
@@ -7712,87 +7633,36 @@ static int rk_rga2_validate_full_csc(const struct rga_req *task)
 	return 0;
 }
 
-static int rk_rga2_decode_transform(const struct rga_req *task,
-				    struct rk_rga2_transform *transform)
+/* Mirror codes 2, 3 and 4 are x, y and both; any other mirrors nothing. */
+static u8 rk_rga_mirror_axes(u8 code)
 {
-	u8 rot = 0;
-	u8 mir = 0;
-	bool base_mirror;
+	return code >= 2 && code <= 4 ? code - 1 : 0;
+}
 
-	memset(transform, 0, sizeof(*transform));
+/*
+ * The low nibble of rotate_mode turns or mirrors, the high one only mirrors.
+ * When both mirror the same axis the vendor driver mirrors once on RGA2 and
+ * not at all on RGA3; im2d never sends that.
+ */
+static int rk_rga_decode_transform(const struct rga_req *task,
+				   enum rk_rga_hw_type hw_type,
+				   struct rk_rga_transform *transform)
+{
+	u8 low = rk_rga_mirror_axes(task->rotate_mode & 0x0f);
+	u8 high = rk_rga_mirror_axes(task->rotate_mode >> 4);
+	bool half_turn;
 
 	if (task->src.rotate_mode || task->dst.rotate_mode)
 		return -EOPNOTSUPP;
 
-	switch (task->rotate_mode & 0x0f) {
-	case 0:
-		break;
-	case 1:
-		if (task->sina == 0 && task->cosa == 65536) {
-			rot = 0;
-		} else if (task->sina == 65536 && task->cosa == 0) {
-			rot = 1;
-		} else if (task->sina == 0 && task->cosa == -65536) {
-			rot = 2;
-		} else if (task->sina == -65536 && task->cosa == 0) {
-			rot = 3;
-		} else {
-			rot = 0;
-		}
-		break;
-	case 2:
-		mir |= 1;
-		break;
-	case 3:
-		mir |= 2;
-		break;
-	case 4:
-		mir |= 3;
-		break;
-	default:
-		break;
-	}
-
-	switch ((task->rotate_mode & 0xf0) >> 4) {
-	case 0:
-		break;
-	case 2:
-		mir |= 1;
-		break;
-	case 3:
-		mir |= 2;
-		break;
-	case 4:
-		mir |= 3;
-		break;
-	default:
-		break;
-	}
-
-	transform->src_rot_mode = rot;
-	transform->src_mir_mode = mir;
-	transform->rot_90 = rot & 1;
-	transform->dst_act_w = transform->rot_90 ? task->dst.act_h :
-			       task->dst.act_w;
-	transform->dst_act_h = transform->rot_90 ? task->dst.act_w :
-			       task->dst.act_h;
-	if (!transform->dst_act_w || !transform->dst_act_h)
-		return -EINVAL;
-
-	base_mirror = rot > 1;
-	transform->x_mirror = (base_mirror + (mir & 1)) & 1;
-	transform->y_mirror = (base_mirror + ((mir >> 1) & 1)) & 1;
+	transform->turns = rk_rga_quarter_turns(task);
+	transform->mirror = hw_type == RK_RGA_HW_RGA3 ? low ^ high : low | high;
+	half_turn = transform->turns >= 2;
+	transform->rot_90 = transform->turns & 1;
+	transform->x_mirror = half_turn != !!(transform->mirror & BIT(0));
+	transform->y_mirror = half_turn != !!(transform->mirror & BIT(1));
 
 	return 0;
-}
-
-static void rk_rga2_normalized_dst(const struct rga_req *task,
-				   const struct rk_rga2_transform *transform,
-				   struct rga_img_info_t *dst)
-{
-	*dst = task->dst;
-	dst->act_w = transform->dst_act_w;
-	dst->act_h = transform->dst_act_h;
 }
 
 static bool rk_rga_img_rects_disjoint(const struct rga_img_info_t *a,
@@ -7813,45 +7683,16 @@ static bool rk_rga_img_rects_disjoint(const struct rga_img_info_t *a,
 	       a_bottom <= b->y_offset || b_bottom <= a->y_offset;
 }
 
-static bool rk_rga_mirror_only_rotate_mode(u16 rotate_mode)
-{
-	u16 low = rotate_mode & 0x0f;
-	u16 high = (rotate_mode >> 4) & 0x0f;
-
-	if (rotate_mode & ~0xff)
-		return false;
-
-	switch (low) {
-	case 0:
-	case 2:
-	case 3:
-	case 4:
-		break;
-	default:
-		return false;
-	}
-
-	switch (high) {
-	case 0:
-	case 2:
-	case 3:
-	case 4:
-		return true;
-	default:
-		return false;
-	}
-}
-
 /*
  * Raw rotation fields cannot answer this: librga leaves cosa at 1.0 (65536) in
  * a request that does not rotate.
  */
 static bool rk_rga2_transform_is_identity(const struct rga_req *task)
 {
-	struct rk_rga2_transform transform;
+	struct rk_rga_transform transform;
 
-	return !rk_rga2_decode_transform(task, &transform) &&
-	       !transform.src_rot_mode && !transform.src_mir_mode;
+	return !rk_rga_decode_transform(task, RK_RGA_HW_RGA2, &transform) &&
+	       !transform.turns && !transform.mirror;
 }
 
 /*
@@ -7885,9 +7726,7 @@ static bool rk_rga_in_place_bitblt_allowed(const struct rga_req *task)
 		return true;
 	if (!rk_rga_same_surface_and_size(&task->src, &task->dst))
 		return false;
-	if (task->src.rotate_mode || task->dst.rotate_mode)
-		return false;
-	if (!rk_rga_mirror_only_rotate_mode(task->rotate_mode))
+	if (rk_rga_quarter_turns(task))
 		return false;
 	if (rk_rga_feature_flags(task) || task->PD_mode ||
 	    task->feature.global_alpha_en)
@@ -7932,8 +7771,7 @@ static bool rk_rga2_task_uses_rop(const struct rga_req *task)
 
 static bool rk_rga2_rop_bitblt_allowed(const struct rga_req *task)
 {
-	struct rk_rga2_transform transform;
-	struct rga_img_info_t dst;
+	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
 
 	if (!task->src.yrgb_addr)
 		return false;
@@ -7941,11 +7779,6 @@ static bool rk_rga2_rop_bitblt_allowed(const struct rga_req *task)
 		return true;
 	if (!rk_rga_same_surface_and_size(&task->src, &task->dst))
 		return false;
-
-	/* The request carries a 90/270 window pre-swapped; test what is written. */
-	if (rk_rga2_decode_transform(task, &transform))
-		return false;
-	rk_rga2_normalized_dst(task, &transform, &dst);
 
 	return rk_rga_img_rects_disjoint(&task->src, &dst);
 }
@@ -8339,7 +8172,7 @@ static void rk_rga_kunit_free_execs(struct rk_rga_job *job)
 
 static int rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
 					const struct rk_rga2_format_info *fmt,
-					const struct rk_rga2_transform *transform,
+					const struct rk_rga_transform *transform,
 					u32 stride, u32 uv_stride,
 					__u64 y_lt, __u64 u_lt, __u64 v_lt,
 					__u64 *y_addr, __u64 *u_addr,
@@ -8419,21 +8252,23 @@ static void rk_rga2_transform_expect(struct kunit *test, u8 rotate_mode,
 			.act_h = 480,
 		},
 	};
-	struct rk_rga2_transform transform;
+	struct rga_img_info_t dst = rk_rga_canvas_dst(&task);
+	struct rk_rga_transform transform;
 
-	KUNIT_EXPECT_EQ(test, rk_rga2_decode_transform(&task, &transform), 0);
-	KUNIT_EXPECT_EQ(test, transform.src_rot_mode, rot);
-	KUNIT_EXPECT_EQ(test, transform.src_mir_mode, mir);
+	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&task, RK_RGA_HW_RGA2,
+						      &transform), 0);
+	KUNIT_EXPECT_EQ(test, transform.turns, rot);
+	KUNIT_EXPECT_EQ(test, transform.mirror, mir);
 	KUNIT_EXPECT_EQ(test, transform.rot_90, !!(rot & 1));
 	KUNIT_EXPECT_EQ(test, transform.x_mirror, x_mirror);
 	KUNIT_EXPECT_EQ(test, transform.y_mirror, y_mirror);
-	KUNIT_EXPECT_EQ(test, transform.dst_act_w, dst_w);
-	KUNIT_EXPECT_EQ(test, transform.dst_act_h, dst_h);
+	KUNIT_EXPECT_EQ(test, dst.act_w, dst_w);
+	KUNIT_EXPECT_EQ(test, dst.act_h, dst_h);
 }
 
 static void rk_rga2_decode_transform_kunit(struct kunit *test)
 {
-	struct rk_rga2_transform transform;
+	struct rk_rga_transform transform;
 	struct rga_req bad = {
 		.rotate_mode = 1,
 		.sina = 1,
@@ -8463,76 +8298,52 @@ static void rk_rga2_decode_transform_kunit(struct kunit *test)
 	rk_rga2_transform_expect(test, 1 | (2 << 4), -65536, 0, 3, 1,
 				 false, true, 480, 640);
 
-	KUNIT_EXPECT_EQ(test, rk_rga2_decode_transform(&bad, &transform), 0);
-	KUNIT_EXPECT_EQ(test, transform.src_rot_mode, 0);
-	KUNIT_EXPECT_EQ(test, transform.src_mir_mode, 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&bad, RK_RGA_HW_RGA2,
+						      &transform), 0);
+	KUNIT_EXPECT_EQ(test, transform.turns, 0);
+	KUNIT_EXPECT_EQ(test, transform.mirror, 0);
 	KUNIT_EXPECT_FALSE(test, transform.rot_90);
-	KUNIT_EXPECT_EQ(test, transform.dst_act_w, 640);
-	KUNIT_EXPECT_EQ(test, transform.dst_act_h, 480);
 	bad.sina = 0;
 	bad.cosa = 65536;
 	bad.src.rotate_mode = 1;
-	KUNIT_EXPECT_EQ(test, rk_rga2_decode_transform(&bad, &transform),
-			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&bad, RK_RGA_HW_RGA2,
+						      &transform), -EOPNOTSUPP);
 }
 
-static void rk_rga3_rotate_flags_kunit(struct kunit *test)
+static void rk_rga3_transform_expect(struct kunit *test, u8 rotate_mode,
+				     s32 sina, s32 cosa, bool rot_90,
+				     bool x_mirror, bool y_mirror)
 {
-	struct rga_req task = {};
-	u32 flags = U32_MAX;
+	struct rga_req task = {
+		.rotate_mode = rotate_mode,
+		.sina = sina,
+		.cosa = cosa,
+	};
+	struct rk_rga_transform transform;
 
-	task.rotate_mode = 1;
-	task.sina = 65536;
-	task.cosa = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga3_rotate_flags(&task, &flags), 0);
-	KUNIT_EXPECT_EQ(test, flags, RK_RGA3_ROT_BIT_ROT_90);
+	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&task, RK_RGA_HW_RGA3,
+						      &transform), 0);
+	KUNIT_EXPECT_EQ(test, transform.rot_90, rot_90);
+	KUNIT_EXPECT_EQ(test, transform.x_mirror, x_mirror);
+	KUNIT_EXPECT_EQ(test, transform.y_mirror, y_mirror);
+}
 
-	task.rotate_mode = 1;
-	task.sina = 0;
-	task.cosa = -65536;
-	flags = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga3_rotate_flags(&task, &flags), 0);
-	KUNIT_EXPECT_EQ(test, flags,
-			RK_RGA3_ROT_BIT_X_MIRROR |
-			RK_RGA3_ROT_BIT_Y_MIRROR);
-
-	task.rotate_mode = 1;
-	task.sina = -65536;
-	task.cosa = 0;
-	flags = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga3_rotate_flags(&task, &flags), 0);
-	KUNIT_EXPECT_EQ(test, flags,
-			RK_RGA3_ROT_BIT_ROT_90 |
-			RK_RGA3_ROT_BIT_X_MIRROR |
-			RK_RGA3_ROT_BIT_Y_MIRROR);
-
-	task.rotate_mode = 1 | (2 << 4);
-	task.sina = -65536;
-	task.cosa = 0;
-	flags = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga3_rotate_flags(&task, &flags), 0);
-	KUNIT_EXPECT_EQ(test, flags,
-			RK_RGA3_ROT_BIT_ROT_90 | RK_RGA3_ROT_BIT_Y_MIRROR);
-
-	task.rotate_mode = 0x5;
-	task.sina = 0;
-	task.cosa = 0;
-	flags = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga3_rotate_flags(&task, &flags), 0);
-	KUNIT_EXPECT_EQ(test, flags, 0);
-
-	task.rotate_mode = 0xf0;
-	flags = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga3_rotate_flags(&task, &flags), 0);
-	KUNIT_EXPECT_EQ(test, flags, 0);
-
-	task.src.rotate_mode = 1;
-	KUNIT_EXPECT_EQ(test, rk_rga3_rotate_flags(&task, &flags),
-			-EOPNOTSUPP);
+static void rk_rga3_decode_transform_kunit(struct kunit *test)
+{
+	rk_rga3_transform_expect(test, 1, 65536, 0, true, false, false);
+	rk_rga3_transform_expect(test, 1, 0, -65536, false, true, true);
+	rk_rga3_transform_expect(test, 1, -65536, 0, true, true, true);
+	rk_rga3_transform_expect(test, 1 | (2 << 4), -65536, 0, true, false,
+				 true);
+	rk_rga3_transform_expect(test, 0x5, 0, 0, false, false, false);
+	rk_rga3_transform_expect(test, 0xf0, 0, 0, false, false, false);
+	/* RGA3 cancels a mirror given in both nibbles; RGA2 does not. */
+	rk_rga3_transform_expect(test, 0x22, 0, 0, false, false, false);
+	rk_rga2_transform_expect(test, 0x22, 0, 0, 0, 1, true, false, 640, 480);
 }
 
 static void rk_rga2_dst_corner_expect(struct kunit *test,
-				      const struct rk_rga2_transform *transform,
+				      const struct rk_rga_transform *transform,
 				      u64 expected)
 {
 	struct rga_img_info_t dst = {
@@ -8562,26 +8373,26 @@ static void rk_rga2_dst_corner_expect(struct kunit *test,
 
 static void rk_rga2_dst_corner_kunit(struct kunit *test)
 {
-	struct rk_rga2_transform identity = { };
-	struct rk_rga2_transform x_mirror = {
-		.src_mir_mode = 1,
+	struct rk_rga_transform identity = { };
+	struct rk_rga_transform x_mirror = {
+		.mirror = 1,
 		.x_mirror = true,
 	};
-	struct rk_rga2_transform y_mirror = {
-		.src_mir_mode = 2,
+	struct rk_rga_transform y_mirror = {
+		.mirror = 2,
 		.y_mirror = true,
 	};
-	struct rk_rga2_transform rot_180 = {
-		.src_rot_mode = 2,
+	struct rk_rga_transform rot_180 = {
+		.turns = 2,
 		.x_mirror = true,
 		.y_mirror = true,
 	};
-	struct rk_rga2_transform rot_90 = {
-		.src_rot_mode = 1,
+	struct rk_rga_transform rot_90 = {
+		.turns = 1,
 		.rot_90 = true,
 	};
-	struct rk_rga2_transform rot_270 = {
-		.src_rot_mode = 3,
+	struct rk_rga_transform rot_270 = {
+		.turns = 3,
 		.rot_90 = true,
 		.x_mirror = true,
 		.y_mirror = true,
@@ -15290,20 +15101,11 @@ static void rk_rga_librga_clip_forms_kunit(struct kunit *test)
 /*
  * GStreamer, FFmpeg and librga's own smoke test pass raw dma-buf fds, so their
  * 90/270-degree rotates reach the direct-fd preflight with the destination
- * window pre-swapped against a canvas-oriented vir. The preflight must un-swap
- * exactly where rk_rga2_decode_transform() reports rot_90, and nowhere else.
+ * window pre-swapped against a canvas-oriented vir.
  */
 static void rk_rga_direct_rotate_preswapped_dst_kunit(struct kunit *test)
 {
-	static const struct {
-		__s32 sina;
-		__s32 cosa;
-	} orients[] = {
-		{ 0, 65536 }, { 65536, 0 }, { 0, -65536 }, { -65536, 0 },
-	};
-	struct rk_rga2_transform transform;
 	struct rga_req task;
-	unsigned int i;
 
 	/* mppvideodec rotation=90: NV12 320x240 onto a 256x144 BGRx canvas. */
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
@@ -15356,15 +15158,6 @@ static void rk_rga_direct_rotate_preswapped_dst_kunit(struct kunit *test)
 	task.sina = 65536;
 	task.cosa = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
-
-	for (i = 0; i < ARRAY_SIZE(orients); i++) {
-		task.sina = orients[i].sina;
-		task.cosa = orients[i].cosa;
-		KUNIT_ASSERT_EQ(test,
-				rk_rga2_decode_transform(&task, &transform), 0);
-		KUNIT_EXPECT_EQ(test, rk_rga_task_rotates_90(&task),
-				transform.rot_90);
-	}
 }
 
 static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
@@ -20236,7 +20029,7 @@ static void rk_rga3_src_crop_emit_kunit(struct kunit *test)
 
 static struct kunit_case rk_rga_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_rga2_decode_transform_kunit),
-	KUNIT_CASE(rk_rga3_rotate_flags_kunit),
+	KUNIT_CASE(rk_rga3_decode_transform_kunit),
 	KUNIT_CASE(rk_rga2_dst_corner_kunit),
 	KUNIT_CASE(rk_rga2_pre_intr_kunit),
 	KUNIT_CASE(rk_rga2_line_irq_ack_kunit),
@@ -20676,11 +20469,8 @@ static int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp)
 }
 
 /*
- * Match the pairing rk_rga2_emit_src() uses.  Its 90/270-degree swap undoes
- * the one rk_rga2_decode_transform() applied, so the scaler always pairs the
- * source window with the raw wire destination window (librga submits that
- * window pre-swapped), exactly as the BSP check does.  The canvas-oriented
- * destination from rk_rga2_normalized_dst() is the wrong operand here.
+ * The scaler runs before the turn, so it pairs the source window with the raw
+ * wire destination window, which librga submits pre-swapped.
  */
 static int rk_rga2_check_scale(const struct rga_req *task)
 {
@@ -20698,7 +20488,7 @@ static int rk_rga2_check_scale(const struct rga_req *task)
 static int rk_rga2_validate_bitblt(const struct rga_req *task,
 				   struct rk_rga2_bitblt_profile *profile)
 {
-	struct rga_img_info_t dst;
+	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
 	bool uses_pat;
 	int ret;
 
@@ -20719,7 +20509,7 @@ static int rk_rga2_validate_bitblt(const struct rga_req *task,
 	ret = rk_rga2_validate_feature(task, profile->feature);
 	if (ret)
 		return ret;
-	ret = rk_rga2_decode_transform(task, &profile->transform);
+	ret = rk_rga_decode_transform(task, RK_RGA_HW_RGA2, &profile->transform);
 	if (ret)
 		return ret;
 	ret = rk_rga2_validate_full_csc(task);
@@ -20754,14 +20544,6 @@ static int rk_rga2_validate_bitblt(const struct rga_req *task,
 				     &profile->src_layout);
 	if (ret)
 		return ret;
-	/*
-	 * Validate the canvas-oriented destination: the legacy librga
-	 * transform path submits the 90/270-degree window pre-swapped while
-	 * the vir strides stay in canvas orientation, and the vendor driver
-	 * un-swaps before checking act against vir.  The raw wire form would
-	 * fail that bound for every genuine portrait rotate.
-	 */
-	rk_rga2_normalized_dst(task, &profile->transform, &dst);
 	ret = rk_rga2_validate_image(&dst, &profile->dst_fmt, true,
 				     &profile->dst_layout);
 	if (ret)
@@ -20789,8 +20571,7 @@ static int rk_rga2_validate_bitblt(const struct rga_req *task,
 		return -EOPNOTSUPP;
 	/* No feature reaches a Y4/Y8 destination: none can read one. */
 	if (profile->dst_fmt.y4_lut &&
-	    (task->dither_mode > 1 || profile->transform.src_rot_mode ||
-	     profile->transform.src_mir_mode ||
+	    (task->dither_mode > 1 || !rk_rga2_transform_is_identity(task) ||
 	     task->src.act_w != dst.act_w || task->src.act_h != dst.act_h))
 		return -EOPNOTSUPP;
 
@@ -20855,7 +20636,7 @@ static int rk_rga3_validate_bitblt(const struct rga_req *task,
 		task->full_csc.flag == RK_RGA_FULL_CSC_ENABLE &&
 		task->yuv2rgb_mode == (3 << 2);
 	bool has_pat = rk_rga_img_has_addr(&task->pat);
-	struct rga_img_info_t dst;
+	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
 	int ret;
 
 	if (task->render_mode != RK_RGA_RENDER_BITBLT)
@@ -20895,33 +20676,16 @@ static int rk_rga3_validate_bitblt(const struct rga_req *task,
 	if (ret)
 		return ret;
 
-	ret = rk_rga3_rotate_flags(task, &profile->rotate_flags);
+	ret = rk_rga_decode_transform(task, RK_RGA_HW_RGA3, &profile->transform);
 	if (ret)
 		return ret;
 	/* The BSP wire/canvas transform for pattern blend is not established. */
 	if (profile->pattern_blend &&
-	    (profile->rotate_flags ||
+	    (profile->transform.turns || profile->transform.mirror ||
 	     (task->rotate_mode &&
 	      (task->rotate_mode != 1 || task->sina ||
 	       task->cosa != 65536))))
 		return -EOPNOTSUPP;
-
-	/*
-	 * The legacy librga transform path submits the 90/270-degree
-	 * destination window pre-swapped (act_w carries the canvas height)
-	 * while the vir strides stay in canvas orientation, exactly as the
-	 * vendor driver expects before it un-swaps.  The emitters and the
-	 * scale check consume that wire form directly, but the rectangle,
-	 * tile, and subsampling-alignment validators below must see the
-	 * canvas orientation or every genuine rotate request fails the
-	 * act-versus-vir bound the vendor explicitly exempts.  The
-	 * pattern-blend rotate path keeps its historical canvas-form model;
-	 * its wire-form semantics remain unresolved against the vendor.
-	 */
-	dst = task->dst;
-	if ((profile->rotate_flags & RK_RGA3_ROT_BIT_ROT_90) &&
-	    !profile->pattern_blend)
-		swap(dst.act_w, dst.act_h);
 
 	ret = rk_rga3_hw_rd_mode(task->src.rd_mode, &profile->src_mode);
 	if (ret)
@@ -20976,7 +20740,7 @@ static int rk_rga3_validate_bitblt(const struct rga_req *task,
 			return -EOPNOTSUPP;
 	}
 
-	ret = rk_rga3_check_scale(task, profile);
+	ret = rk_rga3_check_scale(task);
 	if (ret)
 		return ret;
 
@@ -20985,7 +20749,7 @@ static int rk_rga3_validate_bitblt(const struct rga_req *task,
 	if (ret)
 		return ret;
 	/* The engine cannot turn a 4:2:2 source by 90 or 270 degrees. */
-	if ((profile->rotate_flags & RK_RGA3_ROT_BIT_ROT_90) &&
+	if (profile->transform.rot_90 &&
 	    profile->src_fmt.yuv && !profile->src_fmt.yuv420_sp)
 		return -EOPNOTSUPP;
 	ret = rk_rga3_decode_format(&dst, true, profile->dst_mode,
@@ -21135,6 +20899,8 @@ static int rk_rga_task_plan_build(struct rk_rga_job *job,
 		return -ENOMEM;
 	plan->hw_type = hw_type;
 	plan->req = *task;
+	/* Emitters see the destination as it lies in memory. */
+	plan->req.dst = rk_rga_canvas_dst(task);
 
 	ret = rk_rga_task_select_profile(validate_task, hw_type, &plan->profile);
 	if (ret)
@@ -21203,15 +20969,13 @@ static int rk_rga3_emit_read_window(struct rk_rga_job *job,
 				    const struct rga_img_info_t *img,
 				    const struct rk_rga3_format_info *rd_fmt,
 				    const struct rk_rga3_format_info *dst_fmt,
-				    u32 rd_mode, u32 rotate_flags,
+				    u32 rd_mode,
+				    const struct rk_rga_transform *transform,
 				    u32 dst_w, u32 dst_h, u32 base,
-				    bool align_src_size, u8 yuv2rgb_mode,
-				    bool rotate_dst_size)
+				    bool align_src_size, u8 yuv2rgb_mode)
 {
-	u32 hw_src_w = img->act_w;
-	u32 hw_src_h = img->act_h;
-	u32 hw_dst_w = dst_w;
-	u32 hw_dst_h = dst_h;
+	u32 hw_src_w = transform->rot_90 ? img->act_h : img->act_w;
+	u32 hw_src_h = transform->rot_90 ? img->act_w : img->act_h;
 	u32 x_factor;
 	u32 y_factor;
 	u32 stride;
@@ -21229,20 +20993,11 @@ static int rk_rga3_emit_read_window(struct rk_rga_job *job,
 	bool y_bypass;
 	int ret;
 
-	if (rotate_flags & RK_RGA3_ROT_BIT_ROT_90) {
-		hw_src_w = img->act_h;
-		hw_src_h = img->act_w;
-		if (rotate_dst_size) {
-			hw_dst_w = dst_h;
-			hw_dst_h = dst_w;
-		}
-	}
-
-	ret = rk_rga3_scale_axis(hw_src_w, hw_dst_w, &x_factor,
+	ret = rk_rga3_scale_axis(hw_src_w, dst_w, &x_factor,
 				 &x_up, &x_bypass);
 	if (ret)
 		return ret;
-	ret = rk_rga3_scale_axis(hw_src_h, hw_dst_h, &y_factor,
+	ret = rk_rga3_scale_axis(hw_src_h, dst_h, &y_factor,
 				 &y_up, &y_bypass);
 	if (ret)
 		return ret;
@@ -21267,7 +21022,7 @@ static int rk_rga3_emit_read_window(struct rk_rga_job *job,
 	ret = rk_rga3_pack_pair(img->act_w, img->act_h, &act_size);
 	if (ret)
 		return ret;
-	ret = rk_rga3_pack_pair(hw_dst_w, hw_dst_h, &dst_size);
+	ret = rk_rga3_pack_pair(dst_w, dst_h, &dst_size);
 	if (ret)
 		return ret;
 
@@ -21277,12 +21032,9 @@ static int rk_rga3_emit_read_window(struct rk_rga_job *job,
 	      FIELD_PREP(RK_RGA3_WIN0_RD_FORMAT, rd_fmt->bus_format) |
 	      FIELD_PREP(RK_RGA3_WIN0_PIX_SWAP, rd_fmt->pix_swap) |
 	      FIELD_PREP(RK_RGA3_WIN0_YC_SWAP, rd_fmt->yc_swap) |
-	      FIELD_PREP(RK_RGA3_WIN0_ROT,
-			 !!(rotate_flags & RK_RGA3_ROT_BIT_ROT_90)) |
-	      FIELD_PREP(RK_RGA3_WIN0_XMIRROR,
-			 !!(rotate_flags & RK_RGA3_ROT_BIT_X_MIRROR)) |
-	      FIELD_PREP(RK_RGA3_WIN0_YMIRROR,
-			 !!(rotate_flags & RK_RGA3_ROT_BIT_Y_MIRROR)) |
+	      FIELD_PREP(RK_RGA3_WIN0_ROT, transform->rot_90) |
+	      FIELD_PREP(RK_RGA3_WIN0_XMIRROR, transform->x_mirror) |
+	      FIELD_PREP(RK_RGA3_WIN0_YMIRROR, transform->y_mirror) |
 	      FIELD_PREP(RK_RGA3_WIN0_HOR_BY, x_bypass) |
 	      FIELD_PREP(RK_RGA3_WIN0_HOR_UP, x_up) |
 	      FIELD_PREP(RK_RGA3_WIN0_VER_BY, y_bypass) |
@@ -21333,13 +21085,14 @@ static int rk_rga3_emit_win0(struct rk_rga_job *job,
 			     const struct rga_req *task,
 			     const struct rk_rga3_format_info *src_fmt,
 			     const struct rk_rga3_format_info *dst_fmt,
-			     u32 rd_mode, u32 rotate_flags)
+			     u32 rd_mode,
+			     const struct rk_rga_transform *transform)
 {
 	return rk_rga3_emit_read_window(job, &task->src, src_fmt, dst_fmt,
-					rd_mode, rotate_flags,
+					rd_mode, transform,
 					task->dst.act_w, task->dst.act_h,
 					RK_RGA3_WIN0_RD_CTRL_OFFSET, true,
-					task->yuv2rgb_mode, true);
+					task->yuv2rgb_mode);
 }
 
 /*
@@ -21492,7 +21245,7 @@ static int rk_rga2_addr_add_mul(__u64 base, u32 value, u32 scale,
 
 static int rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
 					const struct rk_rga2_format_info *fmt,
-					const struct rk_rga2_transform *transform,
+					const struct rk_rga_transform *transform,
 					u32 stride, u32 uv_stride,
 					__u64 y_lt, __u64 u_lt, __u64 v_lt,
 					__u64 *y_addr, __u64 *u_addr,
@@ -21735,11 +21488,11 @@ static bool rk_rga2_plan_needs_force_tile(const struct rga_req *task,
 				     const struct rk_rga2_bitblt_profile *profile,
 				     u32 dst_w, u32 dst_h)
 {
-	const struct rk_rga2_transform *transform = &profile->transform;
+	const struct rk_rga_transform *transform = &profile->transform;
 
 	if (task->src.act_w != dst_w || task->src.act_h != dst_h)
 		return false;
-	if (transform->src_rot_mode || transform->src_mir_mode)
+	if (transform->turns || transform->mirror)
 		return false;
 
 	return rk_rga2_format_needs_force_tile(&profile->src_fmt) ||
@@ -21752,14 +21505,13 @@ static int rk_rga2_emit_src(struct rk_rga_job *job,
 {
 	const struct rk_rga2_format_info *src_fmt = &profile->src_fmt;
 	const struct rk_rga_img_layout *layout = &profile->src_layout;
-	const struct rk_rga2_transform *transform = &profile->transform;
+	const struct rk_rga_transform *transform = &profile->transform;
 	bool color_key = profile->feature == RK_RGA2_FEATURE_COLOR_KEY;
 	u32 y_offset;
 	u32 uv_offset;
-	u32 dst_w = transform->rot_90 ? transform->dst_act_h :
-		    transform->dst_act_w;
-	u32 dst_h = transform->rot_90 ? transform->dst_act_w :
-		    transform->dst_act_h;
+	/* The scaler runs before the turn. */
+	u32 dst_w = transform->rot_90 ? task->dst.act_h : task->dst.act_w;
+	u32 dst_h = transform->rot_90 ? task->dst.act_w : task->dst.act_h;
 	u32 h_mode;
 	u32 v_mode;
 	u32 x_factor;
@@ -21820,9 +21572,9 @@ static int rk_rga2_emit_src(struct rk_rga_job *job,
 		   FIELD_PREP(RK_RGA2_SRC_UV_SWAP, src_fmt->uv_swap) |
 		   FIELD_PREP(RK_RGA2_SRC_CSC_MODE, task->yuv2rgb_mode) |
 		   FIELD_PREP(RK_RGA2_SRC_ROT_MODE,
-			      transform->src_rot_mode) |
+			      transform->turns) |
 		   FIELD_PREP(RK_RGA2_SRC_MIR_MODE,
-			      transform->src_mir_mode) |
+			      transform->mirror) |
 		   FIELD_PREP(RK_RGA2_SRC_HSCL_MODE, h_mode) |
 		   FIELD_PREP(RK_RGA2_SRC_VSCL_MODE, v_mode);
 	if (h_filter) {
@@ -21895,9 +21647,9 @@ static int rk_rga2_emit_dst(struct rk_rga_job *job,
 			    const struct rk_rga2_format_info *pat_fmt,
 			    const struct rk_rga_img_layout *pat_layout,
 			    enum rk_rga2_feature feature,
-			    const struct rk_rga2_transform *transform)
+			    const struct rk_rga_transform *transform)
 {
-	struct rga_img_info_t dst;
+	const struct rga_img_info_t *dst = &task->dst;
 	u32 y_offset;
 	u32 uv_offset;
 	u32 dst_info;
@@ -21907,26 +21659,22 @@ static int rk_rga2_emit_dst(struct rk_rga_job *job,
 	__u64 v_addr = 0;
 	int ret;
 
-	dst = task->dst;
-	dst.act_w = transform->dst_act_w;
-	dst.act_h = transform->dst_act_h;
-
-	ret = rk_rga2_image_offsets(&dst, dst_fmt, layout, &y_offset,
+	ret = rk_rga2_image_offsets(dst, dst_fmt, layout, &y_offset,
 				    &uv_offset);
 	if (ret)
 		return ret;
 
-	if (check_add_overflow(dst.yrgb_addr, (__u64)y_offset, &y_addr))
+	if (check_add_overflow(dst->yrgb_addr, (__u64)y_offset, &y_addr))
 		return -EOVERFLOW;
 	if (dst_fmt->plane_width) {
-		if (check_add_overflow(dst.uv_addr, (__u64)uv_offset,
+		if (check_add_overflow(dst->uv_addr, (__u64)uv_offset,
 				       &u_addr))
 			return -EOVERFLOW;
-		if (check_add_overflow(dst.v_addr, (__u64)uv_offset,
+		if (check_add_overflow(dst->v_addr, (__u64)uv_offset,
 				       &v_addr))
 			return -EOVERFLOW;
 	}
-	ret = rk_rga2_select_dst_addresses(&dst, dst_fmt, transform,
+	ret = rk_rga2_select_dst_addresses(dst, dst_fmt, transform,
 					   layout->yrgb_stride,
 					   layout->uv_stride, y_addr, u_addr,
 					   v_addr, &y_addr, &u_addr, &v_addr);
@@ -21986,8 +21734,8 @@ static int rk_rga2_emit_dst(struct rk_rga_job *job,
 	rk_rga_cmd_write(job, RK_RGA2_DST_VIR_INFO_OFFSET,
 			 (layout->yrgb_stride >> 2) | ((src1_stride >> 2) << 16));
 	rk_rga_cmd_write(job, RK_RGA2_DST_ACT_INFO_OFFSET,
-			 ((u32)dst.act_w - 1) |
-			 (((u32)dst.act_h - 1) << 16));
+			 ((u32)dst->act_w - 1) |
+			 (((u32)dst->act_h - 1) << 16));
 	if (dst_fmt->y4_lut) {
 		rk_rga_cmd_write(job, RK_RGA2_DST_Y4MAP_LUT0_OFFSET,
 				 (u16)task->gr_color.gr_x_r |
@@ -22012,10 +21760,7 @@ static int rk_rga2_emit_color_palette(struct rk_rga_job *job)
 	const struct rk_rga_task_plan *plan;
 	const struct rga_req *task;
 	const struct rk_rga2_palette_profile *profile;
-	struct rk_rga2_transform transform = {
-		.dst_act_w = 0,
-		.dst_act_h = 0,
-	};
+	static const struct rk_rga_transform no_transform;
 	u32 src_stride;
 	u32 src_offset;
 	__u64 src_addr;
@@ -22029,8 +21774,6 @@ static int rk_rga2_emit_color_palette(struct rk_rga_job *job)
 	if (task->render_mode != RK_RGA_RENDER_COLOR_PALETTE)
 		return -EUCLEAN;
 	profile = &plan->profile.rga2_palette;
-	transform.dst_act_w = task->dst.act_w;
-	transform.dst_act_h = task->dst.act_h;
 	src_stride = profile->src_layout.yrgb_stride;
 	if (check_mul_overflow((u32)task->src.y_offset, src_stride,
 			       &src_offset))
@@ -22065,7 +21808,7 @@ static int rk_rga2_emit_color_palette(struct rk_rga_job *job)
 
 	ret = rk_rga2_emit_dst(job, task, &profile->dst_fmt,
 			       &profile->dst_layout, NULL, NULL,
-			       RK_RGA2_FEATURE_NONE, &transform);
+			       RK_RGA2_FEATURE_NONE, &no_transform);
 	if (ret)
 		return ret;
 
@@ -22475,10 +22218,7 @@ static int rk_rga2_emit_color_fill(struct rk_rga_job *job)
 	const struct rk_rga_task_plan *plan;
 	const struct rga_req *task;
 	const struct rk_rga2_fill_profile *profile;
-	struct rk_rga2_transform transform = {
-		.dst_act_w = 0,
-		.dst_act_h = 0,
-	};
+	static const struct rk_rga_transform no_transform;
 	u32 mode;
 	int ret;
 
@@ -22489,8 +22229,6 @@ static int rk_rga2_emit_color_fill(struct rk_rga_job *job)
 	if (task->render_mode != RK_RGA_RENDER_COLOR_FILL)
 		return -EUCLEAN;
 	profile = &plan->profile.rga2_fill;
-	transform.dst_act_w = task->dst.act_w;
-	transform.dst_act_h = task->dst.act_h;
 
 	mode = FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
 			  RK_RGA_RENDER_COLOR_FILL) |
@@ -22513,7 +22251,7 @@ static int rk_rga2_emit_color_fill(struct rk_rga_job *job)
 
 	ret = rk_rga2_emit_dst(job, task, &profile->dst_fmt,
 			       &profile->dst_layout, NULL, NULL,
-			       RK_RGA2_FEATURE_NONE, &transform);
+			       RK_RGA2_FEATURE_NONE, &no_transform);
 	if (ret)
 		return ret;
 
@@ -22751,6 +22489,7 @@ static int rk_rga3_emit_alpha_bitblt(struct rk_rga_job *job,
 				     const struct rga_req *task,
 				     const struct rk_rga3_bitblt_profile *profile)
 {
+	static const struct rk_rga_transform no_transform;
 	struct rga_img_info_t bg = profile->pattern_blend ? task->pat :
 							    task->dst;
 	int ret;
@@ -22761,25 +22500,22 @@ static int rk_rga3_emit_alpha_bitblt(struct rk_rga_job *job,
 		bg.y_offset -= task->dst.y_offset;
 		bg.act_w += task->dst.x_offset;
 		bg.act_h += task->dst.y_offset;
-	} else if (profile->rotate_flags & RK_RGA3_ROT_BIT_ROT_90) {
-		swap(bg.act_w, bg.act_h);
 	}
 
 	/* The bottom layer is never scaled. */
 	ret = rk_rga3_emit_read_window(job, &bg, &profile->bg_fmt,
-				       &profile->dst_fmt, profile->bg_mode, 0,
-				       bg.act_w, bg.act_h,
+				       &profile->dst_fmt, profile->bg_mode,
+				       &no_transform, bg.act_w, bg.act_h,
 				       RK_RGA3_WIN0_RD_CTRL_OFFSET, true,
-				       task->yuv2rgb_mode, true);
+				       task->yuv2rgb_mode);
 	if (ret)
 		return ret;
 	ret = rk_rga3_emit_read_window(job, &task->src, &profile->src_fmt,
 				       &profile->dst_fmt, profile->src_mode,
-				       profile->rotate_flags, task->dst.act_w,
+				       &profile->transform, task->dst.act_w,
 				       task->dst.act_h,
 				       RK_RGA3_WIN1_RD_CTRL_OFFSET, false,
-				       task->yuv2rgb_mode,
-				       !profile->pattern_blend);
+				       task->yuv2rgb_mode);
 	if (ret)
 		return ret;
 	ret = rk_rga3_emit_alpha_overlap(job, task, profile);
@@ -22824,43 +22560,24 @@ static int rk_rga3_emit_overlap_bitblt(struct rk_rga_job *job,
 				       const struct rga_req *task,
 				       const struct rk_rga3_bitblt_profile *profile)
 {
-	const struct rga_img_info_t *bg = &task->dst;
-	struct rga_img_info_t rotated_bg;
-	u32 bg_dst_w = task->dst.act_w;
-	u32 bg_dst_h = task->dst.act_h;
+	static const struct rk_rga_transform no_transform;
 	int ret;
 
-	/*
-	 * Legacy 90/270 requests arrive with the destination window
-	 * pre-swapped (dstActW = rect.height), and the validators check it in
-	 * canvas orientation.  WIN0 reads that window at 1:1 with no rotate
-	 * flags of its own, so it has to be handed canvas geometry too --
-	 * otherwise it walks act_h rows down a vir_h-row surface.  WIN1 keeps
-	 * the wire form because it carries rotate_flags and swaps internally.
-	 */
-	if (profile->rotate_flags & RK_RGA3_ROT_BIT_ROT_90) {
-		rotated_bg = task->dst;
-		rotated_bg.act_w = task->dst.act_h;
-		rotated_bg.act_h = task->dst.act_w;
-		bg = &rotated_bg;
-		bg_dst_w = task->dst.act_h;
-		bg_dst_h = task->dst.act_w;
-	}
-
-	ret = rk_rga3_emit_read_window(job, bg, &profile->bg_fmt,
-				       &profile->dst_fmt, profile->dst_mode, 0,
-				       bg_dst_w, bg_dst_h,
+	ret = rk_rga3_emit_read_window(job, &task->dst, &profile->bg_fmt,
+				       &profile->dst_fmt, profile->dst_mode,
+				       &no_transform, task->dst.act_w,
+				       task->dst.act_h,
 				       RK_RGA3_WIN0_RD_CTRL_OFFSET, true,
-				       task->yuv2rgb_mode, true);
+				       task->yuv2rgb_mode);
 	if (ret)
 		return ret;
 
 	ret = rk_rga3_emit_read_window(job, &task->src, &profile->src_fmt,
 				       &profile->dst_fmt, profile->src_mode,
-				       profile->rotate_flags, task->dst.act_w,
+				       &profile->transform, task->dst.act_w,
 				       task->dst.act_h,
 				       RK_RGA3_WIN1_RD_CTRL_OFFSET, false,
-				       task->yuv2rgb_mode, true);
+				       task->yuv2rgb_mode);
 	if (ret)
 		return ret;
 
@@ -22896,7 +22613,7 @@ static int rk_rga3_emit_simple_bitblt(struct rk_rga_job *job)
 	} else {
 		ret = rk_rga3_emit_win0(job, task, &profile->src_fmt,
 					&profile->dst_fmt, profile->src_mode,
-					profile->rotate_flags);
+					&profile->transform);
 		if (ret)
 			return ret;
 		rk_rga3_emit_overlap(job, &profile->src_fmt,
@@ -23121,8 +22838,7 @@ static u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
 
 static bool rk_rga_task_clip_is_default(const struct rga_req *task)
 {
-	u32 dst_w = task->dst.act_w;
-	u32 dst_h = task->dst.act_h;
+	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
 	u32 right;
 	u32 bottom;
 
@@ -23169,10 +22885,8 @@ static bool rk_rga_task_clip_is_default(const struct rga_req *task)
 	 * converts vir_w to a byte stride, so a 90/270 degree rotate, whose
 	 * act_w/act_h arrive pre-swapped, has to pass here.
 	 */
-	if (rk_rga_task_rotates_90(task))
-		swap(dst_w, dst_h);
-	if (check_add_overflow((u32)task->dst.x_offset, dst_w, &right) ||
-	    check_add_overflow((u32)task->dst.y_offset, dst_h, &bottom) ||
+	if (check_add_overflow((u32)dst.x_offset, (u32)dst.act_w, &right) ||
+	    check_add_overflow((u32)dst.y_offset, (u32)dst.act_h, &bottom) ||
 	    !right || !bottom)
 		return false;
 
