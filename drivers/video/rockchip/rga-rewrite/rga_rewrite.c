@@ -6559,6 +6559,9 @@ struct rk_rga2_bitblt_profile {
 	struct rk_rga2_format_info src_fmt;
 	struct rk_rga2_format_info pat_fmt;
 	struct rk_rga2_format_info dst_fmt;
+	struct rk_rga_img_layout src_layout;
+	struct rk_rga_img_layout pat_layout;
+	struct rk_rga_img_layout dst_layout;
 	struct rk_rga2_transform transform;
 	bool alpha_bitmap;
 	bool color_key;
@@ -6567,10 +6570,13 @@ struct rk_rga2_bitblt_profile {
 
 struct rk_rga2_fill_profile {
 	struct rk_rga2_format_info dst_fmt;
+	struct rk_rga_img_layout dst_layout;
 };
 
 struct rk_rga2_palette_profile {
 	struct rk_rga2_format_info dst_fmt;
+	struct rk_rga_img_layout src_layout;
+	struct rk_rga_img_layout dst_layout;
 };
 
 union rk_rga_task_profile {
@@ -6607,7 +6613,6 @@ struct rk_rga_task_plan {
 	u16 rop_code;
 	u8 bsfilter_flag;
 	u8 palette_mode;
-	u8 palette_shift;
 	u8 yuv2rgb_mode;
 	u8 endian_mode;
 	u8 alpha_rop_mode;
@@ -7270,64 +7275,24 @@ static int rk_rga3_pack_pair(u32 low, u32 high, u32 *value)
 	return 0;
 }
 
-static int rk_rga3_stride(u32 width, u8 pixel_width, u32 *stride)
+/*
+ * Stride registers, in words.  Validation has pinned raster and tile rows to 16
+ * bytes; only the FBC header row is rounded here.
+ */
+static void rk_rga3_strides(const struct rga_img_info_t *img,
+			    const struct rk_rga3_format_info *fmt, u32 mode,
+			    u32 *stride, u32 *uv_stride)
 {
-	u32 bytes;
+	u32 row = (u32)img->vir_w * fmt->pixel_width;
 
-	if (check_mul_overflow(width, (u32)pixel_width, &bytes))
-		return -EOVERFLOW;
+	if (mode == 1)
+		row = ALIGN((u32)img->vir_w, 16);
+	else if (mode == 2)
+		row *= 8;	/* one row of 8x8 blocks */
 
-	*stride = ALIGN(bytes, 16) >> 2;
-
-	return 0;
-}
-
-static int rk_rga3_tile_stride(u32 width, u8 pixel_width, u32 *stride)
-{
-	u32 bytes;
-
-	if (check_mul_overflow(width, (u32)pixel_width * 8, &bytes))
-		return -EOVERFLOW;
-
-	*stride = ALIGN(bytes, 16) >> 2;
-
-	return 0;
-}
-
-static int rk_rga3_read_strides(const struct rga_img_info_t *img,
-				const struct rk_rga3_format_info *fmt,
-				u32 rd_mode, u32 *stride, u32 *uv_stride)
-{
-	int ret;
-
-	if (rd_mode == 1) {
-		*stride = ALIGN((u32)img->vir_w, 16) >> 2;
-		*uv_stride = *stride;
-		return 0;
-	}
-	if (rd_mode == 2) {
-		ret = rk_rga3_tile_stride(img->vir_w, fmt->pixel_width,
-					  stride);
-		if (ret)
-			return ret;
-		if (fmt->yuv420_sp)
-			*uv_stride = ALIGN((u32)img->vir_w * 8, 16) >> 3;
-		else
-			*uv_stride = *stride;
-		return 0;
-	}
-
-	if (rd_mode)
-		return -EOPNOTSUPP;
-
-	ret = rk_rga3_stride(img->vir_w, fmt->pixel_width, stride);
-	if (ret)
-		return ret;
-
-	*uv_stride = fmt->yuv420_sp ? ALIGN((u32)img->vir_w, 16) >> 2 :
-		     *stride;
-
-	return 0;
+	*stride = row >> 2;
+	/* A 4:2:0 chroma block row covers half the lines. */
+	*uv_stride = mode == 2 && fmt->yuv420_sp ? *stride / 2 : *stride;
 }
 
 static int rk_rga3_scale_axis(u32 src, u32 dst, u32 *factor, bool *up,
@@ -7518,58 +7483,29 @@ static void rk_rga_cmd_write(struct rk_rga_job *job, u32 offset, u32 value)
 	cmd[offset / sizeof(*cmd)] = value;
 }
 
-static int rk_rga3_validate_raster_strides(const struct rga_img_info_t *img)
+/*
+ * Both engines round a raster row up to their own alignment.  Accept only rows
+ * that already have it: otherwise the implicit padding would cross the next
+ * row or plane in a tightly sized import.
+ */
+static int rk_rga_raster_layout(const struct rga_img_info_t *img, u32 align,
+				struct rk_rga_img_layout *layout)
 {
-	struct rk_rga_img_layout layout;
-	size_t y_stride;
-	size_t uv_stride = 0;
-	u32 aligned_w;
 	int ret;
 
-	if (img->rd_mode && img->rd_mode != RK_RGA_RASTER_MODE)
-		return 0;
-
-	ret = rk_rga_img_layout(img, &layout);
+	ret = rk_rga_img_layout(img, layout);
 	if (ret)
 		return ret;
 
-	aligned_w = ALIGN((u32)img->vir_w, 16);
-	if (rk_rga_format_is_yuv10(img->format)) {
-		/*
-		 * RASTER 10-bit vir_w is the BYTE stride (legacy BSP ABI),
-		 * and the register writer programs it literally with a
-		 * 16-byte hardware row alignment.
-		 */
-		y_stride = aligned_w;
-		uv_stride = y_stride;
-	} else {
-		y_stride = ALIGN(layout.yrgb_stride, 16);
-		if (layout.uv_stride)
-			uv_stride = aligned_w;
-	}
-
-	/*
-	 * For 8-bit formats the ABI carries a virtual width, not a byte
-	 * stride; for 10-bit rasters it carries the byte stride itself.
-	 * Either way, accept raster images only when their tightly packed
-	 * rows already satisfy RGA3's physical row alignment; otherwise its
-	 * implicit padding would cross the next row or plane in a tightly
-	 * sized import.
-	 */
-	if (layout.yrgb_stride != y_stride)
-		return -EINVAL;
-	if (layout.uv_stride && layout.uv_stride != uv_stride)
-		return -EINVAL;
-	if (layout.v_stride && layout.v_stride != uv_stride)
-		return -EINVAL;
-
-	return 0;
+	return IS_ALIGNED(layout->yrgb_stride | layout->uv_stride |
+			  layout->v_stride, align) ? 0 : -EINVAL;
 }
 
 static int rk_rga3_validate_image(const struct rga_img_info_t *img, bool write)
 {
 	u32 max_size = write ? RK_RGA3_OUTPUT_MAX_SIZE :
 			      RK_RGA3_INPUT_MAX_SIZE;
+	struct rk_rga_img_layout layout;
 	u32 width;
 	u32 height;
 	int ret;
@@ -7606,11 +7542,10 @@ static int rk_rga3_validate_image(const struct rga_img_info_t *img, bool write)
 	if (ret)
 		return ret;
 
-	ret = rk_rga3_validate_raster_strides(img);
-	if (ret)
-		return ret;
+	if (img->rd_mode && img->rd_mode != RK_RGA_RASTER_MODE)
+		return 0;
 
-	return 0;
+	return rk_rga_raster_layout(img, 16, &layout);
 }
 
 static int rk_rga3_validate_tile_image(const struct rga_img_info_t *img,
@@ -20554,10 +20489,7 @@ kunit_test_suite(rk_rga_rewrite_test_suite);
 
 static int rk_rga2_validate_image(const struct rga_img_info_t *img,
 				  const struct rk_rga2_format_info *fmt,
-				  bool write);
-static int rk_rga2_stride(const struct rga_img_info_t *img,
-			  const struct rk_rga2_format_info *fmt,
-			  u32 *stride, u32 *uv_stride);
+				  bool write, struct rk_rga_img_layout *layout);
 
 static int
 rk_rga2_validate_fill_csc(const struct rga_req *task,
@@ -20616,7 +20548,8 @@ static int rk_rga2_validate_color_fill(const struct rga_req *task,
 	if (ret)
 		return ret;
 
-	return rk_rga2_validate_image(&task->dst, &profile->dst_fmt, true);
+	return rk_rga2_validate_image(&task->dst, &profile->dst_fmt, true,
+				      &profile->dst_layout);
 }
 
 static int rk_rga2_palette_source_mode(const struct rga_req *task)
@@ -20644,18 +20577,6 @@ static int rk_rga2_palette_source_mode(const struct rga_req *task)
 	if (task->palette_mode != expected)
 		return -EOPNOTSUPP;
 
-	return 0;
-}
-
-static int rk_rga2_palette_shift(const struct rga_req *task, u8 *shift)
-{
-	int ret;
-
-	ret = rk_rga2_palette_source_mode(task);
-	if (ret)
-		return ret;
-
-	*shift = 3 - task->palette_mode;
 	return 0;
 }
 
@@ -20709,11 +20630,12 @@ static int rk_rga2_validate_color_palette(const struct rga_req *task,
 		.pixel_width = 1,
 		.x_div = 1,
 		.y_div = 1,
-	}, false);
+	}, false, &profile->src_layout);
 	if (ret)
 		return ret;
 
-	return rk_rga2_validate_image(&task->dst, &profile->dst_fmt, true);
+	return rk_rga2_validate_image(&task->dst, &profile->dst_fmt, true,
+				      &profile->dst_layout);
 }
 
 static int rk_rga2_validate_update_palette(const struct rga_req *task)
@@ -20747,70 +20669,9 @@ static int rk_rga2_validate_update_palette(const struct rga_req *task)
 	return 0;
 }
 
-static int
-rk_rga2_validate_raster_strides(const struct rga_img_info_t *img,
-				const struct rk_rga2_format_info *fmt)
-{
-	struct rk_rga_img_layout layout;
-	u32 stride;
-	u32 uv_stride;
-	int ret;
-
-	if (img->rd_mode && img->rd_mode != RK_RGA_RASTER_MODE)
-		return 0;
-
-	ret = rk_rga_img_layout(img, &layout);
-	if (ret)
-		return ret;
-
-	/*
-	 * The common layout now shares RGA2's legacy byte-stride semantics
-	 * for raster 10-bit vir_w, so 10-bit images take the same exact
-	 * stride comparison as every other format (rejecting strides whose
-	 * 4-byte hardware alignment would pad past a tightly sized import).
-	 */
-	switch (img->format) {
-	case RK_RGA_FORMAT_BPP1:
-	case RK_RGA_FORMAT_BPP2:
-	case RK_RGA_FORMAT_BPP4:
-	case RK_RGA_FORMAT_BPP8:
-		/* The palette emitter uses this same aligned packed stride. */
-		stride = layout.yrgb_stride;
-		uv_stride = 0;
-		break;
-	default:
-		ret = rk_rga2_stride(img, fmt, &stride, &uv_stride);
-		if (ret)
-			return ret;
-		break;
-	}
-
-	if (layout.yrgb_stride != stride)
-		return -EINVAL;
-	if (layout.uv_stride && layout.uv_stride != uv_stride)
-		return -EINVAL;
-	if (layout.v_stride && layout.v_stride != uv_stride)
-		return -EINVAL;
-
-	return 0;
-}
-
-static int
-rk_rga2_validate_virtual_row_strides(
-	const struct rga_img_info_t *img,
-	const struct rk_rga2_format_info *fmt)
-{
-	/*
-	 * The common validator now implements the byte-stride semantics for
-	 * raster 10-bit vir_w (including the active-window byte fit), so
-	 * RGA2 needs no special case.
-	 */
-	return rk_rga_validate_virtual_row_strides(img);
-}
-
 static int rk_rga2_validate_image(const struct rga_img_info_t *img,
 				  const struct rk_rga2_format_info *fmt,
-				  bool write)
+				  bool write, struct rk_rga_img_layout *layout)
 {
 	u32 width;
 	u32 height;
@@ -20851,7 +20712,7 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img,
 	if (fmt->y4 && (img->vir_w & 0x7))
 		return -EINVAL;
 
-	ret = rk_rga2_validate_virtual_row_strides(img, fmt);
+	ret = rk_rga_validate_virtual_row_strides(img);
 	if (ret)
 		return ret;
 
@@ -20875,11 +20736,7 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img,
 	if (fmt->packed_yuv422 && ((img->x_offset | img->act_w) & 1))
 		return -EINVAL;
 
-	ret = rk_rga2_validate_raster_strides(img, fmt);
-	if (ret)
-		return ret;
-
-	return 0;
+	return rk_rga_raster_layout(img, 4, layout);
 }
 
 /*
@@ -21045,7 +20902,8 @@ static int rk_rga2_validate_bitblt(const struct rga_req *task,
 	if (profile->src_fmt.yuv10 &&
 	    !rk_rga_img_yuv10_compact(&task->src))
 		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_image(&task->src, &profile->src_fmt, false);
+	ret = rk_rga2_validate_image(&task->src, &profile->src_fmt, false,
+				     &profile->src_layout);
 	if (ret)
 		return ret;
 	/*
@@ -21056,7 +20914,8 @@ static int rk_rga2_validate_bitblt(const struct rga_req *task,
 	 * fail that bound for every genuine portrait rotate.
 	 */
 	rk_rga2_normalized_dst(task, &profile->transform, &dst);
-	ret = rk_rga2_validate_image(&dst, &profile->dst_fmt, true);
+	ret = rk_rga2_validate_image(&dst, &profile->dst_fmt, true,
+				     &profile->dst_layout);
 	if (ret)
 		return ret;
 	ret = rk_rga2_check_scale(task);
@@ -21064,7 +20923,7 @@ static int rk_rga2_validate_bitblt(const struct rga_req *task,
 		return ret;
 	if (uses_alpha_bitmap || uses_osd) {
 		ret = rk_rga2_validate_image(&task->pat, &profile->pat_fmt,
-					     false);
+					     false, &profile->pat_layout);
 		if (ret)
 			return ret;
 	}
@@ -21502,8 +21361,6 @@ static int rk_rga_task_plan_build(struct rk_rga_job *job,
 	rk_rga_task_plan_copy_semantics(plan, task);
 
 	ret = rk_rga_task_select_profile(validate_task, hw_type, &plan->profile);
-	if (!ret && task->render_mode == RK_RGA_RENDER_COLOR_PALETTE)
-		ret = rk_rga2_palette_shift(validate_task, &plan->palette_shift);
 	if (ret)
 		goto err_free;
 
@@ -21619,10 +21476,7 @@ static int rk_rga3_emit_read_window(struct rk_rga_job *job,
 				 &y_up, &y_bypass);
 	if (ret)
 		return ret;
-	ret = rk_rga3_read_strides(img, rd_fmt, rd_mode, &stride,
-				   &uv_stride);
-	if (ret)
-		return ret;
+	rk_rga3_strides(img, rd_fmt, rd_mode, &stride, &uv_stride);
 
 	if (check_add_overflow((u32)img->act_w, (u32)img->x_offset,
 			       &width) ||
@@ -21765,24 +21619,8 @@ static int rk_rga3_emit_wr(struct rk_rga_job *job,
 			break;
 		}
 	} else {
-		if (wr_mode == 2) {
-			ret = rk_rga3_tile_stride(task->dst.vir_w,
-						  dst_fmt->pixel_width,
-						  &stride);
-			if (ret)
-				return ret;
-			uv_stride = dst_fmt->yuv420_sp ?
-				    ALIGN((u32)task->dst.vir_w * 8, 16) >> 3 :
-				    stride;
-		} else {
-			ret = rk_rga3_stride(task->dst.vir_w,
-					     dst_fmt->pixel_width, &stride);
-			if (ret)
-				return ret;
-			uv_stride = dst_fmt->yuv_sp ?
-				    ALIGN((u32)task->dst.vir_w, 16) >> 2 :
-				    stride;
-		}
+		rk_rga3_strides(&task->dst, dst_fmt, wr_mode, &stride,
+				&uv_stride);
 	}
 
 	reg = FIELD_PREP(RK_RGA3_WR_MODE, wr_mode) |
@@ -21814,49 +21652,15 @@ static int rk_rga3_emit_wr(struct rk_rga_job *job,
 	return 0;
 }
 
-static int rk_rga2_stride(const struct rga_img_info_t *img,
-			  const struct rk_rga2_format_info *fmt,
-			  u32 *stride, u32 *uv_stride)
-{
-	u32 bytes;
-
-	if (fmt->y4) {
-		*stride = (u32)img->vir_w / 2;
-		*uv_stride = 0;
-		return 0;
-	}
-	if (check_mul_overflow((u32)img->vir_w, (u32)fmt->pixel_width,
-			       &bytes))
-		return -EOVERFLOW;
-
-	*stride = ALIGN(bytes, 4);
-	*uv_stride = 0;
-
-	if (fmt->plane_width) {
-		u32 uv_width;
-
-		if (check_mul_overflow((u32)(img->vir_w / fmt->x_div),
-				       (u32)fmt->plane_width, &uv_width))
-			return -EOVERFLOW;
-		*uv_stride = ALIGN(uv_width, 4);
-	}
-
-	return 0;
-}
-
 static int rk_rga2_image_offsets(const struct rga_img_info_t *img,
 				 const struct rk_rga2_format_info *fmt,
+				 const struct rk_rga_img_layout *layout,
 				 u32 *y_offset, u32 *uv_offset)
 {
-	u32 stride;
-	u32 uv_stride;
+	u32 stride = layout->yrgb_stride;
+	u32 uv_stride = layout->uv_stride;
 	u32 y;
 	u32 x;
-	int ret;
-
-	ret = rk_rga2_stride(img, fmt, &stride, &uv_stride);
-	if (ret)
-		return ret;
 
 	if (check_mul_overflow((u32)img->y_offset, stride, &y))
 		return -EOVERFLOW;
@@ -22176,10 +21980,9 @@ static bool rk_rga2_plan_needs_force_tile(const struct rk_rga_task_plan *task,
 static int rk_rga2_emit_src(struct rk_rga_job *job,
 			    const struct rk_rga_task_plan *task,
 			    const struct rk_rga2_format_info *src_fmt,
+			    const struct rk_rga_img_layout *layout,
 			    const struct rk_rga2_transform *transform)
 {
-	u32 stride;
-	u32 uv_stride;
 	u32 y_offset;
 	u32 uv_offset;
 	u32 dst_w = transform->rot_90 ? transform->dst_act_h :
@@ -22200,10 +22003,7 @@ static int rk_rga2_emit_src(struct rk_rga_job *job,
 	u32 active_h;
 	int ret;
 
-	ret = rk_rga2_stride(&task->src, src_fmt, &stride, &uv_stride);
-	if (ret)
-		return ret;
-	ret = rk_rga2_image_offsets(&task->src, src_fmt, &y_offset,
+	ret = rk_rga2_image_offsets(&task->src, src_fmt, layout, &y_offset,
 				    &uv_offset);
 	if (ret)
 		return ret;
@@ -22301,7 +22101,8 @@ static int rk_rga2_emit_src(struct rk_rga_job *job,
 	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE1_OFFSET, u_addr);
 	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE2_OFFSET, v_addr);
 	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE3_OFFSET, 0);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_VIR_INFO_OFFSET, stride >> 2);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_VIR_INFO_OFFSET,
+			 layout->yrgb_stride >> 2);
 	rk_rga_cmd_write(job, RK_RGA2_SRC_ACT_INFO_OFFSET,
 			 (active_w - 1) | ((active_h - 1) << 16));
 	rk_rga_cmd_write(job, RK_RGA2_SRC_X_FACTOR_OFFSET, x_factor);
@@ -22321,18 +22122,17 @@ static int rk_rga2_emit_src(struct rk_rga_job *job,
 static int rk_rga2_emit_dst(struct rk_rga_job *job,
 			    const struct rk_rga_task_plan *task,
 			    const struct rk_rga2_format_info *dst_fmt,
+			    const struct rk_rga_img_layout *layout,
 			    const struct rk_rga2_format_info *pat_fmt,
+			    const struct rk_rga_img_layout *pat_layout,
 			    bool src1_a1555_alpha,
 			    const struct rk_rga2_transform *transform)
 {
 	struct rga_img_info_t dst;
-	u32 stride;
-	u32 uv_stride;
 	u32 y_offset;
 	u32 uv_offset;
 	u32 dst_info;
 	u32 src1_stride = 0;
-	u32 src1_uv_stride;
 	__u64 y_addr;
 	__u64 u_addr = 0;
 	__u64 v_addr = 0;
@@ -22342,10 +22142,8 @@ static int rk_rga2_emit_dst(struct rk_rga_job *job,
 	dst.act_w = transform->dst_act_w;
 	dst.act_h = transform->dst_act_h;
 
-	ret = rk_rga2_stride(&dst, dst_fmt, &stride, &uv_stride);
-	if (ret)
-		return ret;
-	ret = rk_rga2_image_offsets(&dst, dst_fmt, &y_offset, &uv_offset);
+	ret = rk_rga2_image_offsets(&dst, dst_fmt, layout, &y_offset,
+				    &uv_offset);
 	if (ret)
 		return ret;
 
@@ -22359,9 +22157,10 @@ static int rk_rga2_emit_dst(struct rk_rga_job *job,
 				       &v_addr))
 			return -EOVERFLOW;
 	}
-	ret = rk_rga2_select_dst_addresses(&dst, dst_fmt, transform, stride,
-					   uv_stride, y_addr, u_addr, v_addr,
-					   &y_addr, &u_addr, &v_addr);
+	ret = rk_rga2_select_dst_addresses(&dst, dst_fmt, transform,
+					   layout->yrgb_stride,
+					   layout->uv_stride, y_addr, u_addr,
+					   v_addr, &y_addr, &u_addr, &v_addr);
 	if (ret)
 		return ret;
 
@@ -22391,11 +22190,7 @@ static int rk_rga2_emit_dst(struct rk_rga_job *job,
 	if (task->uses_quantize)
 		dst_info |= RK_RGA2_DST_NN_QUANTIZE_EN;
 	if (pat_fmt) {
-		ret = rk_rga2_stride(&task->pat, pat_fmt, &src1_stride,
-				     &src1_uv_stride);
-		if (ret)
-			return ret;
-
+		src1_stride = pat_layout->yrgb_stride;
 		dst_info |= FIELD_PREP(RK_RGA2_DST_SRC1_FORMAT,
 				       pat_fmt->hw_format) |
 			    FIELD_PREP(RK_RGA2_DST_SRC1_RB_SWAP,
@@ -22420,7 +22215,7 @@ static int rk_rga2_emit_dst(struct rk_rga_job *job,
 				 lower_32_bits(v_addr));
 	}
 	rk_rga_cmd_write(job, RK_RGA2_DST_VIR_INFO_OFFSET,
-			 (stride >> 2) | ((src1_stride >> 2) << 16));
+			 (layout->yrgb_stride >> 2) | ((src1_stride >> 2) << 16));
 	rk_rga_cmd_write(job, RK_RGA2_DST_ACT_INFO_OFFSET,
 			 ((u32)dst.act_w - 1) |
 			 (((u32)dst.act_h - 1) << 16));
@@ -22441,20 +22236,6 @@ static u32 rk_rga2_pack_nn_quantize(__s16 r, __s16 g, __s16 b)
 	return ((u32)r & RK_RGA2_NN_QUANTIZE_MASK) |
 	       (((u32)g & RK_RGA2_NN_QUANTIZE_MASK) << 10) |
 	       (((u32)b & RK_RGA2_NN_QUANTIZE_MASK) << 20);
-}
-
-static int rk_rga2_palette_src_stride(const struct rk_rga_task_plan *task,
-				      u32 *stride)
-{
-	u32 bytes;
-
-	bytes = DIV_ROUND_UP((u32)task->src.vir_w,
-			     1U << task->palette_shift);
-	*stride = ALIGN(bytes, 4);
-	if (!*stride)
-		return -EINVAL;
-
-	return 0;
 }
 
 static int rk_rga2_emit_color_palette(struct rk_rga_job *job)
@@ -22479,9 +22260,7 @@ static int rk_rga2_emit_color_palette(struct rk_rga_job *job)
 	profile = &task->profile.rga2_palette;
 	transform.dst_act_w = task->dst.act_w;
 	transform.dst_act_h = task->dst.act_h;
-	ret = rk_rga2_palette_src_stride(task, &src_stride);
-	if (ret)
-		return ret;
+	src_stride = profile->src_layout.yrgb_stride;
 	if (check_mul_overflow((u32)task->src.y_offset, src_stride,
 			       &src_offset))
 		return -EOVERFLOW;
@@ -22513,7 +22292,8 @@ static int rk_rga2_emit_color_palette(struct rk_rga_job *job)
 	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET, task->fg_color);
 	rk_rga_cmd_write(job, RK_RGA2_SRC_BG_COLOR_OFFSET, task->bg_color);
 
-	ret = rk_rga2_emit_dst(job, task, &profile->dst_fmt, NULL, false,
+	ret = rk_rga2_emit_dst(job, task, &profile->dst_fmt,
+			       &profile->dst_layout, NULL, NULL, false,
 			       &transform);
 	if (ret)
 		return ret;
@@ -22645,19 +22425,15 @@ rk_rga2_color_key_alpha_ctrl1(const struct rk_rga2_bitblt_profile *profile)
 
 static int rk_rga2_emit_src1_base(struct rk_rga_job *job,
 				  const struct rga_img_info_t *img,
-				  const struct rk_rga2_format_info *fmt)
+				  const struct rk_rga2_format_info *fmt,
+				  const struct rk_rga_img_layout *layout)
 {
-	u32 stride;
-	u32 uv_stride;
 	u32 y_offset;
 	u32 uv_offset;
 	__u64 y_addr;
 	int ret;
 
-	ret = rk_rga2_stride(img, fmt, &stride, &uv_stride);
-	if (ret)
-		return ret;
-	ret = rk_rga2_image_offsets(img, fmt, &y_offset, &uv_offset);
+	ret = rk_rga2_image_offsets(img, fmt, layout, &y_offset, &uv_offset);
 	if (ret)
 		return ret;
 	if (check_add_overflow(img->yrgb_addr, (__u64)y_offset, &y_addr))
@@ -22687,11 +22463,12 @@ rk_rga2_emit_color_key(struct rk_rga_job *job,
 
 static int rk_rga2_emit_alpha_bitmap(struct rk_rga_job *job,
 				     const struct rk_rga_task_plan *task,
-				     const struct rk_rga2_format_info *pat_fmt)
+				     const struct rk_rga2_format_info *pat_fmt,
+				     const struct rk_rga_img_layout *pat_layout)
 {
 	int ret;
 
-	ret = rk_rga2_emit_src1_base(job, &task->pat, pat_fmt);
+	ret = rk_rga2_emit_src1_base(job, &task->pat, pat_fmt, pat_layout);
 	if (ret)
 		return ret;
 
@@ -22714,7 +22491,8 @@ static int rk_rga2_emit_alpha_bitmap(struct rk_rga_job *job,
 
 static int rk_rga2_emit_osd(struct rk_rga_job *job,
 			    const struct rk_rga_task_plan *task,
-			    const struct rk_rga2_format_info *pat_fmt)
+			    const struct rk_rga2_format_info *pat_fmt,
+			    const struct rk_rga_img_layout *pat_layout)
 {
 	const struct rga_osd_mode_ctrl *mode = &task->osd_info.mode_ctrl;
 	const struct rga_osd_invert_factor *cal = &task->osd_info.cal_factor;
@@ -22723,7 +22501,7 @@ static int rk_rga2_emit_osd(struct rk_rga_job *job,
 	u32 ctrl1;
 	int ret;
 
-	ret = rk_rga2_emit_src1_base(job, &task->pat, pat_fmt);
+	ret = rk_rga2_emit_src1_base(job, &task->pat, pat_fmt, pat_layout);
 	if (ret)
 		return ret;
 
@@ -22829,22 +22607,25 @@ static int rk_rga2_emit_simple_bitblt(struct rk_rga_job *job)
 				    !!task->gauss_config.size));
 
 	ret = rk_rga2_emit_src(job, task, &profile->src_fmt,
-			       &profile->transform);
+			       &profile->src_layout, &profile->transform);
 	if (ret)
 		return ret;
 	ret = rk_rga2_emit_dst(job, task, &profile->dst_fmt,
+			       &profile->dst_layout,
 			       (profile->alpha_bitmap || profile->osd) ?
-			       &profile->pat_fmt : NULL,
+			       &profile->pat_fmt : NULL, &profile->pat_layout,
 			       profile->alpha_bitmap, &profile->transform);
 	if (ret)
 		return ret;
 
 	if (profile->alpha_bitmap) {
-		ret = rk_rga2_emit_alpha_bitmap(job, task, &profile->pat_fmt);
+		ret = rk_rga2_emit_alpha_bitmap(job, task, &profile->pat_fmt,
+						&profile->pat_layout);
 		if (ret)
 			return ret;
 	} else if (profile->osd) {
-		ret = rk_rga2_emit_osd(job, task, &profile->pat_fmt);
+		ret = rk_rga2_emit_osd(job, task, &profile->pat_fmt,
+				       &profile->pat_layout);
 		if (ret)
 			return ret;
 	} else if (profile->color_key) {
@@ -22953,7 +22734,8 @@ static int rk_rga2_emit_color_fill(struct rk_rga_job *job)
 			 rk_rga2_pack_gr(task->gr_color.gr_x_r,
 					 task->gr_color.gr_y_r));
 
-	ret = rk_rga2_emit_dst(job, task, &profile->dst_fmt, NULL, false,
+	ret = rk_rga2_emit_dst(job, task, &profile->dst_fmt,
+			       &profile->dst_layout, NULL, NULL, false,
 			       &transform);
 	if (ret)
 		return ret;
