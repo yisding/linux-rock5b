@@ -7649,6 +7649,27 @@ static int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
 				      struct rk_rga_task_exec *exec);
 static void rk_rga_hw_cancel_timeout(struct rk_rga_hw *hw);
 
+/*
+ * The slot is filled well before the task starts, so an interrupt the core had
+ * latched earlier can already be recorded against it.  Drop that record with
+ * the latch: only an interrupt the task itself raises may retire it.  The IRQ
+ * thread checks irq_seen for the same reason.
+ */
+static void rk_rga_task_exec_forget_irq(struct rk_rga_hw *hw,
+					struct rk_rga_task_exec *exec)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hw->job_lock, flags);
+	if (hw->type == RK_RGA_HW_RGA3)
+		rk_rga3_clear_irq(hw);
+	else
+		rk_rga2_clear_irq(hw);
+	exec->irq_result = 0;
+	exec->irq_seen = false;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+}
+
 static int rk_rga2_execution_publish_and_start(struct rk_rga_hw *hw,
 					       struct rk_rga_task_exec *exec)
 {
@@ -7661,8 +7682,6 @@ static int rk_rga2_execution_publish_and_start(struct rk_rga_hw *hw,
 	lockdep_assert_held(&hw->run_lock);
 	if (!intr || exec->hw != hw || !exec->cmd_ready)
 		return -EUCLEAN;
-	exec->irq_result = 0;
-	exec->irq_seen = false;
 	exec->hw_start_ns = ktime_get_ns();
 	ret = rk_rga_hw_schedule_timeout(hw, exec);
 	if (ret)
@@ -7675,7 +7694,7 @@ static int rk_rga2_execution_publish_and_start(struct rk_rga_hw *hw,
 			goto err_timeout;
 	}
 
-	rk_rga2_clear_irq(hw);
+	rk_rga_task_exec_forget_irq(hw, exec);
 	ret = rk_rga_task_exec_write_full_csc(hw, exec);
 	if (ret)
 		goto err_timeout;
@@ -7716,8 +7735,6 @@ static int rk_rga3_execution_publish_and_start(struct rk_rga_hw *hw,
 	if (exec->hw != hw || !exec->cmd_ready ||
 	    !rk_rga_task_exec_plan(exec))
 		return -EUCLEAN;
-	exec->irq_result = 0;
-	exec->irq_seen = false;
 	exec->hw_start_ns = ktime_get_ns();
 	ret = rk_rga_hw_schedule_timeout(hw, exec);
 	if (ret) {
@@ -7726,7 +7743,7 @@ static int rk_rga3_execution_publish_and_start(struct rk_rga_hw *hw,
 	}
 	dma_wmb();
 
-	rk_rga3_clear_irq(hw);
+	rk_rga_task_exec_forget_irq(hw, exec);
 	rk_rga_write(hw, RK_RGA3_INT_DONE_MASK | RK_RGA3_INT_ERROR_MASK,
 		     RK_RGA3_INT_EN);
 	rk_rga_write(hw, lower_32_bits(exec->cmd_dma), RK_RGA3_CMD_ADDR);
@@ -10009,6 +10026,7 @@ static int rk_rga2_validate_gauss(const struct rga_req *task)
 }
 
 #if IS_ENABLED(CONFIG_ROCKCHIP_RGA_REWRITE_KUNIT_TEST)
+static irqreturn_t rk_rga_irq_thread(int irq, void *data);
 static void rk_rga_task_plan_free(struct rk_rga_task_plan *plan);
 
 static int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result)
@@ -18410,6 +18428,11 @@ static void rk_rga_timeout_target_replacement_kunit(struct kunit *test)
 	/* timeout_work uses INIT_DELAYED_WORK(), so keep its owner off-stack. */
 	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, hw);
+	hw->type = RK_RGA_HW_RGA3;
+	hw->rga = rk_rga_kunit_alloc_service(test);
+	KUNIT_ASSERT_NOT_NULL(test, hw->rga);
+	hw->regs = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, (void __force *)hw->regs);
 	spin_lock_init(&hw->job_lock);
 	init_waitqueue_head(&hw->idle);
 	mutex_init(&hw->run_lock);
@@ -18464,6 +18487,21 @@ static void rk_rga_timeout_target_replacement_kunit(struct kunit *test)
 			    replacement->current_exec);
 	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.exec,
 			    replacement->current_exec);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
+
+	/* Nor does an interrupt latched before the task was started retire it. */
+	spin_lock_irq(&hw->job_lock);
+	KUNIT_ASSERT_TRUE(test, rk_rga_task_exec_ref_clone(&hw->irq_ref,
+							   &hw->active_ref));
+	spin_unlock_irq(&hw->job_lock);
+	replacement->current_exec->irq_seen = true;
+	replacement->current_exec->irq_result = -EFAULT;
+	rk_rga_task_exec_forget_irq(hw, replacement->current_exec);
+	KUNIT_EXPECT_EQ(test, replacement->current_exec->irq_result, 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_irq_thread(0, hw), IRQ_HANDLED);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.exec,
+			    replacement->current_exec);
+	KUNIT_EXPECT_PTR_EQ(test, hw->irq_ref.exec, NULL);
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
 
 	rk_rga_hw_cancel_timeout_sync(hw);
@@ -26485,7 +26523,8 @@ static irqreturn_t rk_rga_irq_thread(int irq, void *data)
 		return IRQ_HANDLED;
 	mutex_lock(&hw->run_lock);
 	spin_lock_irqsave(&hw->job_lock, flags);
-	if (hw->active_ref.generation == trigger.generation)
+	if (hw->active_ref.generation == trigger.generation &&
+	    trigger.exec->irq_seen)
 		exec = rk_rga_hw_take_active_if_locked(hw, trigger.exec,
 						    &claim);
 	else
