@@ -3122,64 +3122,6 @@ static bool rk_rga_request_remove_free(struct rk_rga_session *session, __u32 id)
 	return true;
 }
 
-static int rk_rga_row_layout(u32 width, u32 height, size_t multiplier,
-			     size_t divisor, size_t *stride, size_t *size)
-{
-	size_t bytes;
-
-	if (!width || !height || !divisor)
-		return -EINVAL;
-	if (check_mul_overflow((size_t)width, multiplier, &bytes))
-		return -EOVERFLOW;
-
-	*stride = DIV_ROUND_UP(bytes, divisor);
-	if (!*stride)
-		return -EINVAL;
-	if (check_mul_overflow(*stride, (size_t)height, size))
-		return -EOVERFLOW;
-
-	return 0;
-}
-
-static int rk_rga_yuv10_plane_layout(const struct rga_img_info_t *img,
-				     u32 height, size_t *stride, size_t *size)
-{
-	/*
-	 * 10-bit vir_w is the BYTE stride: the legacy BSP ABI contract
-	 * ("width_stride equals byte_stride") that librga and the JeffyCN
-	 * GStreamer plugin rely on, and that both the RGA2 and RGA3 register
-	 * writers here already program literally (pixel_width 1).
-	 *
-	 * This holds for RASTER and TILE alike. The BSP derives both strides
-	 * from vir_w * pixel_width (rga3_reg_info.c), and pixel_width stays 1
-	 * for every 10-bit format -- the extra * 8 in the TILE expression is
-	 * the eight-lines-per-tile-block factor, not a pixel-depth scale. Its
-	 * rga_convert_addr() likewise offsets the UV plane by a flat
-	 * vir_w * vir_h for every mode. Only the compressed modes carry a
-	 * pixel-count vir_w, and they never reach here: rk_rga_img_layout()
-	 * dispatches FBC/RKFBC/AFBC32x8 to their own layout helpers first.
-	 */
-	return rk_rga_row_layout(img->vir_w, height, 1, 1, stride, size);
-}
-
-static int rk_rga_bpp_layout_size(const struct rga_img_info_t *img,
-				  u8 shift, size_t *stride, size_t *size)
-{
-	size_t bytes;
-
-	bytes = DIV_ROUND_UP((u32)img->vir_w, 1U << shift);
-	*stride = ALIGN(bytes, 4);
-	if (!*stride)
-		return -EINVAL;
-	if (check_mul_overflow(*stride, (size_t)img->vir_h, size))
-		return -EOVERFLOW;
-
-	if (!*size)
-		return -EINVAL;
-
-	return 0;
-}
-
 static int rk_rga_fbc_strides(const struct rga_img_info_t *img,
 			      u32 *header_stride, u32 *payload_stride)
 {
@@ -3226,108 +3168,50 @@ static int rk_rga_fbc_strides(const struct rga_img_info_t *img,
 static int rk_rga_fbc_layout(const struct rga_img_info_t *img,
 			     struct rk_rga_img_layout *layout)
 {
-	size_t header_words;
-	size_t payload_words;
-	size_t header_size;
-	size_t payload_size;
+	size_t aligned_h = ALIGN((u32)img->vir_h, 16);
 	u32 header_stride;
 	u32 payload_stride;
-	u32 aligned_h = ALIGN((u32)img->vir_h, 16);
 	int ret;
 
 	ret = rk_rga_fbc_strides(img, &header_stride, &payload_stride);
 	if (ret)
 		return ret;
 
-	if (check_mul_overflow((size_t)header_stride, (size_t)aligned_h,
-			       &header_words))
-		return -EOVERFLOW;
-	header_size = header_words >> 2;
+	layout->yrgb_size = (header_stride * aligned_h >> 2) +
+			    payload_stride * aligned_h * 4;
+	layout->total_size = layout->yrgb_size;
 
-	if (check_mul_overflow((size_t)payload_stride, (size_t)aligned_h,
-			       &payload_words) ||
-	    check_mul_overflow(payload_words, (size_t)4, &payload_size))
-		return -EOVERFLOW;
-
-	if (check_add_overflow(header_size, payload_size,
-			       &layout->total_size))
-		return -EOVERFLOW;
-
-	layout->yrgb_size = layout->total_size;
-
-	return layout->total_size ? 0 : -EINVAL;
-}
-
-/*
- * Deprecated RGA2-Pro compressed-source helpers. They stay isolated so their
- * planned removal does not affect the normal RK3588 RGA2-Enhance/RGA3 paths.
- */
-
-static u32 rk_rga_rkfbc_head_stride(const struct rga_img_info_t *img)
-{
-	return (ALIGN((u32)img->vir_w, 64) / 64) * 4;
-}
-
-static u32 rk_rga_afbc32x8_head_stride(const struct rga_img_info_t *img)
-{
-	return (ALIGN((u32)img->vir_w, 32) / 32) * 4;
-}
-
-static int rk_rga_rkfbc_layout(const struct rga_img_info_t *img,
-			       struct rk_rga_img_layout *layout)
-{
-	size_t header_rows;
-	size_t header_words;
-	size_t header_size;
-	u32 header_stride;
-
-	header_stride = rk_rga_rkfbc_head_stride(img);
-	header_rows = DIV_ROUND_UP((u32)img->vir_h, 4);
-	if (check_mul_overflow((size_t)header_stride, header_rows,
-			       &header_words) ||
-	    check_mul_overflow(header_words, sizeof(u32), &header_size))
-		return -EOVERFLOW;
-
-	layout->yrgb_size = header_size;
-	layout->total_size = header_size;
-
-	return layout->total_size ? 0 : -EINVAL;
-}
-
-static int rk_rga_afbc32x8_layout(const struct rga_img_info_t *img,
-				  struct rk_rga_img_layout *layout)
-{
-	size_t header_rows;
-	size_t header_words;
-	size_t header_size;
-	u32 header_stride;
-
-	header_stride = rk_rga_afbc32x8_head_stride(img);
-	header_rows = DIV_ROUND_UP((u32)img->vir_h, 8);
-	if (check_mul_overflow((size_t)header_stride, header_rows,
-			       &header_words) ||
-	    check_mul_overflow(header_words, sizeof(u32), &header_size))
-		return -EOVERFLOW;
-
-	layout->yrgb_size = header_size;
-	layout->total_size = header_size;
-
-	return layout->total_size ? 0 : -EINVAL;
+	return 0;
 }
 
 static bool rk_rga_img_single_buffer_compressed(const struct rga_img_info_t *img)
 {
-	return img->rd_mode == RK_RGA_FBC_MODE ||
-	       img->rd_mode == RK_RGA_RKFBC_MODE ||
-	       img->rd_mode == RK_RGA_AFBC32X8_MODE;
+	return img->rd_mode == RK_RGA_FBC_MODE;
 }
 
+/*
+ * vir_w and vir_h are 16 bits wide, so no size below can overflow.
+ *
+ * 10-bit vir_w is the BYTE stride: the legacy BSP ABI contract
+ * ("width_stride equals byte_stride") that librga and the JeffyCN GStreamer
+ * plugin rely on, and that both the RGA2 and RGA3 register writers here already
+ * program literally (pixel_width 1).
+ *
+ * This holds for RASTER and TILE alike. The BSP derives both strides from
+ * vir_w * pixel_width (rga3_reg_info.c), and pixel_width stays 1 for every
+ * 10-bit format -- the extra * 8 in the TILE expression is the
+ * eight-lines-per-tile-block factor, not a pixel-depth scale. Its
+ * rga_convert_addr() likewise offsets the UV plane by a flat vir_w * vir_h for
+ * every mode. Only FBC carries a pixel-count vir_w.
+ */
 static int rk_rga_img_layout(const struct rga_img_info_t *img,
 			     struct rk_rga_img_layout *layout)
 {
-	size_t total;
-	u32 chroma_h;
-	int ret;
+	/* Bytes per vir_w unit are mul / div; no uv_mul means no chroma. */
+	u32 mul = 1, div = 1, align = 1;
+	u32 uv_mul = 0, uv_div = 1;
+	u32 chroma_h = img->vir_h;
+	bool planar = false;
 
 	if (!img->vir_w || !img->vir_h)
 		return -EINVAL;
@@ -3336,10 +3220,10 @@ static int rk_rga_img_layout(const struct rga_img_info_t *img,
 
 	if (img->rd_mode == RK_RGA_FBC_MODE)
 		return rk_rga_fbc_layout(img, layout);
-	if (img->rd_mode == RK_RGA_RKFBC_MODE)
-		return rk_rga_rkfbc_layout(img, layout);
-	if (img->rd_mode == RK_RGA_AFBC32X8_MODE)
-		return rk_rga_afbc32x8_layout(img, layout);
+	/* RK3588 has no core that decodes the RGA2-Pro compressed modes. */
+	if (img->rd_mode == RK_RGA_RKFBC_MODE ||
+	    img->rd_mode == RK_RGA_AFBC32X8_MODE)
+		return -EOPNOTSUPP;
 
 	switch (img->format) {
 	case RK_RGA_FORMAT_RGBA_8888:
@@ -3350,15 +3234,11 @@ static int rk_rga_img_layout(const struct rga_img_info_t *img,
 	case RK_RGA_FORMAT_XRGB_8888:
 	case RK_RGA_FORMAT_ABGR_8888:
 	case RK_RGA_FORMAT_XBGR_8888:
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 4, 1,
-					&layout->yrgb_stride,
-					&layout->yrgb_size);
+		mul = 4;
 		break;
 	case RK_RGA_FORMAT_RGB_888:
 	case RK_RGA_FORMAT_BGR_888:
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 3, 1,
-					&layout->yrgb_stride,
-					&layout->yrgb_size);
+		mul = 3;
 		break;
 	case RK_RGA_FORMAT_RGB_565:
 	case RK_RGA_FORMAT_RGBA_5551:
@@ -3378,133 +3258,62 @@ static int rk_rga_img_layout(const struct rga_img_info_t *img,
 	case RK_RGA_FORMAT_VYUY_420:
 	case RK_RGA_FORMAT_YUYV_420:
 	case RK_RGA_FORMAT_UYVY_420:
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 2, 1,
-					&layout->yrgb_stride,
-					&layout->yrgb_size);
+		mul = 2;
 		break;
 	case RK_RGA_FORMAT_YCBCR_444_SP:
 	case RK_RGA_FORMAT_YCRCB_444_SP:
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 1, 1,
-					&layout->yrgb_stride,
-					&layout->yrgb_size);
-		if (ret)
-			break;
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 2, 1,
-					&layout->uv_stride, &layout->uv_size);
-		break;
-	case RK_RGA_FORMAT_YCBCR_422_SP:
-	case RK_RGA_FORMAT_YCRCB_422_SP:
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 1, 1,
-					&layout->yrgb_stride,
-					&layout->yrgb_size);
-		if (ret)
-			break;
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 1, 1,
-					&layout->uv_stride, &layout->uv_size);
-		break;
-	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
-		ret = rk_rga_yuv10_plane_layout(img, img->vir_h,
-						&layout->yrgb_stride,
-						&layout->yrgb_size);
-		if (ret)
-			break;
-		/* 422 chroma plane is byte-for-byte the size of the Y plane. */
-		layout->uv_stride = layout->yrgb_stride;
-		layout->uv_size = layout->yrgb_size;
-		break;
-	case RK_RGA_FORMAT_YCBCR_422_P:
-	case RK_RGA_FORMAT_YCRCB_422_P:
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 1, 1,
-					&layout->yrgb_stride,
-					&layout->yrgb_size);
-		if (ret)
-			break;
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 1, 2,
-					&layout->uv_stride, &layout->uv_size);
-		if (ret)
-			break;
-		layout->v_stride = layout->uv_stride;
-		layout->v_size = layout->uv_size;
+		uv_mul = 2;
 		break;
 	case RK_RGA_FORMAT_YCBCR_420_SP:
 	case RK_RGA_FORMAT_YCRCB_420_SP:
-		chroma_h = DIV_ROUND_UP((u32)img->vir_h, 2);
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 1, 1,
-					&layout->yrgb_stride,
-					&layout->yrgb_size);
-		if (ret)
-			break;
-		ret = rk_rga_row_layout(img->vir_w, chroma_h, 1, 1,
-					&layout->uv_stride, &layout->uv_size);
-		break;
 	case RK_RGA_FORMAT_YCBCR_420_SP_10B:
 	case RK_RGA_FORMAT_YCRCB_420_SP_10B:
-		chroma_h = DIV_ROUND_UP((u32)img->vir_h, 2);
-		ret = rk_rga_yuv10_plane_layout(img, img->vir_h,
-						&layout->yrgb_stride,
-						&layout->yrgb_size);
-		if (ret)
-			break;
-		ret = rk_rga_yuv10_plane_layout(img, chroma_h,
-						&layout->uv_stride,
-						&layout->uv_size);
+		chroma_h = DIV_ROUND_UP(chroma_h, 2);
+		fallthrough;
+	case RK_RGA_FORMAT_YCBCR_422_SP:
+	case RK_RGA_FORMAT_YCRCB_422_SP:
+	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
+	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
+		uv_mul = 1;
 		break;
 	case RK_RGA_FORMAT_YCBCR_420_P:
 	case RK_RGA_FORMAT_YCRCB_420_P:
-		chroma_h = DIV_ROUND_UP((u32)img->vir_h, 2);
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 1, 1,
-					&layout->yrgb_stride,
-					&layout->yrgb_size);
-		if (ret)
-			break;
-		ret = rk_rga_row_layout(img->vir_w, chroma_h, 1, 2,
-					&layout->uv_stride, &layout->uv_size);
-		if (ret)
-			break;
-		layout->v_stride = layout->uv_stride;
-		layout->v_size = layout->uv_size;
-		break;
-	case RK_RGA_FORMAT_BPP8:
-		ret = rk_rga_bpp_layout_size(img, 0, &layout->yrgb_stride,
-					     &layout->yrgb_size);
+		chroma_h = DIV_ROUND_UP(chroma_h, 2);
+		fallthrough;
+	case RK_RGA_FORMAT_YCBCR_422_P:
+	case RK_RGA_FORMAT_YCRCB_422_P:
+		uv_mul = 1;
+		uv_div = 2;
+		planar = true;
 		break;
 	case RK_RGA_FORMAT_YCBCR_400:
 	case RK_RGA_FORMAT_A8:
 	case RK_RGA_FORMAT_Y8:
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 1, 1,
-					&layout->yrgb_stride,
-					&layout->yrgb_size);
-		break;
-	case RK_RGA_FORMAT_BPP4:
-		ret = rk_rga_bpp_layout_size(img, 1, &layout->yrgb_stride,
-					     &layout->yrgb_size);
 		break;
 	case RK_RGA_FORMAT_Y4:
-		ret = rk_rga_row_layout(img->vir_w, img->vir_h, 1, 2,
-					&layout->yrgb_stride,
-					&layout->yrgb_size);
+		div = 2;
 		break;
+	case RK_RGA_FORMAT_BPP8:
+	case RK_RGA_FORMAT_BPP4:
 	case RK_RGA_FORMAT_BPP2:
-		ret = rk_rga_bpp_layout_size(img, 2, &layout->yrgb_stride,
-					     &layout->yrgb_size);
-		break;
 	case RK_RGA_FORMAT_BPP1:
-		ret = rk_rga_bpp_layout_size(img, 3, &layout->yrgb_stride,
-					     &layout->yrgb_size);
+		div = 1 << (RK_RGA_FORMAT_BPP8 - img->format);
+		align = 4;
 		break;
 	default:
 		return -EINVAL;
 	}
-	if (ret)
-		return ret;
 
-	if (check_add_overflow(layout->yrgb_size, layout->uv_size, &total))
-		return -EOVERFLOW;
-	if (check_add_overflow(total, layout->v_size, &layout->total_size))
-		return -EOVERFLOW;
-	if (!layout->total_size)
-		return -EINVAL;
+	layout->yrgb_stride = ALIGN(DIV_ROUND_UP(img->vir_w * mul, div), align);
+	layout->yrgb_size = layout->yrgb_stride * img->vir_h;
+	layout->uv_stride = DIV_ROUND_UP(img->vir_w * uv_mul, uv_div);
+	layout->uv_size = layout->uv_stride * chroma_h;
+	if (planar) {
+		layout->v_stride = layout->uv_stride;
+		layout->v_size = layout->uv_size;
+	}
+	layout->total_size = layout->yrgb_size + layout->uv_size +
+			     layout->v_size;
 
 	return 0;
 }
