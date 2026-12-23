@@ -453,7 +453,6 @@ struct rk_mpp_hw_match {
 	const char *alias;
 	const char *ccu_compatible;
 	enum rk_mpp_device_type type;
-	bool contributes_support;
 	bool requires_clocks;
 	bool requires_core_mask;
 	bool reset_requires_terminal_isolation;
@@ -2215,7 +2214,7 @@ static int rk_mpp_debug_client_index(enum rk_mpp_device_type type)
 
 static int rk_mpp_core_counter_index(const struct rk_mpp_hw *hw)
 {
-	if (!hw || !hw->match || !hw->match->contributes_support)
+	if (!hw || !hw->match)
 		return -EINVAL;
 	if (rk_mpp_debug_client_index(hw->match->type) < 0)
 		return -EINVAL;
@@ -2449,7 +2448,6 @@ static const struct rk_mpp_hw_match rk_mpp_rkvenc2_core = {
 	.alias = "rkvenc",
 	.ccu_compatible = "rockchip,rkv-encoder-v2-ccu",
 	.type = RK_MPP_DEVICE_RKVENC,
-	.contributes_support = true,
 	.requires_clocks = true,
 	.min_reg_size = RK_MPP_RKVENC2_MIN_REG_SIZE,
 	.reg_layout = &rk_mpp_rkvenc2_reg_layout,
@@ -2462,7 +2460,6 @@ static const struct rk_mpp_hw_match rk_mpp_rkvdec2_core = {
 	.alias = "rkvdec",
 	.ccu_compatible = "rockchip,rkv-decoder-v2-ccu",
 	.type = RK_MPP_DEVICE_RKVDEC,
-	.contributes_support = true,
 	.requires_clocks = true,
 	.requires_core_mask = true,
 	.min_reg_size = RK_MPP_RKVDEC2_MIN_REG_SIZE,
@@ -2475,7 +2472,6 @@ static const struct rk_mpp_hw_match rk_mpp_av1_core = {
 	.name = "av1dec",
 	.alias = "av1dec",
 	.type = RK_MPP_DEVICE_AV1DEC,
-	.contributes_support = true,
 	.requires_clocks = true,
 	.reset_requires_terminal_isolation = true,
 	.min_reg_size = RK_MPP_AV1_VCD_MIN_REG_SIZE,
@@ -3225,14 +3221,22 @@ rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(struct rk_mpp_service *srv,
 	return true;
 }
 
+/* @hw takes jobs now: usable itself, and so is the coordinator it needs. */
+static bool rk_mpp_hw_serving_locked(struct rk_mpp_service *srv,
+				     struct rk_mpp_hw *hw)
+{
+	return rk_mpp_hw_usable(hw) && !rk_mpp_hw_is_cluster_coordinator(hw) &&
+	       rk_mpp_hw_ccu_online_locked(srv, hw) &&
+	       rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, hw);
+}
+
 static bool
 rk_mpp_job_hw_available_locked(struct rk_mpp_service *srv,
 			       const struct rk_mpp_job *job)
 {
-	return job->current_activation->selected_hw &&
-	       rk_mpp_hw_usable(job->current_activation->selected_hw) &&
-	       rk_mpp_hw_ccu_online_locked(srv, job->current_activation->selected_hw) &&
-	       rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, job->current_activation->selected_hw);
+	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+
+	return hw && rk_mpp_hw_serving_locked(srv, hw);
 }
 
 static bool rk_mpp_hw_ccu_online(struct rk_mpp_service *srv,
@@ -3277,10 +3281,7 @@ static void rk_mpp_refresh_hw_support_locked(struct rk_mpp_service *srv)
 	u32 count = 0;
 
 	list_for_each_entry(hw, &srv->hw_list, link) {
-		if (rk_mpp_hw_usable(hw) && hw->match->contributes_support &&
-		    rk_mpp_hw_ccu_online_locked(srv, hw) &&
-		    rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, hw) &&
-		    hw->match->type < RK_MPP_DEVICE_BUTT) {
+		if (rk_mpp_hw_serving_locked(srv, hw)) {
 			support |= BIT(hw->match->type);
 			count++;
 		}
@@ -3387,42 +3388,33 @@ static bool rk_mpp_hw_tie_better(struct rk_mpp_hw *selected,
 	       rk_mpp_hw_core_distance(selected, start);
 }
 
+/* The least loaded core of @client_type. */
 static struct rk_mpp_hw *
-rk_mpp_hw_get_for_client(struct rk_mpp_service *srv, u32 client_type,
-			 bool prefer_idle)
+rk_mpp_hw_get_idlest(struct rk_mpp_service *srv, u32 client_type)
 {
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_hw *selected = NULL;
 	u32 selected_load = U32_MAX;
-	u32 rr_start = srv->core_select_seq;
 
 	mutex_lock(&srv->hw_lock);
 	list_for_each_entry(hw, &srv->hw_list, link) {
 		u32 load;
 
-		if (!rk_mpp_hw_usable(hw) || !hw->match->contributes_support ||
-		    hw->match->type != client_type)
+		if (hw->match->type != client_type ||
+		    !rk_mpp_hw_serving_locked(srv, hw))
 			continue;
-		if (!rk_mpp_hw_ccu_online_locked(srv, hw) ||
-		    !rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, hw))
-			continue;
-
-		if (!prefer_idle) {
-			selected = hw;
-			break;
-		}
 
 		load = rk_mpp_hw_load(hw);
 		if (!selected || load < selected_load ||
 		    (load == selected_load &&
-		     rk_mpp_hw_tie_better(selected, hw, rr_start))) {
+		     rk_mpp_hw_tie_better(selected, hw, srv->core_select_seq))) {
 			selected = hw;
 			selected_load = load;
 		}
 	}
 	if (selected) {
 		refcount_inc(&selected->refs);
-		if (prefer_idle && selected->core_id >= 0 &&
+		if (selected->core_id >= 0 &&
 		    selected->core_id < RK_MPP_CORE_COUNTER_COUNT)
 			srv->core_select_seq = selected->core_id + 1;
 	}
@@ -3431,27 +3423,18 @@ rk_mpp_hw_get_for_client(struct rk_mpp_service *srv, u32 client_type,
 	return selected;
 }
 
-static struct rk_mpp_hw *rk_mpp_hw_get_for_session(struct rk_mpp_session *session,
-						   bool prefer_idle)
-{
-	return rk_mpp_hw_get_for_client(session->srv, session->client_type,
-					prefer_idle);
-}
-
+/* The first core of @client_type, or the one that is @dev. */
 static struct rk_mpp_hw *
-rk_mpp_hw_get_for_map(struct rk_mpp_session *session, struct device *dev)
+rk_mpp_hw_get_first(struct rk_mpp_service *srv, u32 client_type,
+		    struct device *dev)
 {
-	struct rk_mpp_service *srv = session->srv;
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_hw *selected = NULL;
 
 	mutex_lock(&srv->hw_lock);
 	list_for_each_entry(hw, &srv->hw_list, link) {
-		if (!rk_mpp_hw_usable(hw) || !hw->match->contributes_support ||
-		    hw->match->type != session->client_type || hw->dev != dev)
-			continue;
-		if (!rk_mpp_hw_ccu_online_locked(srv, hw) ||
-		    !rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, hw))
+		if (hw->match->type != client_type || (dev && hw->dev != dev) ||
+		    !rk_mpp_hw_serving_locked(srv, hw))
 			continue;
 
 		refcount_inc(&hw->refs);
@@ -3477,20 +3460,10 @@ rk_mpp_session_get_explicit_map_dev(struct rk_mpp_session *session)
 
 static u32 rk_mpp_get_hw_id(struct rk_mpp_service *srv, u32 client_type)
 {
-	struct rk_mpp_hw *hw;
-	u32 hw_id = 0;
+	struct rk_mpp_hw *hw = rk_mpp_hw_get_first(srv, client_type, NULL);
+	u32 hw_id = hw ? hw->hw_id : 0;
 
-	mutex_lock(&srv->hw_lock);
-	list_for_each_entry(hw, &srv->hw_list, link) {
-		if (rk_mpp_hw_usable(hw) && hw->match->contributes_support &&
-		    rk_mpp_hw_ccu_online_locked(srv, hw) &&
-		    rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, hw) &&
-		    hw->match->type == client_type) {
-			hw_id = hw->hw_id;
-			break;
-		}
-	}
-	mutex_unlock(&srv->hw_lock);
+	rk_mpp_hw_put(hw);
 
 	return hw_id;
 }
@@ -4213,10 +4186,7 @@ static int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
 	}
 
 	map_dev = rk_mpp_session_get_explicit_map_dev(session);
-	if (map_dev)
-		map_hw = rk_mpp_hw_get_for_map(session, map_dev);
-	else
-		map_hw = rk_mpp_hw_get_for_session(session, false);
+	map_hw = rk_mpp_hw_get_first(srv, session->client_type, map_dev);
 	put_device(map_dev);
 	if (!map_hw) {
 		ret = -ENODEV;
@@ -4239,11 +4209,8 @@ static int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
 
 	/* Usability of the CCU/DMA state must be sampled under hw_lock. */
 	mutex_lock(&srv->hw_lock);
-	if (!rk_mpp_hw_usable(map_hw) ||
-	    !map_hw->match->contributes_support ||
-	    map_hw->match->type != session->client_type ||
-	    !rk_mpp_hw_ccu_online_locked(srv, map_hw) ||
-	    !rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, map_hw)) {
+	if (map_hw->match->type != session->client_type ||
+	    !rk_mpp_hw_serving_locked(srv, map_hw)) {
 		mutex_unlock(&srv->hw_lock);
 		ret = -ENODEV;
 		goto put_map_hw;
@@ -10989,38 +10956,38 @@ static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
 	list_add_tail(&hw1->link, &srv->hw_list);
 	list_add_tail(&hw2->link, &srv->hw_list);
 
-	selected = rk_mpp_hw_get_for_session(&session, true);
+	selected = rk_mpp_hw_get_idlest(srv, session.client_type);
 	KUNIT_EXPECT_PTR_EQ(test, selected, hw0);
 	KUNIT_EXPECT_EQ(test, srv->core_select_seq, 1U);
 	rk_mpp_hw_put(selected);
 
-	selected = rk_mpp_hw_get_for_session(&session, true);
+	selected = rk_mpp_hw_get_idlest(srv, session.client_type);
 	KUNIT_EXPECT_PTR_EQ(test, selected, hw1);
 	KUNIT_EXPECT_EQ(test, srv->core_select_seq, 2U);
 	rk_mpp_hw_put(selected);
 
-	selected = rk_mpp_hw_get_for_session(&session, true);
+	selected = rk_mpp_hw_get_idlest(srv, session.client_type);
 	KUNIT_EXPECT_PTR_EQ(test, selected, hw2);
 	KUNIT_EXPECT_EQ(test, srv->core_select_seq, 3U);
 	rk_mpp_hw_put(selected);
 
 	srv->core_select_seq = 2;
 	atomic_set(&hw2->queued_job_count, 1);
-	selected = rk_mpp_hw_get_for_session(&session, true);
+	selected = rk_mpp_hw_get_idlest(srv, session.client_type);
 	KUNIT_EXPECT_PTR_EQ(test, selected, hw0);
 	KUNIT_EXPECT_EQ(test, srv->core_select_seq, 1U);
 	rk_mpp_hw_put(selected);
 	atomic_set(&hw2->queued_job_count, 0);
 
 	srv->core_select_seq = 2;
-	selected = rk_mpp_hw_get_for_session(&session, false);
+	selected = rk_mpp_hw_get_first(srv, session.client_type, NULL);
 	KUNIT_EXPECT_PTR_EQ(test, selected, hw0);
 	KUNIT_EXPECT_EQ(test, srv->core_select_seq, 2U);
 	rk_mpp_hw_put(selected);
 
 	srv->core_select_seq = 0;
 	hw0->recovery_failed = true;
-	selected = rk_mpp_hw_get_for_session(&session, true);
+	selected = rk_mpp_hw_get_idlest(srv, session.client_type);
 	KUNIT_EXPECT_PTR_EQ(test, selected, hw1);
 	KUNIT_EXPECT_EQ(test, srv->core_select_seq, 2U);
 	rk_mpp_hw_put(selected);
@@ -12962,7 +12929,6 @@ static void rk_mpp_job_queue_current_kunit(struct kunit *test)
 	rk_mpp_activation_init(job);
 
 	match->type = RK_MPP_DEVICE_RKVDEC;
-	match->contributes_support = true;
 	session->srv = srv;
 	session->state_seq = 7;
 	hw->match = match;
@@ -16182,6 +16148,7 @@ rk_mpp_activation_selectable_locked(struct rk_mpp_job *job,
 static int rk_mpp_job_select_hw(struct rk_mpp_job *job)
 {
 	struct rk_mpp_session *session = job->session;
+	struct rk_mpp_service *srv = session->srv;
 	struct rk_mpp_activation *activation;
 	struct rk_mpp_hw *selected = NULL;
 	struct device *map_dev = NULL;
@@ -16203,11 +16170,12 @@ static int rk_mpp_job_select_hw(struct rk_mpp_job *job)
 		mutex_lock(&session->explicit_map_lock);
 		map_dev = rk_mpp_session_get_explicit_map_dev(session);
 		if (map_dev)
-			selected = rk_mpp_hw_get_for_map(session, map_dev);
+			selected = rk_mpp_hw_get_first(srv, session->client_type,
+						       map_dev);
 		put_device(map_dev);
 		mutex_unlock(&session->explicit_map_lock);
 	} else {
-		selected = rk_mpp_hw_get_for_session(session, true);
+		selected = rk_mpp_hw_get_idlest(srv, session->client_type);
 	}
 	if (!selected)
 		return -ENODEV;
@@ -17035,7 +17003,7 @@ static void rk_mpp_hw_handle_reset_failure(struct rk_mpp_hw *hw, int error)
 	bool ccu_failure;
 	bool newly_failed = false;
 
-	ccu_failure = !hw->match->contributes_support;
+	ccu_failure = rk_mpp_hw_is_cluster_coordinator(hw);
 	mutex_lock(&srv->hw_lock);
 	/*
 	 * Removal drops the object from hw_list before it attempts the final
@@ -25325,7 +25293,7 @@ static int rk_mpp_hw_alloc_rcb(struct rk_mpp_hw *hw)
 	size_t size;
 	int ret;
 
-	if (!hw->match->contributes_support)
+	if (rk_mpp_hw_is_cluster_coordinator(hw))
 		return 0;
 
 	ret = device_property_read_u32_array(dev, "rockchip,rcb-iova",
@@ -25438,7 +25406,7 @@ static int rk_mpp_hw_read_id(struct rk_mpp_hw *hw)
 {
 	int ret;
 
-	if (!hw->match->contributes_support || !hw->regs[0])
+	if (rk_mpp_hw_is_cluster_coordinator(hw) || !hw->regs[0])
 		return 0;
 
 	ret = rk_mpp_hw_power_on(hw);
@@ -25730,7 +25698,7 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 	mutex_unlock(&rk_mpp_srv.hw_lock);
 
 	/* Only a hard-CCU chain can hold this core's work in another core's job. */
-	if (hw->match->contributes_support && hw->ccu_node &&
+	if (!rk_mpp_hw_is_cluster_coordinator(hw) && hw->ccu_node &&
 	    rk_mpp_rkvdec2_hard_ccu_enabled(hw)) {
 		/*
 		 * An active job pins its exact coordinator even after that CCU
@@ -25765,7 +25733,7 @@ retry_stop:
 			rk_mpp_hw_handle_reset_failure(hw, stop_ret);
 		}
 		mutex_unlock(&ccu->ccu_recovery_lock);
-	} else if (!hw->match->contributes_support) {
+	} else if (rk_mpp_hw_is_cluster_coordinator(hw)) {
 		bool chain;
 
 		/*
@@ -26022,7 +25990,7 @@ static int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw)
 	struct rk_mpp_hw *ccu = NULL;
 	int ret = 0;
 
-	if (!hw->match->contributes_support) {
+	if (rk_mpp_hw_is_cluster_coordinator(hw)) {
 		ccu = hw;
 		rk_mpp_hw_get(ccu);
 	} else if (rk_mpp_rkvdec2_hard_ccu_enabled(hw)) {
