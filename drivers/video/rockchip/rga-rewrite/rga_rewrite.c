@@ -1084,6 +1084,8 @@ static_assert(RGA_RELEASE_DMA == 0x601e);
 struct rk_rga_userptr_shadow_page {
 	struct page *original;
 	struct page *shadow;
+	/* The shadow's content when the engine got it; writable views only. */
+	struct page *before;
 	u32 page_index;
 	size_t offset;
 	size_t length;
@@ -2873,6 +2875,14 @@ static int rk_rga_add_userptr_shadow(struct rk_rga_userptr_view *view,
 	if (!shadow->shadow)
 		return -ENOMEM;
 
+	if (view->dma_dir != DMA_TO_DEVICE) {
+		shadow->before = alloc_page(GFP_KERNEL);
+		if (!shadow->before) {
+			__free_page(shadow->shadow);
+			return -ENOMEM;
+		}
+	}
+
 	shadow->original = view->pages[page_index];
 	shadow->page_index = page_index;
 	shadow->offset = offset;
@@ -2888,8 +2898,11 @@ static void rk_rga_userptr_view_release(struct rk_rga_userptr_view *view)
 	if (!view)
 		return;
 
-	for (u32 i = 0; i < view->shadow_count; i++)
+	for (u32 i = 0; i < view->shadow_count; i++) {
 		__free_page(view->shadows[i].shadow);
+		if (view->shadows[i].before)
+			__free_page(view->shadows[i].before);
+	}
 	if (view->shadow_head)
 		atomic_dec(&view->rga->shadow_head_active_count);
 	if (view->shadow_tail)
@@ -2900,6 +2913,7 @@ static void rk_rga_userptr_view_release(struct rk_rga_userptr_view *view)
 
 static int rk_rga_userptr_view_create(struct rk_rga_import *import,
 				      struct device *dev,
+				      enum dma_data_direction dma_dir,
 				      struct rk_rga_userptr_view **view_out)
 {
 	struct rk_rga_userptr_shadow_layout layout;
@@ -2922,6 +2936,7 @@ static int rk_rga_userptr_view_create(struct rk_rga_import *import,
 		goto err_count;
 	}
 	view->rga = import->rga;
+	view->dma_dir = dma_dir;
 	view->page_count = import->page_count;
 	pages_size = array_size(view->page_count, sizeof(*view->pages));
 	if (pages_size == SIZE_MAX) {
@@ -2970,41 +2985,49 @@ static int rk_rga_userptr_view_create(struct rk_rga_import *import,
 	return 0;
 
 err_release:
-	for (u32 i = 0; i < view->shadow_count; i++)
-		__free_page(view->shadows[i].shadow);
-	kvfree(view->pages);
-	kfree(view);
+	rk_rga_userptr_view_release(view);
 err_count:
 	atomic_inc(&import->rga->shadow_setup_failure_count);
 	return ret;
 }
 
-static void rk_rga_userptr_view_copy(struct rk_rga_userptr_view *view,
-				     bool to_shadow)
+static void rk_rga_userptr_shadow_fill(struct rk_rga_userptr_view *view)
 {
-	if (!view)
-		return;
-
 	for (u32 i = 0; i < view->shadow_count; i++) {
 		struct rk_rga_userptr_shadow_page *shadow = &view->shadows[i];
-		void *original = kmap_local_page(shadow->original);
-		void *copy = kmap_local_page(shadow->shadow);
 
-		if (to_shadow)
-			memcpy(copy + shadow->offset,
-			       original + shadow->offset, shadow->length);
-		else
-			memcpy(original + shadow->offset,
-			       copy + shadow->offset, shadow->length);
+		memcpy_page(shadow->shadow, shadow->offset, shadow->original,
+			    shadow->offset, shadow->length);
+		if (shadow->before)
+			memcpy_page(shadow->before, shadow->offset,
+				    shadow->shadow, shadow->offset,
+				    shadow->length);
+		atomic64_add(shadow->length, &view->rga->shadow_copy_to_bytes);
+	}
+}
+
+/*
+ * Give the user page only the bytes the engine changed.  A shadow covers all
+ * of the buffer that falls in its page, while the task may own a few rows of
+ * it: another job, or the CPU, can have written the rest since the shadow was
+ * filled.  Bytes the engine rewrote with the value they had need no copy.
+ */
+static void rk_rga_userptr_shadow_drain(struct rk_rga_userptr_view *view)
+{
+	for (u32 i = 0; i < view->shadow_count; i++) {
+		struct rk_rga_userptr_shadow_page *shadow = &view->shadows[i];
+		u8 *original = kmap_local_page(shadow->original);
+		u8 *copy = kmap_local_page(shadow->shadow);
+		u8 *before = kmap_local_page(shadow->before);
+
+		for (size_t b = shadow->offset;
+		     b < shadow->offset + shadow->length; b++)
+			if (copy[b] != before[b])
+				WRITE_ONCE(original[b], copy[b]);
+		kunmap_local(before);
 		kunmap_local(copy);
 		kunmap_local(original);
-
-		if (to_shadow)
-			atomic64_add(shadow->length,
-				     &view->rga->shadow_copy_to_bytes);
-		else
-			atomic64_add(shadow->length,
-				     &view->rga->shadow_copy_from_bytes);
+		atomic64_add(shadow->length, &view->rga->shadow_copy_from_bytes);
 	}
 }
 
@@ -5164,7 +5187,7 @@ rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
 		return;
 
 	if (for_device) {
-		rk_rga_userptr_view_copy(view, true);
+		rk_rga_userptr_shadow_fill(view);
 		if (iommu_mapped)
 			rk_rga_sync_raw_userptr_sgt(dev, sgt, view->dma_dir,
 						    true);
@@ -5179,7 +5202,7 @@ rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
 			dma_sync_sgtable_for_cpu(dev, sgt, view->dma_dir);
 		/* A source's shadows only hold what the CPU put there. */
 		if (view->dma_dir != DMA_TO_DEVICE)
-			rk_rga_userptr_view_copy(view, false);
+			rk_rga_userptr_shadow_drain(view);
 		view->cpu_owned = true;
 	}
 }
@@ -17239,6 +17262,8 @@ static void rk_rga_userptr_shadow_copy_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, shadow->original);
 	shadow->shadow = alloc_page(GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, shadow->shadow);
+	shadow->before = alloc_page(GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shadow->before);
 	shadow->offset = 17;
 	shadow->length = 31;
 
@@ -17249,7 +17274,7 @@ static void rk_rga_userptr_shadow_copy_kunit(struct kunit *test)
 	memset(copy, 0x5a, PAGE_SIZE);
 	kunmap_local(copy);
 
-	rk_rga_userptr_view_copy(&view, true);
+	rk_rga_userptr_shadow_fill(&view);
 	KUNIT_EXPECT_EQ(test,
 			atomic64_read(&view.rga->shadow_copy_to_bytes), 31LL);
 	copy = kmap_local_page(shadow->shadow);
@@ -17257,17 +17282,22 @@ static void rk_rga_userptr_shadow_copy_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, copy[17], (u8)0xa5);
 	KUNIT_EXPECT_EQ(test, copy[47], (u8)0xa5);
 	KUNIT_EXPECT_EQ(test, copy[48], (u8)0x5a);
-	memset(copy + shadow->offset, 0xc3, shadow->length);
+	memset(copy + shadow->offset, 0xc3, shadow->length - 1);
 	kunmap_local(copy);
+	/* Another job finishes a row this one was not asked to write. */
+	original = kmap_local_page(shadow->original);
+	original[47] = 0x99;
+	kunmap_local(original);
 
-	rk_rga_userptr_view_copy(&view, false);
+	rk_rga_userptr_shadow_drain(&view);
 	KUNIT_EXPECT_EQ(test,
 			atomic64_read(&view.rga->shadow_copy_from_bytes),
 			31LL);
 	original = kmap_local_page(shadow->original);
 	KUNIT_EXPECT_EQ(test, original[16], (u8)0xa5);
 	KUNIT_EXPECT_EQ(test, original[17], (u8)0xc3);
-	KUNIT_EXPECT_EQ(test, original[47], (u8)0xc3);
+	KUNIT_EXPECT_EQ(test, original[46], (u8)0xc3);
+	KUNIT_EXPECT_EQ(test, original[47], (u8)0x99);
 	KUNIT_EXPECT_EQ(test, original[48], (u8)0xa5);
 	/* The CPU may have moved on by the time a source is handed back. */
 	memset(original + shadow->offset, 0x77, shadow->length);
@@ -17282,6 +17312,7 @@ static void rk_rga_userptr_shadow_copy_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, original[47], (u8)0x77);
 	kunmap_local(original);
 
+	__free_page(shadow->before);
 	__free_page(shadow->shadow);
 	__free_page(shadow->original);
 }
@@ -17323,6 +17354,8 @@ static void rk_rga_userptr_shadow_zeroed_kunit(struct kunit *test)
 		KUNIT_EXPECT_NULL(test, memchr_inv(addr, 0, PAGE_SIZE));
 		kunmap_local(addr);
 		__free_page(view.shadows[0].shadow);
+		KUNIT_ASSERT_NOT_NULL(test, view.shadows[0].before);
+		__free_page(view.shadows[0].before);
 	}
 	__free_page(original);
 }
@@ -27727,10 +27760,9 @@ static int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 	*iommu_mapped_out = false;
 	*rga2_mmu_out = false;
 
-	ret = rk_rga_userptr_view_create(import, dev, &view);
+	ret = rk_rga_userptr_view_create(import, dev, dma_dir, &view);
 	if (ret)
 		return ret;
-	view->dma_dir = dma_dir;
 
 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
 	if (!sgt) {
