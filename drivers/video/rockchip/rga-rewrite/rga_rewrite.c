@@ -8170,13 +8170,12 @@ static void rk_rga_kunit_free_execs(struct rk_rga_job *job)
 	}
 }
 
-static int rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
-					const struct rk_rga2_format_info *fmt,
-					const struct rk_rga_transform *transform,
-					u32 stride, u32 uv_stride,
-					__u64 y_lt, __u64 u_lt, __u64 v_lt,
-					__u64 *y_addr, __u64 *u_addr,
-					__u64 *v_addr);
+static void
+rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
+			     const struct rk_rga2_format_info *fmt,
+			     const struct rk_rga_transform *transform,
+			     u32 stride, u32 uv_stride,
+			     __u64 *y_addr, __u64 *u_addr, __u64 *v_addr);
 static int rk_rga_task_plan_build(struct rk_rga_job *job,
 				  enum rk_rga_hw_type hw_type);
 static int rk_rga_job_emit_cmd(struct rk_rga_hw *hw, struct rk_rga_job *job);
@@ -8356,16 +8355,12 @@ static void rk_rga2_dst_corner_expect(struct kunit *test,
 		.x_div = 1,
 		.y_div = 1,
 	};
-	u64 y_addr;
-	u64 u_addr;
-	u64 v_addr;
+	u64 y_addr = dst.yrgb_addr;
+	u64 u_addr = 0;
+	u64 v_addr = 0;
 
-	KUNIT_EXPECT_EQ(test,
-			rk_rga2_select_dst_addresses(&dst, &fmt, transform,
-						     32, 0, dst.yrgb_addr,
-						     0, 0, &y_addr,
-						     &u_addr, &v_addr),
-			0);
+	rk_rga2_select_dst_addresses(&dst, &fmt, transform, 32, 0, &y_addr,
+				     &u_addr, &v_addr);
 	KUNIT_EXPECT_EQ(test, y_addr, expected);
 	KUNIT_EXPECT_EQ(test, u_addr, 0);
 	KUNIT_EXPECT_EQ(test, v_addr, 0);
@@ -21207,180 +21202,46 @@ static int rk_rga2_image_offsets(const struct rga_img_info_t *img,
 	return 0;
 }
 
-static int rk_rga2_addr_add_u64(__u64 base, u64 offset, __u64 *addr)
+/*
+ * The base address is the corner the engine writes first.  It mirrors before
+ * it turns, so a quarter turn starts at the other end of the row.
+ */
+static void
+rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
+			     const struct rk_rga2_format_info *fmt,
+			     const struct rk_rga_transform *transform,
+			     u32 stride, u32 uv_stride,
+			     __u64 *y_addr, __u64 *u_addr, __u64 *v_addr)
 {
-	if (check_add_overflow(base, offset, addr))
-		return -EOVERFLOW;
+	bool bottom = transform->y_mirror;
+	bool right = transform->x_mirror != transform->rot_90;
+	u32 row_end = (dst->act_w - 1) * fmt->pixel_width;
+	u64 uv = 0;
 
-	return 0;
-}
+	if (fmt->y4)
+		row_end = dst->act_w / 2 - 1;
+	else if (fmt->packed_yuv422 || fmt->packed_yuv420)
+		row_end = dst->act_w * 2 - 1;
 
-static int rk_rga2_addr_add_mul(__u64 base, u32 value, u32 scale,
-				__u64 *addr)
-{
-	u64 offset;
-
-	if (check_mul_overflow((u64)value, (u64)scale, &offset))
-		return -EOVERFLOW;
-
-	return rk_rga2_addr_add_u64(base, offset, addr);
-}
-
-static int rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
-					const struct rk_rga2_format_info *fmt,
-					const struct rk_rga_transform *transform,
-					u32 stride, u32 uv_stride,
-					__u64 y_lt, __u64 u_lt, __u64 v_lt,
-					__u64 *y_addr, __u64 *u_addr,
-					__u64 *v_addr)
-{
-	__u64 y_ld;
-	__u64 y_rt;
-	__u64 y_rd;
-	__u64 u_ld = 0;
-	__u64 u_rt = 0;
-	__u64 u_rd = 0;
-	__u64 v_ld = 0;
-	__u64 v_rt = 0;
-	__u64 v_rd = 0;
-	u64 offset;
-	u32 right;
-	u32 row;
-	int ret;
-
-	if (fmt->y4) {
-		ret = rk_rga2_addr_add_mul(y_lt, dst->act_h - 1, stride,
-					   &y_ld);
-		if (ret)
-			return ret;
-		right = dst->act_w / 2 - 1;
-		ret = rk_rga2_addr_add_u64(y_lt, right, &y_rt);
-		if (ret)
-			return ret;
-		ret = rk_rga2_addr_add_u64(y_ld, right, &y_rd);
-		if (ret)
-			return ret;
-	} else if (fmt->packed_yuv422) {
-		ret = rk_rga2_addr_add_mul(y_lt, dst->act_h - 1, stride,
-					   &y_ld);
-		if (ret)
-			return ret;
-		if (check_mul_overflow((u32)dst->act_w, 2u, &right))
-			return -EOVERFLOW;
-		right--;
-		ret = rk_rga2_addr_add_u64(y_lt, right, &y_rt);
-		if (ret)
-			return ret;
-		ret = rk_rga2_addr_add_u64(y_ld, right, &y_rd);
-		if (ret)
-			return ret;
-	} else if (fmt->packed_yuv420) {
-		if (check_add_overflow((u32)dst->y_offset,
-				       (u32)dst->act_h - 1, &row))
-			return -EOVERFLOW;
-		if (check_mul_overflow((u64)row, (u64)stride, &offset))
-			return -EOVERFLOW;
-		if (check_add_overflow(offset, (u64)dst->x_offset, &offset))
-			return -EOVERFLOW;
-		ret = rk_rga2_addr_add_u64(dst->yrgb_addr, offset, &y_ld);
-		if (ret)
-			return ret;
-		if (check_mul_overflow((u32)dst->act_w, 2u, &right))
-			return -EOVERFLOW;
-		right--;
-		ret = rk_rga2_addr_add_u64(y_lt, right, &y_rt);
-		if (ret)
-			return ret;
-		ret = rk_rga2_addr_add_u64(y_ld, (u32)dst->act_w - 1, &y_rd);
-		if (ret)
-			return ret;
-	} else {
-		ret = rk_rga2_addr_add_mul(y_lt, dst->act_h - 1, stride,
-					   &y_ld);
-		if (ret)
-			return ret;
-		ret = rk_rga2_addr_add_mul(y_lt, dst->act_w - 1,
-					   fmt->pixel_width, &y_rt);
-		if (ret)
-			return ret;
-		ret = rk_rga2_addr_add_mul(y_ld, dst->act_w - 1,
-					   fmt->pixel_width, &y_rd);
-		if (ret)
-			return ret;
+	if (bottom && fmt->packed_yuv420) {
+		/* As in the vendor driver, the last row counts whole pixels. */
+		*y_addr = dst->yrgb_addr + dst->x_offset +
+			  (u64)(dst->y_offset + dst->act_h - 1) * stride;
+		row_end = dst->act_w - 1;
+	} else if (bottom) {
+		*y_addr += (u64)(dst->act_h - 1) * stride;
 	}
+	if (right)
+		*y_addr += row_end;
 
-	if (fmt->plane_width) {
-		u32 uv_h = dst->act_h / fmt->y_div;
-		u32 uv_w = dst->act_w / fmt->x_div;
-
-		ret = rk_rga2_addr_add_mul(u_lt, uv_h - 1, uv_stride,
-					   &u_ld);
-		if (ret)
-			return ret;
-		ret = rk_rga2_addr_add_mul(v_lt, uv_h - 1, uv_stride,
-					   &v_ld);
-		if (ret)
-			return ret;
-		if (check_mul_overflow(uv_w, (u32)fmt->plane_width, &right))
-			return -EOVERFLOW;
-		right--;
-		ret = rk_rga2_addr_add_u64(u_lt, right, &u_rt);
-		if (ret)
-			return ret;
-		ret = rk_rga2_addr_add_u64(v_lt, right, &v_rt);
-		if (ret)
-			return ret;
-		ret = rk_rga2_addr_add_u64(u_ld, right, &u_rd);
-		if (ret)
-			return ret;
-		ret = rk_rga2_addr_add_u64(v_ld, right, &v_rd);
-		if (ret)
-			return ret;
-	}
-
-	if (!transform->rot_90) {
-		if (transform->y_mirror) {
-			if (transform->x_mirror) {
-				*y_addr = y_rd;
-				*u_addr = u_rd;
-				*v_addr = v_rd;
-			} else {
-				*y_addr = y_ld;
-				*u_addr = u_ld;
-				*v_addr = v_ld;
-			}
-		} else if (transform->x_mirror) {
-			*y_addr = y_rt;
-			*u_addr = u_rt;
-			*v_addr = v_rt;
-		} else {
-			*y_addr = y_lt;
-			*u_addr = u_lt;
-			*v_addr = v_lt;
-		}
-	} else {
-		if (transform->y_mirror) {
-			if (transform->x_mirror) {
-				*y_addr = y_ld;
-				*u_addr = u_ld;
-				*v_addr = v_ld;
-			} else {
-				*y_addr = y_rd;
-				*u_addr = u_rd;
-				*v_addr = v_rd;
-			}
-		} else if (transform->x_mirror) {
-			*y_addr = y_lt;
-			*u_addr = u_lt;
-			*v_addr = v_lt;
-		} else {
-			*y_addr = y_rt;
-			*u_addr = u_rt;
-			*v_addr = v_rt;
-		}
-	}
-
-	return 0;
+	if (!fmt->plane_width)
+		return;
+	if (bottom)
+		uv += (u64)(dst->act_h / fmt->y_div - 1) * uv_stride;
+	if (right)
+		uv += dst->act_w / fmt->x_div * fmt->plane_width - 1;
+	*u_addr += uv;
+	*v_addr += uv;
 }
 
 static void rk_rga2_scale_down_bilinear_protect(u32 src, u32 dst,
@@ -21657,12 +21518,9 @@ static int rk_rga2_emit_dst(struct rk_rga_job *job,
 				       &v_addr))
 			return -EOVERFLOW;
 	}
-	ret = rk_rga2_select_dst_addresses(dst, dst_fmt, transform,
-					   layout->yrgb_stride,
-					   layout->uv_stride, y_addr, u_addr,
-					   v_addr, &y_addr, &u_addr, &v_addr);
-	if (ret)
-		return ret;
+	rk_rga2_select_dst_addresses(dst, dst_fmt, transform,
+				     layout->yrgb_stride, layout->uv_stride,
+				     &y_addr, &u_addr, &v_addr);
 
 	dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, dst_fmt->hw_format) |
 		   FIELD_PREP(RK_RGA2_DST_RB_SWAP, dst_fmt->rb_swap) |
