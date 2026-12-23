@@ -1357,7 +1357,7 @@ struct rk_mpp_job {
 	bool canceled;
 	bool rkvenc_slice_mode;
 	bool rkvenc_slice_done;
-	bool rkvenc_slice_overflow;
+	u32 rkvenc_slice_carry; /* length of records the fifo had no room for */
 	bool rkvenc_bs_overflow; /* under the core's run_lock */
 	bool av1_afbc_enabled;
 	bool session_initialized;
@@ -12041,36 +12041,30 @@ static void rk_mpp_rkvenc_slice_fifo_kunit(struct kunit *test)
 	spin_lock_init(&full_job->rkvenc_slice_lock);
 	INIT_KFIFO(full_job->rkvenc_slice_fifo);
 
-	for (i = 0; i < RK_MPP_RKVENC_MAX_SLICE_FIFO; i++)
-		rk_mpp_job_push_rkvenc_slice(full_job, i);
+	/* Three records too many: the last slot stays free for the final one. */
+	for (i = 0; i < RK_MPP_RKVENC_MAX_SLICE_FIFO + 2; i++)
+		rk_mpp_job_push_rkvenc_slice(full_job, 0x100 + i);
 
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_rkvenc_slice_ready(full_job));
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_rkvenc_slice_done(full_job));
 
+	rk_mpp_job_push_rkvenc_slice(full_job, RK_MPP_RKVENC_SLICE_LAST | 5);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_job_rkvenc_slice_done(full_job));
+	/* A frame has one final record. */
 	rk_mpp_job_push_rkvenc_slice(full_job, RK_MPP_RKVENC_SLICE_LAST);
 
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_rkvenc_slice_ready(full_job));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_rkvenc_slice_done(full_job));
-	KUNIT_EXPECT_TRUE(test, full_job->rkvenc_slice_overflow);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_pop_rkvenc_slice(full_job, &value),
-			-EOVERFLOW);
-	KUNIT_EXPECT_FALSE(test, full_job->rkvenc_slice_overflow);
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_rkvenc_slice_ready(full_job));
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_pop_rkvenc_slice(full_job, &value), 0);
-	KUNIT_EXPECT_EQ(test, value, 0U);
-
-	/*
-	 * Drain the rest: the dropped last record must still terminate the
-	 * stream with -ENODATA once the fifo is empty, not -EAGAIN.
-	 */
-	for (i = 1; i < RK_MPP_RKVENC_MAX_SLICE_FIFO; i++) {
+	for (i = 0; i < RK_MPP_RKVENC_MAX_SLICE_FIFO - 1; i++) {
 		KUNIT_EXPECT_EQ(test,
 				rk_mpp_job_pop_rkvenc_slice(full_job, &value),
 				0);
-		KUNIT_EXPECT_EQ(test, value, (u32)i);
+		KUNIT_EXPECT_EQ(test, value, 0x100U + i);
 	}
+	/* The final record carries the bytes of the three that did not fit. */
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_job_pop_rkvenc_slice(full_job, &value), 0);
+	KUNIT_EXPECT_EQ(test, value,
+			RK_MPP_RKVENC_SLICE_LAST |
+			(3 * (0x100U + RK_MPP_RKVENC_MAX_SLICE_FIFO) + 5));
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_job_pop_rkvenc_slice(full_job, &value),
 			-ENODATA);
@@ -13345,8 +13339,7 @@ static void rk_mpp_session_poll_nonblock_pending_kunit(struct kunit *test)
 
 struct rk_mpp_kunit_poll_slice_buf {
 	struct rk_mpp_rkvenc_poll_slice_cfg cfg;
-	/* One more than the fifo holds, so a full drain finds it empty. */
-	u32 slice_info[RK_MPP_RKVENC_MAX_SLICE_FIFO + 1];
+	u32 slice_info[4];
 };
 
 static void rk_mpp_session_poll_irq_nonblock_last_kunit(struct kunit *test)
@@ -13360,8 +13353,6 @@ static void rk_mpp_session_poll_irq_nonblock_last_kunit(struct kunit *test)
 	};
 	struct rk_mpp_kunit_poll_slice_buf *buf;
 	struct rk_mpp_job *job;
-	u32 value;
-	int i;
 
 	mutex_init(&session.lock);
 	INIT_LIST_HEAD(&session.active_jobs);
@@ -13433,44 +13424,6 @@ static void rk_mpp_session_poll_irq_nonblock_last_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&session.active_jobs));
 	KUNIT_EXPECT_EQ(test, session.active_job_count, 0U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
-
-	/*
-	 * A final record dropped by fifo overflow ends the stream without
-	 * bit 31.  Draining the retained records while the job is still
-	 * running must report them, not the pending completion.
-	 */
-	job->state = RK_MPP_JOB_ACTIVE;
-	job->result = -EINPROGRESS;
-	job->rkvenc_slice_done = false;
-	list_add_tail(&job->session_link, &session.active_jobs);
-	session.active_job_count = 1;
-	for (i = 0; i < RK_MPP_RKVENC_MAX_SLICE_FIFO; i++)
-		rk_mpp_job_push_rkvenc_slice(job, i);
-	rk_mpp_job_push_rkvenc_slice(job, RK_MPP_RKVENC_SLICE_LAST);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_session_poll_irq(&session, &req,
-						MPP_FLAGS_POLL_NON_BLOCK),
-			-EOVERFLOW);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_session_poll_irq(&session, &req,
-						MPP_FLAGS_POLL_NON_BLOCK), 0);
-	KUNIT_ASSERT_EQ(test, copy_from_user(buf, req.data, sizeof(*buf)),
-			0UL);
-	KUNIT_EXPECT_EQ(test, buf->cfg.count_ret,
-			RK_MPP_RKVENC_MAX_SLICE_FIFO);
-	KUNIT_EXPECT_EQ(test,
-			buf->slice_info[RK_MPP_RKVENC_MAX_SLICE_FIFO - 1],
-			(u32)RK_MPP_RKVENC_MAX_SLICE_FIFO - 1);
-	KUNIT_EXPECT_EQ(test, rk_mpp_job_pop_rkvenc_slice(job, &value),
-			-ENODATA);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_session_poll_irq(&session, &req,
-						MPP_FLAGS_POLL_NON_BLOCK),
-			-EAGAIN);
-	KUNIT_EXPECT_FALSE(test, list_empty(&session.active_jobs));
-	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
-
-	list_del_init(&job->session_link);
 }
 
 static void rk_mpp_session_poll_irq_nonslice_kunit(struct kunit *test)
@@ -22534,17 +22487,30 @@ out_put_hw:
 	return ret;
 }
 
+/*
+ * Queue one slice record, by the vendor driver's rule: the last free slot is
+ * kept for the final record, of which there is one per frame, and a record that
+ * finds no room is merged into the next one stored.  A slow reader then gets
+ * coarser slices, but the byte count stays exact and the stream always ends.
+ */
 static void rk_mpp_job_push_rkvenc_slice(struct rk_mpp_job *job, u32 value)
 {
 	unsigned long flags;
+	bool last;
 
 	spin_lock_irqsave(&job->rkvenc_slice_lock, flags);
-	if (value & RK_MPP_RKVENC_SLICE_LAST)
-		job->rkvenc_slice_done = true;
-	if (kfifo_avail(&job->rkvenc_slice_fifo))
+	last = (value & RK_MPP_RKVENC_SLICE_LAST) && !job->rkvenc_slice_done;
+	value = (value & ~RK_MPP_RKVENC_SLICE_LAST) + job->rkvenc_slice_carry;
+	if (last || kfifo_avail(&job->rkvenc_slice_fifo) > 1) {
+		job->rkvenc_slice_carry = 0;
+		if (last) {
+			job->rkvenc_slice_done = true;
+			value |= RK_MPP_RKVENC_SLICE_LAST;
+		}
 		kfifo_in(&job->rkvenc_slice_fifo, &value, 1);
-	else
-		job->rkvenc_slice_overflow = true;
+	} else {
+		job->rkvenc_slice_carry = value;
+	}
 	spin_unlock_irqrestore(&job->rkvenc_slice_lock, flags);
 }
 
@@ -24370,8 +24336,7 @@ static bool rk_mpp_job_rkvenc_slice_ready(struct rk_mpp_job *job)
 	bool ready;
 
 	spin_lock_irqsave(&job->rkvenc_slice_lock, flags);
-	ready = job->rkvenc_slice_overflow ||
-		!kfifo_is_empty(&job->rkvenc_slice_fifo);
+	ready = !kfifo_is_empty(&job->rkvenc_slice_fifo);
 	spin_unlock_irqrestore(&job->rkvenc_slice_lock, flags);
 
 	return ready;
@@ -24390,13 +24355,12 @@ static bool rk_mpp_job_rkvenc_slice_done(struct rk_mpp_job *job)
 }
 
 /*
- * Returns 0 with a dequeued record, -EOVERFLOW once after the fifo dropped
- * records, -ENODATA when the fifo is empty and the last slice has already
- * been queued (the stream is complete), or -EAGAIN when more slices are
- * still expected.  The stream-complete decision must be made under the same
- * lock as the emptiness observation: a caller that saw the fifo empty and
- * then checked rkvenc_slice_done separately would race with the IRQ pushing
- * the remaining slices in between, and conclude the stream ended while
+ * Returns 0 with a dequeued record, -ENODATA when the fifo is empty and the
+ * last slice has already been queued (the stream is complete), or -EAGAIN when
+ * more slices are still expected.  The stream-complete decision must be made
+ * under the same lock as the emptiness observation: a caller that saw the fifo
+ * empty and then checked rkvenc_slice_done separately would race with the IRQ
+ * pushing the remaining slices in between, and conclude the stream ended while
  * undelivered records sit in the fifo.
  *
  * With @hold_last a final record at the head of the fifo is left queued and
@@ -24410,11 +24374,8 @@ static int rk_mpp_job_take_rkvenc_slice(struct rk_mpp_job *job, u32 *value,
 	u32 head;
 
 	spin_lock_irqsave(&job->rkvenc_slice_lock, flags);
-	if (job->rkvenc_slice_overflow) {
-		job->rkvenc_slice_overflow = false;
-		ret = -EOVERFLOW;
-	} else if (hold_last && kfifo_peek(&job->rkvenc_slice_fifo, &head) &&
-		   (head & RK_MPP_RKVENC_SLICE_LAST)) {
+	if (hold_last && kfifo_peek(&job->rkvenc_slice_fifo, &head) &&
+	    (head & RK_MPP_RKVENC_SLICE_LAST)) {
 		ret = -EAGAIN;
 	} else if (kfifo_out(&job->rkvenc_slice_fifo, value, 1) == 1) {
 		ret = 0;
@@ -24439,19 +24400,6 @@ rk_mpp_job_pop_rkvenc_slice(struct rk_mpp_job *job, u32 *value)
  * missed the update under session->lock is guaranteed to see the sequence
  * move rather than sleeping across the change.
  */
-/*
- * Restore a one-shot overflow indication consumed by a pop whose caller then
- * returned the records it had already collected instead of the error.
- */
-static void rk_mpp_job_rearm_rkvenc_slice_overflow(struct rk_mpp_job *job)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&job->rkvenc_slice_lock, flags);
-	job->rkvenc_slice_overflow = true;
-	spin_unlock_irqrestore(&job->rkvenc_slice_lock, flags);
-}
-
 static void rk_mpp_session_poll_notify(struct rk_mpp_session *session)
 {
 	atomic64_inc(&session->poll_seq);
@@ -24658,30 +24606,6 @@ static int rk_mpp_session_poll_irq(struct rk_mpp_session *session,
 						      cfg.count_ret > 0);
 		}
 
-		/*
-		 * Records already popped are gone from the fifo, so returning
-		 * an error now would drop them: the caller cannot distinguish
-		 * "no slices" from "slices delivered, then an error", and one
-		 * that retries on error loses them.  Report success with what
-		 * was delivered, exactly as the count_max-reached path above
-		 * does, and let the next poll surface the condition.  The
-		 * overflow flag is one-shot and was consumed by the pop, so put
-		 * it back for that next call.
-		 */
-		if (ret == -EOVERFLOW) {
-			if (copy_slices && cfg.count_ret > 0) {
-				rk_mpp_job_rearm_rkvenc_slice_overflow(job);
-				rk_mpp_job_put(job);
-				return 0;
-			}
-			rk_mpp_job_put(job);
-			return ret;
-		}
-
-		if (ret != -EAGAIN) {
-			rk_mpp_job_put(job);
-			return ret;
-		}
 		rk_mpp_job_put(job);
 
 		/*
