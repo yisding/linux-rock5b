@@ -2241,10 +2241,13 @@ static void rk_mpp_debug_record_job(struct rk_mpp_job *job,
 	if (!job || !job->session)
 		return;
 	session = job->session;
+	/* A completion elsewhere may drop the job's core; it needs this lock. */
+	mutex_lock(&session->lock);
 	rk_mpp_debug_record_values(session->srv,
 				   job->current_activation->selected_hw, type,
 				   session->id, job->id, job->client_type,
 				   result, irq_status, data);
+	mutex_unlock(&session->lock);
 }
 
 static void rk_mpp_debug_record_active(struct rk_mpp_hw *hw,
@@ -10710,6 +10713,16 @@ static void rk_mpp_timeout_target_replacement_kunit(struct kunit *test)
 			refcount_read(&replacement->current_activation->refs), 3);
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
 
+	/* A worker left over from the job before finds a watchdog not yet due. */
+	rk_mpp_hw_timeout_work(&hw->timeout_work.work);
+	KUNIT_EXPECT_EQ(test, replacement->current_activation->slot_state,
+			(enum rk_mpp_activation_slot_state)
+			RK_MPP_ACTIVATION_SLOTTED);
+	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.activation,
+			    replacement->current_activation);
+	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 3);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
+
 	/*
 	 * Cancel and restore the watchdog for the same activation, as
 	 * rk_mpp_hw_abort_job() does for a job it does not own. The deadline
@@ -17498,8 +17511,14 @@ static void rk_mpp_scheduler_work(struct work_struct *work)
 			ret = -EOPNOTSUPP;
 		else if (IS_ERR(image))
 			ret = PTR_ERR(image);
-		else
+		else {
+			/*
+			 * An IOMMU fault that arrived after the core's last job
+			 * would refuse this one.  Let the worker clear it first.
+			 */
+			flush_work(&hw->iommu_fault_work);
 			ret = ops->submit(job, image);
+		}
 
 		/*
 		 * Having unqueued the job, this worker is its only completer
@@ -20772,11 +20791,21 @@ static void rk_mpp_hw_timeout_work(struct work_struct *work)
 		container_of(to_delayed_work(work), struct rk_mpp_hw,
 			     timeout_work);
 	struct rk_mpp_activation_ref ref = {};
+	bool early;
 
 	if (!rk_mpp_hw_take_timeout_ref(hw, &ref))
 		return;
-	rk_mpp_hw_recover_active(hw, false, &ref);
+	/*
+	 * The job this worker was queued for can finish, and the next one start,
+	 * before the line above runs.  Give a watchdog that is not due back.
+	 */
+	early = ref.activation->watchdog_deadline_valid &&
+		time_before(jiffies, ref.activation->watchdog_deadline);
+	if (!early)
+		rk_mpp_hw_recover_active(hw, false, &ref);
 	WARN_ON_ONCE(!rk_mpp_activation_ref_put(&ref));
+	if (early)
+		rk_mpp_hw_schedule_timeout(hw);
 }
 
 static void rk_mpp_hw_iommu_fault_work(struct work_struct *work)
