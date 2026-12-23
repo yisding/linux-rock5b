@@ -8572,19 +8572,28 @@ static int rk_rga2_format_info(u32 format, bool write,
 		info->rb_swap = true;
 		return 0;
 	case RK_RGA_FORMAT_RGBA_5551:
+		/* The read side only has the alpha-first layouts. */
+		if (!write)
+			return -EOPNOTSUPP;
 		info->hw_format = 0x5;
 		info->pixel_width = 2;
 		return 0;
 	case RK_RGA_FORMAT_BGRA_5551:
+		if (!write)
+			return -EOPNOTSUPP;
 		info->hw_format = 0x5;
 		info->pixel_width = 2;
 		info->rb_swap = true;
 		return 0;
 	case RK_RGA_FORMAT_RGBA_4444:
+		if (!write)
+			return -EOPNOTSUPP;
 		info->hw_format = 0x6;
 		info->pixel_width = 2;
 		return 0;
 	case RK_RGA_FORMAT_BGRA_4444:
+		if (!write)
+			return -EOPNOTSUPP;
 		info->hw_format = 0x6;
 		info->pixel_width = 2;
 		info->rb_swap = true;
@@ -8637,7 +8646,7 @@ static int rk_rga2_format_info(u32 format, bool write,
 		info->hw_format = write ? 0xe : 0x7;
 		info->pixel_width = 2;
 		info->uv_swap = !write;
-		info->rb_swap = true;
+		info->rb_swap = !write;
 		info->packed_yuv422 = true;
 		return 0;
 	case RK_RGA_FORMAT_VYUY_422:
@@ -9302,13 +9311,13 @@ static int rk_rga3_validate_tile_image(const struct rga_img_info_t *img,
 }
 
 static int
-rk_rga3_validate_semiplanar_geometry(const struct rga_img_info_t *img,
+rk_rga3_validate_yuv_geometry(const struct rga_img_info_t *img,
 				     const struct rk_rga3_format_info *fmt)
 {
 	u32 height_alignment;
 	u32 width_alignment;
 
-	if (!fmt->yuv_sp)
+	if (!fmt->yuv)
 		return 0;
 
 	/*
@@ -10918,9 +10927,28 @@ static void rk_rga2_fill_packed_yuv_emit_kunit(struct kunit *test)
 		.exec_storage.cmd_vaddr = cmd,
 		.exec_storage.cmd_size = sizeof(cmd),
 	};
+	struct rk_rga2_format_info info;
 	u32 stride_bytes;
 	u32 expected_base;
 	u32 expected_dst_info;
+
+	/* Reading swaps YVYU's chroma twice over; writing leaves it in order. */
+	KUNIT_ASSERT_EQ(test, rk_rga2_format_info(RK_RGA_FORMAT_YVYU_422,
+						  false, &info), 0);
+	KUNIT_EXPECT_TRUE(test, info.uv_swap);
+	KUNIT_EXPECT_TRUE(test, info.rb_swap);
+	KUNIT_ASSERT_EQ(test, rk_rga2_format_info(RK_RGA_FORMAT_YVYU_422,
+						  true, &info), 0);
+	KUNIT_EXPECT_FALSE(test, info.uv_swap);
+	KUNIT_EXPECT_FALSE(test, info.rb_swap);
+
+	/* The alpha-last 16-bit formats can be written but not read. */
+	KUNIT_EXPECT_EQ(test, rk_rga2_format_info(RK_RGA_FORMAT_RGBA_5551,
+						  true, &info), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga2_format_info(RK_RGA_FORMAT_RGBA_5551,
+						  false, &info), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga2_format_info(RK_RGA_FORMAT_ARGB_5551,
+						  false, &info), 0);
 
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YUYV_422,
 				    128, 64);
@@ -12007,6 +12035,7 @@ static void rk_rga2_update_palette_emit_kunit(struct kunit *test)
 			FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
 				   RK_RGA2_HW_RENDER_UPDATE_PALETTE) |
 			RK_RGA2_MODE_INTR_CF_E);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_PAT_CON_OFFSET / 4], 0x0f0fU);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_FADING_CTRL_OFFSET / 4],
 			0xff00U);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MASK_BASE_OFFSET / 4],
@@ -21185,6 +21214,7 @@ static void rk_rga3_chroma_offset_alignment_kunit(struct kunit *test)
 
 static void rk_rga3_semiplanar_geometry_alignment_kunit(struct kunit *test)
 {
+	struct rk_rga2_bitblt_profile rga2_profile = {};
 	struct rk_rga3_bitblt_profile profile;
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
@@ -21282,6 +21312,21 @@ static void rk_rga3_semiplanar_geometry_alignment_kunit(struct kunit *test)
 			-EINVAL);
 	task.src.vir_w = 1280;
 	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&task, &profile), 0);
+
+	/* A packed 4:2:2 window cannot start inside a macropixel either. */
+	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_YUYV_422,
+				    1280, 720);
+	task.src.act_w = 640;
+	task.src.act_h = 360;
+	task.dst.act_w = 640;
+	task.src.x_offset = 1;
+	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&task, &profile),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &rga2_profile),
+			-EINVAL);
+	task.src.x_offset = 2;
+	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&task, &profile), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &rga2_profile), 0);
 }
 
 static void rk_rga_ffmpeg_alpha_overlay_kunit(struct kunit *test)
@@ -23224,6 +23269,9 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img,
 		    (img->vir_h % fmt->y_div))
 			return -EINVAL;
 	}
+	/* A packed 4:2:2 macropixel holds two pixels and one chroma pair. */
+	if (fmt->packed_yuv422 && ((img->x_offset | img->act_w) & 1))
+		return -EINVAL;
 
 	ret = rk_rga2_validate_raster_strides(img, fmt);
 	if (ret)
@@ -23661,7 +23709,7 @@ static int rk_rga3_validate_bitblt(const struct rga_req *task,
 				  &profile->src_fmt);
 	if (ret)
 		return ret;
-	ret = rk_rga3_validate_semiplanar_geometry(&task->src,
+	ret = rk_rga3_validate_yuv_geometry(&task->src,
 						   &profile->src_fmt);
 	if (ret)
 		return ret;
@@ -23675,7 +23723,7 @@ static int rk_rga3_validate_bitblt(const struct rga_req *task,
 				  &profile->dst_fmt);
 	if (ret)
 		return ret;
-	ret = rk_rga3_validate_semiplanar_geometry(&dst, &profile->dst_fmt);
+	ret = rk_rga3_validate_yuv_geometry(&dst, &profile->dst_fmt);
 	if (ret)
 		return ret;
 	if (task->full_csc.flag &&
@@ -23703,7 +23751,7 @@ static int rk_rga3_validate_bitblt(const struct rga_req *task,
 				  &profile->bg_fmt);
 	if (ret)
 		return ret;
-	ret = rk_rga3_validate_semiplanar_geometry(profile->pattern_blend ?
+	ret = rk_rga3_validate_yuv_geometry(profile->pattern_blend ?
 						   &task->pat : &dst,
 						   &profile->bg_fmt);
 	if (ret)
@@ -24922,6 +24970,10 @@ static int rk_rga2_emit_update_palette(struct rk_rga_job *job)
 			 FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
 				    RK_RGA2_HW_RENDER_UPDATE_PALETTE) |
 			 RK_RGA2_MODE_INTR_CF_E);
+	/* Validation pins the table to 16x16 at the pattern origin. */
+	rk_rga_cmd_write(job, RK_RGA2_PAT_CON_OFFSET,
+			 ((u32)task->pat.act_w - 1) |
+			 (((u32)task->pat.act_h - 1) << 8));
 	rk_rga_cmd_write(job, RK_RGA2_FADING_CTRL_OFFSET,
 			 (u32)task->fading.g << 8);
 	rk_rga_cmd_write(job, RK_RGA2_MASK_BASE_OFFSET,
