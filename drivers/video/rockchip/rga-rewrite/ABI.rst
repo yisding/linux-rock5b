@@ -100,6 +100,11 @@ prove it across the exporter boundary.  A USERPTR channel backed by anything
 else -- a file mapping, shmem, or a mapped DMA-BUF -- keeps the whole request
 rejected, because overlap then cannot be proved either way.
 
+USERPTR channels with the same backing share one import.  A task is rejected
+when a destination plane partly overlaps another of its USERPTR planes; tasks
+of one request may overlap each other, because they run in turn.  Source and
+pattern pages are only read: the driver never writes them back.
+
 Import and release pools contain at most 40 entries; larger pools return
 ``-EFBIG``.  Import is transactional, including copyout rollback.  Release is
 sequential: if a later handle is invalid, earlier handles in that call remain
