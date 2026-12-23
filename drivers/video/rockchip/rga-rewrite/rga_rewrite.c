@@ -1130,24 +1130,17 @@ struct rk_rga_dmabuf_extent {
 struct rk_rga_service;
 
 struct rk_rga_import {
-	struct list_head service_node;
-	struct mutex map_lock;
 	refcount_t refs;
 	struct rk_rga_service *rga;
 	enum rk_rga_import_type type;
-	int fd;
 	struct dma_buf *dmabuf;
 	struct page **pages;
 	struct rk_rga_userptr_extent *userptr_extents;
 	dma_addr_t iova;
 	size_t size;
 	unsigned int page_count;
-	unsigned int pinned_pages;
 	unsigned int userptr_extent_count;
 	unsigned int page_offset;
-	bool counted;
-	bool service_linked;
-	bool userptr_pages_charged;
 	bool userptr_anon_backed;
 };
 
@@ -1312,8 +1305,6 @@ struct rk_rga_task_exec {
 	u32 mapping_count;
 	u32 intr_status;
 	u32 hw_status;
-	u32 cmd_status;
-	u32 work_cycle;
 	u32 parse_status;
 	int irq_result;
 	enum rk_rga_task_exec_state state;
@@ -1701,7 +1692,6 @@ struct rk_rga_session {
 	struct list_head jobs;
 	u32 dispatching_jobs;
 	bool closing;
-	bool service_linked;
 };
 
 /*
@@ -1758,14 +1748,11 @@ struct rk_rga_service {
 	struct miscdevice miscdev;
 	struct dentry *debugfs_root;
 	struct mutex hw_lock;
-	struct mutex import_lock;
 	struct mutex session_lock;
 	spinlock_t fault_lock; /* protects fault_hws in fault handler context */
 	struct list_head hw_list;
-	struct list_head imports;
 	struct list_head sessions;
 	struct list_head fault_hws;
-	struct rga_hw_versions_t hw_versions;
 	struct rk_rga_debug_event *debug_events;
 	raw_spinlock_t debug_lock; /* debug_events ring, taken in IRQ context */
 	u64 debug_event_next_seq;
@@ -1838,11 +1825,9 @@ static void rk_rga_service_state_init(struct rk_rga_service *rga)
 {
 	memset(rga, 0, sizeof(*rga));
 	mutex_init(&rga->hw_lock);
-	mutex_init(&rga->import_lock);
 	mutex_init(&rga->session_lock);
 	spin_lock_init(&rga->fault_lock);
 	INIT_LIST_HEAD(&rga->hw_list);
-	INIT_LIST_HEAD(&rga->imports);
 	INIT_LIST_HEAD(&rga->sessions);
 	INIT_LIST_HEAD(&rga->fault_hws);
 	spin_lock_init(&rga->fence_lock);
@@ -1980,10 +1965,7 @@ static void rk_rga_session_link(struct rk_rga_session *session)
 	struct rk_rga_service *rga = session->rga;
 
 	mutex_lock(&rga->session_lock);
-	if (!session->service_linked) {
-		list_add_tail(&session->service_node, &rga->sessions);
-		session->service_linked = true;
-	}
+	list_add_tail(&session->service_node, &rga->sessions);
 	mutex_unlock(&rga->session_lock);
 }
 
@@ -1992,36 +1974,14 @@ static void rk_rga_session_unlink(struct rk_rga_session *session)
 	struct rk_rga_service *rga = session->rga;
 
 	mutex_lock(&rga->session_lock);
-	if (session->service_linked) {
-		list_del_init(&session->service_node);
-		session->service_linked = false;
-	}
+	list_del(&session->service_node);
 	mutex_unlock(&rga->session_lock);
-}
-
-static int rk_rga_core_counter_index(u32 core_mask)
-{
-	switch (core_mask) {
-	case BIT(0):
-		return 0;
-	case BIT(1):
-		return 1;
-	case BIT(2):
-		return 2;
-	case BIT(3):
-		return 3;
-	default:
-		return -EINVAL;
-	}
 }
 
 static void rk_rga_count_core(atomic_t counters[RK_RGA_CORE_COUNTER_COUNT],
 			      const struct rk_rga_hw *hw)
 {
-	int index = rk_rga_core_counter_index(hw->core_mask);
-
-	if (index >= 0)
-		atomic_inc(&counters[index]);
+	atomic_inc(&counters[hw->index]);
 }
 
 static void rk_rga_atomic64_max(atomic64_t *counter, u64 value)
@@ -2056,19 +2016,10 @@ static void rk_rga_count_core_ns(atomic64_t counters[RK_RGA_CORE_COUNTER_COUNT],
 				 const struct rk_rga_hw *hw, u64 value,
 				 bool max)
 {
-	int index;
-
-	if (!hw)
-		return;
-
-	index = rk_rga_core_counter_index(hw->core_mask);
-	if (index < 0)
-		return;
-
 	if (max)
-		rk_rga_atomic64_max(&counters[index], value);
+		rk_rga_atomic64_max(&counters[hw->index], value);
 	else
-		atomic64_add(value, &counters[index]);
+		atomic64_add(value, &counters[hw->index]);
 }
 
 static void rk_rga_task_exec_note_hw_done(struct rk_rga_task_exec *exec)
@@ -2107,27 +2058,11 @@ static void rk_rga_job_record_hw_stats(struct rk_rga_job *job)
 	job->total_hw_elapsed_ns = 0;
 }
 
-static u32 rk_rga_core_distance(u32 core_mask, u32 start)
+static u32 rk_rga_core_distance(const struct rk_rga_hw *hw, u32 start)
 {
-	int index = rk_rga_core_counter_index(core_mask);
-
-	if (index < 0)
-		return U32_MAX;
-
-	return (index + RK_RGA_CORE_COUNTER_COUNT -
+	return (hw->index + RK_RGA_CORE_COUNTER_COUNT -
 		(start % RK_RGA_CORE_COUNTER_COUNT)) %
 	       RK_RGA_CORE_COUNTER_COUNT;
-}
-
-static u32 rk_rga_core_select_next(const struct rk_rga_hw *hw,
-				   u32 current_seq)
-{
-	int index = rk_rga_core_counter_index(hw->core_mask);
-
-	if (index < 0)
-		return current_seq;
-
-	return index + 1;
 }
 
 static void rk_rga_of_node_put(void *data)
@@ -2232,17 +2167,6 @@ static void rk_rga_set_version(struct rga_version_t *version, __u32 major,
 		 major, minor, revision);
 }
 
-static void rk_rga_add_hw_version(struct rga_hw_versions_t *versions,
-				  __u32 major, __u32 minor, __u32 revision)
-{
-	if (versions->size >= RGA_HW_SIZE)
-		return;
-
-	rk_rga_set_version(&versions->version[versions->size],
-			   major, minor, revision);
-	versions->size++;
-}
-
 static int rk_rga_decode_hw_version(enum rk_rga_hw_type type, u32 raw,
 				    struct rga_version_t *version)
 {
@@ -2284,27 +2208,6 @@ static int rk_rga_validate_hw_version(const struct rk_rga_hw_match *match,
 		return -ENODEV;
 
 	return 0;
-}
-
-static void rk_rga_refresh_hw_versions_locked(struct rk_rga_service *rga)
-{
-	struct rga_hw_versions_t versions = {};
-	struct rk_rga_hw *hw;
-
-	list_for_each_entry(hw, &rga->hw_list, node)
-		rk_rga_add_hw_version(&versions, hw->version.major,
-				      hw->version.minor,
-				      hw->version.revision);
-
-	rga->hw_versions = versions;
-	rga->hw_count = versions.size;
-}
-
-static void rk_rga_refresh_hw_versions(struct rk_rga_service *rga)
-{
-	mutex_lock(&rga->hw_lock);
-	rk_rga_refresh_hw_versions_locked(rga);
-	mutex_unlock(&rga->hw_lock);
 }
 
 static void rk_rga_hw_put(struct rk_rga_hw *hw)
@@ -3100,12 +3003,10 @@ static void rk_rga_import_init(struct rk_rga_import *import,
 			       struct rk_rga_service *rga,
 			       enum rk_rga_import_type type)
 {
-	INIT_LIST_HEAD(&import->service_node);
-	mutex_init(&import->map_lock);
 	refcount_set(&import->refs, 1);
 	import->rga = rga;
 	import->type = type;
-	import->fd = -1;
+	atomic_inc(&rga->import_count);
 	/*
 	 * An import carries logical identity only. Its selected-core DMA address
 	 * is installed by rk_rga_job_rebase_img_to_hw() after the core is powered.
@@ -3121,22 +3022,9 @@ static void rk_rga_import_init(struct rk_rga_import *import,
 	import->userptr_anon_backed = false;
 }
 
-static void rk_rga_import_register_locked(struct rk_rga_import *import)
-{
-	list_add_tail(&import->service_node, &import->rga->imports);
-	import->service_linked = true;
-}
-
 static void rk_rga_import_destroy(struct rk_rga_import *import)
 {
 	struct rk_rga_service *rga = import->rga;
-
-	mutex_lock(&rga->import_lock);
-	if (import->service_linked) {
-		list_del_init(&import->service_node);
-		import->service_linked = false;
-	}
-	mutex_unlock(&rga->import_lock);
 
 	if (import->type == RK_RGA_IMPORT_DMABUF) {
 		if (import->dmabuf)
@@ -3144,17 +3032,13 @@ static void rk_rga_import_destroy(struct rk_rga_import *import)
 	} else if (import->type == RK_RGA_IMPORT_USERPTR) {
 		if (import->pages) {
 			unpin_user_pages_dirty_lock(import->pages,
-						    import->pinned_pages,
-						    true);
+						    import->page_count, true);
 			kvfree(import->pages);
+			rk_rga_uncharge_userptr_pages(rga, import->page_count);
 		}
-		if (import->userptr_pages_charged)
-			rk_rga_uncharge_userptr_pages(rga,
-						      import->pinned_pages);
 		kvfree(import->userptr_extents);
 	}
-	if (import->counted)
-		atomic_dec(&rga->import_count);
+	atomic_dec(&rga->import_count);
 	kfree(import);
 }
 
@@ -4372,9 +4256,7 @@ rk_rga_materialize_existing_import(struct rga_img_info_t *img,
 {
 	int ret;
 
-	mutex_lock(&import->map_lock);
 	refcount_inc(&import->refs);
-	mutex_unlock(&import->map_lock);
 	ret = rk_rga_materialize_img_import(img, import, imports,
 					    import_count);
 	if (ret)
@@ -5624,15 +5506,8 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		return 0;
 	}
 
-	/*
-	 * Serialize attachment setup for callers sharing one imported object.
-	 * Once mapped, this job-owned attachment pins the same backing that was
-	 * covered by alias validation until the job releases it.
-	 */
-	mutex_lock(&import->map_lock);
 	attach = dma_buf_attach(import->dmabuf, dev);
 	if (IS_ERR(attach)) {
-		mutex_unlock(&import->map_lock);
 		rk_rga_hw_put(hw);
 		return PTR_ERR(attach);
 	}
@@ -5646,7 +5521,6 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 			atomic_inc(&job->rga->dmabuf_rga2_map_failure_count);
 		}
 		dma_buf_detach(import->dmabuf, attach);
-		mutex_unlock(&import->map_lock);
 		rk_rga_hw_put(hw);
 		return ret;
 	}
@@ -5678,7 +5552,6 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		dma_buf_unmap_attachment_unlocked(attach, sgt,
 						  dma_dir);
 		dma_buf_detach(import->dmabuf, attach);
-		mutex_unlock(&import->map_lock);
 		rk_rga_hw_put(hw);
 		return ret;
 	}
@@ -5689,7 +5562,6 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 	if (ret) {
 		dma_buf_unmap_attachment_unlocked(attach, sgt, dma_dir);
 		dma_buf_detach(import->dmabuf, attach);
-		mutex_unlock(&import->map_lock);
 		rk_rga_hw_put(hw);
 		return ret;
 	}
@@ -5722,7 +5594,6 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		.rga2_mmu_required = rga2_mmu,
 	};
 	exec->mapping_count = count;
-	mutex_unlock(&import->map_lock);
 
 	return 0;
 
@@ -5730,7 +5601,6 @@ err_unmap_dmabuf:
 	kvfree(dmabuf_extents);
 	dma_buf_unmap_attachment_unlocked(attach, sgt, dma_dir);
 	dma_buf_detach(import->dmabuf, attach);
-	mutex_unlock(&import->map_lock);
 	rk_rga_hw_put(hw);
 	return ret;
 }
@@ -7435,8 +7305,6 @@ static void rk_rga2_read_irq_status(struct rk_rga_hw *hw,
 {
 	exec->intr_status = rk_rga_read(hw, RK_RGA2_INT);
 	exec->hw_status = rk_rga_read(hw, RK_RGA2_STATUS2);
-	exec->cmd_status = rk_rga_read(hw, RK_RGA2_STATUS1);
-	exec->work_cycle = rk_rga_read(hw, RK_RGA2_WORK_CNT);
 	exec->parse_status = rk_rga_read(hw, RK_RGA2_INTR_STATUS2);
 }
 
@@ -7445,8 +7313,6 @@ static void rk_rga3_read_irq_status(struct rk_rga_hw *hw,
 {
 	exec->intr_status = rk_rga_read(hw, RK_RGA3_INT_RAW);
 	exec->hw_status = rk_rga_read(hw, RK_RGA3_STATUS0);
-	exec->cmd_status = rk_rga_read(hw, RK_RGA3_CMD_STATE);
-	exec->work_cycle = 0;
 	exec->parse_status = 0;
 }
 
@@ -14162,21 +14028,20 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, rga2);
 	rga3->type = RK_RGA_HW_RGA3;
 	rga3->match = &rga3_match;
-	rga3->version.major = 3;
-	rga3->version.minor = 0;
-	rga3->version.revision = 0x76831;
+	KUNIT_ASSERT_EQ(test,
+			rk_rga_validate_hw_version(&rga3_match, 0x30076831,
+						   &rga3->version), 0);
 	rga3->rga = rga;
 	rga2->type = RK_RGA_HW_RGA2;
 	rga2->match = &rga2_match;
-	rga2->version.major = 3;
-	rga2->version.minor = 2;
-	rga2->version.revision = 0x63318;
+	KUNIT_ASSERT_EQ(test,
+			rk_rga_validate_hw_version(&rga2_match, 0x03263318,
+						   &rga2->version), 0);
 	rga2->rga = rga;
 	INIT_LIST_HEAD(&rga3->node);
 	INIT_LIST_HEAD(&rga2->node);
 	list_add_tail(&rga3->node, &rga->hw_list);
 	list_add_tail(&rga2->node, &rga->hw_list);
-	rk_rga_refresh_hw_versions(rga);
 
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_ioctl_get_version(rga,
@@ -14223,7 +14088,6 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 
 	list_del_init(&rga2->node);
-	rk_rga_refresh_hw_versions(rga);
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_ioctl_get_rga2_version(
 				rga, (unsigned long)rga2_user),
@@ -14235,7 +14099,6 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, rga2_version, "unchanged");
 
 	list_del_init(&rga3->node);
-	rk_rga_refresh_hw_versions(rga);
 }
 
 static void rk_rga_legacy_noop_ioctls_kunit(struct kunit *test)
@@ -14759,21 +14622,17 @@ static struct rk_rga_import *rk_rga_kunit_import(struct kunit *test)
 		return NULL;
 	}
 	rk_rga_import_init(import, rga, RK_RGA_IMPORT_USERPTR);
-	import->pages = kcalloc(1, sizeof(*import->pages), GFP_KERNEL);
+	/* No pages: none are pinned or charged, and releasing it must not try. */
 	import->userptr_extents =
 		kcalloc(1, sizeof(*import->userptr_extents), GFP_KERNEL);
-	if (!import->pages || !import->userptr_extents) {
-		kfree(import->userptr_extents);
-		kfree(import->pages);
+	if (!import->userptr_extents) {
 		kfree(import);
 		KUNIT_FAIL(test, "failed to allocate fake import backing");
 		return NULL;
 	}
 
-	import->pages[0] = (struct page *)import;
-	import->userptr_extents[0].page = import->pages[0];
+	import->userptr_extents[0].page = (struct page *)import;
 	import->userptr_extents[0].length = 1;
-	import->page_count = 1;
 	import->userptr_extent_count = 1;
 	return import;
 }
@@ -14825,8 +14684,6 @@ static void rk_rga_release_buffer_ioctl_kunit(struct kunit *test)
 			idr_alloc(&session.imports, import_b, 12, 13,
 				  GFP_KERNEL),
 			12);
-	import_a->counted = true;
-	import_b->counted = true;
 	atomic_set(&rga->import_count, 2);
 
 	KUNIT_EXPECT_EQ(test,
@@ -15615,7 +15472,6 @@ static void rk_rga_direct_import_identity_kunit(struct kunit *test)
 	struct rk_rga_import userptr_identity = {};
 	struct rk_rga_import dmabuf_import = {
 		.type = RK_RGA_IMPORT_DMABUF,
-		.fd = 7,
 		.dmabuf = &dmabuf0,
 	};
 	struct rk_rga_import *imports[] = { &dmabuf_import };
@@ -16020,8 +15876,6 @@ static void rk_rga_handle_dmabuf_alias_kunit(struct kunit *test)
 	idr_init(&session.imports);
 	refcount_set(&first.refs, 1);
 	refcount_set(&duplicate.refs, 1);
-	mutex_init(&first.map_lock);
-	mutex_init(&duplicate.map_lock);
 	handle = idr_alloc(&session.imports, &duplicate, 1, 2, GFP_KERNEL);
 	KUNIT_ASSERT_EQ(test, handle, 1);
 
@@ -16074,8 +15928,6 @@ static void rk_rga_explicit_plane_dmabuf_alias_kunit(struct kunit *test)
 	rk_rga_session_init(session, NULL);
 	refcount_set(&y.refs, 1);
 	refcount_set(&uv.refs, 1);
-	mutex_init(&y.map_lock);
-	mutex_init(&uv.map_lock);
 	y_handle = idr_alloc(&session->imports, &y, 1, 0, GFP_KERNEL);
 	KUNIT_ASSERT_GT(test, y_handle, 0);
 	uv_handle = idr_alloc(&session->imports, &uv, 1, 0, GFP_KERNEL);
@@ -16200,8 +16052,6 @@ static void rk_rga_explicit_plane_userptr_alias_kunit(struct kunit *test)
 	idr_init(&session.imports);
 	refcount_set(&y.refs, 1);
 	refcount_set(&uv.refs, 1);
-	mutex_init(&y.map_lock);
-	mutex_init(&uv.map_lock);
 	y_handle = idr_alloc(&session.imports, &y, 1, 0, GFP_KERNEL);
 	KUNIT_ASSERT_GT(test, y_handle, 0);
 	uv_handle = idr_alloc(&session.imports, &uv, 1, 0, GFP_KERNEL);
@@ -16260,8 +16110,6 @@ static void rk_rga_explicit_plane_distinct_kunit(struct kunit *test)
 	rk_rga_session_init(session, NULL);
 	refcount_set(&y.refs, 1);
 	refcount_set(&uv.refs, 1);
-	mutex_init(&y.map_lock);
-	mutex_init(&uv.map_lock);
 	y_handle = idr_alloc(&session->imports, &y, 1, 0, GFP_KERNEL);
 	KUNIT_ASSERT_GT(test, y_handle, 0);
 	uv_handle = idr_alloc(&session->imports, &uv, 1, 0, GFP_KERNEL);
@@ -16343,8 +16191,6 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 
 	refcount_set(&import_a.refs, 1);
 	refcount_set(&import_b.refs, 1);
-	mutex_init(&import_a.map_lock);
-	mutex_init(&import_b.map_lock);
 	refcount_set(&core_a->refs, 1);
 	refcount_set(&core_b->refs, 1);
 
@@ -16705,7 +16551,6 @@ static void rk_rga_direct_import_reuse_kunit(struct kunit *test)
 	u32 import_count = 0;
 
 	refcount_set(&import.refs, 1);
-	mutex_init(&import.map_lock);
 	KUNIT_ASSERT_EQ(test,
 			rk_rga_materialize_existing_import(&task.src, &import,
 							   imports,
@@ -17911,10 +17756,13 @@ static void rk_rga_find_best_hw_for_job_kunit(struct kunit *test)
 	busy->queued_jobs = 2;
 	idle->type = RK_RGA_HW_RGA3;
 	idle->core_mask = BIT(1);
+	idle->index = 1;
 	rga2_idle->type = RK_RGA_HW_RGA2;
 	rga2_idle->core_mask = BIT(2);
+	rga2_idle->index = 2;
 	rga2_other->type = RK_RGA_HW_RGA2;
 	rga2_other->core_mask = BIT(3);
+	rga2_other->index = 3;
 
 	spin_lock_init(&busy->job_lock);
 	spin_lock_init(&idle->job_lock);
@@ -18073,17 +17921,17 @@ static void rk_rga_find_best_hw_for_job_kunit(struct kunit *test)
 					       RK_RGA_HW_TYPE_MASK_RGA3,
 					       rr_start);
 	KUNIT_ASSERT_PTR_EQ(test, selected, busy);
-	rr_start = rk_rga_core_select_next(selected, rr_start);
+	rr_start = selected->index + 1;
 	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
 					       RK_RGA_HW_TYPE_MASK_RGA3,
 					       rr_start);
 	KUNIT_ASSERT_PTR_EQ(test, selected, idle);
-	rr_start = rk_rga_core_select_next(selected, rr_start);
+	rr_start = selected->index + 1;
 	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
 					       RK_RGA_HW_TYPE_MASK_RGA3,
 					       rr_start);
 	KUNIT_ASSERT_PTR_EQ(test, selected, busy);
-	rr_start = rk_rga_core_select_next(selected, rr_start);
+	rr_start = selected->index + 1;
 	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
 					       RK_RGA_HW_TYPE_MASK_RGA3,
 					       rr_start);
@@ -18095,12 +17943,12 @@ static void rk_rga_find_best_hw_for_job_kunit(struct kunit *test)
 					       RK_RGA_HW_TYPE_MASK_RGA2,
 					       rr_start);
 	KUNIT_ASSERT_PTR_EQ(test, selected, rga2_idle);
-	rr_start = rk_rga_core_select_next(selected, rr_start);
+	rr_start = selected->index + 1;
 	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
 					       RK_RGA_HW_TYPE_MASK_RGA2,
 					       rr_start);
 	KUNIT_ASSERT_PTR_EQ(test, selected, rga2_other);
-	rr_start = rk_rga_core_select_next(selected, rr_start);
+	rr_start = selected->index + 1;
 	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
 					       RK_RGA_HW_TYPE_MASK_RGA2,
 					       rr_start);
@@ -18112,22 +17960,13 @@ static void rk_rga_core_counter_kunit(struct kunit *test)
 	atomic_t counters[RK_RGA_CORE_COUNTER_COUNT];
 	atomic64_t total_ns[RK_RGA_CORE_COUNTER_COUNT];
 	atomic64_t max_ns[RK_RGA_CORE_COUNTER_COUNT];
-	struct rk_rga_hw hw = { .core_mask = BIT(1) };
+	struct rk_rga_hw hw = { .index = 1 };
 
 	for (u32 i = 0; i < ARRAY_SIZE(counters); i++) {
 		atomic_set(&counters[i], 0);
 		atomic64_set(&total_ns[i], 0);
 		atomic64_set(&max_ns[i], 0);
 	}
-
-	KUNIT_EXPECT_EQ(test, rk_rga_core_counter_index(BIT(0)), 0);
-	KUNIT_EXPECT_EQ(test, rk_rga_core_counter_index(BIT(1)), 1);
-	KUNIT_EXPECT_EQ(test, rk_rga_core_counter_index(BIT(2)), 2);
-	KUNIT_EXPECT_EQ(test, rk_rga_core_counter_index(BIT(3)), 3);
-	KUNIT_EXPECT_EQ(test, rk_rga_core_counter_index(0), -EINVAL);
-	KUNIT_EXPECT_EQ(test, rk_rga_core_counter_index(BIT(0) | BIT(1)),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test, rk_rga_core_counter_index(BIT(4)), -EINVAL);
 
 	rk_rga_count_core(counters, &hw);
 	rk_rga_count_core_ns(total_ns, &hw, 100, false);
@@ -18137,14 +17976,6 @@ static void rk_rga_core_counter_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&counters[1]), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&counters[2]), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&counters[3]), 0);
-	KUNIT_EXPECT_EQ(test, atomic64_read(&total_ns[1]), 100LL);
-	KUNIT_EXPECT_EQ(test, atomic64_read(&max_ns[1]), 7LL);
-
-	hw.core_mask = BIT(4);
-	rk_rga_count_core(counters, &hw);
-	rk_rga_count_core_ns(total_ns, &hw, 1000, false);
-	rk_rga_count_core_ns(max_ns, &hw, 1000, true);
-	KUNIT_EXPECT_EQ(test, atomic_read(&counters[1]), 1);
 	KUNIT_EXPECT_EQ(test, atomic64_read(&total_ns[1]), 100LL);
 	KUNIT_EXPECT_EQ(test, atomic64_read(&max_ns[1]), 7LL);
 }
@@ -26000,8 +25831,8 @@ static bool rk_rga_hw_tie_better(const struct rk_rga_hw *best,
 	if (hw->type != best->type)
 		return hw->type == RK_RGA_HW_RGA3;
 
-	return rk_rga_core_distance(hw->core_mask, rr_start) <
-	       rk_rga_core_distance(best->core_mask, rr_start);
+	return rk_rga_core_distance(hw, rr_start) <
+	       rk_rga_core_distance(best, rr_start);
 }
 
 static struct rk_rga_hw *
@@ -26359,8 +26190,7 @@ static struct rk_rga_hw *rk_rga_hw_get_for_job(struct rk_rga_job *job,
 					 rr_start);
 	if (hw) {
 		refcount_inc(&hw->refs);
-		rga->core_select_seq =
-			rk_rga_core_select_next(hw, rr_start);
+		rga->core_select_seq = hw->index + 1;
 		mutex_unlock(&rga->hw_lock);
 		*error = 0;
 
@@ -27874,7 +27704,6 @@ static int rk_rga_import_dmabuf_object(struct rk_rga_service *rga,
 		return -ENOMEM;
 	}
 	rk_rga_import_init(import, rga, RK_RGA_IMPORT_DMABUF);
-	import->fd = fd;
 	import->dmabuf = dmabuf;
 	import->size = dmabuf->size;
 	/*
@@ -27884,9 +27713,6 @@ static int rk_rga_import_dmabuf_object(struct rk_rga_service *rga,
 	 * attachment. The common import identity remains in iova until the job
 	 * path knows the selected core and data direction.
 	 */
-	mutex_lock(&rga->import_lock);
-	rk_rga_import_register_locked(import);
-	mutex_unlock(&rga->import_lock);
 	*import_out = import;
 
 	return 0;
@@ -28021,8 +27847,6 @@ static int rk_rga_import_userptr(struct rk_rga_service *rga,
 	import->pages = pages;
 	import->size = size;
 	import->page_count = page_count;
-	import->pinned_pages = page_count;
-	import->userptr_pages_charged = true;
 	import->page_offset = page_offset;
 	import->userptr_anon_backed = anon_backed;
 
@@ -28039,9 +27863,6 @@ static int rk_rga_import_userptr(struct rk_rga_service *rga,
 	 * path maps the pinned pages after rk_rga_hw_power_on() and releases that
 	 * mapping before the matching power-off.
 	 */
-	mutex_lock(&rga->import_lock);
-	rk_rga_import_register_locked(import);
-	mutex_unlock(&rga->import_lock);
 	*import_out = import;
 
 	return 0;
@@ -28071,8 +27892,6 @@ static int rk_rga_import_one(struct rk_rga_session *session,
 	mutex_lock(&session->lock);
 	handle = idr_alloc(&session->imports, import, 1, 0, GFP_KERNEL);
 	if (handle >= 0) {
-		import->counted = true;
-		atomic_inc(&session->rga->import_count);
 		/* Keep rollback identity stable even if another thread releases it. */
 		refcount_inc(&import->refs);
 	}
@@ -28333,14 +28152,13 @@ static long rk_rga_ioctl_get_version(struct rk_rga_service *rga,
 				      unsigned long arg)
 {
 	char version[RGA_VERSION_SIZE] = "0.00";
+	struct rk_rga_hw *hw;
 
 	mutex_lock(&rga->hw_lock);
-	if (rga->hw_versions.size) {
-		struct rga_version_t *first = &rga->hw_versions.version[0];
-
+	hw = list_first_entry_or_null(&rga->hw_list, struct rk_rga_hw, node);
+	if (hw)
 		snprintf(version, sizeof(version), "%x.%02x",
-			 first->major, first->minor);
-	}
+			 hw->version.major, hw->version.minor);
 	mutex_unlock(&rga->hw_lock);
 
 	if (copy_to_user((void __user *)arg, version, sizeof(version)))
@@ -28359,10 +28177,7 @@ static long rk_rga_ioctl_get_rga2_version(struct rk_rga_service *rga,
 	mutex_lock(&rga->hw_lock);
 	list_for_each_entry(hw, &rga->hw_list, node) {
 		if (hw->type == RK_RGA_HW_RGA2) {
-			rk_rga_set_version(&version,
-					   hw->version.major,
-					   hw->version.minor,
-					   hw->version.revision);
+			version = hw->version;
 			found = true;
 			break;
 		}
@@ -28381,10 +28196,12 @@ static long rk_rga_ioctl_get_rga2_version(struct rk_rga_service *rga,
 static long rk_rga_ioctl_get_hw_versions(struct rk_rga_service *rga,
 					  unsigned long arg)
 {
-	struct rga_hw_versions_t versions;
+	struct rga_hw_versions_t versions = {};
+	struct rk_rga_hw *hw;
 
 	mutex_lock(&rga->hw_lock);
-	versions = rga->hw_versions;
+	list_for_each_entry(hw, &rga->hw_list, node)
+		versions.version[versions.size++] = hw->version;
 	mutex_unlock(&rga->hw_lock);
 
 	if (copy_to_user((void __user *)arg, &versions, sizeof(versions)))
@@ -28548,13 +28365,10 @@ static long rk_rga_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case RGA2_GET_RESULT:
 		return 0;
 	case RGA_GET_VERSION:
-		rk_rga_refresh_hw_versions(session->rga);
 		return rk_rga_ioctl_get_version(session->rga, arg);
 	case RGA2_GET_VERSION:
-		rk_rga_refresh_hw_versions(session->rga);
 		return rk_rga_ioctl_get_rga2_version(session->rga, arg);
 	case RGA_IOC_GET_HW_VERSION:
-		rk_rga_refresh_hw_versions(session->rga);
 		return rk_rga_ioctl_get_hw_versions(session->rga, arg);
 	case RGA_IOC_GET_DRVIER_VERSION:
 		return rk_rga_ioctl_get_driver_version(arg);
@@ -28792,7 +28606,7 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 	}
 	hw->index = __ffs(hw->core_mask);
 	list_add_tail(&hw->node, &hw->rga->hw_list);
-	rk_rga_refresh_hw_versions_locked(hw->rga);
+	hw->rga->hw_count++;
 	mutex_unlock(&hw->rga->hw_lock);
 
 	dev_info(dev,
@@ -28823,7 +28637,7 @@ static void rk_rga_hw_remove(struct platform_device *pdev)
 	hw->removing = true;
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	list_del_init(&hw->node);
-	rk_rga_refresh_hw_versions_locked(hw->rga);
+	hw->rga->hw_count--;
 	mutex_unlock(&hw->rga->hw_lock);
 
 	rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -ENODEV);
@@ -29335,7 +29149,7 @@ static int rk_rga_runtime_register(void)
 				&rk_rga.unsupported_count);
 
 	pr_info("registered /dev/rga (%s), hw_count=%u\n",
-		RK_RGA_REWRITE_VERSION, rk_rga.hw_versions.size);
+		RK_RGA_REWRITE_VERSION, rk_rga.hw_count);
 
 	rk_rga_runtime_registered = true;
 	return 0;
