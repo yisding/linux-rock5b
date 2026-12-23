@@ -3065,10 +3065,10 @@ rk_mpp_cluster_get_locked(struct rk_mpp_service *srv,
 
 static void rk_mpp_cluster_rebuild_locked(struct rk_mpp_cluster *cluster)
 {
+	struct rk_mpp_reset_domain *reset_domain = NULL;
+	struct rk_mpp_hw *coordinator = NULL;
 	struct rk_mpp_hw *member;
 
-	WRITE_ONCE(cluster->coordinator, NULL);
-	WRITE_ONCE(cluster->reset_domain, NULL);
 	cluster->member_type = RK_MPP_DEVICE_BUTT;
 	cluster->member_count = 0;
 	cluster->core_count = 0;
@@ -3082,12 +3082,12 @@ static void rk_mpp_cluster_rebuild_locked(struct rk_mpp_cluster *cluster)
 			 * the construction view; two published coordinators remain
 			 * an invariant violation.
 			 */
-			WARN_ON_ONCE(cluster->coordinator &&
-				     (READ_ONCE(cluster->coordinator->online) ||
-				      !list_empty(&cluster->coordinator->link)) &&
+			WARN_ON_ONCE(coordinator &&
+				     (READ_ONCE(coordinator->online) ||
+				      !list_empty(&coordinator->link)) &&
 				     (READ_ONCE(member->online) ||
 				      !list_empty(&member->link)));
-			WRITE_ONCE(cluster->coordinator, member);
+			coordinator = member;
 		} else {
 			if (cluster->core_count)
 				WARN_ON_ONCE(cluster->member_type !=
@@ -3097,12 +3097,15 @@ static void rk_mpp_cluster_rebuild_locked(struct rk_mpp_cluster *cluster)
 			cluster->core_count++;
 		}
 
-		if (cluster->reset_domain)
-			WARN_ON_ONCE(cluster->reset_domain !=
-				     member->reset_domain);
+		if (reset_domain)
+			WARN_ON_ONCE(reset_domain != member->reset_domain);
 		else
-			WRITE_ONCE(cluster->reset_domain, member->reset_domain);
+			reset_domain = member->reset_domain;
 	}
+
+	/* A sibling core may be starting a job: it must never see these empty. */
+	WRITE_ONCE(cluster->coordinator, coordinator);
+	WRITE_ONCE(cluster->reset_domain, reset_domain);
 }
 
 static int
@@ -14420,7 +14423,10 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	struct rk_mpp_kunit_reset_trace *trace;
 	struct rk_mpp_reset_domain *domain;
 	struct rk_mpp_service *srv;
+	struct rk_mpp_hw *ccu;
 	struct rk_mpp_hw *hw;
+	struct rk_mpp_job *job;
+	u32 *ccu_regs;
 	int ret;
 
 	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
@@ -14463,6 +14469,36 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace->count, 2U);
 	KUNIT_EXPECT_EQ(test, hw->register_reset_epoch, 1ULL);
 
+	/* An unbind resets the core offline; the coordinator still gets it back. */
+	ccu = rk_mpp_kunit_alloc_hw(test, true);
+	KUNIT_ASSERT_NOT_NULL(test, ccu);
+	ccu_regs = kunit_kzalloc(test, RK_MPP_RKVDEC_CCU_CORE_ERR_BASE +
+				 sizeof(*ccu_regs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ccu_regs);
+	ccu->regs[0] = (void __iomem *)ccu_regs;
+	ccu->reg_size[0] = RK_MPP_RKVDEC_CCU_CORE_ERR_BASE + sizeof(*ccu_regs);
+	atomic_set(&ccu->power_count, 1);
+	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	rk_mpp_activation_init(job);
+	job->current_activation->selected_hw = hw;
+	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
+	hw->core_mask = 0x00030000;
+	hw->online = false;
+	mutex_lock(&hw->run_lock);
+	ret = rk_mpp_rkvdec2_reset_soft_ccu_job(job, &result);
+	mutex_unlock(&hw->run_lock);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, result.reusable);
+	KUNIT_EXPECT_EQ(test, trace->count, 4U);
+	KUNIT_EXPECT_EQ(test,
+			ccu_regs[RK_MPP_RKVDEC_CCU_CORE_ERR_BASE / sizeof(*ccu_regs)],
+			hw->core_mask & RK_MPP_RKVDEC_CCU_CORE_RW_MASK);
+	KUNIT_EXPECT_EQ(test,
+			ccu_regs[RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE / sizeof(*ccu_regs)],
+			hw->core_mask & RK_MPP_RKVDEC_CCU_CORE_RW_MASK);
+	hw->online = true;
+
 	WRITE_ONCE(hw->terminally_stopped, true);
 	mutex_lock(&hw->run_lock);
 	ret = rk_mpp_hw_stop_and_recover(hw, NULL, &result);
@@ -14474,7 +14510,7 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, result.reset_epoch, 0ULL);
 	KUNIT_EXPECT_TRUE(test, result.quiesced);
 	KUNIT_EXPECT_FALSE(test, result.reusable);
-	KUNIT_EXPECT_EQ(test, trace->count, 2U);
+	KUNIT_EXPECT_EQ(test, trace->count, 4U);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_reset_domain_unregister_member(hw), 0);
 }
@@ -18465,7 +18501,12 @@ rk_mpp_rkvdec2_reset_soft_ccu_job(struct rk_mpp_job *job,
 	writel(hw->core_mask,
 	       ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE);
 	ret = rk_mpp_hw_stop_and_recover(hw, job, result);
-	if (!ret && result->reusable) {
+	/*
+	 * Reconnect every core whose reset worked, also one an unbind has taken
+	 * offline: nothing else does, and a rebind would start it disconnected.
+	 */
+	if (!ret && !READ_ONCE(hw->recovery_failed) &&
+	    result->reset_effect != RK_MPP_RESET_TERMINALLY_ISOLATED) {
 		writel(core_mask,
 		       ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_ERR_BASE);
 		writel(core_mask,
@@ -20836,8 +20877,7 @@ rk_mpp_hw_abort_active_recovery_locked(struct rk_mpp_hw *hw,
 		 * Reset, power-off and completion are exactly the three
 		 * operations the DCHS lifecycle lock serializes against a
 		 * consumer's patch-through-START window on the sibling core.
-		 * This path runs for every dependent of the coordinator, so on
-		 * RK3588 unbinding one encoder core reaches the other one too.
+		 * Unbinding the coordinator runs this path for both cores.
 		 */
 		dchs_lock = rk_mpp_rkvenc2_dchs_lifecycle_lock(job);
 		stop_ret = rk_mpp_hw_stop_job(hw, job, &recovery);
@@ -26026,7 +26066,6 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 	struct rk_mpp_cluster_recovery_result ccu_recovery;
 	bool ccu_was_online = false;
 	bool dma_unquiesced = false;
-	bool hard_ccu = false;
 	unsigned int stop_attempt = 0;
 	int stop_ret = 0;
 
@@ -26036,7 +26075,9 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 	rk_mpp_refresh_hw_support_locked(&rk_mpp_srv);
 	mutex_unlock(&rk_mpp_srv.hw_lock);
 
-	if (hw->match->contributes_support && hw->ccu_node) {
+	/* Only a hard-CCU chain can hold this core's work in another core's job. */
+	if (hw->match->contributes_support && hw->ccu_node &&
+	    rk_mpp_rkvdec2_hard_ccu_enabled(hw)) {
 		/*
 		 * An active job pins its exact coordinator even after that CCU
 		 * has been made offline or removed from the service list.
@@ -26045,7 +26086,6 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 		if (!ccu)
 			ccu = rk_mpp_hw_get_ccu_for_core(hw->srv, hw);
 	}
-	hard_ccu = ccu && rk_mpp_rkvdec2_hard_ccu_enabled(hw);
 retry_stop:
 	dma_unquiesced = false;
 	stop_ret = 0;
@@ -26061,12 +26101,10 @@ retry_stop:
 
 	if (ccu) {
 		mutex_lock(&ccu->ccu_recovery_lock);
-		if (hard_ccu)
-			stop_ret = rk_mpp_rkvdec2_force_stop_ccu(ccu, &ccu_recovery);
+		stop_ret = rk_mpp_rkvdec2_force_stop_ccu(ccu, &ccu_recovery);
 		if (!stop_ret)
 			stop_ret = rk_mpp_hw_abort_ccu_dependents(ccu,
-								  hard_ccu ? &ccu_recovery :
-								  NULL, -ENODEV,
+								  &ccu_recovery, -ENODEV,
 								  RK_MPP_TRANSITION_REMOVE);
 		if (stop_ret) {
 			dma_unquiesced = true;
