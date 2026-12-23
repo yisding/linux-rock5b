@@ -40,9 +40,9 @@
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #if IS_ENABLED(CONFIG_ROCKCHIP_RGA_REWRITE_KUNIT_TEST)
+#include <linux/iopoll.h>
 #include <linux/mman.h>
 #include <kunit/test.h>
-#include <kunit/test-bug.h>
 #endif
 #include <linux/list.h>
 #include <linux/log2.h>
@@ -1519,10 +1519,6 @@ struct rk_rga_hw {
 	u32 queued_jobs;
 	/* job_lock-held count of clock-live power holders; gates IRQ MMIO */
 	unsigned int regs_live_count;
-#if IS_ENABLED(CONFIG_ROCKCHIP_RGA_REWRITE_KUNIT_TEST)
-	struct completion *kunit_job_queued;
-	int kunit_recovery_reset_result;
-#endif
 	bool iommu_fault_handler_registered;
 	bool irq_registered;
 	bool recovery_failed;
@@ -6073,12 +6069,6 @@ static void rk_rga_hw_restore_iommu_after_reset(struct rk_rga_hw *hw)
 static int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw)
 {
 	int ret;
-
-#if IS_ENABLED(CONFIG_ROCKCHIP_RGA_REWRITE_KUNIT_TEST)
-	ret = READ_ONCE(hw->kunit_recovery_reset_result);
-	if (ret)
-		goto failed;
-#endif
 
 	if (hw->type == RK_RGA_HW_RGA3)
 		ret = rk_rga3_soft_reset(hw);
@@ -11014,11 +11004,10 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 	struct rk_rga_job *active;
 	struct rk_rga_kunit_sync_ioctl *ioctl;
 	struct rk_rga_kunit_sync_cleanup *cleanup;
-	struct completion job_queued;
 	void __user *task_user;
 	unsigned long uncopied;
 	unsigned long completed;
-	unsigned long queued;
+	u32 queued;
 	int ret;
 
 	task_user = rk_rga_kunit_user_buffer(test, sizeof(task));
@@ -11081,8 +11070,6 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 	hw->active_ref.exec = active->current_exec;
 	hw->active_ref.generation = 1;
 	hw->rga = session.rga;
-	init_completion(&job_queued);
-	hw->kunit_job_queued = &job_queued;
 	list_add_tail(&hw->node, &session.rga->hw_list);
 
 	ioctl->session = &session;
@@ -11098,10 +11085,8 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	schedule_work(&ioctl->work);
 
-	queued = wait_for_completion_timeout(&job_queued,
-					      msecs_to_jiffies(1000));
-
-	if (queued) {
+	if (!read_poll_timeout(READ_ONCE, queued, queued, 1000, USEC_PER_SEC,
+			       false, hw->queued_jobs)) {
 		KUNIT_EXPECT_FALSE(test, READ_ONCE(ioctl->done));
 		KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 2);
 		KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 2);
@@ -15367,7 +15352,10 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	hw->rga = rga;
 	hw->match = &match;
 	hw->regs_live_count = 1;
-	hw->kunit_recovery_reset_result = -ETIMEDOUT;
+	/* These registers never report a finished reset. */
+	hw->type = RK_RGA_HW_RGA3;
+	hw->regs = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, (void __force *)hw->regs);
 	refcount_set(&hw->refs, 3);
 
 	rk_rga_job_init(job);
@@ -22011,10 +21999,6 @@ static void rk_rga_hw_enqueue_job_locked(struct rk_rga_hw *hw,
 
 queued:
 	hw->queued_jobs++;
-#if IS_ENABLED(CONFIG_ROCKCHIP_RGA_REWRITE_KUNIT_TEST)
-	if (hw->kunit_job_queued)
-		complete(hw->kunit_job_queued);
-#endif
 }
 
 static int rk_rga_job_queue_ref(struct rk_rga_job *job, bool take_ref)
