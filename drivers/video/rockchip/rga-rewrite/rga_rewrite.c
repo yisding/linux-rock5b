@@ -9979,6 +9979,107 @@ static void rk_rga_request_create_cancel_ioctl_kunit(struct kunit *test)
 	idr_destroy(&session.requests);
 }
 
+/* Turn an address task into one that names two imported buffers. */
+static void rk_rga_kunit_use_handles(struct rga_req *task, u32 src, u32 dst)
+{
+	task->handle_flag = 1;
+	task->src.yrgb_addr = src;
+	task->src.uv_addr = 0;
+	task->src.v_addr = 0;
+	task->dst.yrgb_addr = dst;
+	task->dst.uv_addr = 0;
+	task->dst.v_addr = 0;
+}
+
+/* The buffers of rk_rga_ffmpeg_bitblt_task(), imported under two handles. */
+static void rk_rga_kunit_add_imports(struct kunit *test,
+				     struct rk_rga_session *session,
+				     u32 src_handle, struct rk_rga_import **src,
+				     u32 dst_handle, struct rk_rga_import **dst)
+{
+	*src = rk_rga_kunit_import(test);
+	*dst = rk_rga_kunit_import(test);
+	KUNIT_ASSERT_NOT_NULL(test, *src);
+	KUNIT_ASSERT_NOT_NULL(test, *dst);
+	(*src)->size = (size_t)1920 * 1080 * 4;
+	(*dst)->size = (size_t)1280 * 720 * 4;
+	KUNIT_ASSERT_EQ(test, idr_alloc(&session->imports, *src, src_handle,
+					src_handle + 1, GFP_KERNEL),
+			src_handle);
+	KUNIT_ASSERT_EQ(test, idr_alloc(&session->imports, *dst, dst_handle,
+					dst_handle + 1, GFP_KERNEL),
+			dst_handle);
+}
+
+/* The case is over: both handles must still be there. */
+static void rk_rga_kunit_drop_imports(struct kunit *test,
+				      struct rk_rga_session *session,
+				      u32 src_handle, struct rk_rga_import *src,
+				      u32 dst_handle, struct rk_rga_import *dst)
+{
+	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session->imports, src_handle),
+			    src);
+	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session->imports, dst_handle),
+			    dst);
+	rk_rga_import_put(src);
+	rk_rga_import_put(dst);
+	idr_destroy(&session->requests);
+	idr_destroy(&session->imports);
+}
+
+/*
+ * An async submission against a fence that never signals, on a service without
+ * cores: the release fence reports -ENODEV and every reference comes back.
+ */
+static void rk_rga_kunit_expect_async_end(struct kunit *test,
+					  struct rk_rga_session *session,
+					  struct rk_rga_import *src_import,
+					  struct rk_rga_import *dst_import,
+					  struct dma_fence *acquire_fence,
+					  int acquire_fd, int release_fd)
+{
+	struct dma_fence *release_fence;
+	struct dma_fence *fd_fence;
+	unsigned long deadline;
+
+	fd_fence = rk_rga_kunit_get_fence(test, acquire_fd);
+	KUNIT_ASSERT_NOT_NULL(test, fd_fence);
+	KUNIT_EXPECT_PTR_EQ(test, fd_fence, acquire_fence);
+	kunit_release_action(test, rk_rga_kunit_fence_put, fd_fence);
+
+	release_fence = rk_rga_kunit_get_fence(test, release_fd);
+	KUNIT_ASSERT_NOT_NULL(test, release_fence);
+	KUNIT_EXPECT_GT(test,
+			dma_fence_wait_timeout(release_fence, false,
+					       msecs_to_jiffies(1000)),
+			0L);
+	/*
+	 * The release fence signals before acquire_work unlinks the job from
+	 * the caller's on-stack session and drops its import references.  Reuse the
+	 * rk_rga_release() drain so the worker can never touch the session
+	 * after this function returns, then give its final import puts the
+	 * same 1 s budget the fence wait got so the refcount reads below are
+	 * deterministic.
+	 */
+	wait_event(session->job_wait, rk_rga_session_jobs_empty(session));
+	deadline = jiffies + msecs_to_jiffies(1000);
+	while ((refcount_read(&src_import->refs) > 1 ||
+		refcount_read(&dst_import->refs) > 1) &&
+	       time_before(jiffies, deadline))
+		usleep_range(50, 200);
+	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -ENODEV);
+	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 1);
+
+	rk_rga_fence_signal(acquire_fence, 0);
+	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -ENODEV);
+
+	kunit_release_action(test, rk_rga_kunit_fence_put, release_fence);
+	rk_rga_kunit_release_fd(test, release_fd);
+	rk_rga_kunit_release_fd(test, acquire_fd);
+	kunit_release_action(test, rk_rga_kunit_fence_put, acquire_fence);
+}
+
 static void rk_rga_request_config_handles_kunit(struct kunit *test)
 {
 	struct rga_req task =
@@ -9996,37 +10097,17 @@ static void rk_rga_request_config_handles_kunit(struct kunit *test)
 	struct rk_rga_import *dst_import;
 	struct rk_rga_job *job;
 
-	task.handle_flag = 1;
-	task.src.yrgb_addr = 11;
-	task.src.uv_addr = 0;
-	task.src.v_addr = 0;
-	task.dst.yrgb_addr = 12;
-	task.dst.uv_addr = 0;
-	task.dst.v_addr = 0;
+	rk_rga_kunit_use_handles(&task, 11, 12);
 
 	KUNIT_ASSERT_NOT_NULL(test,
 			      rk_rga_kunit_session_init(test, &session));
-
-	src_import = rk_rga_kunit_import(test);
-	dst_import = rk_rga_kunit_import(test);
-	KUNIT_ASSERT_NOT_NULL(test, src_import);
-	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-
-	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
 			idr_alloc(&session.requests, &session, 7, 8,
 				  GFP_KERNEL),
 			7);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, src_import, 11, 12,
-				  GFP_KERNEL),
-			11);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, dst_import, 12, 13,
-				  GFP_KERNEL),
-			12);
+	rk_rga_kunit_add_imports(test, &session, 11, &src_import,
+				 12, &dst_import);
 
 	/* A CONFIG leaves nothing behind but the id. */
 	job = rk_rga_job_create(&session, &user,
@@ -10062,14 +10143,8 @@ static void rk_rga_request_config_handles_kunit(struct kunit *test)
 				true);
 	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(job), -EINVAL);
 
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 11),
-			    src_import);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 12),
-			    dst_import);
-	rk_rga_import_put(src_import);
-	rk_rga_import_put(dst_import);
-	idr_destroy(&session.requests);
-	idr_destroy(&session.imports);
+	rk_rga_kunit_drop_imports(test, &session, 11, src_import,
+				  12, dst_import);
 }
 
 static void rk_rga_direct_img_mem_type_kunit(struct kunit *test)
@@ -10178,25 +10253,12 @@ static void rk_rga_request_config_direct_phys_reject_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test,
 			      rk_rga_kunit_session_init(test, session));
 
-	src_import = rk_rga_kunit_import(test);
-	dst_import = rk_rga_kunit_import(test);
-	KUNIT_ASSERT_NOT_NULL(test, src_import);
-	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->size = (size_t)1280 * 720 * 4;
-
 	KUNIT_ASSERT_EQ(test,
 			idr_alloc(&session->requests, session, 8, 9,
 				  GFP_KERNEL),
 			8);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session->imports, src_import, 81, 82,
-				  GFP_KERNEL),
-			81);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session->imports, dst_import, 82, 83,
-				  GFP_KERNEL),
-			82);
+	rk_rga_kunit_add_imports(test, session, 81, &src_import,
+				 82, &dst_import);
 
 	job = rk_rga_job_create(session, &user,
 				kmemdup(tasks, sizeof(tasks), GFP_KERNEL),
@@ -10214,14 +10276,8 @@ static void rk_rga_request_config_direct_phys_reject_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 1);
 
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session->imports, 81),
-			    src_import);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session->imports, 82),
-			    dst_import);
-	rk_rga_import_put(src_import);
-	rk_rga_import_put(dst_import);
-	idr_destroy(&session->requests);
-	idr_destroy(&session->imports);
+	rk_rga_kunit_drop_imports(test, session, 81, src_import,
+				  82, dst_import);
 }
 
 static void rk_rga_request_config_ioctl_acquire_kunit(struct kunit *test)
@@ -10262,13 +10318,7 @@ static void rk_rga_request_config_ioctl_acquire_kunit(struct kunit *test)
 	ret = kunit_add_action_or_reset(test, rk_rga_kunit_fput,
 					acquire_file);
 	KUNIT_ASSERT_EQ(test, ret, 0L);
-	task.handle_flag = 1;
-	task.src.yrgb_addr = 51;
-	task.src.uv_addr = 0;
-	task.src.v_addr = 0;
-	task.dst.yrgb_addr = 52;
-	task.dst.uv_addr = 0;
-	task.dst.v_addr = 0;
+	rk_rga_kunit_use_handles(&task, 51, 52);
 	user.task_ptr = (uintptr_t)task_user;
 	user.acquire_fence_fd = acquire_fd;
 
@@ -10280,25 +10330,12 @@ static void rk_rga_request_config_ioctl_acquire_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test,
 			      rk_rga_kunit_session_init(test, &session));
 
-	src_import = rk_rga_kunit_import(test);
-	dst_import = rk_rga_kunit_import(test);
-	KUNIT_ASSERT_NOT_NULL(test, src_import);
-	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->size = (size_t)1280 * 720 * 4;
-
 	KUNIT_ASSERT_EQ(test,
 			idr_alloc(&session.requests, &session, 12, 13,
 				  GFP_KERNEL),
 			12);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, src_import, 51, 52,
-				  GFP_KERNEL),
-			51);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, dst_import, 52, 53,
-				  GFP_KERNEL),
-			52);
+	rk_rga_kunit_add_imports(test, &session, 51, &src_import,
+				 52, &dst_import);
 
 	ret = rk_rga_ioctl_request_submit((unsigned long)request_user,
 					  &session, false);
@@ -10328,15 +10365,9 @@ static void rk_rga_request_config_ioctl_acquire_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&acquire_fence->refcount), 1U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 1);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 51),
-			    src_import);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 52),
-			    dst_import);
-	rk_rga_import_put(src_import);
-	rk_rga_import_put(dst_import);
 	kunit_release_action(test, rk_rga_kunit_fence_put, acquire_fence);
-	idr_destroy(&session.requests);
-	idr_destroy(&session.imports);
+	rk_rga_kunit_drop_imports(test, &session, 51, src_import,
+				  52, dst_import);
 }
 
 static void rk_rga_release_configured_request_kunit(struct kunit *test)
@@ -10381,36 +10412,17 @@ static void rk_rga_release_configured_request_kunit(struct kunit *test)
 					&file);
 	KUNIT_ASSERT_EQ(test, ret, 0L);
 
-	src_import = rk_rga_kunit_import(test);
-	dst_import = rk_rga_kunit_import(test);
-	KUNIT_ASSERT_NOT_NULL(test, src_import);
-	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	refcount_inc(&src_import->refs);
-	refcount_inc(&dst_import->refs);
-	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->size = (size_t)1280 * 720 * 4;
-
 	KUNIT_ASSERT_EQ(test,
 			idr_alloc(&session->requests, session, 14, 15,
 				  GFP_KERNEL),
 			14);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session->imports, src_import, 71, 72,
-				  GFP_KERNEL),
-			71);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session->imports, dst_import, 72, 73,
-				  GFP_KERNEL),
-			72);
+	rk_rga_kunit_add_imports(test, session, 71, &src_import,
+				 72, &dst_import);
+	refcount_inc(&src_import->refs);
+	refcount_inc(&dst_import->refs);
 
-	task.handle_flag = 1;
+	rk_rga_kunit_use_handles(&task, 71, 72);
 	task.feature.user_close_fence = 1;
-	task.src.yrgb_addr = 71;
-	task.src.uv_addr = 0;
-	task.src.v_addr = 0;
-	task.dst.yrgb_addr = 72;
-	task.dst.uv_addr = 0;
-	task.dst.v_addr = 0;
 	user.task_ptr = (uintptr_t)task_user;
 	user.acquire_fence_fd = acquire_fd;
 	uncopied = copy_to_user(task_user, &task, sizeof(task));
@@ -10489,23 +10501,10 @@ static void rk_rga_release_pending_acquire_job_kunit(struct kunit *test)
 	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, hw);
 
-	src_import = rk_rga_kunit_import(test);
-	dst_import = rk_rga_kunit_import(test);
-	KUNIT_ASSERT_NOT_NULL(test, src_import);
-	KUNIT_ASSERT_NOT_NULL(test, dst_import);
+	rk_rga_kunit_add_imports(test, session, 81, &src_import,
+				 82, &dst_import);
 	refcount_inc(&src_import->refs);
 	refcount_inc(&dst_import->refs);
-	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->size = (size_t)1280 * 720 * 4;
-
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session->imports, src_import, 81, 82,
-				  GFP_KERNEL),
-			81);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session->imports, dst_import, 82, 83,
-				  GFP_KERNEL),
-			82);
 
 	hw->rga = session->rga;
 	hw->type = RK_RGA_HW_RGA3;
@@ -10518,15 +10517,9 @@ static void rk_rga_release_pending_acquire_job_kunit(struct kunit *test)
 	refcount_set(&hw->refs, 1);
 	list_add_tail(&hw->node, &session->rga->hw_list);
 
-	task.handle_flag = 1;
+	rk_rga_kunit_use_handles(&task, 81, 82);
 	task.feature.user_close_fence = 1;
 	task.in_fence_fd = acquire_fd;
-	task.src.yrgb_addr = 81;
-	task.src.uv_addr = 0;
-	task.src.v_addr = 0;
-	task.dst.yrgb_addr = 82;
-	task.dst.uv_addr = 0;
-	task.dst.v_addr = 0;
 	task.out_fence_fd = -1;
 
 	uncopied = copy_to_user(task_user, &task, sizeof(task));
@@ -10606,23 +10599,10 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, hw);
 
-	src_import = rk_rga_kunit_import(test);
-	dst_import = rk_rga_kunit_import(test);
-	KUNIT_ASSERT_NOT_NULL(test, src_import);
-	KUNIT_ASSERT_NOT_NULL(test, dst_import);
+	rk_rga_kunit_add_imports(test, session, 81, &src_import,
+				 82, &dst_import);
 	refcount_inc(&src_import->refs);
 	refcount_inc(&dst_import->refs);
-	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->size = (size_t)1280 * 720 * 4;
-
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session->imports, src_import, 81, 82,
-				  GFP_KERNEL),
-			81);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session->imports, dst_import, 82, 83,
-				  GFP_KERNEL),
-			82);
 
 	hw->rga = session->rga;
 	hw->type = RK_RGA_HW_RGA3;
@@ -10636,15 +10616,9 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 	list_add_tail(&hw->node, &session->rga->hw_list);
 	rk_rga_session_link(session);
 
-	task.handle_flag = 1;
+	rk_rga_kunit_use_handles(&task, 81, 82);
 	task.feature.user_close_fence = 1;
 	task.in_fence_fd = acquire_fd;
-	task.src.yrgb_addr = 81;
-	task.src.uv_addr = 0;
-	task.src.v_addr = 0;
-	task.dst.yrgb_addr = 82;
-	task.dst.uv_addr = 0;
-	task.dst.v_addr = 0;
 	task.out_fence_fd = -1;
 
 	uncopied = copy_to_user(task_user, &task, sizeof(task));
@@ -10933,13 +10907,7 @@ static void rk_rga_request_gauss_kunit(struct kunit *test)
 	coeff_user = rk_rga_kunit_user_buffer(test, sizeof(coeffs));
 	KUNIT_ASSERT_NOT_NULL(test, coeff_user);
 
-	task.handle_flag = 1;
-	task.src.yrgb_addr = 41;
-	task.src.uv_addr = 0;
-	task.src.v_addr = 0;
-	task.dst.yrgb_addr = 42;
-	task.dst.uv_addr = 0;
-	task.dst.v_addr = 0;
+	rk_rga_kunit_use_handles(&task, 41, 42);
 	task.feature.global_alpha_en = true;
 	task.fg_global_alpha = 0xfe;
 	task.gauss_config.size = 3;
@@ -10951,25 +10919,12 @@ static void rk_rga_request_gauss_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test,
 			      rk_rga_kunit_session_init(test, &session));
 
-	src_import = rk_rga_kunit_import(test);
-	dst_import = rk_rga_kunit_import(test);
-	KUNIT_ASSERT_NOT_NULL(test, src_import);
-	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->size = (size_t)1280 * 720 * 4;
-
 	KUNIT_ASSERT_EQ(test,
 			idr_alloc(&session.requests, &session, 11, 12,
 				  GFP_KERNEL),
 			11);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, src_import, 41, 42,
-				  GFP_KERNEL),
-			41);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, dst_import, 42, 43,
-				  GFP_KERNEL),
-			42);
+	rk_rga_kunit_add_imports(test, &session, 41, &src_import,
+				 42, &dst_import);
 
 	job = rk_rga_job_create(&session, &user,
 				kmemdup(&task, sizeof(task), GFP_KERNEL),
@@ -10981,14 +10936,8 @@ static void rk_rga_request_gauss_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 1);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 41),
-			    src_import);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 42),
-			    dst_import);
-	rk_rga_import_put(src_import);
-	rk_rga_import_put(dst_import);
-	idr_destroy(&session.requests);
-	idr_destroy(&session.imports);
+	rk_rga_kunit_drop_imports(test, &session, 41, src_import,
+				  42, dst_import);
 }
 
 static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
@@ -11015,13 +10964,7 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 	user_task = kunit_kzalloc(test, sizeof(*user_task), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, user_task);
 
-	task.handle_flag = 1;
-	task.src.yrgb_addr = 11;
-	task.src.uv_addr = 0;
-	task.src.v_addr = 0;
-	task.dst.yrgb_addr = 12;
-	task.dst.uv_addr = 0;
-	task.dst.v_addr = 0;
+	rk_rga_kunit_use_handles(&task, 11, 12);
 	/* Legacy librga leaves an absent acquire fence at zero. */
 	task.in_fence_fd = 0;
 	task.out_fence_fd = -1;
@@ -11039,21 +10982,9 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, active);
 	KUNIT_ASSERT_NOT_NULL(test, ioctl);
 	KUNIT_ASSERT_NOT_NULL(test, cleanup);
-	src_import = rk_rga_kunit_import(test);
-	dst_import = rk_rga_kunit_import(test);
-	KUNIT_ASSERT_NOT_NULL(test, src_import);
-	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->size = (size_t)1280 * 720 * 4;
 
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, src_import, 11, 12,
-				  GFP_KERNEL),
-			11);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, dst_import, 12, 13,
-				  GFP_KERNEL),
-			12);
+	rk_rga_kunit_add_imports(test, &session, 11, &src_import,
+				 12, &dst_import);
 
 	mutex_init(&hw->run_lock);
 	spin_lock_init(&hw->job_lock);
@@ -11144,14 +11075,8 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 	active->current_exec->state = RK_RGA_TASK_EXEC_RETIRED;
 	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_exec_storage(active));
 	list_del_init(&hw->node);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 11),
-			    src_import);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 12),
-			    dst_import);
-	rk_rga_import_put(src_import);
-	rk_rga_import_put(dst_import);
-	idr_destroy(&session.requests);
-	idr_destroy(&session.imports);
+	rk_rga_kunit_drop_imports(test, &session, 11, src_import,
+				  12, dst_import);
 	kunit_remove_action(test, rk_rga_kunit_sync_cleanup, cleanup);
 }
 
@@ -11164,11 +11089,8 @@ static void rk_rga_legacy_blit_async_acquire_kunit(struct kunit *test)
 	struct rk_rga_import *src_import;
 	struct rk_rga_import *dst_import;
 	struct dma_fence *acquire_fence;
-	struct dma_fence *release_fence;
-	struct dma_fence *fd_fence;
 	void __user *task_user;
 	unsigned long uncopied;
-	unsigned long deadline;
 	int acquire_fd;
 	int release_fd;
 	long ret;
@@ -11181,15 +11103,9 @@ static void rk_rga_legacy_blit_async_acquire_kunit(struct kunit *test)
 	acquire_fd = rk_rga_kunit_install_fence_fd(test, acquire_fence);
 	KUNIT_ASSERT_GE(test, acquire_fd, 0);
 
-	task.handle_flag = 1;
+	rk_rga_kunit_use_handles(&task, 11, 12);
 	task.feature.user_close_fence = 1;
 	task.in_fence_fd = acquire_fd;
-	task.src.yrgb_addr = 11;
-	task.src.uv_addr = 0;
-	task.src.v_addr = 0;
-	task.dst.yrgb_addr = 12;
-	task.dst.uv_addr = 0;
-	task.dst.v_addr = 0;
 	task.out_fence_fd = -1;
 
 	uncopied = copy_to_user(task_user, &task, sizeof(task));
@@ -11197,21 +11113,9 @@ static void rk_rga_legacy_blit_async_acquire_kunit(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test,
 			      rk_rga_kunit_session_init(test, &session));
-	src_import = rk_rga_kunit_import(test);
-	dst_import = rk_rga_kunit_import(test);
-	KUNIT_ASSERT_NOT_NULL(test, src_import);
-	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->size = (size_t)1280 * 720 * 4;
 
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, src_import, 11, 12,
-				  GFP_KERNEL),
-			11);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, dst_import, 12, 13,
-				  GFP_KERNEL),
-			12);
+	rk_rga_kunit_add_imports(test, &session, 11, &src_import,
+				 12, &dst_import);
 
 	ret = rk_rga_ioctl_blit((unsigned long)task_user, &session,
 				RGA_BLIT_ASYNC);
@@ -11230,50 +11134,10 @@ static void rk_rga_legacy_blit_async_acquire_kunit(struct kunit *test)
 	release_fd = task.out_fence_fd;
 	KUNIT_ASSERT_EQ(test, rk_rga_kunit_track_fd(test, release_fd), 0);
 
-	fd_fence = rk_rga_kunit_get_fence(test, acquire_fd);
-	KUNIT_ASSERT_NOT_NULL(test, fd_fence);
-	KUNIT_EXPECT_PTR_EQ(test, fd_fence, acquire_fence);
-	kunit_release_action(test, rk_rga_kunit_fence_put, fd_fence);
-
-	release_fence = rk_rga_kunit_get_fence(test, release_fd);
-	KUNIT_ASSERT_NOT_NULL(test, release_fence);
-	KUNIT_EXPECT_GT(test,
-			dma_fence_wait_timeout(release_fence, false,
-					       msecs_to_jiffies(1000)),
-			0L);
-	/*
-	 * The release fence signals before acquire_work unlinks the job from
-	 * this on-stack session and drops its import references.  Reuse the
-	 * rk_rga_release() drain so the worker can never touch the session
-	 * after this function returns, then give its final import puts the
-	 * same 1 s budget the fence wait got so the refcount reads below are
-	 * deterministic.
-	 */
-	wait_event(session.job_wait, rk_rga_session_jobs_empty(&session));
-	deadline = jiffies + msecs_to_jiffies(1000);
-	while ((refcount_read(&src_import->refs) > 1 ||
-		refcount_read(&dst_import->refs) > 1) &&
-	       time_before(jiffies, deadline))
-		usleep_range(50, 200);
-	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -ENODEV);
-	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 1);
-
-	rk_rga_fence_signal(acquire_fence, 0);
-	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -ENODEV);
-
-	kunit_release_action(test, rk_rga_kunit_fence_put, release_fence);
-	rk_rga_kunit_release_fd(test, release_fd);
-	rk_rga_kunit_release_fd(test, acquire_fd);
-	kunit_release_action(test, rk_rga_kunit_fence_put, acquire_fence);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 11),
-			    src_import);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 12),
-			    dst_import);
-	rk_rga_import_put(src_import);
-	rk_rga_import_put(dst_import);
-	idr_destroy(&session.requests);
-	idr_destroy(&session.imports);
+	rk_rga_kunit_expect_async_end(test, &session, src_import, dst_import,
+				      acquire_fence, acquire_fd, release_fd);
+	rk_rga_kunit_drop_imports(test, &session, 11, src_import,
+				  12, dst_import);
 }
 
 static void rk_rga_request_submit_async_acquire_kunit(struct kunit *test)
@@ -11290,12 +11154,9 @@ static void rk_rga_request_submit_async_acquire_kunit(struct kunit *test)
 	struct rk_rga_import *src_import;
 	struct rk_rga_import *dst_import;
 	struct dma_fence *acquire_fence;
-	struct dma_fence *release_fence;
-	struct dma_fence *fd_fence;
 	void __user *task_user;
 	void __user *request_user;
 	unsigned long uncopied;
-	unsigned long deadline;
 	int acquire_fd = -1;
 	int release_fd;
 	long ret;
@@ -11310,14 +11171,8 @@ static void rk_rga_request_submit_async_acquire_kunit(struct kunit *test)
 	acquire_fd = rk_rga_kunit_install_fence_fd(test, acquire_fence);
 	KUNIT_ASSERT_GE(test, acquire_fd, 0);
 
-	task.handle_flag = 1;
+	rk_rga_kunit_use_handles(&task, 11, 12);
 	task.feature.user_close_fence = 1;
-	task.src.yrgb_addr = 11;
-	task.src.uv_addr = 0;
-	task.src.v_addr = 0;
-	task.dst.yrgb_addr = 12;
-	task.dst.uv_addr = 0;
-	task.dst.v_addr = 0;
 	user.task_ptr = (uintptr_t)task_user;
 	user.acquire_fence_fd = acquire_fd;
 
@@ -11328,25 +11183,13 @@ static void rk_rga_request_submit_async_acquire_kunit(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test,
 			      rk_rga_kunit_session_init(test, &session));
-	src_import = rk_rga_kunit_import(test);
-	dst_import = rk_rga_kunit_import(test);
-	KUNIT_ASSERT_NOT_NULL(test, src_import);
-	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
 			idr_alloc(&session.requests, &session, 7, 8,
 				  GFP_KERNEL),
 			7);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, src_import, 11, 12,
-				  GFP_KERNEL),
-			11);
-	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, dst_import, 12, 13,
-				  GFP_KERNEL),
-			12);
+	rk_rga_kunit_add_imports(test, &session, 11, &src_import,
+				 12, &dst_import);
 
 	ret = rk_rga_ioctl_request_submit((unsigned long)request_user,
 					  &session, true);
@@ -11358,50 +11201,10 @@ static void rk_rga_request_submit_async_acquire_kunit(struct kunit *test)
 	release_fd = (int)user.release_fence_fd;
 	KUNIT_ASSERT_EQ(test, rk_rga_kunit_track_fd(test, release_fd), 0);
 
-	fd_fence = rk_rga_kunit_get_fence(test, acquire_fd);
-	KUNIT_ASSERT_NOT_NULL(test, fd_fence);
-	KUNIT_EXPECT_PTR_EQ(test, fd_fence, acquire_fence);
-	kunit_release_action(test, rk_rga_kunit_fence_put, fd_fence);
-
-	release_fence = rk_rga_kunit_get_fence(test, release_fd);
-	KUNIT_ASSERT_NOT_NULL(test, release_fence);
-	KUNIT_EXPECT_GT(test,
-			dma_fence_wait_timeout(release_fence, false,
-					       msecs_to_jiffies(1000)),
-			0L);
-	/*
-	 * The release fence signals before acquire_work unlinks the job from
-	 * this on-stack session and drops its import references.  Reuse the
-	 * rk_rga_release() drain so the worker can never touch the session
-	 * after this function returns, then give its final import puts the
-	 * same 1 s budget the fence wait got so the refcount reads below are
-	 * deterministic.
-	 */
-	wait_event(session.job_wait, rk_rga_session_jobs_empty(&session));
-	deadline = jiffies + msecs_to_jiffies(1000);
-	while ((refcount_read(&src_import->refs) > 1 ||
-		refcount_read(&dst_import->refs) > 1) &&
-	       time_before(jiffies, deadline))
-		usleep_range(50, 200);
-	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -ENODEV);
-	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 1);
-
-	rk_rga_fence_signal(acquire_fence, 0);
-	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -ENODEV);
-
-	kunit_release_action(test, rk_rga_kunit_fence_put, release_fence);
-	rk_rga_kunit_release_fd(test, release_fd);
-	rk_rga_kunit_release_fd(test, acquire_fd);
-	kunit_release_action(test, rk_rga_kunit_fence_put, acquire_fence);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 11),
-			    src_import);
-	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 12),
-			    dst_import);
-	rk_rga_import_put(src_import);
-	rk_rga_import_put(dst_import);
-	idr_destroy(&session.requests);
-	idr_destroy(&session.imports);
+	rk_rga_kunit_expect_async_end(test, &session, src_import, dst_import,
+				      acquire_fence, acquire_fd, release_fd);
+	rk_rga_kunit_drop_imports(test, &session, 11, src_import,
+				  12, dst_import);
 }
 
 static void rk_rga_version_queries_kunit(struct kunit *test)
