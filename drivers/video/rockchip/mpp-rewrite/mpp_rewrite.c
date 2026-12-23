@@ -5780,8 +5780,7 @@ static int rk_mpp_rkvdec2_validate(
 	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image);
 static int rk_mpp_job_write_regs(struct rk_mpp_job *job,
 				 const struct rk_mpp_reg_image *image,
-				 u32 start_offset, u32 *start_value,
-				 bool *start_seen);
+				 u32 start_offset, u32 *start_value);
 static int
 rk_mpp_av1_build_afbc_config(struct rk_mpp_job *job,
 			     const struct rk_mpp_reg_image *image,
@@ -7807,7 +7806,6 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	u32 *regs;
 	u32 *mmio;
 	u32 start_value = 0;
-	bool start_seen = false;
 	u32 i;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
@@ -7846,8 +7844,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_job_write_regs(job, image,
 					      RK_MPP_RKVDEC_START_BASE,
-					      &start_value, &start_seen), 0);
-	KUNIT_EXPECT_TRUE(test, start_seen);
+					      &start_value), 0);
 	KUNIT_EXPECT_EQ(test, start_value, (u32)RK_MPP_RKVDEC_START_EN);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_kunit_hw_word(hw, 0, RK_MPP_RKVDEC_START_BASE /
@@ -7884,7 +7881,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_job_write_regs(job, image,
 					      RK_MPP_RKVDEC_START_BASE,
-					      &start_value, &start_seen), 0);
+					      &start_value), 0);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_kunit_hw_word(hw, 0, RK_MPP_RKVDEC_REG_FMT),
 			(u32)RK_MPP_RKVDEC_FMT_VP9D);
@@ -7906,6 +7903,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	memset(regs, 0, image_words * sizeof(u32));
 	image->reg_words = RK_MPP_RKVENC_DCHS_WORD + 1;
 	image->reg_bytes = image->reg_words * sizeof(u32);
+	regs[RK_MPP_RKVENC_START_BASE / sizeof(u32)] = 0x101;
 	regs[RK_MPP_RKVENC_PIC_BASE_WORDS + 3] = 0x80003000;
 	regs[RK_MPP_RKVENC_FMT_WORD] = RK_MPP_RKVENC_ENC_PIC_STND;
 	regs[RK_MPP_RKVENC_DCHS_WORD] = RK_MPP_RKVENC_DCHS_RXE;
@@ -7915,8 +7913,8 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_job_write_regs(job, image,
 					      RK_MPP_RKVENC_START_BASE,
-					      &start_value, &start_seen), 0);
-	KUNIT_EXPECT_TRUE(test, start_seen);
+					      &start_value), 0);
+	KUNIT_EXPECT_EQ(test, start_value, 0x101U);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_kunit_hw_word(hw, 0, RK_MPP_RKVENC_FMT_WORD),
 			(u32)RK_MPP_RKVENC_ENC_PIC_STND);
@@ -7956,6 +7954,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	memset(regs, 0, image_words * sizeof(u32));
 	image->reg_words = image_words;
 	image->reg_bytes = image->reg_words * sizeof(u32);
+	regs[RK_MPP_AV1_IRQ_BASE / sizeof(u32)] = 0x1;
 	regs[505] = 0x80004000;
 	image->regions[1].regs = cache_image;
 	image->regions[1].reg_words = cache_words;
@@ -7964,8 +7963,8 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_job_write_regs(job, image, RK_MPP_AV1_IRQ_BASE,
-					      &start_value, &start_seen), 0);
-	KUNIT_EXPECT_TRUE(test, start_seen);
+					      &start_value), 0);
+	KUNIT_EXPECT_EQ(test, start_value, 0x1U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_hw_word(hw, 0, 505), 0x80004000U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_hw_word(hw, 0, 507), 0U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_hw_word(hw, 0, 506), stale);
@@ -7995,7 +7994,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_job_write_regs(job, image, RK_MPP_AV1_IRQ_BASE,
-					      &start_value, &start_seen), 0);
+					      &start_value), 0);
 	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_hw_word(hw, 1, 8), 0x1U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_hw_word(hw, 1, 13), 0U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_hw_word(hw, 1, 147), 0U);
@@ -21852,49 +21851,6 @@ static int rk_mpp_job_validate_readbacks(
 	return 0;
 }
 
-static int rk_mpp_job_validate_write_regs(
-	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
-	u32 start_offset)
-{
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
-	bool start_seen = false;
-	u32 i;
-
-	for (i = 0; i < job->req_cnt; i++) {
-		const struct mpp_request *req = &job->reqs[i].req;
-		const struct rk_mpp_reg_region *region;
-		u32 region_index;
-		u32 region_offset;
-		u32 offset;
-		u32 end;
-		int ret;
-
-		if (req->cmd != MPP_CMD_SET_REG_WRITE || !req->size)
-			continue;
-		ret = rk_mpp_job_request_reg_region(job, req, &region_index,
-						    &region_offset);
-		if (ret)
-			return ret;
-		region = &image->regions[region_index];
-		if (region_offset > region->reg_bytes ||
-		    req->size > region->reg_bytes - region_offset)
-			return -EINVAL;
-		if (!rk_mpp_hw_reg_range_valid(hw, region_index,
-					       region_offset, req->size))
-			return -EINVAL;
-
-		end = req->offset + req->size;
-		for (offset = req->offset; offset < end; offset += sizeof(u32)) {
-			if (offset == start_offset) {
-				start_seen = true;
-				break;
-			}
-		}
-	}
-
-	return start_seen ? 0 : -EINVAL;
-}
-
 static bool rk_mpp_job_write_span_covers(const struct rk_mpp_job *job,
 					 u32 offset)
 {
@@ -21910,6 +21866,38 @@ static bool rk_mpp_job_write_span_covers(const struct rk_mpp_job *job,
 	}
 
 	return false;
+}
+
+static int rk_mpp_job_validate_write_regs(
+	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
+	u32 start_offset)
+{
+	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	u32 i;
+
+	for (i = 0; i < job->req_cnt; i++) {
+		const struct mpp_request *req = &job->reqs[i].req;
+		const struct rk_mpp_reg_region *region;
+		u32 region_index;
+		u32 region_offset;
+		int ret;
+
+		if (req->cmd != MPP_CMD_SET_REG_WRITE || !req->size)
+			continue;
+		ret = rk_mpp_job_request_reg_region(job, req, &region_index,
+						    &region_offset);
+		if (ret)
+			return ret;
+		region = &image->regions[region_index];
+		if (region_offset > region->reg_bytes ||
+		    req->size > region->reg_bytes - region_offset)
+			return -EINVAL;
+		if (!rk_mpp_hw_reg_range_valid(hw, region_index,
+					       region_offset, req->size))
+			return -EINVAL;
+	}
+
+	return rk_mpp_job_write_span_covers(job, start_offset) ? 0 : -EINVAL;
 }
 
 /*
@@ -22079,13 +22067,11 @@ static int rk_mpp_job_write_owned_regs(struct rk_mpp_job *job,
 
 static int rk_mpp_job_write_regs(
 	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
-	u32 start_offset, u32 *start_value, bool *start_seen)
+	u32 start_offset, u32 *start_value)
 {
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	u32 written = 0;
 	u32 i;
-
-	*start_seen = false;
 
 	/* Task-register writes land in the core's own register file. */
 	rk_mpp_hw_assert_powered(hw);
@@ -22135,7 +22121,6 @@ static int rk_mpp_job_write_regs(
 				value = resources->rkvenc_dchs_value;
 			if (offset == start_offset) {
 				*start_value = value;
-				*start_seen = true;
 				continue;
 			}
 
@@ -22370,7 +22355,6 @@ static int rk_mpp_rkvenc2_submit(
 	bool cleared;
 	struct mutex *dchs_lock = NULL;
 	bool finished;
-	bool start_seen;
 	bool irq_disabled;
 	bool quarantined;
 	u64 generation;
@@ -22378,10 +22362,6 @@ static int rk_mpp_rkvenc2_submit(
 
 	if (!hw)
 		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-
-	ret = rk_mpp_job_validate_readbacks(job, image, hw);
-	if (ret)
-		goto out_put_hw;
 
 	mutex_lock(&hw->run_lock);
 	if (READ_ONCE(job->current_activation->selected_hw) != hw ||
@@ -22432,13 +22412,9 @@ static int rk_mpp_rkvenc2_submit(
 		goto err_power_off;
 
 	ret = rk_mpp_job_write_regs(job, image, RK_MPP_RKVENC_START_BASE,
-				    &start_value, &start_seen);
+				    &start_value);
 	if (ret)
 		goto err_power_off;
-	if (!start_seen) {
-		ret = -EINVAL;
-		goto err_power_off;
-	}
 	ret = rk_mpp_rkvenc2_program_watchdog(hw);
 	if (ret)
 		goto err_power_off;
@@ -22524,7 +22500,6 @@ err_clear_active:
 	rk_mpp_hw_enable_irq(hw, irq_disabled);
 err_unlock:
 	mutex_unlock(&hw->run_lock);
-out_put_hw:
 	rk_mpp_hw_put(hw);
 	return ret;
 }
@@ -22812,7 +22787,6 @@ static int rk_mpp_rkvdec2_submit(
 	u32 start_value = 0;
 	bool cleared;
 	bool finished;
-	bool start_seen;
 	bool hard_ccu;
 	bool quarantined;
 	u64 generation;
@@ -22821,9 +22795,6 @@ static int rk_mpp_rkvdec2_submit(
 	if (!hw)
 		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 
-	ret = rk_mpp_job_validate_readbacks(job, image, hw);
-	if (ret)
-		goto out_put_hw;
 	hard_ccu = rk_mpp_rkvdec2_hard_ccu_enabled(hw);
 
 	if (image->reg_words > RK_MPP_RKVDEC_RLC_WORD)
@@ -22930,13 +22901,9 @@ static int rk_mpp_rkvdec2_submit(
 	if (soft_ccu && hw->iommu_domain && hw->iommu_domain->ops)
 		iommu_flush_iotlb_all(hw->iommu_domain);
 	ret = rk_mpp_job_write_regs(job, image, RK_MPP_RKVDEC_START_BASE,
-				    &start_value, &start_seen);
+				    &start_value);
 	if (ret)
 		goto err_deregister_soft_ccu;
-	if (!start_seen) {
-		ret = -EINVAL;
-		goto err_deregister_soft_ccu;
-	}
 
 	ret = rk_mpp_rkvdec2_publish_and_start_core(job, generation, start_value);
 	if (ret)
@@ -23785,7 +23752,6 @@ static int rk_mpp_av1_submit(
 	bool irq_disabled;
 	bool quarantined;
 	bool start_failed_untrusted = false;
-	bool start_seen;
 	u64 generation = 0;
 	int stop_ret;
 	int ret;
@@ -23821,13 +23787,9 @@ static int rk_mpp_av1_submit(
 	}
 
 	ret = rk_mpp_job_write_regs(job, image, RK_MPP_AV1_IRQ_BASE,
-				    &start_value, &start_seen);
+				    &start_value);
 	if (ret)
 		goto err_power_off;
-	if (!start_seen) {
-		ret = -EINVAL;
-		goto err_power_off;
-	}
 	rk_mpp_av1_program_afbc(hw, &config);
 	if (hw->iommu_provider == RK_MPP_IOMMU_VSI) {
 		ret = vsi_iommu_reserve_dma(hw->dev);
