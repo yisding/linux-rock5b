@@ -1207,6 +1207,7 @@ struct rk_rga_task_imports {
 	struct rk_rga_img_imports src;
 	struct rk_rga_img_imports dst;
 	struct rk_rga_img_imports pat;
+	u32 core_mask;	/* cores that can run the task, decided at submit */
 };
 
 static void
@@ -1320,7 +1321,6 @@ struct rk_rga_job {
 	u32 task_count;
 	u32 current_task;
 	u32 import_count;
-	u32 unmappable_hw_type_mask;
 	u64 total_hw_elapsed_ns;
 	__u32 sync_mode;
 	u8 priority;
@@ -1918,8 +1918,6 @@ static void rk_rga_debug_record(struct rk_rga_service *rga,
 
 static int rk_rga_release(struct inode *inode, struct file *file);
 static bool rk_rga_session_jobs_empty(struct rk_rga_session *session);
-static int rk_rga_task_hw_type_mask(struct rk_rga_job *job, u32 task_index,
-				    u32 *type_mask);
 
 static void rk_rga_session_init(struct rk_rga_session *session,
 				struct rk_rga_service *rga)
@@ -4329,6 +4327,12 @@ rk_rga_job_import_dma_dir(const struct rk_rga_job *job,
 	return DMA_TO_DEVICE;
 }
 
+/* RGA2 cannot map one of the current task's buffers: leave it to RGA3. */
+static void rk_rga_job_exclude_rga2(struct rk_rga_job *job)
+{
+	job->task_imports[job->current_task].core_mask &= ~RK_RGA_CORE_RGA2_MASK;
+}
+
 static int rk_rga_job_map_import(struct rk_rga_job *job,
 				 struct rk_rga_import *import,
 				 struct rk_rga_hw *hw,
@@ -4390,8 +4394,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		if (ret) {
 			if (hw->type == RK_RGA_HW_RGA2) {
 				if (ret == -EIO)
-					job->unmappable_hw_type_mask |=
-						RK_RGA_HW_TYPE_MASK_RGA2;
+					rk_rga_job_exclude_rga2(job);
 				atomic_inc(&job->rga->userptr_rga2_map_failure_count);
 			}
 			rk_rga_hw_put(hw);
@@ -4431,8 +4434,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 	if (IS_ERR(sgt)) {
 		ret = PTR_ERR(sgt);
 		if (hw->type == RK_RGA_HW_RGA2 && ret == -EIO) {
-			job->unmappable_hw_type_mask |=
-				RK_RGA_HW_TYPE_MASK_RGA2;
+			rk_rga_job_exclude_rga2(job);
 			atomic_inc(&job->rga->dmabuf_rga2_map_failure_count);
 		}
 		dma_buf_detach(import->dmabuf, attach);
@@ -5599,169 +5601,46 @@ static void rk_rga_job_abort_pending_acquire(struct rk_rga_job *job,
 		rk_rga_job_queue_acquire_work(job);
 }
 
-static void rk_rga_session_abort_pending_acquire_jobs(
-	struct rk_rga_session *session, int result)
+/* Every remaining task needs a core once its predecessor is done. */
+static bool rk_rga_job_can_finish_on(const struct rk_rga_job *job,
+				     u32 available_core_mask)
 {
-	for (;;) {
-		struct rk_rga_job *job = NULL;
-		unsigned long flags;
-		bool found = false;
-
-		spin_lock_irqsave(&session->job_lock, flags);
-		list_for_each_entry(job, &session->jobs, session_node) {
-			if (rk_rga_job_is_pending_acquire(job)) {
-				rk_rga_job_set_acquire_result(job, result);
-				job->acquires.waiting = false;
-				rk_rga_job_get(job);
-				found = true;
-				break;
-			}
-		}
-		if (!found)
-			job = NULL;
-		spin_unlock_irqrestore(&session->job_lock, flags);
-
-		if (!job)
-			return;
-
-		rk_rga_job_abort_pending_acquire(job, result);
-		rk_rga_job_put(job);
-	}
-}
-
-static bool rk_rga_pending_job_can_run_on_core_mask(
-	struct rk_rga_job *job, u32 available_core_mask)
-{
-	/*
-	 * A pending-acquire job has not dispatched, and every later task must
-	 * also be runnable after its predecessor completes. The task array and
-	 * imported-resource count remain immutable while a job reference is
-	 * held.
-	 */
-	if (!job->tasks || !job->task_count)
-		return false;
-
 	for (u32 i = 0; i < job->task_count; i++) {
-		const struct rga_req *task = &job->tasks[i];
-		u32 eligible_core_mask = 0;
-		u32 type_mask;
-
-		if (rk_rga_task_hw_type_mask(job, i, &type_mask))
-			return false;
-
-		if (type_mask & RK_RGA_HW_TYPE_MASK_RGA3)
-			eligible_core_mask |= RK_RGA_CORE_RGA3_MASK;
-		if (type_mask & RK_RGA_HW_TYPE_MASK_RGA2)
-			eligible_core_mask |= RK_RGA_CORE_RGA2_MASK;
-
-		if (task->core)
-			eligible_core_mask &= task->core;
-		if (!(eligible_core_mask & available_core_mask))
+		if (!(job->task_imports[i].core_mask & available_core_mask))
 			return false;
 	}
 
 	return true;
 }
 
-static struct rk_rga_job *
-rk_rga_session_take_incompatible_pending_acquire_job(
+/* Fail the acquire-blocked jobs that @available_core_mask cannot finish. */
+static void rk_rga_session_abort_pending_acquire_jobs(
 	struct rk_rga_session *session, u32 available_core_mask, int result)
 {
-	struct rk_rga_job *job;
-	unsigned long flags;
-
-	spin_lock_irqsave(&session->job_lock, flags);
-	list_for_each_entry(job, &session->jobs, session_node) {
-		if (!rk_rga_job_is_pending_acquire(job))
-			continue;
-
-		/*
-		 * This path is used only when the snapshot allocation fails.
-		 * rk_rga_pending_job_can_run_on_core_mask() and its task-profile
-		 * validators only read immutable job/task fields and perform no
-		 * allocation, locking, or sleeping, so validation is safe under
-		 * job_lock.
-		 */
-		if (rk_rga_pending_job_can_run_on_core_mask(
-			    job, available_core_mask))
-			continue;
-
-		rk_rga_job_set_acquire_result(job, result);
-		job->acquires.waiting = false;
-		rk_rga_job_get(job);
-		spin_unlock_irqrestore(&session->job_lock, flags);
-		return job;
-	}
-	spin_unlock_irqrestore(&session->job_lock, flags);
-
-	return NULL;
-}
-
-static void
-rk_rga_session_abort_incompatible_pending_acquire_jobs_slow(
-	struct rk_rga_session *session, u32 available_core_mask, int result)
-{
-	struct rk_rga_job *job;
-
 	for (;;) {
-		job = rk_rga_session_take_incompatible_pending_acquire_job(
-			session, available_core_mask, result);
+		struct rk_rga_job *job = NULL;
+		struct rk_rga_job *pos;
+		unsigned long flags;
+
+		spin_lock_irqsave(&session->job_lock, flags);
+		list_for_each_entry(pos, &session->jobs, session_node) {
+			if (!rk_rga_job_is_pending_acquire(pos) ||
+			    rk_rga_job_can_finish_on(pos, available_core_mask))
+				continue;
+			rk_rga_job_set_acquire_result(pos, result);
+			pos->acquires.waiting = false;
+			rk_rga_job_get(pos);
+			job = pos;
+			break;
+		}
+		spin_unlock_irqrestore(&session->job_lock, flags);
+
 		if (!job)
 			return;
 
 		rk_rga_job_abort_pending_acquire(job, result);
 		rk_rga_job_put(job);
 	}
-}
-
-static void
-rk_rga_session_abort_incompatible_pending_acquire_jobs(
-	struct rk_rga_session *session, u32 available_core_mask, int result)
-{
-	struct rk_rga_job **jobs;
-	struct rk_rga_job *job;
-	unsigned long flags;
-	size_t capacity = 0;
-	size_t count = 0;
-
-	spin_lock_irqsave(&session->job_lock, flags);
-	list_for_each_entry(job, &session->jobs, session_node) {
-		if (rk_rga_job_is_pending_acquire(job))
-			capacity++;
-	}
-	spin_unlock_irqrestore(&session->job_lock, flags);
-	if (!capacity)
-		return;
-
-	jobs = kcalloc(capacity, sizeof(*jobs), GFP_KERNEL);
-	if (!jobs) {
-		/* Topology loss must not leave impossible fences pinned. */
-		rk_rga_session_abort_incompatible_pending_acquire_jobs_slow(
-			session, available_core_mask, result);
-		return;
-	}
-
-	spin_lock_irqsave(&session->job_lock, flags);
-	list_for_each_entry(job, &session->jobs, session_node) {
-		if (count == capacity)
-			break;
-		if (!rk_rga_job_is_pending_acquire(job))
-			continue;
-
-		rk_rga_job_get(job);
-		jobs[count++] = job;
-	}
-	spin_unlock_irqrestore(&session->job_lock, flags);
-
-	for (size_t i = 0; i < count; i++) {
-		job = jobs[i];
-		if (READ_ONCE(job->acquires.waiting) &&
-		    !rk_rga_pending_job_can_run_on_core_mask(
-			    job, available_core_mask))
-			rk_rga_job_abort_pending_acquire(job, result);
-		rk_rga_job_put(job);
-	}
-	kfree(jobs);
 }
 
 static void
@@ -5773,7 +5652,7 @@ rk_rga_abort_incompatible_pending_acquire_jobs(struct rk_rga_service *rga,
 
 	mutex_lock(&rga->session_lock);
 	list_for_each_entry(session, &rga->sessions, service_node)
-		rk_rga_session_abort_incompatible_pending_acquire_jobs(
+		rk_rga_session_abort_pending_acquire_jobs(
 			session, available_core_mask, result);
 	mutex_unlock(&rga->session_lock);
 }
@@ -5943,7 +5822,6 @@ static int rk_rga_job_advance_task(struct rk_rga_job *job, int result)
 	if (ret)
 		return ret;
 	job->current_task++;
-	job->unmappable_hw_type_mask = 0;
 
 	return 1;
 }
@@ -6695,6 +6573,13 @@ struct rk_rga2_palette_profile {
 	struct rk_rga2_format_info dst_fmt;
 };
 
+union rk_rga_task_profile {
+	struct rk_rga3_bitblt_profile rga3_bitblt;
+	struct rk_rga2_bitblt_profile rga2_bitblt;
+	struct rk_rga2_fill_profile rga2_fill;
+	struct rk_rga2_palette_profile rga2_palette;
+};
+
 /*
  * Immutable semantic command plan.  The userspace ABI request remains the
  * parser/validator input; emitters consume only this normalized, execution-
@@ -6741,12 +6626,7 @@ struct rk_rga_task_plan {
 	bool uses_rop;
 	bool uses_color_key;
 	bool uses_quantize;
-	union {
-		struct rk_rga3_bitblt_profile rga3_bitblt;
-		struct rk_rga2_bitblt_profile rga2_bitblt;
-		struct rk_rga2_fill_profile rga2_fill;
-		struct rk_rga2_palette_profile rga2_palette;
-	} profile;
+	union rk_rga_task_profile profile;
 };
 
 /*
@@ -8653,6 +8533,53 @@ static int rk_rga2_validate_gauss(const struct rga_req *task)
 static irqreturn_t rk_rga_irq_thread(int irq, void *data);
 static void rk_rga_task_plan_free(struct rk_rga_task_plan *plan);
 
+static int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,
+				  u32 *core_mask);
+static int rk_rga_job_validate_tasks(struct rk_rga_job *job);
+
+/* The types of core that can run one task of a synthetic job. */
+static int rk_rga_kunit_task_type_mask(struct rk_rga_job *job, u32 task_index,
+				       u32 *type_mask)
+{
+	u32 core_mask = 0;
+	int ret = rk_rga_task_find_cores(job, task_index, &core_mask);
+
+	*type_mask = 0;
+	if (core_mask & RK_RGA_CORE_RGA3_MASK)
+		*type_mask |= RK_RGA_HW_TYPE_MASK_RGA3;
+	if (core_mask & RK_RGA_CORE_RGA2_MASK)
+		*type_mask |= RK_RGA_HW_TYPE_MASK_RGA2;
+
+	return ret;
+}
+
+/* The same for the current task, once every task is known to be valid. */
+static int rk_rga_kunit_type_mask(struct rk_rga_job *job, u32 *type_mask)
+{
+	int ret;
+
+	for (u32 i = 0; i < job->task_count; i++) {
+		ret = rk_rga_kunit_task_type_mask(job, i, type_mask);
+		if (ret)
+			return ret;
+	}
+
+	return rk_rga_kunit_task_type_mask(job, job->current_task, type_mask);
+}
+
+static int rk_rga_kunit_hw_type(struct rk_rga_job *job,
+				enum rk_rga_hw_type *type)
+{
+	u32 type_mask;
+	int ret = rk_rga_kunit_type_mask(job, &type_mask);
+
+	if (!ret)
+		*type = type_mask & RK_RGA_HW_TYPE_MASK_RGA3 ?
+			RK_RGA_HW_RGA3 : RK_RGA_HW_RGA2;
+
+	return ret;
+}
+
 static int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result)
 {
 	struct rk_rga_task_exec *exec;
@@ -8703,11 +8630,6 @@ static int rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
 					__u64 y_lt, __u64 u_lt, __u64 v_lt,
 					__u64 *y_addr, __u64 *u_addr,
 					__u64 *v_addr);
-static int __maybe_unused rk_rga_job_hw_type(struct rk_rga_job *job,
-					     enum rk_rga_hw_type *type);
-static int rk_rga_job_hw_type_mask(struct rk_rga_job *job, u32 *type_mask);
-static int rk_rga_job_sched_hw_type_mask(struct rk_rga_job *job,
-					 u32 *type_mask);
 static int rk_rga_task_plan_build(struct rk_rga_job *job,
 				  enum rk_rga_hw_type hw_type);
 static int rk_rga_job_emit_cmd(struct rk_rga_hw *hw, struct rk_rga_job *job);
@@ -8732,8 +8654,7 @@ static int rk_rga_import_one(struct rk_rga_session *session,
 			     struct rga_external_buffer *buffer,
 			     struct rk_rga_import **import_out);
 static struct rk_rga_hw *
-rk_rga_find_best_hw_for_job(struct list_head *hw_list, struct rk_rga_job *job,
-			    u32 type_mask, u32 rr_start);
+rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start);
 static u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
 				      enum rk_rga_hw_type type);
 static void rk_rga_hw_enqueue_job_locked(struct rk_rga_hw *hw,
@@ -9687,7 +9608,7 @@ static void rk_rga2_rectangle_task_emit_kunit(struct kunit *test)
 		memset(cmd, 0, sizeof(cmd));
 		rk_rga_job_current_exec(&job)->cmd_ready = false;
 
-		KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+		KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 		KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 		KUNIT_EXPECT_EQ(test, rk_rga2_emit_color_fill(&job), 0);
 		KUNIT_EXPECT_TRUE(test, rk_rga_job_current_exec(&job)->cmd_ready);
@@ -9743,7 +9664,7 @@ static void rk_rga2_mosaic_emit_kunit(struct kunit *test)
 	task.mosaic_info.enable = 1;
 	task.mosaic_info.mode = 2;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -9763,14 +9684,14 @@ static void rk_rga2_mosaic_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	task.mosaic_info.mode = 5;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_FALSE(test, job.exec_storage.cmd_ready);
 
 	task.mosaic_info.mode = 2;
 	task.dst.x_offset = 4;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_FALSE(test, job.exec_storage.cmd_ready);
 }
@@ -9828,7 +9749,7 @@ static void rk_rga2_mosaic_task_array_emit_kunit(struct kunit *test)
 		memset(cmd, 0, sizeof(cmd));
 		rk_rga_job_current_exec(&job)->cmd_ready = false;
 
-		KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+		KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 		KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 		KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 		KUNIT_EXPECT_TRUE(test, rk_rga_job_current_exec(&job)->cmd_ready);
@@ -9889,7 +9810,7 @@ static void rk_rga2_rop_emit_kunit(struct kunit *test)
 	/* Exact librga imrop identity tuple: rotate_mode=0, sina=0, cosa=1.0. */
 	task.cosa = 65536;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -9913,14 +9834,14 @@ static void rk_rga2_rop_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	task.rop_code = 0x12;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_FALSE(test, job.exec_storage.cmd_ready);
 
 	task.rop_code = RK_RGA_ROP_AND;
 	task.dst.act_w = 640;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_FALSE(test, job.exec_storage.cmd_ready);
 
@@ -9936,7 +9857,7 @@ static void rk_rga2_rop_emit_kunit(struct kunit *test)
 	task.sina = 65536;
 	task.cosa = 0;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -10026,7 +9947,7 @@ static void rk_rga2_colorkey_emit_kunit(struct kunit *test)
 		FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_BLEND_M1,
 			   RK_RGA2_ALPHA_PER_PIXEL);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -10073,7 +9994,7 @@ static void rk_rga2_colorkey_emit_kunit(struct kunit *test)
 	task.src_trans_mode = 0x1e;
 	task.src.format = RK_RGA_FORMAT_RGB_888;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 }
 
@@ -10108,7 +10029,7 @@ static void rk_rga2_gauss_emit_kunit(struct kunit *test)
 	task.gauss_config.size = 3;
 	task.gauss_config.coe_ptr = 0x1000;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -10123,14 +10044,14 @@ static void rk_rga2_gauss_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	task.dst.act_w = 640;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_FALSE(test, job.exec_storage.cmd_ready);
 
 	task.dst.act_w = task.src.act_w;
 	task.gauss_config.size = 5;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), -EINVAL);
 }
 
 /*
@@ -10229,7 +10150,7 @@ static void rk_rga2_quantize_emit_kunit(struct kunit *test)
 	expected_scale = rk_rga2_pack_nn_quantize(0x100, 0x080, 0x3ff);
 	expected_offset = rk_rga2_pack_nn_quantize(-1, 0x020, 0x100);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -10318,7 +10239,7 @@ static void rk_rga2_alpha_bitmap_emit_kunit(struct kunit *test)
 	expected_dst_vir_info = (1920U * 4 / 4) |
 				((1280U * 2 / 4) << 16);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -10426,7 +10347,7 @@ static void rk_rga2_osd_emit_kunit(struct kunit *test)
 	task.osd_info.last_flags0 = 0x2a;
 	task.osd_info.last_flags1 = 0x01020304;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -10462,20 +10383,20 @@ static void rk_rga2_osd_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 	task.pat.vir_w = task.pat.act_w - 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), -EINVAL);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), -EINVAL);
 	KUNIT_EXPECT_FALSE(test, job.exec_storage.cmd_ready);
 
 	task.pat.vir_w = osd.vir_w;
 	task.pat.vir_h = task.pat.act_h - 1;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), -EINVAL);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), -EINVAL);
 	KUNIT_EXPECT_FALSE(test, job.exec_storage.cmd_ready);
 
 	task.pat.vir_h = osd.vir_h;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 
 	memset(cmd, 0, sizeof(cmd));
@@ -10485,7 +10406,7 @@ static void rk_rga2_osd_emit_kunit(struct kunit *test)
 	task.osd_info.bpp2_info.color1.value = 0x80123456;
 	expected_ctrl1 |= FIELD_PREP(RK_RGA2_OSD_CTRL1_COLOR_MODE, 1);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -10544,7 +10465,7 @@ static void rk_rga2_palette_emit_kunit(struct kunit *test)
 	task.dst.act_w = task.src.act_w;
 	task.dst.act_h = task.src.act_h;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_color_palette(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -10616,7 +10537,7 @@ static void rk_rga2_update_palette_emit_kunit(struct kunit *test)
 		.exec_storage.cmd_size = sizeof(cmd),
 	};
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_update_palette(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -11530,7 +11451,11 @@ rk_rga_incompatible_hw_pending_acquire_kunit(struct kunit *test)
 	job->tasks = kcalloc(1, sizeof(*job->tasks), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job->tasks);
 	job->tasks[0] = rk_rga_fill_task(BIT(2));
+	job->task_imports = kcalloc(1, sizeof(*job->task_imports), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job->task_imports);
 	job->task_count = 1;
+	KUNIT_ASSERT_EQ(test, rk_rga_job_validate_tasks(job), 0);
+	KUNIT_EXPECT_EQ(test, job->task_imports[0].core_mask, BIT(2));
 	job->sync_mode = RGA_BLIT_ASYNC;
 
 	import = rk_rga_kunit_import(test);
@@ -11585,14 +11510,13 @@ rk_rga_incompatible_hw_pending_acquire_kunit(struct kunit *test)
 }
 
 static void
-rk_rga_incompatible_pending_acquire_oom_fallback_kunit(struct kunit *test)
+rk_rga_incompatible_pending_acquire_walk_kunit(struct kunit *test)
 {
 	struct rk_rga_session *session;
 	struct rk_rga_job *compatible;
 	struct rk_rga_job *incompatible;
-	struct rga_req compatible_task = rk_rga_fill_task(BIT(2));
-	struct rga_req incompatible_task = rk_rga_fill_task(BIT(3));
-	struct rk_rga_job *job;
+	struct rk_rga_task_imports compatible_cores = { .core_mask = BIT(2) };
+	struct rk_rga_task_imports incompatible_cores = { .core_mask = BIT(3) };
 	int ret;
 
 	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
@@ -11612,17 +11536,15 @@ rk_rga_incompatible_pending_acquire_oom_fallback_kunit(struct kunit *test)
 					&incompatible->acquires.work);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 
-	compatible->tasks = &compatible_task;
+	compatible->task_imports = &compatible_cores;
 	compatible->task_count = 1;
-	compatible->import_count = 1;
 	compatible->acquires.waiting = true;
 	compatible->session = session;
 	compatible->rga = session->rga;
 	compatible->session_linked = true;
 
-	incompatible->tasks = &incompatible_task;
+	incompatible->task_imports = &incompatible_cores;
 	incompatible->task_count = 1;
-	incompatible->import_count = 1;
 	incompatible->acquires.waiting = true;
 	incompatible->session = session;
 	incompatible->rga = session->rga;
@@ -11631,20 +11553,11 @@ rk_rga_incompatible_pending_acquire_oom_fallback_kunit(struct kunit *test)
 	list_add_tail(&compatible->session_node, &session->jobs);
 	list_add_tail(&incompatible->session_node, &session->jobs);
 
-	job = rk_rga_session_take_incompatible_pending_acquire_job(
-		session, BIT(2), -ENODEV);
-	KUNIT_ASSERT_PTR_EQ(test, job, incompatible);
+	rk_rga_session_abort_pending_acquire_jobs(session, BIT(2), -ENODEV);
 	KUNIT_EXPECT_FALSE(test, incompatible->acquires.waiting);
 	KUNIT_EXPECT_EQ(test, incompatible->acquires.result, -ENODEV);
 	KUNIT_EXPECT_TRUE(test, compatible->acquires.waiting);
 	KUNIT_EXPECT_EQ(test, compatible->acquires.result, 0);
-	rk_rga_job_put(job);
-
-	KUNIT_EXPECT_PTR_EQ(
-		test,
-		rk_rga_session_take_incompatible_pending_acquire_job(
-			session, BIT(2), -ENODEV),
-		NULL);
 
 	list_del_init(&compatible->session_node);
 	list_del_init(&incompatible->session_node);
@@ -13499,7 +13412,7 @@ static void rk_rga_raster_stride_backend_mask_kunit(struct kunit *test)
 				    4, 4);
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGB_888,
 				    4, 4);
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA2);
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGB_888,
@@ -13507,7 +13420,7 @@ static void rk_rga_raster_stride_backend_mask_kunit(struct kunit *test)
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGB_888,
 				    80, 4);
 	type_mask = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_ALL);
 
 	task.src = rk_rga_kunit_img(0x10000000,
@@ -13515,7 +13428,7 @@ static void rk_rga_raster_stride_backend_mask_kunit(struct kunit *test)
 	task.dst = rk_rga_kunit_img(0x20000000,
 				    RK_RGA_FORMAT_YCBCR_420_SP, 18, 4);
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
@@ -13527,14 +13440,14 @@ static void rk_rga_raster_stride_backend_mask_kunit(struct kunit *test)
 	task.src.vir_w = 8192;
 	task.dst.vir_w = 8192;
 	type_mask = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_ALL);
 
 	/* 8208 RGBA pixels are 32,832 bytes and must reach neither backend. */
 	task.src.vir_w = 8208;
 	task.dst.vir_w = 8208;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
@@ -13546,12 +13459,12 @@ static void rk_rga_raster_stride_backend_mask_kunit(struct kunit *test)
 		RK_RGA_FORMAT_YCBCR_420_SP_10B, RK_RGA_FORMAT_RGBA_8888);
 	task.src.vir_w = RK_RGA_MAX_BYTE_STRIDE;
 	type_mask = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_ALL);
 
 	task.src.vir_w = RK_RGA_MAX_BYTE_STRIDE + 4;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 }
@@ -13585,19 +13498,19 @@ static void rk_rga2_envelope_backend_mask_kunit(struct kunit *test)
 	/* A 4096-wide written window reaches both backends ... */
 	task.src.act_w = 4096;
 	task.dst.act_w = 4096;
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_ALL);
 
 	/* ... a wider one is RGA3-only instead of being load-balanced. */
 	task.src.act_w = 4112;
 	task.dst.act_w = 4112;
 	type_mask = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA3);
 
 	task.core = BIT(2);
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 	task.core = 0;
@@ -13608,19 +13521,19 @@ static void rk_rga2_envelope_backend_mask_kunit(struct kunit *test)
 	task.dst.act_w = 2;
 	task.dst.act_h = 2;
 	type_mask = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA2);
 
 	task.dst.act_h = 1;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
 	task.dst.act_h = 2;
 	task.src.act_w = 1;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
@@ -13630,24 +13543,24 @@ static void rk_rga2_envelope_backend_mask_kunit(struct kunit *test)
 	task.dst.act_w = 80;
 	task.dst.act_h = 16;
 	type_mask = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA2);
 
 	task.dst.act_w = 79;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
 	task.src.act_w = 80;
 	task.dst.act_w = 1280;
 	type_mask = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA2);
 
 	task.dst.act_w = 1281;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
@@ -13657,12 +13570,12 @@ static void rk_rga2_envelope_backend_mask_kunit(struct kunit *test)
 	task.src.act_h = 32;
 	task.dst.act_h = 2;
 	type_mask = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA2);
 
 	task.src.act_h = 48;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
@@ -13680,12 +13593,12 @@ static void rk_rga2_envelope_backend_mask_kunit(struct kunit *test)
 	task.dst.act_w = 80;
 	task.dst.act_h = 16;
 	type_mask = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA2);
 
 	task.dst.act_w = 79;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
@@ -13698,20 +13611,20 @@ static void rk_rga2_envelope_backend_mask_kunit(struct kunit *test)
 	task.dst.x_offset = 4096;
 	task.dst.act_w = 4096;
 	type_mask = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA2);
 
 	task.dst.x_offset = 0;
 	task.dst.act_w = 4100;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
 	task.dst.act_w = 64;
 	task.dst.act_h = 1;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 }
@@ -14406,7 +14319,7 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	task_imports.dst.yrgb = dst;
 	task_imports.pat.yrgb = NULL;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
 	KUNIT_EXPECT_NE(test, type_mask, 0U);
 
 	task_imports.pat.yrgb = pat;
@@ -14418,7 +14331,7 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	task.bg_global_alpha = 0xff;
 	job.import_count = 3;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
 	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA3);
 }
 
@@ -14451,14 +14364,14 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 
 	/* A 16-byte aligned USERPTR source may run on either engine. */
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
 	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA3);
 	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA2);
 
 	/* videotestsrc's 8-byte aligned NV12 frame goes to RGA2 only. */
 	src.page_offset = 0x4c8;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, (u32)RK_RGA_HW_TYPE_MASK_RGA2);
 
 	/* The same holds for a misaligned USERPTR destination. */
@@ -14466,13 +14379,13 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	dst.type = RK_RGA_IMPORT_USERPTR;
 	dst.page_offset = 0x8;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, (u32)RK_RGA_HW_TYPE_MASK_RGA2);
 
 	/* A DMA-BUF's page_offset is not an IOVA offset and is ignored. */
 	dst.type = RK_RGA_IMPORT_DMABUF;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
 	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA3);
 
 	/*
@@ -14481,7 +14394,7 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	 */
 	src.page_offset = 0x4c9;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
 	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA3);
 
 	/* RGBA on RGA2 needs a 4-byte aligned base. */
@@ -14491,11 +14404,11 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	task_imports.dst.uv = NULL;
 	src.page_offset = 0x4c4;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, (u32)RK_RGA_HW_TYPE_MASK_RGA2);
 	src.page_offset = 0x4c2;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
 	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA3);
 
 	/* A task pinned to RGA3 keeps it and is refused at map time. */
@@ -14506,7 +14419,7 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	src.page_offset = 0x4c8;
 	task.core = RK_RGA_CORE_RGA3_MASK;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_task_hw_type_mask(&job, 0, &type_mask), 0);
+			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, (u32)RK_RGA_HW_TYPE_MASK_RGA3);
 }
 
@@ -15368,26 +15281,41 @@ static void rk_rga_pending_multitask_core_mask_kunit(struct kunit *test)
 					  RK_RGA_FORMAT_BGRA_8888),
 		rk_rga_fill_task(BIT(2)),
 	};
-	struct rk_rga_job job = {
-		.tasks = tasks,
-		.task_count = ARRAY_SIZE(tasks),
-		.import_count = 2,
-	};
+	struct rk_rga_task_imports *task_imports;
+	struct rk_rga_job *job;
+
+	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	task_imports = kunit_kcalloc(test, ARRAY_SIZE(tasks),
+				     sizeof(*task_imports), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, task_imports);
+	job->tasks = tasks;
+	job->task_count = ARRAY_SIZE(tasks);
 
 	/* The first task can use RGA3/core0; the later fill still needs RGA2. */
 	tasks[0].core = BIT(0);
-	KUNIT_EXPECT_FALSE(test,
-			   rk_rga_pending_job_can_run_on_core_mask(&job,
-								    BIT(0)));
-
-	KUNIT_EXPECT_TRUE(test,
-			  rk_rga_pending_job_can_run_on_core_mask(
-				  &job, BIT(0) | BIT(2)));
+	for (u32 i = 0; i < ARRAY_SIZE(tasks); i++)
+		KUNIT_ASSERT_EQ(test,
+				rk_rga_task_find_cores(job, i,
+						       &task_imports[i].core_mask),
+				0);
+	job->task_imports = task_imports;
+	KUNIT_EXPECT_FALSE(test, rk_rga_job_can_finish_on(job, BIT(0)));
+	KUNIT_EXPECT_TRUE(test, rk_rga_job_can_finish_on(job, BIT(0) | BIT(2)));
 
 	/* Available hardware of the right type must also match explicit cores. */
-	KUNIT_EXPECT_FALSE(test,
-			   rk_rga_pending_job_can_run_on_core_mask(
-				   &job, BIT(1) | BIT(2)));
+	KUNIT_EXPECT_FALSE(test, rk_rga_job_can_finish_on(job, BIT(1) | BIT(2)));
+
+	/* RGA2 could not map the fill, which RGA3 cannot run either. */
+	job->current_task = 1;
+	rk_rga_job_exclude_rga2(job);
+	KUNIT_EXPECT_EQ(test, task_imports[0].core_mask, BIT(0));
+	KUNIT_EXPECT_EQ(test, task_imports[1].core_mask, 0U);
+
+	/* A bad later task keeps the first one from running, too. */
+	tasks[1].core = BIT(0);
+	KUNIT_EXPECT_EQ(test, rk_rga_job_validate_tasks(job), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, task_imports[0].core_mask, 0U);
 }
 
 static void rk_rga_mixed_task_hw_type_kunit(struct kunit *test)
@@ -15405,34 +15333,34 @@ static void rk_rga_mixed_task_hw_type_kunit(struct kunit *test)
 		.import_count = 2,
 	};
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_ALL);
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	job.current_task = 1;
 	type_mask = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA2);
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 
 	tasks[0].core = BIT(1);
 	tasks[1].core = BIT(3);
 	job.current_task = 0;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	job.current_task = 1;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 
 	tasks[1].core = BIT(0);
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 }
 
@@ -15472,22 +15400,20 @@ static void rk_rga_mixed_task_core_handoff_kunit(struct kunit *test)
 	list_add_tail(&rga3->node, &hw_list);
 	list_add_tail(&rga2->node, &hw_list);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_ALL);
-	selected = rk_rga_find_best_hw_for_job(&hw_list, &job, type_mask, 0);
+	selected = rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_MASK, 0);
 	KUNIT_ASSERT_PTR_EQ(test, selected, rga3);
 
 	rk_rga_job_init_first_exec(&job);
 	old_exec = job.current_exec;
 	job.current_exec->hw = selected;
 	job.current_exec->state = RK_RGA_TASK_EXEC_RETIRED;
-	job.unmappable_hw_type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
 	rk_rga_job_release_hw(&job);
 	KUNIT_EXPECT_TRUE(test, rk_rga_kunit_advance_task(&job, 0));
 	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(&job), NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&rga3->refs), 1);
 	KUNIT_EXPECT_EQ(test, job.current_task, 1U);
-	KUNIT_EXPECT_EQ(test, job.unmappable_hw_type_mask, 0U);
 	KUNIT_EXPECT_PTR_NE(test, job.current_exec, old_exec);
 	KUNIT_EXPECT_EQ(test, old_exec->state,
 			RK_RGA_TASK_EXEC_RETIRED);
@@ -15496,9 +15422,9 @@ static void rk_rga_mixed_task_core_handoff_kunit(struct kunit *test)
 
 	tasks[1].core = BIT(2);
 	type_mask = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA2);
-	selected = rk_rga_find_best_hw_for_job(&hw_list, &job, type_mask, 0);
+	selected = rk_rga_find_best_hw(&hw_list, BIT(2), 0);
 	KUNIT_EXPECT_PTR_EQ(test, selected, rga2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&rga2->refs), 1);
 	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_exec_storage(&job));
@@ -15517,7 +15443,7 @@ static void rk_rga_bitblt_hw_type_mask_kunit(struct kunit *test)
 		.import_count = 2,
 	};
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_ALL);
 	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&task), 0);
 	task.alpha_global_value = 1;
@@ -15543,49 +15469,36 @@ static void rk_rga_bitblt_hw_type_mask_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&task),
 			-EOPNOTSUPP);
 	memset(&task.clip, 0, sizeof(task.clip));
-	job.unmappable_hw_type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
-	type_mask = 0;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_job_sched_hw_type_mask(&job, &type_mask), 0);
-	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA3);
-	job.unmappable_hw_type_mask = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	task.core = BIT(2);
 	type_mask = 0;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA2);
-	job.unmappable_hw_type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
-	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_job_sched_hw_type_mask(&job, &type_mask),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, type_mask, 0U);
-	job.unmappable_hw_type_mask = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 
 	task.core = BIT(1);
 	type_mask = 0;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA3);
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	task.core = 0;
 	task.dst.rd_mode = RK_RGA_FBC_MODE;
 	type_mask = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask), 0);
 	KUNIT_EXPECT_EQ(test, type_mask, RK_RGA_HW_TYPE_MASK_RGA3);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
 					 RK_RGA_FORMAT_RGBA_8888);
 	task.src.rd_mode = RK_RGA_RKFBC_MODE;
 	type_mask = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(&job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(&job, &type_mask),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 }
@@ -15757,14 +15670,14 @@ static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 	task.core = invalid_core;
 	job->import_count = 2;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(job, &type_mask),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
 	task = rk_rga_fill_task(invalid_core);
 	job->import_count = 1;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(job, &type_mask),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
@@ -15781,7 +15694,7 @@ static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 	};
 	job->import_count = 3;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(job, &type_mask),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 
@@ -15794,17 +15707,14 @@ static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 	};
 	job->import_count = 1;
 	type_mask = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type_mask(job, &type_mask),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_type_mask(job, &type_mask),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 }
 
-static void rk_rga_find_best_hw_for_job_kunit(struct kunit *test)
+static void rk_rga_find_best_hw_kunit(struct kunit *test)
 {
-	struct rga_req *task;
-	struct rga_req *tasks;
 	struct rk_rga_job *active;
-	struct rk_rga_job *job;
 	struct rk_rga_hw *busy;
 	struct rk_rga_hw *idle;
 	struct rk_rga_hw *rga2_idle;
@@ -15813,14 +15723,8 @@ static void rk_rga_find_best_hw_for_job_kunit(struct kunit *test)
 	u32 rr_start;
 	LIST_HEAD(hw_list);
 
-	task = kunit_kzalloc(test, sizeof(*task), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, task);
-	tasks = kunit_kcalloc(test, 2, sizeof(*tasks), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, tasks);
 	active = kunit_kzalloc(test, sizeof(*active), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, active);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
 	busy = kunit_kzalloc(test, sizeof(*busy), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, busy);
 	idle = kunit_kzalloc(test, sizeof(*idle), GFP_KERNEL);
@@ -15830,11 +15734,7 @@ static void rk_rga_find_best_hw_for_job_kunit(struct kunit *test)
 	rga2_other = kunit_kzalloc(test, sizeof(*rga2_other), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, rga2_other);
 
-	*task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
-					  RK_RGA_FORMAT_BGRA_8888);
 	rk_rga_job_init(active);
-	job->tasks = task;
-	job->task_count = 1;
 	busy->type = RK_RGA_HW_RGA3;
 	busy->core_mask = BIT(0);
 	busy->queued_jobs = 2;
@@ -15857,185 +15757,111 @@ static void rk_rga_find_best_hw_for_job_kunit(struct kunit *test)
 	list_add_tail(&rga2_idle->node, &hw_list);
 
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_RGA3,
-							0),
+			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, 0),
 			    idle);
 
 	/* On equal load RGA3 wins, whichever type probed first. */
 	list_move(&rga2_idle->node, &hw_list);
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							0),
+			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_MASK, 0),
 			    idle);
 	list_move_tail(&rga2_idle->node, &hw_list);
 
-	task->core = BIT(0);
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							0),
+			    rk_rga_find_best_hw(&hw_list, BIT(0), 0),
 			    busy);
 
-	task->core = BIT(1);
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							0),
+			    rk_rga_find_best_hw(&hw_list, BIT(1), 0),
 			    idle);
 
-	task->core = 0;
 	active->current_exec->generation = 1;
 	active->current_exec->state = RK_RGA_TASK_EXEC_SLOTTED;
 	idle->active_ref.exec = active->current_exec;
 	idle->active_ref.generation = 1;
 	idle->queued_jobs = 3;
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_RGA3,
-							0),
+			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, 0),
 			    busy);
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							0),
+			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_MASK, 0),
 			    rga2_idle);
 
-	task->core = BIT(3);
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							0),
+			    rk_rga_find_best_hw(&hw_list, BIT(3), 0),
 			    NULL);
 
-	task->core = BIT(2) | BIT(3);
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							0),
+			    rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), 0),
 			    rga2_idle);
 
-	task->core = BIT(0);
 	busy->removing = true;
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							0),
+			    rk_rga_find_best_hw(&hw_list, BIT(0), 0),
 			    NULL);
 	busy->removing = false;
 	busy->recovery_failed = true;
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							0),
+			    rk_rga_find_best_hw(&hw_list, BIT(0), 0),
 			    NULL);
 	/* A core paused for system sleep still takes work, to park it. */
 	busy->recovery_failed = false;
 	busy->suspended = true;
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							0),
+			    rk_rga_find_best_hw(&hw_list, BIT(0), 0),
 			    busy);
 	busy->resume_failed = true;
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							0),
+			    rk_rga_find_best_hw(&hw_list, BIT(0), 0),
 			    NULL);
 	busy->suspended = false;
 	busy->resume_failed = false;
 
-	tasks[0] = *task;
-	tasks[0].core = BIT(0);
-	tasks[1] = *task;
-	tasks[1].core = BIT(1);
 	busy->recovery_failed = false;
-	job->tasks = tasks;
-	job->task_count = 2;
-	job->current_task = 1;
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							0),
-			    idle);
-
-	job->tasks = task;
-	job->task_count = 1;
-	job->current_task = 0;
-	task->core = 0;
 	memset(&idle->active_ref, 0, sizeof(idle->active_ref));
 	idle->queued_jobs = 0;
 	memset(&busy->active_ref, 0, sizeof(busy->active_ref));
 	busy->queued_jobs = 0;
 	busy->removing = false;
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_RGA3,
-							0),
+			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, 0),
 			    busy);
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_RGA3,
-							1),
+			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, 1),
 			    idle);
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_ALL,
-							2),
+			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_MASK, 2),
 			    busy);
 
-	task->core = BIT(2) | BIT(3);
 	list_add_tail(&rga2_other->node, &hw_list);
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_RGA2,
-							2),
+			    rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), 2),
 			    rga2_idle);
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw_for_job(&hw_list, job,
-							RK_RGA_HW_TYPE_MASK_RGA2,
-							3),
+			    rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), 3),
 			    rga2_other);
 
-	task->core = 0;
 	rr_start = 0;
-	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
-					       RK_RGA_HW_TYPE_MASK_RGA3,
-					       rr_start);
+	selected = rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, rr_start);
 	KUNIT_ASSERT_PTR_EQ(test, selected, busy);
 	rr_start = selected->index + 1;
-	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
-					       RK_RGA_HW_TYPE_MASK_RGA3,
-					       rr_start);
+	selected = rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, rr_start);
 	KUNIT_ASSERT_PTR_EQ(test, selected, idle);
 	rr_start = selected->index + 1;
-	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
-					       RK_RGA_HW_TYPE_MASK_RGA3,
-					       rr_start);
+	selected = rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, rr_start);
 	KUNIT_ASSERT_PTR_EQ(test, selected, busy);
 	rr_start = selected->index + 1;
-	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
-					       RK_RGA_HW_TYPE_MASK_RGA3,
-					       rr_start);
+	selected = rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, rr_start);
 	KUNIT_ASSERT_PTR_EQ(test, selected, idle);
 
-	task->core = BIT(2) | BIT(3);
 	rr_start = 2;
-	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
-					       RK_RGA_HW_TYPE_MASK_RGA2,
-					       rr_start);
+	selected = rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), rr_start);
 	KUNIT_ASSERT_PTR_EQ(test, selected, rga2_idle);
 	rr_start = selected->index + 1;
-	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
-					       RK_RGA_HW_TYPE_MASK_RGA2,
-					       rr_start);
+	selected = rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), rr_start);
 	KUNIT_ASSERT_PTR_EQ(test, selected, rga2_other);
 	rr_start = selected->index + 1;
-	selected = rk_rga_find_best_hw_for_job(&hw_list, job,
-					       RK_RGA_HW_TYPE_MASK_RGA2,
-					       rr_start);
+	selected = rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), rr_start);
 	KUNIT_EXPECT_PTR_EQ(test, selected, rga2_idle);
 }
 
@@ -16611,13 +16437,13 @@ static void rk_rga_ffmpeg_rga3_profiles_kunit(struct kunit *test)
 		.import_count = 2,
 	};
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YUYV_422,
 					 RK_RGA_FORMAT_BGRA_8888);
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP_10B,
@@ -16625,7 +16451,7 @@ static void rk_rga_ffmpeg_rga3_profiles_kunit(struct kunit *test)
 	task.src.compact_mode = RK_RGA_10BIT_INCOMPACT;
 	rk_rga_kunit_img_10b_stride(&task.src);
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
@@ -16640,7 +16466,7 @@ static void rk_rga_ffmpeg_rga3_profiles_kunit(struct kunit *test)
 	task.sina = 65536;
 	swap(task.dst.act_w, task.dst.act_h);
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 }
 
@@ -16667,7 +16493,7 @@ static void rk_rga_gstreamer_legacy_convert_profiles_kunit(struct kunit *test)
 		.exec_storage.cmd_size = sizeof(rga3_cmd),
 	};
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -16697,7 +16523,7 @@ static void rk_rga_gstreamer_legacy_convert_profiles_kunit(struct kunit *test)
 		.exec_storage.cmd_size = sizeof(rga3_cmd),
 	};
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -16722,7 +16548,7 @@ static void rk_rga_gstreamer_legacy_convert_profiles_kunit(struct kunit *test)
 		.exec_storage.cmd_size = sizeof(rga2_cmd),
 	};
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -16804,7 +16630,7 @@ rk_rga_gstreamer_legacy_convert_matrix_case(struct kunit *test,
 			    sizeof(rga3_cmd) : sizeof(rga2_cmd),
 	};
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, profile->expected_type);
 
 	if (profile->expected_type == RK_RGA_HW_RGA3)
@@ -17025,7 +16851,7 @@ rk_rga_rknn_preprocess_profile_case(struct kunit *test,
 	task.dst.vir_h = dst_vir_h;
 	task.yuv2rgb_mode = profile->expect_y2r || profile->expect_r2y;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17123,7 +16949,7 @@ static void rk_rga_gstreamer_legacy_rotation_extrema_kunit(struct kunit *test)
 	task.sina = 0;
 	task.cosa = -65536;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17148,7 +16974,7 @@ static void rk_rga_gstreamer_legacy_rotation_extrema_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17183,7 +17009,7 @@ static void rk_rga3_librga_resize_interp_emit_kunit(struct kunit *test)
 	task.interp.horiz = RK_RGA2_INTERP_LINEAR;
 	task.interp.verti = RK_RGA2_INTERP_LINEAR;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17246,7 +17072,7 @@ static void rk_rga3_librga_drm_abgr_copy_emit_kunit(struct kunit *test)
 				    1280, 720);
 	task.yuv2rgb_mode = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17293,7 +17119,7 @@ static void rk_rga3_librga_copy_splice_task_kunit(struct kunit *test)
 	tasks[1] = rk_rga_librga_splice_task(0x30000000, 1280);
 	job.tasks = tasks;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, rk_rga_job_current_exec(&job)->cmd_ready);
@@ -17310,7 +17136,7 @@ static void rk_rga3_librga_copy_splice_task_kunit(struct kunit *test)
 	rk_rga_job_current_exec(&job)->cmd_ready = false;
 	KUNIT_EXPECT_TRUE(test, rk_rga_kunit_advance_task(&job, 0));
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, rk_rga_job_current_exec(&job)->cmd_ready);
@@ -17411,7 +17237,7 @@ static void rk_rga3_librga_translate_emit_kunit(struct kunit *test)
 	task.dst.y_offset = 300;
 	task.yuv2rgb_mode = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17438,7 +17264,7 @@ static void rk_rga3_librga_translate_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17483,7 +17309,7 @@ static void rk_rga3_librga_rotate_emit_kunit(struct kunit *test)
 	/* librga submits the 90-degree destination window pre-swapped. */
 	swap(task.dst.act_w, task.dst.act_h);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17529,7 +17355,7 @@ static void rk_rga3_librga_rotate_flip_emit_kunit(struct kunit *test)
 	/* librga submits the 90-degree destination window pre-swapped. */
 	swap(task.dst.act_w, task.dst.act_h);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17578,7 +17404,7 @@ static void rk_rga3_librga_center_rotate_emit_kunit(struct kunit *test)
 	task.cosa = 0;
 	task.yuv2rgb_mode = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17647,7 +17473,7 @@ static void rk_rga3_overlap_copy_rotate_emit_kunit(struct kunit *test)
 		task.cosa = 0;
 		task.yuv2rgb_mode = 0;
 
-		KUNIT_EXPECT_EQ_MSG(test, rk_rga_job_hw_type(&job, &type), 0,
+		KUNIT_EXPECT_EQ_MSG(test, rk_rga_kunit_hw_type(&job, &type), 0,
 				    "%s", orientations[i].name);
 		KUNIT_EXPECT_EQ_MSG(test, type, RK_RGA_HW_RGA3, "%s",
 				    orientations[i].name);
@@ -17696,7 +17522,7 @@ static void rk_rga3_librga_flip_emit_kunit(struct kunit *test)
 	task.rotate_mode = 2;
 	task.yuv2rgb_mode = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17737,11 +17563,11 @@ static void rk_rga3_yuv422_rotate_policy_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&task, &profile),
 			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 
 	task.core = RK_RGA_CORE_RGA3_MASK;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 }
 
@@ -17785,7 +17611,7 @@ static void rk_rga3_librga_side_border_kunit(struct kunit *test)
 		rk_rga_job_current_exec(&job)->cmd_ready = false;
 		type = 0;
 
-		KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+		KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 		KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 		KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 		KUNIT_EXPECT_TRUE(test, rk_rga_job_current_exec(&job)->cmd_ready);
@@ -17832,14 +17658,14 @@ static void rk_rga3_librga_side_border_kunit(struct kunit *test)
 	single_job->exec_storage.cmd_vaddr = cmd;
 	single_job->exec_storage.cmd_size = sizeof(cmd);
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(single_job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(single_job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(single_job), 0);
 	KUNIT_EXPECT_TRUE(test, single_job->exec_storage.cmd_ready);
 
 	task->core = BIT(0);
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(single_job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(single_job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	/* Overlapping in-place source and destination windows stay rejected. */
@@ -17847,13 +17673,13 @@ static void rk_rga3_librga_side_border_kunit(struct kunit *test)
 	single_job->exec_storage.cmd_ready = false;
 	task->dst.x_offset = 100;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(single_job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(single_job, &type),
 			-EOPNOTSUPP);
 
 	*task = rk_rga_librga_side_border_task(80, 240, 80, true, 0);
 	task->dst.act_w = 40;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(single_job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(single_job, &type),
 			-EOPNOTSUPP);
 
 	rk_rga_kunit_free_execs(&job);
@@ -17888,7 +17714,7 @@ static void rk_rga3_librga_padding_kunit(struct kunit *test)
 		memset(cmd, 0, sizeof(cmd));
 		rk_rga_job_current_exec(&job)->cmd_ready = false;
 
-		KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+		KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 		KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 		KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 		KUNIT_EXPECT_TRUE(test, rk_rga_job_current_exec(&job)->cmd_ready);
@@ -17940,7 +17766,7 @@ static void rk_rga2_compact_10bit_profile_kunit(struct kunit *test)
 
 	rk_rga_kunit_img_10b_stride(&task.src);
 	task.core = BIT(2);
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -17968,10 +17794,10 @@ static void rk_rga2_compact_10bit_profile_kunit(struct kunit *test)
 	task.src.x_offset = 2;
 	task.src.act_w = 1912;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), -EINVAL);
 	task.src.x_offset = 4;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	task.src.x_offset = 0;
 	task.src.act_w = 1920;
 
@@ -17979,7 +17805,7 @@ static void rk_rga2_compact_10bit_profile_kunit(struct kunit *test)
 	task.src.vir_w = 3840; /* 1920 incompact pixels, byte stride */
 	job.exec_storage.cmd_ready = false;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
@@ -17988,7 +17814,7 @@ static void rk_rga2_compact_10bit_profile_kunit(struct kunit *test)
 	task.core = BIT(2);
 	job.tasks = &task;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 }
 
@@ -18013,7 +17839,7 @@ static void rk_rga2_librga_interp_emit_kunit(struct kunit *test)
 	task.interp.horiz = RK_RGA2_INTERP_LINEAR;
 	task.interp.verti = RK_RGA2_INTERP_LINEAR;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18079,7 +17905,7 @@ static void rk_rga2_librga_y400_uv_downsample_kunit(struct kunit *test)
 	task.dst.act_h = 360;
 	task.dst.y_offset = 720;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18151,7 +17977,7 @@ static void rk_rga2_librga_gray256_cvtcolor_kunit(struct kunit *test)
 	u32 src_info;
 	u32 dst_info;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18212,7 +18038,7 @@ static void rk_rga2_librga_y4_dither_emit_kunit(struct kunit *test)
 	task.gr_color.gr_y_r = (__s16)0xba98;
 	task.gr_color.gr_y_g = (__s16)0xfedc;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18509,7 +18335,7 @@ static void rk_rga2_librga_full_csc_emit_kunit(struct kunit *test)
 	task.full_csc_clip.uv.min = 0x10;
 	task.core = RK_RGA_CORE_RGA2_MASK;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18523,7 +18349,7 @@ static void rk_rga2_librga_full_csc_emit_kunit(struct kunit *test)
 
 	task.core = RK_RGA_CORE_RGA3_MASK;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	memset(cmd, 0, sizeof(cmd));
@@ -18536,10 +18362,10 @@ static void rk_rga2_librga_full_csc_emit_kunit(struct kunit *test)
 			FIELD_PREP(RK_RGA3_WIN0_CSC_MODE, 1));
 
 	task.full_csc.flag = RK_RGA_FULL_CSC_ENABLE | BIT(1);
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), -EOPNOTSUPP);
 	task.full_csc.flag = RK_RGA_FULL_CSC_ENABLE;
 	task.yuv2rgb_mode = 1 << 2;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), -EOPNOTSUPP);
 }
 
 static void rk_rga2_src_crop_emit_kunit(struct kunit *test)
@@ -18605,14 +18431,14 @@ static void rk_rga_ffmpeg_fbc_profiles_kunit(struct kunit *test)
 	task.src.rd_mode = RK_RGA_FBC_MODE;
 	task.src.vir_h = 1088;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	task.src.rd_mode = RK_RGA_RASTER_MODE;
 	task.dst.rd_mode = RK_RGA_FBC_MODE;
 	task.dst.vir_h = 720;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	/* RGA2-Pro compressed source modes are recognized but unsupported.
@@ -18625,7 +18451,7 @@ static void rk_rga_ffmpeg_fbc_profiles_kunit(struct kunit *test)
 	task.src.x_offset = 64;
 	task.src.y_offset = 4;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
@@ -18633,7 +18459,7 @@ static void rk_rga_ffmpeg_fbc_profiles_kunit(struct kunit *test)
 	task.src.rd_mode = RK_RGA_AFBC32X8_MODE;
 	task.dst.rd_mode = RK_RGA_RASTER_MODE;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 
 	KUNIT_EXPECT_EQ(test, rk_rga3_hw_rd_mode(RK_RGA_RKFBC_MODE, &hw_mode),
@@ -18679,7 +18505,7 @@ static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 	fbc_header_size = (fbc_header_stride * aligned_h) >> 2;
 	raster_stride = aligned_w >> 2;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18720,7 +18546,7 @@ static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 	/* Raster 10-bit vir_w is the byte stride: programmed literally. */
 	raster_stride = ALIGN((u32)task.src.vir_w, 16) >> 2;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18759,7 +18585,7 @@ static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 	fbc_header_size = (fbc_header_stride * aligned_h) >> 2;
 	raster_stride = aligned_w;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18794,7 +18620,7 @@ static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 	fbc_payload_stride = (aligned_w >> 3) * 3;
 	raster_stride = aligned_w >> 2;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18828,7 +18654,7 @@ static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18847,7 +18673,7 @@ static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18898,7 +18724,7 @@ static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 	/* Raster 10-bit vir_w is the byte stride: programmed literally. */
 	raster_stride = ALIGN((u32)task.dst.vir_w, 16) >> 2;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18947,7 +18773,7 @@ static void rk_rga3_tile8x8_profile_kunit(struct kunit *test)
 	/* RGA3 tile input channels require a 16-aligned height stride. */
 	task.src.vir_h = ALIGN(task.src.vir_h, 16);
 	task.dst.rd_mode = RK_RGA_TILE_MODE;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -18979,7 +18805,7 @@ static void rk_rga3_tile8x8_profile_kunit(struct kunit *test)
 	task.dst.rd_mode = RK_RGA_TILE_MODE;
 	job.exec_storage.cmd_ready = false;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -19002,7 +18828,7 @@ static void rk_rga3_tile8x8_profile_kunit(struct kunit *test)
 	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
 	task.dst.rd_mode = RK_RGA_TILE_MODE;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 }
 
@@ -19054,7 +18880,7 @@ static void rk_rga3_tile8x8_alignment_kunit(struct kunit *test)
 			.import_count = 2,
 		};
 
-		KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+		KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 		KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	}
 }
@@ -19295,7 +19121,7 @@ static void rk_rga_ffmpeg_alpha_overlay_kunit(struct kunit *test)
 	task.fg_global_alpha = 0xff;
 	task.bg_global_alpha = 0xff;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_YCBCR_420_SP,
@@ -19306,20 +19132,20 @@ static void rk_rga_ffmpeg_alpha_overlay_kunit(struct kunit *test)
 				    1280, 720);
 	task.yuv2rgb_mode = 1;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YCBCR_420_SP,
 				    1280, 720);
 	task.yuv2rgb_mode = 1 | (2 << 2);
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 	task.rotate_mode = 1;
 	task.sina = 65536;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 }
 
@@ -19363,7 +19189,7 @@ static void rk_rga3_librga_alpha_yuv_emit_kunit(struct kunit *test)
 	task.dst.act_w = 1280;
 	task.dst.act_h = 720;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -19412,7 +19238,7 @@ static void rk_rga3_librga_alpha_yuv_emit_kunit(struct kunit *test)
 	task.pat.act_h = 720;
 	/* A decoder's AFBC picture starts a few lines down; keep that offset. */
 	task.src.y_offset = 204;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_Y_BASE_OFFSET / 4],
 			lower_32_bits(task.src.yrgb_addr));
@@ -19421,7 +19247,7 @@ static void rk_rga3_librga_alpha_yuv_emit_kunit(struct kunit *test)
 			1380U | (920U << 16));
 
 	task.PD_mode = RK_RGA_ALPHA_BLEND_SRC_OVER;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_Y_BASE_OFFSET / 4],
 			lower_32_bits(task.pat.yrgb_addr));
@@ -19436,7 +19262,7 @@ static void rk_rga3_librga_alpha_yuv_emit_kunit(struct kunit *test)
 	/* Neither image reaches far enough up and left to be the bottom one. */
 	task.pat.x_offset = 0;
 	task.src.x_offset = 98;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), -EOPNOTSUPP);
 
 	memset(cmd, 0, sizeof(cmd));
 	task.src = rk_rga_kunit_img(0x10000000,
@@ -19451,7 +19277,7 @@ static void rk_rga3_librga_alpha_yuv_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -19484,7 +19310,7 @@ static void rk_rga3_librga_alpha_yuv_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -19501,7 +19327,7 @@ static void rk_rga3_librga_alpha_yuv_emit_kunit(struct kunit *test)
 	task.src.format = RK_RGA_FORMAT_YCRCB_420_SP_10B;
 	rk_rga_kunit_img_10b_stride(&task.src);
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 }
 
@@ -19551,7 +19377,7 @@ static void rk_rga3_librga_slt_alpha_emit_kunit(struct kunit *test)
 	task.pat.act_w = 720;
 	task.pat.act_h = 540;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -19598,7 +19424,7 @@ static void rk_rga3_librga_slt_alpha_emit_kunit(struct kunit *test)
 	task.rotate_mode = 1 | (4 << 4);
 	task.cosa = -65536;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type),
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type),
 			-EOPNOTSUPP);
 }
 
@@ -19705,7 +19531,7 @@ static void rk_rga3_librga_rgb_composite_emit_kunit(struct kunit *test)
 	task.bg_global_alpha = 0xff;
 	task.yuv2rgb_mode = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -19793,7 +19619,7 @@ static void rk_rga3_display_partial_alpha_blend_kunit(struct kunit *test)
 	task.dst.act_w = 108;
 	task.dst.act_h = 20;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -19890,7 +19716,7 @@ static void rk_rga3_display_rgb565_rotate_kunit(struct kunit *test)
 	u32 rd_ctrl;
 	u32 wr_ctrl;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -19957,7 +19783,7 @@ static void rk_rga2_display_xrgb_rotate_kunit(struct kunit *test)
 	/* librga submits the 270-degree destination window pre-swapped. */
 	swap(task.dst.act_w, task.dst.act_h);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA2);
 	KUNIT_EXPECT_EQ(test, rk_rga2_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20137,7 +19963,7 @@ static void rk_rga3_librga_blend_modes_kunit(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, top_factor, modes[i].top_factor);
 		KUNIT_EXPECT_EQ(test, bottom_factor,
 				modes[i].bottom_factor);
-		KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+		KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 		KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
 		memset(cmd, 0, sizeof(cmd));
@@ -20171,7 +19997,7 @@ static void rk_rga3_librga_blend_modes_kunit(struct kunit *test)
 	bottom_factor = U32_MAX;
 	task.PD_mode = RK_RGA_ALPHA_BLEND_CLEAR + 1;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test,
 			rk_rga3_alpha_factors(task.PD_mode, &top_factor,
 					      &bottom_factor),
@@ -20205,7 +20031,7 @@ static void rk_rga3_alpha_yuv10_overlay_emit_kunit(struct kunit *test)
 	task.bg_global_alpha = 0xff;
 	task.yuv2rgb_mode = 1 | (2 << 2);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20225,7 +20051,7 @@ static void rk_rga3_alpha_yuv10_overlay_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20248,7 +20074,7 @@ static void rk_rga3_alpha_yuv10_overlay_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20272,7 +20098,7 @@ static void rk_rga3_alpha_yuv10_overlay_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20302,7 +20128,7 @@ static void rk_rga3_alpha_yuv10_overlay_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20322,7 +20148,7 @@ static void rk_rga3_alpha_yuv10_overlay_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20342,7 +20168,7 @@ static void rk_rga3_alpha_yuv10_overlay_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20384,7 +20210,7 @@ static void rk_rga3_colorkey_emit_kunit(struct kunit *test)
 	task.color_key_min = 0x00112233;
 	task.color_key_max = 0x00445566;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20405,7 +20231,7 @@ static void rk_rga3_colorkey_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	task.src_trans_mode = 0x1f;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20418,7 +20244,7 @@ static void rk_rga3_colorkey_emit_kunit(struct kunit *test)
 
 	task.src_trans_mode = 0x1d;
 	type = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), -EOPNOTSUPP);
 }
 
 static void rk_rga3_alpha_rotate_emit_kunit(struct kunit *test)
@@ -20533,7 +20359,7 @@ static void rk_rga3_dst_offset_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20558,7 +20384,7 @@ static void rk_rga3_dst_offset_emit_kunit(struct kunit *test)
 	job.exec_storage.cmd_ready = false;
 	type = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20589,7 +20415,7 @@ static void rk_rga3_dst_offset_emit_kunit(struct kunit *test)
 	afbc_header_size = ((ALIGN((u32)task.dst.vir_w, 16) >> 2) *
 			    ALIGN((u32)task.dst.vir_h, 16)) >> 2;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20637,7 +20463,7 @@ static void rk_rga3_ffmpeg_p210_emit_kunit(struct kunit *test)
 	task.dst.is_10b_endian = 1;
 	rk_rga_kunit_img_10b_stride(&task.dst); /* 1280 px -> 2560 bytes */
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_hw_type(&job, &type), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 	KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 	KUNIT_EXPECT_EQ(test, rk_rga3_emit_simple_bitblt(&job), 0);
 	KUNIT_EXPECT_TRUE(test, job.exec_storage.cmd_ready);
@@ -20727,7 +20553,7 @@ static struct kunit_case rk_rga_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_rga_release_pending_acquire_job_kunit),
 	KUNIT_CASE(rk_rga_last_hw_remove_pending_acquire_kunit),
 	KUNIT_CASE(rk_rga_incompatible_hw_pending_acquire_kunit),
-	KUNIT_CASE(rk_rga_incompatible_pending_acquire_oom_fallback_kunit),
+	KUNIT_CASE(rk_rga_incompatible_pending_acquire_walk_kunit),
 	KUNIT_CASE(rk_rga_release_queued_job_kunit),
 	KUNIT_CASE(rk_rga_request_gauss_kunit),
 	KUNIT_CASE(rk_rga_legacy_blit_sync_wait_kunit),
@@ -20790,7 +20616,7 @@ static struct kunit_case rk_rga_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_rga_librga_clip_forms_kunit),
 	KUNIT_CASE(rk_rga_direct_rotate_preswapped_dst_kunit),
 	KUNIT_CASE(rk_rga_task_core_invalid_mask_kunit),
-	KUNIT_CASE(rk_rga_find_best_hw_for_job_kunit),
+	KUNIT_CASE(rk_rga_find_best_hw_kunit),
 	KUNIT_CASE(rk_rga_core_counter_kunit),
 	KUNIT_CASE(rk_rga_core_slot_reprobe_kunit),
 	KUNIT_CASE(rk_rga_priority_enqueue_kunit),
@@ -21813,6 +21639,31 @@ static void rk_rga3_swap_blend_layers(struct rk_rga_task_plan *plan)
 		plan->PD_mode = ((plan->PD_mode - 1) ^ 1) + 1;
 }
 
+/* Can @type run @task, and with which profile? */
+static int rk_rga_task_select_profile(const struct rga_req *task,
+				      enum rk_rga_hw_type type,
+				      union rk_rga_task_profile *profile)
+{
+	if (type == RK_RGA_HW_RGA3)
+		return task->render_mode == RK_RGA_RENDER_BITBLT ?
+		       rk_rga3_validate_bitblt(task, &profile->rga3_bitblt) :
+		       -EOPNOTSUPP;
+
+	switch (task->render_mode) {
+	case RK_RGA_RENDER_BITBLT:
+		return rk_rga2_validate_bitblt(task, &profile->rga2_bitblt);
+	case RK_RGA_RENDER_COLOR_FILL:
+		return rk_rga2_validate_color_fill(task, &profile->rga2_fill);
+	case RK_RGA_RENDER_COLOR_PALETTE:
+		return rk_rga2_validate_color_palette(task,
+						      &profile->rga2_palette);
+	case RK_RGA_RENDER_UPDATE_PALETTE:
+		return rk_rga2_validate_update_palette(task);
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 static int rk_rga_task_plan_build(struct rk_rga_job *job,
 				  enum rk_rga_hw_type hw_type)
 {
@@ -21837,49 +21688,20 @@ static int rk_rga_task_plan_build(struct rk_rga_job *job,
 	plan->hw_type = hw_type;
 	rk_rga_task_plan_copy_semantics(plan, task);
 
-	if (hw_type == RK_RGA_HW_RGA3) {
-		if (task->render_mode != RK_RGA_RENDER_BITBLT) {
-			ret = -EOPNOTSUPP;
-			goto err_free;
-		}
-		ret = rk_rga3_validate_bitblt(validate_task,
-					      &plan->profile.rga3_bitblt);
-		if (!ret && plan->profile.rga3_bitblt.swap_layers)
-			rk_rga3_swap_blend_layers(plan);
-	} else if (hw_type == RK_RGA_HW_RGA2) {
-		switch (task->render_mode) {
-		case RK_RGA_RENDER_BITBLT:
-			ret = rk_rga2_validate_bitblt(
-				validate_task, &plan->profile.rga2_bitblt);
-			plan->uses_rop = rk_rga2_task_uses_rop(validate_task);
-			plan->uses_color_key =
-				rk_rga2_task_uses_color_key(validate_task);
-			plan->uses_quantize =
-				rk_rga2_task_uses_quantize(validate_task);
-			break;
-		case RK_RGA_RENDER_COLOR_FILL:
-			ret = rk_rga2_validate_color_fill(
-				validate_task, &plan->profile.rga2_fill);
-			break;
-		case RK_RGA_RENDER_COLOR_PALETTE:
-			ret = rk_rga2_validate_color_palette(
-				validate_task, &plan->profile.rga2_palette);
-			if (!ret)
-				ret = rk_rga2_palette_shift(validate_task,
-							&plan->palette_shift);
-			break;
-		case RK_RGA_RENDER_UPDATE_PALETTE:
-			ret = rk_rga2_validate_update_palette(validate_task);
-			break;
-		default:
-			ret = -EOPNOTSUPP;
-			break;
-		}
-	} else {
-		ret = -EOPNOTSUPP;
-	}
+	ret = rk_rga_task_select_profile(validate_task, hw_type, &plan->profile);
+	if (!ret && task->render_mode == RK_RGA_RENDER_COLOR_PALETTE)
+		ret = rk_rga2_palette_shift(validate_task, &plan->palette_shift);
 	if (ret)
 		goto err_free;
+
+	if (hw_type == RK_RGA_HW_RGA3 && plan->profile.rga3_bitblt.swap_layers)
+		rk_rga3_swap_blend_layers(plan);
+	if (hw_type == RK_RGA_HW_RGA2 &&
+	    task->render_mode == RK_RGA_RENDER_BITBLT) {
+		plan->uses_rop = rk_rga2_task_uses_rop(validate_task);
+		plan->uses_color_key = rk_rga2_task_uses_color_key(validate_task);
+		plan->uses_quantize = rk_rga2_task_uses_quantize(validate_task);
+	}
 
 	/* A fully validated immutable plan becomes visible as one publication. */
 	smp_store_release(&exec->plan, plan);
@@ -23845,45 +23667,6 @@ static int rk_rga_job_prepare_hw_mappings(struct rk_rga_hw *hw,
 	return -EOPNOTSUPP;
 }
 
-static int rk_rga_task_core_valid(const struct rga_req *task)
-{
-	if (task->core & ~RK_RGA_CORE_MASK)
-		return -EINVAL;
-
-	return 0;
-}
-
-static bool rk_rga_task_core_allows_type(const struct rga_req *task,
-					 enum rk_rga_hw_type type)
-{
-	u32 type_mask;
-
-	if (!task->core)
-		return true;
-
-	if (type == RK_RGA_HW_RGA3)
-		type_mask = RK_RGA_CORE_RGA3_MASK;
-	else
-		type_mask = RK_RGA_CORE_RGA2_MASK;
-
-	return task->core & type_mask;
-}
-
-static bool rk_rga_job_current_task_allows_hw(struct rk_rga_job *job,
-					      const struct rk_rga_hw *hw)
-{
-	struct rga_req *task;
-
-	if (!job->tasks || job->current_task >= job->task_count)
-		return false;
-
-	task = &job->tasks[job->current_task];
-	if (task->core && !(task->core & hw->core_mask))
-		return false;
-
-	return true;
-}
-
 static u32 rk_rga_hw_load(struct rk_rga_hw *hw)
 {
 	unsigned long flags;
@@ -23916,23 +23699,17 @@ static bool rk_rga_hw_tie_better(const struct rk_rga_hw *best,
 }
 
 static struct rk_rga_hw *
-rk_rga_find_best_hw_for_job(struct list_head *hw_list, struct rk_rga_job *job,
-			    u32 type_mask, u32 rr_start)
+rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start)
 {
 	struct rk_rga_hw *best = NULL;
 	struct rk_rga_hw *hw;
 	u32 best_load = U32_MAX;
 
-	if (!type_mask)
-		return NULL;
-
 	list_for_each_entry(hw, hw_list, node) {
 		u32 load;
 
 		if (!rk_rga_hw_accepting_jobs(hw) ||
-		    !(type_mask & BIT(hw->type)))
-			continue;
-		if (!rk_rga_job_current_task_allows_hw(job, hw))
+		    !(core_mask & hw->core_mask))
 			continue;
 
 		load = rk_rga_hw_load(hw);
@@ -23972,21 +23749,6 @@ static u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
 		return 0;
 
 	return BIT(__ffs(free_mask));
-}
-
-static int rk_rga_select_default_hw_type(u32 type_mask,
-					 enum rk_rga_hw_type *type)
-{
-	if (type_mask & RK_RGA_HW_TYPE_MASK_RGA3) {
-		*type = RK_RGA_HW_RGA3;
-		return 0;
-	}
-	if (type_mask & RK_RGA_HW_TYPE_MASK_RGA2) {
-		*type = RK_RGA_HW_RGA2;
-		return 0;
-	}
-
-	return -EOPNOTSUPP;
 }
 
 static bool rk_rga_task_clip_is_default(const struct rga_req *task)
@@ -24062,81 +23824,33 @@ static int rk_rga_task_validate_ignored_semantics(const struct rga_req *task)
 	return 0;
 }
 
-static int rk_rga_task_hw_type_mask(struct rk_rga_job *job, u32 task_index,
-				    u32 *type_mask)
+static int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,
+				  u32 *core_mask)
 {
-	struct rk_rga3_bitblt_profile profile;
-	struct rk_rga2_bitblt_profile rga2_profile;
-	struct rk_rga2_fill_profile fill_profile;
-	struct rk_rga2_palette_profile palette_profile;
+	union rk_rga_task_profile profile;
 	struct rga_req validation_task;
 	const struct rga_req *task;
+	int rga3_ret = -EOPNOTSUPP;
+	int rga2_ret = -EOPNOTSUPP;
+	u32 allowed;
 	int ret;
 
-	if (!job->task_count || !job->tasks || task_index >= job->task_count)
-		return -EINVAL;
-
-	*type_mask = 0;
 	task = rk_rga_job_validation_task(job, task_index, &validation_task);
 	ret = rk_rga_task_validate_ignored_semantics(task);
 	if (ret)
 		return ret;
+	if (task->core & ~RK_RGA_CORE_MASK)
+		return -EINVAL;
 
-	switch (task->render_mode) {
-	case RK_RGA_RENDER_BITBLT:
-	{
-		int rga3_ret;
-		int rga2_ret;
-		bool allow_rga3;
-		bool allow_rga2;
-
-		if (job->import_count < 2)
-			return -EOPNOTSUPP;
-		ret = rk_rga_task_core_valid(task);
-		if (ret)
-			return ret;
-		allow_rga3 = rk_rga_task_core_allows_type(task,
-							  RK_RGA_HW_RGA3);
-		allow_rga2 = rk_rga_task_core_allows_type(task,
-							  RK_RGA_HW_RGA2);
-
-		rga3_ret = -EOPNOTSUPP;
-		if (allow_rga3) {
-			rga3_ret = rk_rga3_validate_bitblt(task, &profile);
-			if (!rga3_ret)
-				*type_mask |= RK_RGA_HW_TYPE_MASK_RGA3;
-		}
-
-		rga2_ret = -EOPNOTSUPP;
-		if (allow_rga2) {
-			rga2_ret = rk_rga2_validate_bitblt(task,
-							   &rga2_profile);
-			if (!rga2_ret)
-				*type_mask |= RK_RGA_HW_TYPE_MASK_RGA2;
-		}
-
-		/*
-		 * RGA3 would refuse a USERPTR plane that is not 16-byte
-		 * aligned when it maps it, so leave such a task to RGA2 when
-		 * RGA2 can run it: its validator above accepted the task and
-		 * its own per-format base alignment will hold. Otherwise RGA3
-		 * keeps the task and refuses it at map time.
-		 */
-		if ((*type_mask & RK_RGA_HW_TYPE_MASK_RGA3) &&
-		    (*type_mask & RK_RGA_HW_TYPE_MASK_RGA2) &&
-		    rk_rga_task_rga3_misaligned(job, task_index) &&
-		    rk_rga2_task_bases_aligned(job, task, task_index))
-			*type_mask &= ~RK_RGA_HW_TYPE_MASK_RGA3;
-
-		if (*type_mask)
-			return 0;
-
-		if (rga3_ret != -EOPNOTSUPP)
-			ret = rga3_ret;
-		else if (rga2_ret != -EOPNOTSUPP)
-			ret = rga2_ret;
-		else
-			ret = -EOPNOTSUPP;
+	allowed = task->core ?: RK_RGA_CORE_MASK;
+	if (allowed & RK_RGA_CORE_RGA3_MASK)
+		rga3_ret = rk_rga_task_select_profile(task, RK_RGA_HW_RGA3,
+						      &profile);
+	if (allowed & RK_RGA_CORE_RGA2_MASK)
+		rga2_ret = rk_rga_task_select_profile(task, RK_RGA_HW_RGA2,
+						      &profile);
+	if (rga3_ret && rga2_ret) {
+		ret = rga3_ret != -EOPNOTSUPP ? rga3_ret : rga2_ret;
 		/*
 		 * Both backends refused, usually for two different reasons.
 		 * The caller keeps one errno and the ioctl wrapper then
@@ -24149,138 +23863,60 @@ static int rk_rga_task_hw_type_mask(struct rk_rga_job *job, u32 task_index,
 				    job, task_index, ret, rga3_ret, rga2_ret);
 		return ret;
 	}
-	case RK_RGA_RENDER_COLOR_FILL:
-		if (!job->import_count)
-			return -EOPNOTSUPP;
-		ret = rk_rga_task_core_valid(task);
-		if (ret)
-			return ret;
-		if (!rk_rga_task_core_allows_type(task, RK_RGA_HW_RGA2))
-			return -EOPNOTSUPP;
-		ret = rk_rga2_validate_color_fill(task, &fill_profile);
-		if (ret)
-			return ret;
-		*type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
-		return 0;
-	case RK_RGA_RENDER_COLOR_PALETTE:
-		if (job->import_count < 2)
-			return -EOPNOTSUPP;
-		ret = rk_rga_task_core_valid(task);
-		if (ret)
-			return ret;
-		if (!rk_rga_task_core_allows_type(task, RK_RGA_HW_RGA2))
-			return -EOPNOTSUPP;
-		ret = rk_rga2_validate_color_palette(task, &palette_profile);
-		if (ret)
-			return ret;
-		*type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
-		return 0;
-	case RK_RGA_RENDER_UPDATE_PALETTE:
-		if (!job->import_count)
-			return -EOPNOTSUPP;
-		ret = rk_rga_task_core_valid(task);
-		if (ret)
-			return ret;
-		if (!rk_rga_task_core_allows_type(task, RK_RGA_HW_RGA2))
-			return -EOPNOTSUPP;
-		ret = rk_rga2_validate_update_palette(task);
-		if (ret)
-			return ret;
-		*type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
-		return 0;
-	default:
-		return -EOPNOTSUPP;
-	}
+	/*
+	 * RGA3 would refuse a USERPTR plane that is not 16-byte aligned when it
+	 * maps it, so leave such a task to RGA2 when RGA2 can run it: its
+	 * validator above accepted the task and its own per-format base
+	 * alignment will hold. Otherwise RGA3 keeps the task and refuses it at
+	 * map time.
+	 */
+	if (!rga3_ret && !rga2_ret &&
+	    rk_rga_task_rga3_misaligned(job, task_index) &&
+	    rk_rga2_task_bases_aligned(job, task, task_index))
+		rga3_ret = -EOPNOTSUPP;
+
+	if (rga3_ret)
+		allowed &= ~RK_RGA_CORE_RGA3_MASK;
+	if (rga2_ret)
+		allowed &= ~RK_RGA_CORE_RGA2_MASK;
+	*core_mask = allowed;
+
+	return 0;
 }
 
 static int rk_rga_job_validate_tasks(struct rk_rga_job *job)
 {
-	u32 type_mask;
 	int ret;
 
-	if (!job->task_count || !job->tasks)
-		return -EINVAL;
-
 	for (u32 i = 0; i < job->task_count; i++) {
-		ret = rk_rga_task_hw_type_mask(job, i, &type_mask);
-		if (ret)
+		ret = rk_rga_task_find_cores(job, i,
+					     &job->task_imports[i].core_mask);
+		if (ret) {
+			/* With no core for its first task, the job never starts. */
+			job->task_imports[0].core_mask = 0;
 			return ret;
+		}
 	}
 
 	return 0;
 }
 
-static int rk_rga_job_hw_type_mask(struct rk_rga_job *job, u32 *type_mask)
+static struct rk_rga_hw *rk_rga_hw_get_for_job(struct rk_rga_job *job)
 {
-	int ret;
-
-	*type_mask = 0;
-	ret = rk_rga_job_validate_tasks(job);
-	if (ret)
-		return ret;
-
-	return rk_rga_task_hw_type_mask(job, job->current_task, type_mask);
-}
-
-static int rk_rga_job_sched_hw_type_mask(struct rk_rga_job *job,
-					 u32 *type_mask)
-{
-	int ret;
-
-	ret = rk_rga_job_hw_type_mask(job, type_mask);
-	if (ret)
-		return ret;
-
-	*type_mask &= ~job->unmappable_hw_type_mask;
-
-	return *type_mask ? 0 : -EOPNOTSUPP;
-}
-
-static int __maybe_unused rk_rga_job_hw_type(struct rk_rga_job *job,
-					     enum rk_rga_hw_type *type)
-{
-	u32 type_mask;
-	int ret;
-
-	ret = rk_rga_job_hw_type_mask(job, &type_mask);
-	if (ret)
-		return ret;
-
-	return rk_rga_select_default_hw_type(type_mask, type);
-}
-
-static struct rk_rga_hw *rk_rga_hw_get_for_job(struct rk_rga_job *job,
-					       int *error)
-{
-	struct rk_rga_service *rga = job->session->rga;
-	u32 type_mask;
-	u32 rr_start;
+	struct rk_rga_service *rga = job->rga;
 	struct rk_rga_hw *hw;
-	int ret;
-
-	ret = rk_rga_job_sched_hw_type_mask(job, &type_mask);
-	if (ret) {
-		*error = ret;
-		return NULL;
-	}
 
 	mutex_lock(&rga->hw_lock);
-	rr_start = rga->core_select_seq;
-	hw = rk_rga_find_best_hw_for_job(&rga->hw_list, job, type_mask,
-					 rr_start);
+	hw = rk_rga_find_best_hw(&rga->hw_list,
+				 job->task_imports[job->current_task].core_mask,
+				 rga->core_select_seq);
 	if (hw) {
 		refcount_inc(&hw->refs);
 		rga->core_select_seq = hw->index + 1;
-		mutex_unlock(&rga->hw_lock);
-		*error = 0;
-
-		return hw;
 	}
 	mutex_unlock(&rga->hw_lock);
 
-	*error = -ENODEV;
-
-	return NULL;
+	return hw;
 }
 
 static int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
@@ -24858,7 +24494,6 @@ static void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 		struct rk_rga_session *dispatch_session;
 		unsigned long flags;
 		bool recovery_failed;
-		int fallback_error;
 		int ret;
 
 		mutex_lock(&hw->run_lock);
@@ -24911,14 +24546,14 @@ static void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 		job = retirement.job;
 		ret = retirement.result;
 
-		if (ret == -EIO && hw->type == RK_RGA_HW_RGA2 &&
-		    (job->unmappable_hw_type_mask &
-		     RK_RGA_HW_TYPE_MASK_RGA2)) {
+		/* The failed mapping took RGA2 out of the task's core mask. */
+		if (ret == -EIO &&
+		    !(job->task_imports[job->current_task].core_mask &
+		      hw->core_mask)) {
 			dispatch_session = READ_ONCE(job->session);
 			if (dispatch_session &&
 			    rk_rga_session_begin_job_dispatch(dispatch_session)) {
-				fallback_hw =
-					rk_rga_hw_get_for_job(job, &fallback_error);
+				fallback_hw = rk_rga_hw_get_for_job(job);
 				if (fallback_hw) {
 					int replace_ret;
 
@@ -25005,17 +24640,13 @@ queued:
 
 static int rk_rga_job_queue_ref(struct rk_rga_job *job, bool take_ref)
 {
-	struct rk_rga_hw *hw;
-	int ret;
+	struct rk_rga_hw *hw = rk_rga_hw_get_for_job(job);
 
-	hw = rk_rga_hw_get_for_job(job, &ret);
 	if (!hw) {
-		if (ret == -EOPNOTSUPP)
-			atomic_inc(&job->rga->unsupported_count);
-		rk_rga_job_complete(job, ret);
+		rk_rga_job_complete(job, -ENODEV);
 		if (!take_ref)
 			rk_rga_job_put(job);
-		return ret;
+		return -ENODEV;
 	}
 
 	return rk_rga_job_queue_on_hw(job, hw, take_ref);
@@ -25342,8 +24973,7 @@ static int rk_rga_job_queue_after_acquires(struct rk_rga_job *job)
 		rk_rga_job_complete(job, ret);
 		return ret;
 	}
-	if (!rk_rga_pending_job_can_run_on_core_mask(
-		    job, rk_rga_available_core_mask(job->rga)))
+	if (!rk_rga_job_can_finish_on(job, rk_rga_available_core_mask(job->rga)))
 		rk_rga_job_abort_pending_acquire(job, -ENODEV);
 
 	return 0;
@@ -25368,6 +24998,14 @@ static int rk_rga_job_submit(struct rk_rga_session *session,
 		return ret;
 
 	ret = rk_rga_job_acquire_status(job, &acquire_pending);
+	if (!ret) {
+		ret = rk_rga_job_validate_tasks(job);
+		if (ret == -EOPNOTSUPP)
+			atomic_inc(&job->rga->unsupported_count);
+		/* A blocked job is refused below, by way of its fence. */
+		if (acquire_pending)
+			ret = 0;
+	}
 	if (ret) {
 		rk_rga_job_complete(job, ret);
 		return ret;
@@ -26679,7 +26317,7 @@ static int rk_rga_release(struct inode *inode, struct file *file)
 	wait_event(session->job_wait,
 		   rk_rga_session_dispatches_idle(session));
 
-	rk_rga_session_abort_pending_acquire_jobs(session, -EFAULT);
+	rk_rga_session_abort_pending_acquire_jobs(session, 0, -EFAULT);
 	rk_rga_session_abort_hw_jobs(session, -EFAULT);
 	wait_event(session->job_wait, rk_rga_session_jobs_empty(session));
 
