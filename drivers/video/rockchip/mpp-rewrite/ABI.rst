@@ -342,16 +342,16 @@ while the job is incomplete a nonblocking buffered poll leaves the bit 31
 record queued: it returns the non-final records it copied, or ``-EAGAIN`` if
 there were none, and a later poll returns the bit 31 record together with the
 completion.  Success with bit 31 set therefore always means that the
-completion was consumed.  When a FIFO overflow dropped the final record and
-the job is still incomplete, the call that drains the last retained entries
-returns them, and a later poll consumes the completion without copying a
-record.
+completion was consumed.
 
-FIFO overflow is reported once as ``-EOVERFLOW``; retained entries may be
-drained on retry, and overflow is deferred when the same call already returned
-records.  For a non-slice job the command behaves like ``POLL_HW_FINISH`` and
-does not parse the flexible buffer.  Each slice record is removed before
-userspace copyout; a copy fault therefore loses that record.
+The driver queues 256 records per frame.  When a reader falls behind, the length
+of a record that finds no room is added to the next one stored, and the last
+place is kept for the final record.  Such a frame reports fewer, longer slices,
+but the lengths still add up and bit 31 always arrives.
+
+For a non-slice job the command behaves like ``POLL_HW_FINISH`` and does not
+parse the flexible buffer.  Each slice record is removed before userspace
+copyout; a copy fault therefore loses that record.
 
 Scheduling and hardware modes
 -----------------------------
