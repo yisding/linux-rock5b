@@ -25017,6 +25017,54 @@ static const struct file_operations rk_mpp_debug_events_fops = {
 	.release = single_release,
 };
 
+#define RK_MPP_COUNTER(field) { #field, offsetof(struct rk_mpp_service, field) }
+
+/* Every plain counter: one debugfs file each, and one line in "state". */
+static const struct {
+	const char *name;
+	size_t offset;
+} rk_mpp_counters[] = {
+	RK_MPP_COUNTER(ioctl_count),
+	RK_MPP_COUNTER(unsupported_count),
+	RK_MPP_COUNTER(rejected_job_count),
+	RK_MPP_COUNTER(import_count),
+	RK_MPP_COUNTER(submitted_job_count),
+	RK_MPP_COUNTER(scheduled_job_count),
+	RK_MPP_COUNTER(dispatched_job_count),
+	RK_MPP_COUNTER(started_job_count),
+	RK_MPP_COUNTER(completed_job_count),
+	RK_MPP_COUNTER(failed_job_count),
+	RK_MPP_COUNTER(aborted_job_count),
+	RK_MPP_COUNTER(reset_count),
+	RK_MPP_COUNTER(recovery_failure_count),
+	RK_MPP_COUNTER(quarantine_count),
+	RK_MPP_COUNTER(reset_deassert_contended_count),
+	RK_MPP_COUNTER(reset_deassert_count),
+	RK_MPP_COUNTER(irq_count),
+	RK_MPP_COUNTER(rkvdec_bus_not_idle_count),
+	RK_MPP_COUNTER(spurious_irq_count),
+	RK_MPP_COUNTER(queued_job_count),
+	RK_MPP_COUNTER(timeout_count),
+	RK_MPP_COUNTER(iommu_fault_count),
+	RK_MPP_COUNTER(iommu_refresh_count),
+	RK_MPP_COUNTER(iommu_idle_fault_count),
+	RK_MPP_COUNTER(av1_afbc_irq_count),
+	RK_MPP_COUNTER(av1_afbc_prestart_status_count),
+	RK_MPP_COUNTER(av1_afbc_stale_status_timeout_count),
+	RK_MPP_COUNTER(av1_afbc_before_vcd_count),
+	RK_MPP_COUNTER(av1_afbc_observed_at_vcd_count),
+	RK_MPP_COUNTER(av1_afbc_after_vcd_count),
+	RK_MPP_COUNTER(av1_afbc_not_observed_at_vcd_count),
+	RK_MPP_COUNTER(av1_afbc_observed_at_quiesce_count),
+	RK_MPP_COUNTER(av1_afbc_not_observed_at_quiesce_count),
+	RK_MPP_COUNTER(av1_reset_idle_unproven_count),
+};
+
+static atomic_t *rk_mpp_counter(struct rk_mpp_service *srv, u32 i)
+{
+	return (void *)srv + rk_mpp_counters[i].offset;
+}
+
 static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 {
 	struct rk_mpp_service *srv = s->private;
@@ -25043,43 +25091,15 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 		   RK_MPP_REWRITE_VERSION, READ_ONCE(srv->hw_support),
 		   READ_ONCE(srv->bound_hw_count),
 		   READ_ONCE(srv->debug_trace_mask));
-	seq_printf(s, "jobs submitted=%d queued=%d scheduled=%d dispatched=%d started=%d completed=%d failed=%d aborted=%d\n",
-		   atomic_read(&srv->submitted_job_count),
-		   atomic_read(&srv->queued_job_count),
-		   atomic_read(&srv->scheduled_job_count),
-		   atomic_read(&srv->dispatched_job_count),
-		   atomic_read(&srv->started_job_count),
-		   atomic_read(&srv->completed_job_count),
-		   atomic_read(&srv->failed_job_count),
-		   atomic_read(&srv->aborted_job_count));
-	seq_printf(s, "errors unsupported=%d rejected=%d timeout=%d reset=%d recovery_failure=%d reset_deassert_contended=%d reset_deassert=%d iommu_fault=%d iommu_refresh=%d iommu_idle_fault=%d irq=%d spurious_irq=%d rkvdec_bus_not_idle=%d av1_afbc_irq=%d av1_afbc_prestart_status=%d av1_afbc_stale_status_timeout=%d av1_afbc_before_vcd=%d av1_afbc_after_vcd=%d av1_afbc_observed_at_vcd=%d av1_afbc_not_observed_at_vcd=%d av1_afbc_observed_at_quiesce=%d av1_afbc_not_observed_at_quiesce=%d av1_reset_idle_unproven=%d av1_vcd_to_afbc_observed_max_ns=%lld\n",
-		   atomic_read(&srv->unsupported_count),
-		   atomic_read(&srv->rejected_job_count),
-		   atomic_read(&srv->timeout_count),
-		   atomic_read(&srv->reset_count),
-		   atomic_read(&srv->recovery_failure_count),
-		   atomic_read(&srv->reset_deassert_contended_count),
-		   atomic_read(&srv->reset_deassert_count),
-		   atomic_read(&srv->iommu_fault_count),
-		   atomic_read(&srv->iommu_refresh_count),
-		   atomic_read(&srv->iommu_idle_fault_count),
-		   atomic_read(&srv->irq_count),
-		   atomic_read(&srv->spurious_irq_count),
-		   atomic_read(&srv->rkvdec_bus_not_idle_count),
-		   atomic_read(&srv->av1_afbc_irq_count),
-		   atomic_read(&srv->av1_afbc_prestart_status_count),
-		   atomic_read(&srv->av1_afbc_stale_status_timeout_count),
-		   atomic_read(&srv->av1_afbc_before_vcd_count),
-		   atomic_read(&srv->av1_afbc_after_vcd_count),
-		   atomic_read(&srv->av1_afbc_observed_at_vcd_count),
-		   atomic_read(&srv->av1_afbc_not_observed_at_vcd_count),
-		   atomic_read(&srv->av1_afbc_observed_at_quiesce_count),
-		   atomic_read(&srv->av1_afbc_not_observed_at_quiesce_count),
-		   atomic_read(&srv->av1_reset_idle_unproven_count),
-		   atomic64_read(&srv->av1_vcd_to_afbc_observed_max_ns));
-	seq_printf(s, "io ioctl=%d imports=%d recent_events=%u next_event_seq=%llu\n",
-		   atomic_read(&srv->ioctl_count), atomic_read(&srv->import_count),
+	seq_printf(s, "recent_events=%u next_event_seq=%llu\n",
 		   recent_events, next_event_seq);
+
+	seq_puts(s, "\n# counters\n");
+	for (i = 0; i < ARRAY_SIZE(rk_mpp_counters); i++)
+		seq_printf(s, "%s=%d\n", rk_mpp_counters[i].name,
+			   atomic_read(rk_mpp_counter(srv, i)));
+	seq_printf(s, "av1_vcd_to_afbc_observed_max_ns=%lld\n",
+		   atomic64_read(&srv->av1_vcd_to_afbc_observed_max_ns));
 
 	seq_puts(s, "\n# hardware: device hw core online recovery_failed pm_active refs queued irq active_session active_job active_client active_ms ccu_mode\n");
 	if (!mutex_trylock(&srv->hw_lock))
@@ -26084,13 +26104,8 @@ static struct platform_driver rk_mpp_hw_driver = {
 
 static int rk_mpp_runtime_register(void)
 {
-	atomic64_t *av1_observed_max_ns =
-		&rk_mpp_srv.av1_vcd_to_afbc_observed_max_ns;
-	atomic_t *av1_observed_at_quiesce =
-		&rk_mpp_srv.av1_afbc_observed_at_quiesce_count;
-	atomic_t *av1_not_observed_at_quiesce =
-		&rk_mpp_srv.av1_afbc_not_observed_at_quiesce_count;
 	int ret;
+	u32 i;
 
 	rk_mpp_service_state_init(&rk_mpp_srv);
 
@@ -26121,66 +26136,18 @@ static int rk_mpp_runtime_register(void)
 			   &rk_mpp_srv.hw_support);
 	debugfs_create_u32("bound_hw_count", 0444, rk_mpp_srv.debugfs_root,
 			   &rk_mpp_srv.bound_hw_count);
-	debugfs_create_atomic_t("ioctl_count", 0444, rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.ioctl_count);
-	debugfs_create_atomic_t("unsupported_count", 0444, rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.unsupported_count);
-	debugfs_create_atomic_t("rejected_job_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.rejected_job_count);
-	debugfs_create_atomic_t("import_count", 0444, rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.import_count);
-	debugfs_create_atomic_t("submitted_job_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.submitted_job_count);
-	debugfs_create_atomic_t("scheduled_job_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.scheduled_job_count);
+	for (i = 0; i < ARRAY_SIZE(rk_mpp_counters); i++)
+		debugfs_create_atomic_t(rk_mpp_counters[i].name, 0444,
+					rk_mpp_srv.debugfs_root,
+					rk_mpp_counter(&rk_mpp_srv, i));
 	rk_mpp_debugfs_create_core_counts("scheduled",
 					  rk_mpp_srv.scheduled_core_count);
-	debugfs_create_atomic_t("dispatched_job_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.dispatched_job_count);
 	rk_mpp_debugfs_create_core_counts("dispatched",
 					  rk_mpp_srv.dispatched_core_count);
-	debugfs_create_atomic_t("started_job_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.started_job_count);
-	debugfs_create_atomic_t("completed_job_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.completed_job_count);
-	debugfs_create_atomic_t("failed_job_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.failed_job_count);
-	debugfs_create_atomic_t("aborted_job_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.aborted_job_count);
-	debugfs_create_atomic_t("reset_count", 0444, rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.reset_count);
 	rk_mpp_debugfs_create_core_counts("reset",
 					  rk_mpp_srv.reset_core_count);
-	debugfs_create_atomic_t("recovery_failure_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.recovery_failure_count);
-	debugfs_create_atomic_t("quarantine_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.quarantine_count);
-	debugfs_create_atomic_t("reset_deassert_contended_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.reset_deassert_contended_count);
-	debugfs_create_atomic_t("reset_deassert_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.reset_deassert_count);
 	rk_mpp_debugfs_create_core_counts("reset_deassert",
 					  rk_mpp_srv.reset_deassert_core_count);
-	debugfs_create_atomic_t("irq_count", 0444, rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.irq_count);
-	debugfs_create_atomic_t("rkvdec_bus_not_idle_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.rkvdec_bus_not_idle_count);
-	debugfs_create_atomic_t("spurious_irq_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.spurious_irq_count);
 	rk_mpp_debugfs_create_core_counts("started",
 					  rk_mpp_srv.started_core_count);
 	rk_mpp_debugfs_create_atomic64("hw_total_ns", &rk_mpp_srv.hw_total_ns);
@@ -26189,52 +26156,8 @@ static int rk_mpp_runtime_register(void)
 					 rk_mpp_srv.hw_total_core_ns);
 	rk_mpp_debugfs_create_core_times("hw_max_ns",
 					 rk_mpp_srv.hw_max_core_ns);
-	debugfs_create_atomic_t("queued_job_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.queued_job_count);
-	debugfs_create_atomic_t("timeout_count", 0444, rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.timeout_count);
-	debugfs_create_atomic_t("iommu_fault_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.iommu_fault_count);
-	debugfs_create_atomic_t("iommu_refresh_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.iommu_refresh_count);
-	debugfs_create_atomic_t("iommu_idle_fault_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.iommu_idle_fault_count);
-	debugfs_create_atomic_t("av1_afbc_irq_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.av1_afbc_irq_count);
-	debugfs_create_atomic_t("av1_afbc_prestart_status_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.av1_afbc_prestart_status_count);
-	debugfs_create_atomic_t("av1_afbc_stale_status_timeout_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.av1_afbc_stale_status_timeout_count);
-	debugfs_create_atomic_t("av1_afbc_before_vcd_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.av1_afbc_before_vcd_count);
-	debugfs_create_atomic_t("av1_afbc_observed_at_vcd_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.av1_afbc_observed_at_vcd_count);
-	debugfs_create_atomic_t("av1_afbc_after_vcd_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.av1_afbc_after_vcd_count);
-	debugfs_create_atomic_t("av1_afbc_not_observed_at_vcd_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.av1_afbc_not_observed_at_vcd_count);
-	debugfs_create_atomic_t("av1_afbc_observed_at_quiesce_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				av1_observed_at_quiesce);
-	debugfs_create_atomic_t("av1_afbc_not_observed_at_quiesce_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				av1_not_observed_at_quiesce);
-	debugfs_create_atomic_t("av1_reset_idle_unproven_count", 0444,
-				rk_mpp_srv.debugfs_root,
-				&rk_mpp_srv.av1_reset_idle_unproven_count);
 	rk_mpp_debugfs_create_atomic64("av1_vcd_to_afbc_observed_max_ns",
-				       av1_observed_max_ns);
+				       &rk_mpp_srv.av1_vcd_to_afbc_observed_max_ns);
 
 	pr_info("registered /dev/mpp_service (%s), hw_support=0x%08x\n",
 		RK_MPP_REWRITE_VERSION, rk_mpp_srv.hw_support);
