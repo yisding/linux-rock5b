@@ -219,8 +219,10 @@ copyout.  Actual unmap remains deferred while a job holds the import.
 The fixed per-client address tables are always unioned with the custom table;
 known address registers cannot be made literal by omission.  AV1 retains all
 103 built-in translation entries even though the custom table is limited to 80.
-Optional zero address values remain valid, but later offsets may not turn one
-into an unowned literal IOVA.
+Optional zero address values remain valid.  For an fd job a later offset leaves
+an empty address register empty: libmpp sends one for every H.265 tile, also
+when the frame writes no reconstruction.  With ``MPP_FLAGS_REG_FD_NO_TRANS`` an
+offset may not turn zero into an unowned literal IOVA.
 
 Offsets apply in order with checked cumulative arithmetic.  Ordinary address
 registers reject ``offset >= dma_buf_size``.  The only exception is a
@@ -235,8 +237,9 @@ no sync-file command.  External producers must finish before submission, and
 userspace must not reuse codec buffers until the corresponding consuming poll
 has established completion.  An import is cleaned from the CPU cache when its
 fd is first mapped.  The driver additionally cleans an encoder's source frame
-before every encode, so a frame pool written through cached mappings needs no
-``DMA_BUF_IOCTL_SYNC``; all other CPU access follows the usual dma-buf rules.
+and OSD bitmaps before every encode, so buffers written through cached mappings
+need no ``DMA_BUF_IOCTL_SYNC``; all other CPU access follows the usual dma-buf
+rules.
 
 Register images
 ---------------

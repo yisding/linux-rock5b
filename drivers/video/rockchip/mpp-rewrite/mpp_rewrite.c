@@ -6689,8 +6689,10 @@ static void rk_mpp_av1_post_offset_provenance_kunit(struct kunit *test)
 	job->reg_builder.image.offset_count = 1;
 
 	/* An optional zero fd cannot become an unretained DMA literal. */
-	KUNIT_EXPECT_EQ(test, rk_mpp_job_translate_reg_image(job), -ERANGE);
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_translate_reg_image(job), 0);
+	KUNIT_EXPECT_EQ(test, regs[65], 0U);
 
+	job->reg_builder.image.translated = false;
 	binding.import = &import;
 	job->reg_builder.image.bindings = &binding;
 	job->reg_builder.image.binding_count = 1;
@@ -11614,6 +11616,18 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 				expected[i]);
 	}
 
+	/* An fd job's offset leaves an empty address register empty. */
+	job->flags = 0;
+	regs[17] = 0;
+	regs[128] = 0;
+	job->reg_builder.image.translated = false;
+	job->reg_builder.image.bindings = NULL;
+	job->reg_builder.image.binding_count = 0;
+	job->reg_builder.image.offsets[0].offset = 0x20;
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_translate_reg_image(job), 0);
+	KUNIT_EXPECT_EQ(test, regs[17], 0U);
+	KUNIT_EXPECT_EQ(test, job->reg_builder.image.binding_count, 0U);
+
 	/* The successful case began without a binding and retained the final IOVA. */
 	KUNIT_EXPECT_EQ(test, offset_jobs[0]->reg_builder.image.regs[128], 0x1020U);
 	KUNIT_EXPECT_EQ(test, offset_jobs[0]->reg_builder.image.binding_count, 1U);
@@ -15452,6 +15466,17 @@ rk_mpp_job_validate_explicit_table(struct rk_mpp_job *job,
 	return 0;
 }
 
+static void rk_mpp_job_drop_reg_offsets(struct rk_mpp_job *job, u32 index)
+{
+	struct rk_mpp_reg_image *image = &job->reg_builder.image;
+	u32 i;
+
+	for (i = 0; i < image->offset_count; i++) {
+		if (image->offsets[i].index == index)
+			image->offsets[i].offset = 0;
+	}
+}
+
 static int rk_mpp_job_translate_reg(struct rk_mpp_job *job, u32 index)
 {
 	struct rk_mpp_reg_binding *binding;
@@ -15473,6 +15498,15 @@ static int rk_mpp_job_translate_reg(struct rk_mpp_job *job, u32 index)
 		return 0;
 
 	raw = *word;
+	/*
+	 * An empty address stays empty.  libmpp sends the reconstruction body's
+	 * offset for every H.265 tile, also for a frame that writes no
+	 * reconstruction and so has no buffer in that register.
+	 */
+	if (!raw) {
+		rk_mpp_job_drop_reg_offsets(job, index);
+		return 0;
+	}
 	if (job->flags & MPP_FLAGS_REG_NO_OFFSET) {
 		if (raw > INT_MAX)
 			return -EINVAL;
@@ -15794,14 +15828,15 @@ static void rk_mpp_import_sync_for_device(const struct rk_mpp_import *import)
 }
 
 /*
- * Write the CPU's view of the source frame back to memory for the encoder.
+ * Write the CPU's view of the source frame and of the OSD bitmaps drawn over it
+ * back to memory for the encoder.
  *
  * An import is mapped, and so cleaned, only when its fd is first seen, but a
  * frame pool rewrites the same few buffers for every frame.  Mainline heaps
  * are cached, and a caller that never asked for a cacheable buffer has no
  * reason to issue DMA_BUF_IOCTL_SYNC.
  */
-static void rk_mpp_job_sync_rkvenc_source(const struct rk_mpp_job *job)
+static void rk_mpp_job_sync_rkvenc_inputs(const struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_builder.image;
 	const struct rk_mpp_import *synced = NULL;
@@ -15813,10 +15848,11 @@ static void rk_mpp_job_sync_rkvenc_source(const struct rk_mpp_job *job)
 	for (i = 0; i < image->binding_count; i++) {
 		const struct rk_mpp_reg_binding *binding = &image->bindings[i];
 
-		if (binding->index < RK_MPP_RKVENC_SRC0_WORD ||
-		    binding->index > RK_MPP_RKVENC_SRC2_WORD)
+		if ((binding->index < RK_MPP_RKVENC_SRC0_WORD ||
+		     binding->index > RK_MPP_RKVENC_SRC2_WORD) &&
+		    binding->index < RK_MPP_RKVENC_OSD_BASE_WORDS)
 			continue;
-		/* The planes are normally offsets into one buffer. */
+		/* Planes, and regions, are normally offsets into one buffer. */
 		if (binding->import == synced)
 			continue;
 		synced = binding->import;
@@ -24835,7 +24871,7 @@ static int rk_mpp_batch_submit_job(struct rk_mpp_job *job)
 					(u32)job->reg_builder.image.fail_index);
 		goto release_hw;
 	}
-	rk_mpp_job_sync_rkvenc_source(job);
+	rk_mpp_job_sync_rkvenc_inputs(job);
 
 	ret = rk_mpp_job_submit(job);
 	if (ret) {
