@@ -694,9 +694,9 @@ struct rk_mpp_activation {
 	enum rk_mpp_activation_slot_state slot_state;
 	enum rk_mpp_activation_resource_state resource_state;
 	enum rk_mpp_activation_transition_reason transition_reason;
-	u32 reason_mask;
-	u32 reason_result_mask;
-	int reason_result[RK_MPP_TRANSITION_COUNT];
+	/* The strongest reason reported so far; written under session->lock. */
+	enum rk_mpp_activation_transition_reason outcome_reason;
+	int outcome_result;
 	bool outcome_finalized;
 	u64 generation;
 	unsigned long watchdog_deadline;
@@ -1425,10 +1425,8 @@ rk_mpp_activation_storage_init(struct rk_mpp_activation *activation,
 	activation->slot_state = RK_MPP_ACTIVATION_UNINSTALLED;
 	activation->resource_state = RK_MPP_ACTIVATION_RESOURCES_PRISTINE;
 	activation->transition_reason = RK_MPP_TRANSITION_NONE;
-	activation->reason_mask = 0;
-	activation->reason_result_mask = 0;
-	memset(activation->reason_result, 0,
-	       sizeof(activation->reason_result));
+	activation->outcome_reason = RK_MPP_TRANSITION_NONE;
+	activation->outcome_result = 0;
 	activation->outcome_finalized = false;
 	activation->generation = 0;
 	activation->watchdog_deadline = 0;
@@ -1709,60 +1707,32 @@ rk_mpp_transition_priority(enum rk_mpp_activation_transition_reason reason,
 static bool
 rk_mpp_activation_note_reason(struct rk_mpp_activation *activation,
 			      enum rk_mpp_activation_transition_reason reason,
-			      bool result_valid, int result)
+			      int result)
 {
-	u32 bit;
+	enum rk_mpp_activation_transition_reason winner =
+		activation->outcome_reason;
+	int previous = activation->outcome_result;
+	unsigned int old_priority;
+	unsigned int new_priority;
 
-	if (!activation || activation->outcome_finalized ||
+	if (activation->outcome_finalized ||
 	    !rk_mpp_transition_reason_valid(reason))
 		return false;
-	bit = BIT(reason);
-	activation->reason_mask |= bit;
-	if (result_valid) {
-		if (activation->reason_result_mask & bit) {
-			int previous = activation->reason_result[reason];
 
-			if (!previous || (result && result < previous))
-				activation->reason_result[reason] = result;
-		} else {
-			activation->reason_result[reason] = result;
-		}
-		activation->reason_result_mask |= bit;
+	/* The same reason again: an error replaces success or a lesser error. */
+	if (reason == winner) {
+		if (!previous || (result && result < previous))
+			activation->outcome_result = result;
+		return true;
 	}
 
-	return true;
-}
-
-static bool
-rk_mpp_activation_arbitrate(struct rk_mpp_activation *activation,
-			    int *final_result)
-{
-	enum rk_mpp_activation_transition_reason winner = RK_MPP_TRANSITION_NONE;
-	unsigned int winner_priority = 0;
-	unsigned int priority;
-	int reason;
-
-	if (!activation || !final_result)
-		return false;
-	for (reason = RK_MPP_TRANSITION_START_FAILURE;
-	     reason < RK_MPP_TRANSITION_COUNT; reason++) {
-		u32 bit = BIT(reason);
-
-		if (!(activation->reason_mask & bit) ||
-		    !(activation->reason_result_mask & bit) ||
-		    reason == RK_MPP_TRANSITION_RETRY_REPLACED)
-			continue;
-		priority = rk_mpp_transition_priority(reason,
-						      activation->reason_result[reason]);
-		if (priority > winner_priority ||
-		    (priority == winner_priority && reason > winner)) {
-			winner = reason;
-			winner_priority = priority;
-		}
+	old_priority = rk_mpp_transition_priority(winner, previous);
+	new_priority = rk_mpp_transition_priority(reason, result);
+	if (new_priority > old_priority ||
+	    (new_priority == old_priority && reason > winner)) {
+		activation->outcome_reason = reason;
+		activation->outcome_result = result;
 	}
-	if (winner == RK_MPP_TRANSITION_NONE)
-		return false;
-	*final_result = activation->reason_result[winner];
 
 	return true;
 }
@@ -1795,6 +1765,7 @@ rk_mpp_hw_claim_active_locked(struct rk_mpp_hw *hw,
 		return NULL;
 	if (WARN_ON_ONCE(activation->slot_state !=
 			 RK_MPP_ACTIVATION_SLOTTED ||
+			 activation->outcome_finalized ||
 			 activation->transition_reason !=
 			 RK_MPP_TRANSITION_NONE))
 		return NULL;
@@ -1803,14 +1774,6 @@ rk_mpp_hw_claim_active_locked(struct rk_mpp_hw *hw,
 		return NULL;
 	activation->slot_state = RK_MPP_ACTIVATION_CLAIMED;
 	activation->transition_reason = reason;
-	if (WARN_ON_ONCE(!rk_mpp_activation_note_reason(activation, reason,
-							false, 0))) {
-		activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-		activation->transition_reason = RK_MPP_TRANSITION_NONE;
-		WARN_ON_ONCE(!rk_mpp_activation_ref_move(&hw->active_ref,
-							 &token->ref));
-		return NULL;
-	}
 	token->reason = reason;
 
 	return activation;
@@ -9645,6 +9608,22 @@ static void rk_mpp_activation_ref_ownership_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, rk_mpp_activation_refs_released(activation));
 }
 
+static int
+rk_mpp_kunit_outcome(struct kunit *test,
+		     enum rk_mpp_activation_transition_reason a, int result_a,
+		     enum rk_mpp_activation_transition_reason b, int result_b)
+{
+	struct rk_mpp_activation activation;
+
+	rk_mpp_activation_storage_init(&activation, NULL);
+	KUNIT_EXPECT_TRUE(test,
+			  rk_mpp_activation_note_reason(&activation, a, result_a));
+	KUNIT_EXPECT_TRUE(test,
+			  rk_mpp_activation_note_reason(&activation, b, result_b));
+
+	return activation.outcome_result;
+}
+
 static void rk_mpp_activation_reason_arbitration_kunit(struct kunit *test)
 {
 	static const enum rk_mpp_activation_transition_reason reasons[] = {
@@ -9663,76 +9642,39 @@ static void rk_mpp_activation_reason_arbitration_kunit(struct kunit *test)
 		-ENODEV, -EIO, -EIO, -ETIMEDOUT, -EIO,
 		-ECANCELED, -ECANCELED, -ENODEV, -ESHUTDOWN, -EIO,
 	};
-	struct rk_mpp_activation activation;
-	bool noted;
-	int forward;
-	int reverse;
 	u32 i;
 	u32 j;
 
 	BUILD_BUG_ON(ARRAY_SIZE(reasons) != ARRAY_SIZE(results));
 	for (i = 0; i < ARRAY_SIZE(reasons); i++) {
-		for (j = 0; j < ARRAY_SIZE(reasons); j++) {
-			enum rk_mpp_activation_transition_reason a = reasons[i];
-			enum rk_mpp_activation_transition_reason b = reasons[j];
-			int result_a = results[i];
-			int result_b = results[j];
-
-			rk_mpp_activation_storage_init(&activation, NULL);
-			noted = rk_mpp_activation_note_reason(&activation, a, true,
-							      result_a);
-			KUNIT_ASSERT_TRUE(test, noted);
-			noted = rk_mpp_activation_note_reason(&activation, b, true,
-							      result_b);
-			KUNIT_ASSERT_TRUE(test, noted);
-			noted = rk_mpp_activation_arbitrate(&activation, &forward);
-			KUNIT_ASSERT_TRUE(test, noted);
-
-			rk_mpp_activation_storage_init(&activation, NULL);
-			noted = rk_mpp_activation_note_reason(&activation, b, true,
-							      result_b);
-			KUNIT_ASSERT_TRUE(test, noted);
-			noted = rk_mpp_activation_note_reason(&activation, a, true,
-							      result_a);
-			KUNIT_ASSERT_TRUE(test, noted);
-			noted = rk_mpp_activation_arbitrate(&activation, &reverse);
-			KUNIT_ASSERT_TRUE(test, noted);
-			KUNIT_EXPECT_EQ(test, forward, reverse);
-		}
+		for (j = 0; j < ARRAY_SIZE(reasons); j++)
+			KUNIT_EXPECT_EQ(test,
+					rk_mpp_kunit_outcome(test, reasons[i],
+							     results[i],
+							     reasons[j],
+							     results[j]),
+					rk_mpp_kunit_outcome(test, reasons[j],
+							     results[j],
+							     reasons[i],
+							     results[i]));
 	}
 
-	rk_mpp_activation_storage_init(&activation, NULL);
-	noted = rk_mpp_activation_note_reason(&activation,
-					      RK_MPP_TRANSITION_IRQ, true, 0);
-	KUNIT_ASSERT_TRUE(test, noted);
-	noted = rk_mpp_activation_note_reason(&activation,
-					      RK_MPP_TRANSITION_SESSION_CLOSE,
-					      true, -ECANCELED);
-	KUNIT_ASSERT_TRUE(test, noted);
-	noted = rk_mpp_activation_arbitrate(&activation, &forward);
-	KUNIT_ASSERT_TRUE(test, noted);
-	KUNIT_EXPECT_EQ(test, forward, -ECANCELED);
-
-	rk_mpp_activation_storage_init(&activation, NULL);
-	noted = rk_mpp_activation_note_reason(&activation,
-					      RK_MPP_TRANSITION_IRQ, true, 0);
-	KUNIT_ASSERT_TRUE(test, noted);
-	noted = rk_mpp_activation_note_reason(&activation,
-					      RK_MPP_TRANSITION_IRQ, true, -EIO);
-	KUNIT_ASSERT_TRUE(test, noted);
-	noted = rk_mpp_activation_arbitrate(&activation, &forward);
-	KUNIT_ASSERT_TRUE(test, noted);
-	KUNIT_EXPECT_EQ(test, forward, -EIO);
-	rk_mpp_activation_storage_init(&activation, NULL);
-	noted = rk_mpp_activation_note_reason(&activation,
-					      RK_MPP_TRANSITION_IRQ, true, -EIO);
-	KUNIT_ASSERT_TRUE(test, noted);
-	noted = rk_mpp_activation_note_reason(&activation,
-					      RK_MPP_TRANSITION_IRQ, true, 0);
-	KUNIT_ASSERT_TRUE(test, noted);
-	noted = rk_mpp_activation_arbitrate(&activation, &reverse);
-	KUNIT_ASSERT_TRUE(test, noted);
-	KUNIT_EXPECT_EQ(test, reverse, -EIO);
+	/* A clean completion loses to cancellation, a failed one does not. */
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_outcome(test, RK_MPP_TRANSITION_IRQ, 0,
+					     RK_MPP_TRANSITION_SESSION_CLOSE,
+					     -ECANCELED), -ECANCELED);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_outcome(test, RK_MPP_TRANSITION_IRQ, -EIO,
+					     RK_MPP_TRANSITION_SESSION_CLOSE,
+					     -ECANCELED), -EIO);
+	/* One reason reported twice keeps its error. */
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_outcome(test, RK_MPP_TRANSITION_IRQ, 0,
+					     RK_MPP_TRANSITION_IRQ, -EIO), -EIO);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_outcome(test, RK_MPP_TRANSITION_IRQ, -EIO,
+					     RK_MPP_TRANSITION_IRQ, 0), -EIO);
 }
 
 static void
@@ -13931,8 +13873,8 @@ static void rk_mpp_file_release_public_cleanup_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active->result, -EINPROGRESS);
 	KUNIT_EXPECT_EQ(test, active->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_ACTIVE);
-	KUNIT_EXPECT_FALSE(test, active->current_activation->reason_mask &
-				 BIT(RK_MPP_TRANSITION_SESSION_CLOSE));
+	KUNIT_EXPECT_NE(test, active->current_activation->outcome_reason,
+			RK_MPP_TRANSITION_SESSION_CLOSE);
 
 	/* Drop the session reference the kunit-owned job stood in for. */
 	rk_mpp_session_put(session);
@@ -16882,22 +16824,12 @@ rk_mpp_job_note_terminal_reason_locked(struct rk_mpp_job *job,
 {
 	struct rk_mpp_activation *activation =
 		READ_ONCE(job->current_activation);
-	struct rk_mpp_hw *hw;
-	unsigned long flags;
-	bool noted;
 
 	lockdep_assert_held(&job->session->lock);
 	if (!activation || activation->job != job)
 		return false;
-	hw = activation->selected_hw;
-	if (!hw)
-		return rk_mpp_activation_note_reason(activation, reason, true,
-						     result);
-	spin_lock_irqsave(&hw->lock, flags);
-	noted = rk_mpp_activation_note_reason(activation, reason, true, result);
-	spin_unlock_irqrestore(&hw->lock, flags);
 
-	return noted;
+	return rk_mpp_activation_note_reason(activation, reason, result);
 }
 
 /*
@@ -16934,11 +16866,10 @@ rk_mpp_activation_finalize_result(struct rk_mpp_job *job, int result,
 		goto unlock;
 	reason = rk_mpp_transition_reason_valid(activation->transition_reason) ?
 		 activation->transition_reason : RK_MPP_TRANSITION_START_FAILURE;
-	if (!rk_mpp_job_note_terminal_reason_locked(job, reason, result) ||
-	    !rk_mpp_activation_arbitrate(activation, &result))
+	if (!rk_mpp_job_note_terminal_reason_locked(job, reason, result))
 		goto unlock;
 	activation->outcome_finalized = true;
-	*final_result = result;
+	*final_result = activation->outcome_result;
 	finalized = true;
 unlock:
 	mutex_unlock(&session->lock);
