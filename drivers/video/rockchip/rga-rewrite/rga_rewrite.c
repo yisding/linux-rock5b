@@ -7570,6 +7570,43 @@ static bool rk_rga3_task_uses_color_key(const struct rga_req *task)
 	return task->color_key_min || task->color_key_max;
 }
 
+/* What each PD mode multiplies the top and the bottom layer by. */
+static const struct {
+	u8 top;
+	u8 bottom;
+} rk_rga3_alpha_factors[] = {
+	[RK_RGA_ALPHA_BLEND_SRC] = { RK_RGA3_ALPHA_ONE, RK_RGA3_ALPHA_ZERO },
+	[RK_RGA_ALPHA_BLEND_DST] = { RK_RGA3_ALPHA_ZERO, RK_RGA3_ALPHA_ONE },
+	[RK_RGA_ALPHA_BLEND_SRC_OVER] = {
+		RK_RGA3_ALPHA_ONE, RK_RGA3_ALPHA_OPPOSITE_INVERSE
+	},
+	[RK_RGA_ALPHA_BLEND_DST_OVER] = {
+		RK_RGA3_ALPHA_OPPOSITE_INVERSE, RK_RGA3_ALPHA_ONE
+	},
+	[RK_RGA_ALPHA_BLEND_SRC_IN] = {
+		RK_RGA3_ALPHA_OPPOSITE, RK_RGA3_ALPHA_ZERO
+	},
+	[RK_RGA_ALPHA_BLEND_DST_IN] = {
+		RK_RGA3_ALPHA_ZERO, RK_RGA3_ALPHA_OPPOSITE
+	},
+	[RK_RGA_ALPHA_BLEND_SRC_OUT] = {
+		RK_RGA3_ALPHA_OPPOSITE_INVERSE, RK_RGA3_ALPHA_ZERO
+	},
+	[RK_RGA_ALPHA_BLEND_DST_OUT] = {
+		RK_RGA3_ALPHA_ZERO, RK_RGA3_ALPHA_OPPOSITE_INVERSE
+	},
+	[RK_RGA_ALPHA_BLEND_SRC_ATOP] = {
+		RK_RGA3_ALPHA_OPPOSITE, RK_RGA3_ALPHA_OPPOSITE_INVERSE
+	},
+	[RK_RGA_ALPHA_BLEND_DST_ATOP] = {
+		RK_RGA3_ALPHA_OPPOSITE_INVERSE, RK_RGA3_ALPHA_OPPOSITE
+	},
+	[RK_RGA_ALPHA_BLEND_XOR] = {
+		RK_RGA3_ALPHA_OPPOSITE_INVERSE, RK_RGA3_ALPHA_OPPOSITE_INVERSE
+	},
+	[RK_RGA_ALPHA_BLEND_CLEAR] = { RK_RGA3_ALPHA_ZERO, RK_RGA3_ALPHA_ZERO },
+};
+
 static int rk_rga3_validate_alpha_blend(const struct rga_req *task)
 {
 	if (!rk_rga3_task_uses_alpha_blend(task))
@@ -7579,23 +7616,9 @@ static int rk_rga3_validate_alpha_blend(const struct rga_req *task)
 	if (rk_rga_feature_flags(task) & ~RK_RGA3_ALPHA_SUPPORTED_FLAGS)
 		return -EOPNOTSUPP;
 
-	switch (task->PD_mode) {
-	case RK_RGA_ALPHA_BLEND_SRC:
-	case RK_RGA_ALPHA_BLEND_DST:
-	case RK_RGA_ALPHA_BLEND_SRC_OVER:
-	case RK_RGA_ALPHA_BLEND_DST_OVER:
-	case RK_RGA_ALPHA_BLEND_SRC_IN:
-	case RK_RGA_ALPHA_BLEND_DST_IN:
-	case RK_RGA_ALPHA_BLEND_SRC_OUT:
-	case RK_RGA_ALPHA_BLEND_DST_OUT:
-	case RK_RGA_ALPHA_BLEND_SRC_ATOP:
-	case RK_RGA_ALPHA_BLEND_DST_ATOP:
-	case RK_RGA_ALPHA_BLEND_XOR:
-	case RK_RGA_ALPHA_BLEND_CLEAR:
-		return 0;
-	default:
-		return -EOPNOTSUPP;
-	}
+	return task->PD_mode >= RK_RGA_ALPHA_BLEND_SRC &&
+	       task->PD_mode < ARRAY_SIZE(rk_rga3_alpha_factors) ?
+	       0 : -EOPNOTSUPP;
 }
 
 static int rk_rga3_validate_color_key(const struct rga_req *task, bool has_pat)
@@ -8188,8 +8211,6 @@ static u32 rk_rga2_alpha_bitmap_ctrl1(void);
 static u32 rk_rga2_osd_alpha_ctrl1(void);
 static u32 rk_rga2_pack_nn_quantize(__s16 r, __s16 g, __s16 b);
 static int rk_rga3_emit_simple_bitblt(struct rk_rga_job *job);
-static int rk_rga3_alpha_factors(u8 pd_mode, u32 *top_factor,
-				 u32 *bottom_factor);
 static int rk_rga2_validate_bitblt(const struct rga_req *task,
 				   struct rk_rga2_bitblt_profile *profile);
 static int rk_rga3_validate_bitblt(const struct rga_req *task,
@@ -19436,8 +19457,6 @@ static void rk_rga3_librga_blend_modes_kunit(struct kunit *test)
 		.exec_storage.cmd_size = sizeof(cmd),
 	};
 	enum rk_rga_hw_type type;
-	u32 top_factor;
-	u32 bottom_factor;
 	unsigned int i;
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
@@ -19452,18 +19471,8 @@ static void rk_rga3_librga_blend_modes_kunit(struct kunit *test)
 
 	for (i = 0; i < ARRAY_SIZE(modes); i++) {
 		type = 0;
-		top_factor = U32_MAX;
-		bottom_factor = U32_MAX;
 		task.PD_mode = modes[i].mode;
 
-		KUNIT_EXPECT_EQ(test,
-				rk_rga3_alpha_factors(task.PD_mode,
-						      &top_factor,
-						      &bottom_factor),
-				0);
-		KUNIT_EXPECT_EQ(test, top_factor, modes[i].top_factor);
-		KUNIT_EXPECT_EQ(test, bottom_factor,
-				modes[i].bottom_factor);
 		KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), 0);
 		KUNIT_EXPECT_EQ(test, type, RK_RGA_HW_RGA3);
 
@@ -19494,15 +19503,9 @@ static void rk_rga3_librga_blend_modes_kunit(struct kunit *test)
 	}
 
 	type = 0;
-	top_factor = U32_MAX;
-	bottom_factor = U32_MAX;
 	task.PD_mode = RK_RGA_ALPHA_BLEND_CLEAR + 1;
 
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(&job, &type), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test,
-			rk_rga3_alpha_factors(task.PD_mode, &top_factor,
-					      &bottom_factor),
-			-EOPNOTSUPP);
 }
 
 static void rk_rga3_alpha_yuv10_overlay_emit_kunit(struct kunit *test)
@@ -22154,63 +22157,6 @@ static u32 rk_rga3_alpha_factor_ctrl(bool pixel_alpha, bool global_alpha_en,
 	       FIELD_PREP(RK_RGA3_ALPHA_FACTOR, factor);
 }
 
-static int rk_rga3_alpha_factors(u8 pd_mode, u32 *top_factor,
-				 u32 *bottom_factor)
-{
-	switch (pd_mode) {
-	case RK_RGA_ALPHA_BLEND_SRC:
-		*top_factor = RK_RGA3_ALPHA_ONE;
-		*bottom_factor = RK_RGA3_ALPHA_ZERO;
-		return 0;
-	case RK_RGA_ALPHA_BLEND_DST:
-		*top_factor = RK_RGA3_ALPHA_ZERO;
-		*bottom_factor = RK_RGA3_ALPHA_ONE;
-		return 0;
-	case RK_RGA_ALPHA_BLEND_SRC_OVER:
-		*top_factor = RK_RGA3_ALPHA_ONE;
-		*bottom_factor = RK_RGA3_ALPHA_OPPOSITE_INVERSE;
-		return 0;
-	case RK_RGA_ALPHA_BLEND_DST_OVER:
-		*top_factor = RK_RGA3_ALPHA_OPPOSITE_INVERSE;
-		*bottom_factor = RK_RGA3_ALPHA_ONE;
-		return 0;
-	case RK_RGA_ALPHA_BLEND_SRC_IN:
-		*top_factor = RK_RGA3_ALPHA_OPPOSITE;
-		*bottom_factor = RK_RGA3_ALPHA_ZERO;
-		return 0;
-	case RK_RGA_ALPHA_BLEND_DST_IN:
-		*top_factor = RK_RGA3_ALPHA_ZERO;
-		*bottom_factor = RK_RGA3_ALPHA_OPPOSITE;
-		return 0;
-	case RK_RGA_ALPHA_BLEND_SRC_OUT:
-		*top_factor = RK_RGA3_ALPHA_OPPOSITE_INVERSE;
-		*bottom_factor = RK_RGA3_ALPHA_ZERO;
-		return 0;
-	case RK_RGA_ALPHA_BLEND_DST_OUT:
-		*top_factor = RK_RGA3_ALPHA_ZERO;
-		*bottom_factor = RK_RGA3_ALPHA_OPPOSITE_INVERSE;
-		return 0;
-	case RK_RGA_ALPHA_BLEND_SRC_ATOP:
-		*top_factor = RK_RGA3_ALPHA_OPPOSITE;
-		*bottom_factor = RK_RGA3_ALPHA_OPPOSITE_INVERSE;
-		return 0;
-	case RK_RGA_ALPHA_BLEND_DST_ATOP:
-		*top_factor = RK_RGA3_ALPHA_OPPOSITE_INVERSE;
-		*bottom_factor = RK_RGA3_ALPHA_OPPOSITE;
-		return 0;
-	case RK_RGA_ALPHA_BLEND_XOR:
-		*top_factor = RK_RGA3_ALPHA_OPPOSITE_INVERSE;
-		*bottom_factor = RK_RGA3_ALPHA_OPPOSITE_INVERSE;
-		return 0;
-	case RK_RGA_ALPHA_BLEND_CLEAR:
-		*top_factor = RK_RGA3_ALPHA_ZERO;
-		*bottom_factor = RK_RGA3_ALPHA_ZERO;
-		return 0;
-	default:
-		return -EOPNOTSUPP;
-	}
-}
-
 static u32 rk_rga3_color_key_8_to_10(u32 color)
 {
 	return ((color & 0xff) << 22) |
@@ -22227,8 +22173,8 @@ static int rk_rga3_emit_alpha_overlap(struct rk_rga_job *job,
 	bool pre_multiplied = !(task->alpha_rop_flag & BIT(9));
 	u8 fg_global = 0xff;
 	u8 bg_global = 0xff;
-	u32 top_factor;
-	u32 bottom_factor;
+	u32 top_factor = rk_rga3_alpha_factors[task->PD_mode].top;
+	u32 bottom_factor = rk_rga3_alpha_factors[task->PD_mode].bottom;
 	u32 top_ctrl;
 	u32 bottom_ctrl;
 	u32 top_alpha;
@@ -22236,11 +22182,6 @@ static int rk_rga3_emit_alpha_overlap(struct rk_rga_job *job,
 	u32 ovlp_off;
 	u32 reg;
 	int ret;
-
-	ret = rk_rga3_alpha_factors(task->PD_mode, &top_factor,
-				    &bottom_factor);
-	if (ret)
-		return ret;
 
 	if (task->feature.global_alpha_en) {
 		if (task->fg_global_alpha < 0xff) {
