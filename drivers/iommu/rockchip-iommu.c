@@ -740,8 +740,14 @@ static void rk_iommu_zap_iova(struct rk_iommu_domain *rk_domain,
 
 		iommu = list_entry(pos, struct rk_iommu, node);
 
-		/* Only zap TLBs of IOMMUs that are powered on. */
-		ret = pm_runtime_get_if_in_use(iommu->dev);
+		/*
+		 * Only zap TLBs of IOMMUs that are powered on.  Powered on is
+		 * not the same as in use: once its consumer suspends, an IOMMU
+		 * has no user left but keeps its TLB until its own suspend
+		 * runs.  If the consumer resumes first, that suspend never
+		 * happens and a zap skipped here leaves stale entries behind.
+		 */
+		ret = pm_runtime_get_if_active(iommu->dev);
 		if (WARN_ON_ONCE(ret < 0))
 			continue;
 		if (ret) {
@@ -765,7 +771,8 @@ static void rk_iommu_flush_iotlb_all(struct iommu_domain *domain)
 	list_for_each_entry(iommu, &rk_domain->iommus, node) {
 		int ret;
 
-		ret = pm_runtime_get_if_in_use(iommu->dev);
+		/* As in rk_iommu_zap_iova(): on, whether or not in use. */
+		ret = pm_runtime_get_if_active(iommu->dev);
 		if (WARN_ON_ONCE(ret < 0))
 			continue;
 		if (!ret)
