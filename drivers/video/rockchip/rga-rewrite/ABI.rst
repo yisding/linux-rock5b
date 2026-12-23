@@ -44,12 +44,12 @@ The native and compat entry points use the same fixed-width parser.
    * - ``RGA_IOC_REQUEST_CREATE``
      - Creates a session request and returns its positive ID.
    * - ``RGA_IOC_REQUEST_CONFIG``
-     - Replaces staged tasks and acquire fences without submitting work or
-       exporting a release fence.
+     - Checks tasks and acquire fences without submitting work or exporting a
+       release fence.
    * - ``RGA_IOC_REQUEST_SUBMIT``
      - Submits and consumes the request.  Its ID is immediately reusable.
    * - ``RGA_IOC_REQUEST_CANCEL``
-     - Cancels and releases a staged request.
+     - Releases a request ID that no submit has consumed.
    * - ``RGA_BLIT_SYNC``
      - Legacy synchronous submission.
    * - ``RGA_BLIT_ASYNC``
@@ -134,17 +134,20 @@ headers and payloads.
 Requests, jobs, and fences
 --------------------------
 
-``REQUEST_CONFIG`` copies tasks, Gaussian coefficients, handle references, and
-acquire fences into kernel-owned storage.  Reconfiguring replaces the previous
-staged resources.  It may stage a profile that no backend supports; profile
-validation occurs at submission.  The ID, task pointer, and task count must be
-nonzero or ``-EINVAL`` is returned.  At most 256 tasks are accepted; a larger
-request returns ``-EFBIG``.
+A request is only an ID.  Every ``REQUEST_SUBMIT`` brings its own tasks,
+Gaussian coefficients, handles, and acquire fences, and runs exactly those.
+``REQUEST_CONFIG`` resolves the same input the way a submit would, reports the
+result, and keeps nothing: buffers and fences are not held between the two
+calls.  It accepts a profile that no backend supports; profile validation
+occurs at submission.  The ID, task pointer, and task count must be nonzero or
+``-EINVAL`` is returned.  At most 256 tasks are accepted; a larger request
+returns ``-EFBIG``.
 
-``REQUEST_SUBMIT`` atomically clones and removes the exact request while the
-session request lock is held.  Its ID may then be reused without the old submit
-removing the new request.  ``REQUEST_CONFIG`` leaves the ID live.  CREATE
-copyout failure leaves no ID, and CANCEL of an unknown ID returns ``-EINVAL``.
+``REQUEST_SUBMIT`` removes the ID under the same hold of the session lock that
+found it, so the ID may then be reused without the old submit removing the new
+request.  A submit that fails preparation, and every ``REQUEST_CONFIG``, leaves
+the ID live.  CREATE copyout failure leaves no ID, and CANCEL of an unknown ID
+returns ``-EINVAL``.
 
 Synchronous jobs return the final completion status.  Asynchronous jobs return
 a sync-file release fence and signal it with the final status.  Fence fd
