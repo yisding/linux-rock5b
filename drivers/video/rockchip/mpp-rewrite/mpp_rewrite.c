@@ -257,11 +257,6 @@ struct rk_mpp_codec_info_elem {
 	__u64 data;
 };
 
-struct rk_mpp_codec_info_state {
-	u32 flag;
-	u64 val;
-};
-
 enum rk_mpp_job_state {
 	RK_MPP_JOB_STAGED,
 	RK_MPP_JOB_ACTIVE,
@@ -400,7 +395,6 @@ struct rk_mpp_rkvenc_dchs_entry {
 	struct rk_mpp_job *job;
 	u64 val;
 	u8 txid_orig;
-	u8 rxid_orig;
 };
 
 struct rk_mpp_rkvdec2_link_part {
@@ -413,13 +407,7 @@ struct rk_mpp_rkvdec2_link_info {
 	u16 table_words;
 	u16 next_word;
 	u16 readback_word;
-	s16 debug_word;
-	s16 seg0_word;
-	s16 seg1_word;
-	s16 seg2_word;
-	s16 second_en_word;
 	u16 irq_status_word;
-	u16 cycle_word;
 	u8 write_part_count;
 	u8 read_part_count;
 	struct rk_mpp_rkvdec2_link_part write_parts[RK_MPP_RKVDEC_LINK_WRITE_PARTS];
@@ -786,7 +774,6 @@ struct rk_mpp_hw {
 	atomic_t power_count;
 	struct device_node *ccu_node;
 	struct list_head rkvdec_ccu_jobs;
-	u32 taskqueue_node;
 	u32 task_capacity;
 	u32 core_mask;
 	u32 rkvdec_ccu_mode;
@@ -1225,7 +1212,7 @@ struct rk_mpp_session {
 	struct device *explicit_map_dev;
 	struct rk_mpp_rcb_desc rcb_descs[RK_MPP_MAX_RCB_ELEMS];
 	u32 rcb_count;
-	struct rk_mpp_codec_info_state codec_info[RK_MPP_CODEC_INFO_MAX];
+	u64 codec_info[RK_MPP_CODEC_INFO_MAX];
 	bool initialized;
 };
 
@@ -1276,7 +1263,6 @@ struct rk_mpp_reg_image {
 	u32 binding_capacity;
 	struct rk_mpp_rcb_desc rcb_descs[RK_MPP_MAX_RCB_ELEMS];
 	u32 rcb_count;
-	u32 rkvdec_perf_sel[RK_MPP_RKVDEC_PERF_SEL_NUM];
 	bool translated;
 	/*
 	 * Register index that failed translation or offset apply, or -1.
@@ -1351,7 +1337,7 @@ struct rk_mpp_job {
 	struct mpp_request poll_req;
 	u16 trans_table[RK_MPP_MAX_REG_TRANS_NUM];
 	u32 trans_count;
-	struct rk_mpp_codec_info_state codec_info[RK_MPP_CODEC_INFO_MAX];
+	u64 codec_info[RK_MPP_CODEC_INFO_MAX];
 	/* Built before rk_mpp_job_submit() queues the job; only read after. */
 	struct rk_mpp_reg_image reg_image;
 	struct rk_mpp_reg_result reg_result;
@@ -2721,13 +2707,7 @@ static const struct rk_mpp_rkvdec2_link_info rk_mpp_rkvdec2_vdpu381_link_info = 
 	.table_words = 218,
 	.next_word = 0,
 	.readback_word = 1,
-	.debug_word = -1,
-	.seg0_word = -1,
-	.seg1_word = -1,
-	.seg2_word = -1,
-	.second_en_word = 8,
 	.irq_status_word = 180,
-	.cycle_word = 195,
 	.write_part_count = 6,
 	.read_part_count = 2,
 	.write_parts = {
@@ -4297,10 +4277,8 @@ static int rk_mpp_store_codec_info(struct rk_mpp_session *session,
 
 		if (type > 0 && type < limit &&
 		    flag > RK_MPP_CODEC_INFO_FLAG_NULL &&
-		    flag < RK_MPP_CODEC_INFO_FLAG_BUTT) {
-			session->codec_info[type].flag = flag;
-			session->codec_info[type].val = elems[i].data;
-		}
+		    flag < RK_MPP_CODEC_INFO_FLAG_BUTT)
+			session->codec_info[type] = elems[i].data;
 	}
 	mutex_unlock(&session->lock);
 
@@ -4519,17 +4497,6 @@ rk_mpp_rkvdec2_fill_link_table(const struct rk_mpp_reg_image *image,
 	table[info->next_word] = lower_32_bits(next_iova);
 	table[info->readback_word] = lower_32_bits(table_iova +
 		info->read_parts[0].table_word * sizeof(u32));
-	if (info->debug_word >= 0)
-		table[info->debug_word] = table[info->readback_word];
-	if (info->seg0_word >= 0)
-		table[info->seg0_word] = lower_32_bits(table_iova +
-			info->write_parts[0].table_word * sizeof(u32));
-	if (info->seg1_word >= 0)
-		table[info->seg1_word] = lower_32_bits(table_iova +
-			info->write_parts[1].table_word * sizeof(u32));
-	if (info->seg2_word >= 0)
-		table[info->seg2_word] = lower_32_bits(table_iova +
-			info->write_parts[2].table_word * sizeof(u32));
 
 	return 0;
 }
@@ -6078,23 +6045,14 @@ static void rk_mpp_store_codec_info_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_store_codec_info(&session, &req), 0);
 	KUNIT_EXPECT_EQ(test,
-			session.codec_info[RK_MPP_DEC_INFO_WIDTH].flag, 1U);
+			session.codec_info[RK_MPP_DEC_INFO_WIDTH], 1920ULL);
 	KUNIT_EXPECT_EQ(test,
-			session.codec_info[RK_MPP_DEC_INFO_WIDTH].val, 1920ULL);
+			session.codec_info[RK_MPP_DEC_INFO_HEIGHT], 1080ULL);
 	KUNIT_EXPECT_EQ(test,
-			session.codec_info[RK_MPP_DEC_INFO_HEIGHT].flag, 2U);
+			session.codec_info[RK_MPP_DEC_INFO_BITDEPTH], 10ULL);
+	KUNIT_EXPECT_EQ(test, session.codec_info[0], 0ULL);
 	KUNIT_EXPECT_EQ(test,
-			session.codec_info[RK_MPP_DEC_INFO_HEIGHT].val, 1080ULL);
-	KUNIT_EXPECT_EQ(test,
-			session.codec_info[RK_MPP_DEC_INFO_BITDEPTH].flag, 1U);
-	KUNIT_EXPECT_EQ(test,
-			session.codec_info[RK_MPP_DEC_INFO_BITDEPTH].val, 10ULL);
-	KUNIT_EXPECT_EQ(test, session.codec_info[0].flag, 0U);
-	KUNIT_EXPECT_EQ(test, session.codec_info[0].val, 0ULL);
-	KUNIT_EXPECT_EQ(test,
-			session.codec_info[RK_MPP_DEC_INFO_BUTT].flag, 0U);
-	KUNIT_EXPECT_EQ(test,
-			session.codec_info[RK_MPP_DEC_INFO_BUTT].val, 0ULL);
+			session.codec_info[RK_MPP_DEC_INFO_BUTT], 0ULL);
 }
 
 static void rk_mpp_dma_contiguous_span_kunit(struct kunit *test)
@@ -7450,9 +7408,7 @@ static void rk_mpp_rkvdec2_link_info_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, info->table_words, (u16)218);
 	KUNIT_EXPECT_EQ(test, info->next_word, (u16)0);
 	KUNIT_EXPECT_EQ(test, info->readback_word, (u16)1);
-	KUNIT_EXPECT_EQ(test, info->second_en_word, (s16)8);
 	KUNIT_EXPECT_EQ(test, info->irq_status_word, (u16)180);
-	KUNIT_EXPECT_EQ(test, info->cycle_word, (u16)195);
 	KUNIT_EXPECT_EQ(test, info->write_part_count, (u8)6);
 	KUNIT_EXPECT_EQ(test, info->read_part_count, (u8)2);
 
@@ -12382,13 +12338,13 @@ static void rk_mpp_rkvdec_rcb_width_gate_kunit(struct kunit *test)
 	rk_mpp_activation_init(job);
 	job->current_activation->selected_hw = hw;
 
-	job->codec_info[RK_MPP_DEC_INFO_WIDTH].val = 1919;
+	job->codec_info[RK_MPP_DEC_INFO_WIDTH] = 1919;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_rkvdec_rcb_enabled(job));
 
-	job->codec_info[RK_MPP_DEC_INFO_WIDTH].val = 1920;
+	job->codec_info[RK_MPP_DEC_INFO_WIDTH] = 1920;
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_rkvdec_rcb_enabled(job));
 
-	job->codec_info[RK_MPP_DEC_INFO_WIDTH].val = 0;
+	job->codec_info[RK_MPP_DEC_INFO_WIDTH] = 0;
 	hw->rcb_min_width = 0;
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_rkvdec_rcb_enabled(job));
 
@@ -12682,7 +12638,7 @@ static void rk_mpp_batch_session_snapshot_kunit(struct kunit *test)
 	session->trans_table[1] = 29;
 	session->rcb_descs[0].index = 4;
 	session->rcb_descs[0].size = 0x100;
-	session->codec_info[RK_MPP_DEC_INFO_WIDTH].val = 1920;
+	session->codec_info[RK_MPP_DEC_INFO_WIDTH] = 1920;
 	INIT_LIST_HEAD(&batch->jobs);
 	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_batch_release,
 					batch);
@@ -12700,22 +12656,22 @@ static void rk_mpp_batch_session_snapshot_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job0->reg_image.rcb_count, 1U);
 	KUNIT_EXPECT_EQ(test, job0->reg_image.rcb_descs[0].index, 4U);
 	KUNIT_EXPECT_EQ(test,
-			job0->codec_info[RK_MPP_DEC_INFO_WIDTH].val, 1920ULL);
+			job0->codec_info[RK_MPP_DEC_INFO_WIDTH], 1920ULL);
 
 	session->state_seq = 8;
 	session->trans_table[0] = 31;
-	session->codec_info[RK_MPP_DEC_INFO_WIDTH].val = 3840;
+	session->codec_info[RK_MPP_DEC_INFO_WIDTH] = 3840;
 	batch->cur_job = NULL;
 	job1 = rk_mpp_batch_get_job(batch, session);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(job1));
 	KUNIT_EXPECT_EQ(test, job0->session_seq, 7ULL);
 	KUNIT_EXPECT_EQ(test, job0->trans_table[0], (u16)17);
 	KUNIT_EXPECT_EQ(test,
-			job0->codec_info[RK_MPP_DEC_INFO_WIDTH].val, 1920ULL);
+			job0->codec_info[RK_MPP_DEC_INFO_WIDTH], 1920ULL);
 	KUNIT_EXPECT_EQ(test, job1->session_seq, 8ULL);
 	KUNIT_EXPECT_EQ(test, job1->trans_table[0], (u16)31);
 	KUNIT_EXPECT_EQ(test,
-			job1->codec_info[RK_MPP_DEC_INFO_WIDTH].val, 3840ULL);
+			job1->codec_info[RK_MPP_DEC_INFO_WIDTH], 3840ULL);
 
 	kunit_release_action(test, rk_mpp_kunit_batch_release, batch);
 	KUNIT_EXPECT_EQ(test, refcount_read(&session->refs), 1);
@@ -15256,7 +15212,7 @@ static bool rk_mpp_job_rkvdec_rcb_enabled(struct rk_mpp_job *job)
 	    !job->current_activation->selected_hw->rcb_min_width)
 		return true;
 
-	width = job->codec_info[RK_MPP_DEC_INFO_WIDTH].val;
+	width = job->codec_info[RK_MPP_DEC_INFO_WIDTH];
 
 	return width >= job->current_activation->selected_hw->rcb_min_width;
 }
@@ -15739,7 +15695,6 @@ static int rk_mpp_rkvenc2_dchs_patch(struct rk_mpp_job *job)
 	entry->job = job;
 	entry->val = ((u64)job->session->id << 32) | patched;
 	entry->txid_orig = txid_orig;
-	entry->rxid_orig = rxid_orig;
 	rk_mpp_job_resources(job)->rkvenc_dchs_core_id = core_id;
 	rk_mpp_job_resources(job)->rkvenc_dchs_active = true;
 	rk_mpp_job_resources(job)->rkvenc_dchs_value = patched;
@@ -21686,9 +21641,9 @@ static void rk_mpp_rkvdec2_prepare_ccu_regs(struct rk_mpp_job *job)
 	if (image->reg_words <= RK_MPP_RKVDEC_TIMEOUT_THRESHOLD_WORD)
 		return;
 
-	width = lower_32_bits(job->codec_info[RK_MPP_DEC_INFO_WIDTH].val);
-	height = lower_32_bits(job->codec_info[RK_MPP_DEC_INFO_HEIGHT].val);
-	bitdepth = lower_32_bits(job->codec_info[RK_MPP_DEC_INFO_BITDEPTH].val);
+	width = lower_32_bits(job->codec_info[RK_MPP_DEC_INFO_WIDTH]);
+	height = lower_32_bits(job->codec_info[RK_MPP_DEC_INFO_HEIGHT]);
+	bitdepth = lower_32_bits(job->codec_info[RK_MPP_DEC_INFO_BITDEPTH]);
 
 	timeout = rk_mpp_rkvdec2_ccu_timeout_threshold(width, height, bitdepth);
 	image->regs[RK_MPP_RKVDEC_TIMEOUT_THRESHOLD_WORD] = timeout;
@@ -25121,7 +25076,6 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 			     of_property_present(dev->of_node,
 						 "power-domains");
 	hw->irq = -1;
-	hw->taskqueue_node = U32_MAX;
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
@@ -25135,8 +25089,6 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	of_property_read_u32(dev->of_node, "rockchip,taskqueue-node",
-			     &hw->taskqueue_node);
 	of_property_read_u32(dev->of_node, "rockchip,task-capacity",
 			     &hw->task_capacity);
 	of_property_read_u32(dev->of_node, "rockchip,core-mask",
