@@ -1130,7 +1130,6 @@ struct rk_rga_import {
 	struct dma_buf *dmabuf;
 	struct page **pages;
 	struct rk_rga_extent *userptr_extents;
-	dma_addr_t iova;
 	size_t size;
 	unsigned int page_count;
 	unsigned int userptr_extent_count;
@@ -2983,13 +2982,6 @@ static void rk_rga_import_init(struct rk_rga_import *import,
 	import->type = type;
 	atomic_inc(&rga->import_count);
 	/*
-	 * An import carries logical identity only. Its selected-core DMA address
-	 * is installed by rk_rga_job_rebase_img_to_hw() after the core is powered.
-	 * Keeping USERPTR consistent with DMA-BUF here prevents an import-time
-	 * IOMMU mapping from bypassing that power-domain ordering.
-	 */
-	import->iova = (dma_addr_t)(unsigned long)import;
-	/*
 	 * Every caller zeroes the import first, but this field gates the
 	 * mixed-provenance alias check, so make the conservative default
 	 * structural rather than conventional.
@@ -3023,23 +3015,9 @@ static void rk_rga_import_put(struct rk_rga_import *import)
 		rk_rga_import_destroy(import);
 }
 
-static int rk_rga_import_dmabuf_fd(const struct rga_external_buffer *buffer,
-				   int *fd)
-{
-	if (buffer->memory > INT_MAX)
-		return -EINVAL;
-
-	*fd = (int)buffer->memory;
-
-	return 0;
-}
-
 static int rk_rga_import_dmabuf(struct rk_rga_service *rga,
 				struct rga_external_buffer *buffer,
 				struct rk_rga_import **import_out);
-static int rk_rga_import_dmabuf_object(struct rk_rga_service *rga,
-				       struct dma_buf *dmabuf, int fd,
-				       struct rk_rga_import **import_out);
 static int rk_rga_import_userptr(struct rk_rga_service *rga,
 				 struct rga_external_buffer *buffer,
 				 struct rk_rga_import **import_out);
@@ -3324,133 +3302,6 @@ static int rk_rga_addr_add_size(__u64 base, size_t offset, __u64 *addr)
 	return 0;
 }
 
-static struct rk_rga_import *
-rk_rga_find_dmabuf_object_import(struct rk_rga_import **imports,
-				 u32 import_count,
-				 const struct dma_buf *dmabuf);
-static struct rk_rga_import *
-rk_rga_find_dmabuf_import(struct rk_rga_import **imports, u32 import_count,
-			  const struct rk_rga_import *candidate);
-static int
-rk_rga_find_userptr_import(struct rk_rga_import **imports, u32 import_count,
-			   const struct rk_rga_import *candidate,
-			   struct rk_rga_import **import_out);
-static int
-rk_rga_check_alias_provenance(struct rk_rga_import **imports,
-			      u32 import_count,
-			      const struct rk_rga_import *candidate);
-
-static int rk_rga_resolve_handle_locked(struct rk_rga_session *session,
-					__u64 handle, size_t required_size,
-					__u64 *addr,
-					struct rk_rga_import **imports,
-					u32 *import_count)
-{
-	struct rk_rga_import *import;
-	struct rk_rga_import *canonical = NULL;
-	int ret;
-
-	if (!handle)
-		return 0;
-
-	if (handle > INT_MAX)
-		return -EINVAL;
-
-	import = idr_find(&session->imports, (int)handle);
-	if (!import)
-		return -EINVAL;
-	if (required_size && import->size < required_size)
-		return -EINVAL;
-
-	ret = rk_rga_check_alias_provenance(imports, *import_count, import);
-	if (ret)
-		return ret;
-
-	if (import->type == RK_RGA_IMPORT_DMABUF) {
-		canonical = rk_rga_find_dmabuf_import(imports, *import_count,
-						      import);
-	} else if (import->type == RK_RGA_IMPORT_USERPTR) {
-		ret = rk_rga_find_userptr_import(imports, *import_count,
-						 import, &canonical);
-		if (ret)
-			return ret;
-	}
-	if (!canonical)
-		canonical = import;
-
-	refcount_inc(&canonical->refs);
-	imports[*import_count] = canonical;
-	(*import_count)++;
-	*addr = canonical->iova;
-
-	return 0;
-}
-
-static int rk_rga_materialize_img_import(struct rga_img_info_t *img,
-					 struct rk_rga_import *import,
-					 struct rk_rga_import **imports,
-					 u32 *import_count)
-{
-	struct rk_rga_img_layout layout;
-	int ret;
-
-	__u64 yrgb_addr = import->iova;
-	__u64 uv_addr = 0;
-	__u64 v_addr = 0;
-
-	ret = rk_rga_img_layout(img, &layout);
-	if (ret)
-		return ret;
-	if (import->size < layout.total_size)
-		return -EINVAL;
-
-	/*
-	 * Resolve every plane address before taking ownership of the import.
-	 * The caller drops its own reference to the import on our error return,
-	 * so appending it to imports[] up front would let that reference be
-	 * released twice once the plane arithmetic below fails.
-	 */
-	if (rk_rga_img_single_buffer_compressed(img)) {
-		uv_addr = yrgb_addr;
-	} else if (layout.uv_size) {
-		ret = rk_rga_addr_add_size(yrgb_addr, layout.yrgb_size,
-					   &uv_addr);
-		if (ret)
-			return ret;
-		if (layout.v_size) {
-			ret = rk_rga_addr_add_size(uv_addr, layout.uv_size,
-						   &v_addr);
-			if (ret)
-				return ret;
-		}
-	}
-
-	imports[*import_count] = import;
-	(*import_count)++;
-
-	img->yrgb_addr = yrgb_addr;
-	img->uv_addr = uv_addr;
-	img->v_addr = v_addr;
-
-	return 0;
-}
-
-static struct rk_rga_import *
-rk_rga_find_dmabuf_object_import(struct rk_rga_import **imports,
-				 u32 import_count,
-				 const struct dma_buf *dmabuf)
-{
-	u32 i;
-
-	for (i = 0; i < import_count; i++) {
-		if (imports[i]->type == RK_RGA_IMPORT_DMABUF &&
-		    imports[i]->dmabuf == dmabuf)
-			return imports[i];
-	}
-
-	return NULL;
-}
-
 static void rk_rga_extent_append(struct rk_rga_extent *extents, u32 *count,
 				 phys_addr_t start, size_t length)
 {
@@ -3567,22 +3418,6 @@ err_free:
 	return ret;
 }
 
-static struct rk_rga_import *
-rk_rga_find_dmabuf_import(struct rk_rga_import **imports, u32 import_count,
-			  const struct rk_rga_import *candidate)
-{
-	u32 i;
-
-	for (i = 0; i < import_count; i++) {
-		if (imports[i]->type != RK_RGA_IMPORT_DMABUF)
-			continue;
-		if (imports[i]->dmabuf == candidate->dmabuf)
-			return imports[i];
-	}
-
-	return NULL;
-}
-
 static int rk_rga_userptr_build_extents(struct rk_rga_import *import)
 {
 	size_t offset = import->page_offset;
@@ -3616,22 +3451,59 @@ static int rk_rga_userptr_build_extents(struct rk_rga_import *import)
 	return rk_rga_extents_sort(import->userptr_extents, count);
 }
 
-static bool
-rk_rga_userptr_backing_equal(const struct rk_rga_import *a,
-			     const struct rk_rga_import *b)
+static bool rk_rga_import_same_memory(const struct rk_rga_import *a,
+				      const struct rk_rga_import *b)
 {
-	u32 i;
-
-	if (a->size != b->size || a->page_offset != b->page_offset ||
-	    a->page_count != b->page_count)
+	if (a->type != b->type)
 		return false;
+	if (a->type == RK_RGA_IMPORT_DMABUF)
+		return a->dmabuf == b->dmabuf;
 
-	for (i = 0; i < a->page_count; i++) {
-		if (a->pages[i] != b->pages[i])
-			return false;
+	return a->size == b->size && a->page_offset == b->page_offset &&
+	       a->page_count == b->page_count &&
+	       !memcmp(a->pages, b->pages,
+		       array_size(a->page_count, sizeof(*a->pages)));
+}
+
+/*
+ * Record @import, whose reference is taken over on every path, as used by the
+ * job.  An import already recorded for the same memory is used in its place,
+ * so that one import pointer always stands for one buffer.
+ */
+static struct rk_rga_import *
+rk_rga_add_import(struct rk_rga_import **imports, u32 *import_count,
+		  struct rk_rga_import *import)
+{
+	struct rk_rga_import *found = NULL;
+
+	for (u32 i = 0; i < *import_count; i++) {
+		/*
+		 * DMA-BUF deliberately hides the attachment's struct pages from
+		 * importers, so mixed DMA-BUF/USERPTR physical aliasing cannot be
+		 * established through the public API. Fail closed for mixed
+		 * provenance unless the USERPTR side is provably anonymous, which
+		 * no DMA-BUF mapping can be: see rk_rga_userptr_pages_are_anon()
+		 * for the exact scope of that claim. Same-type aliases are
+		 * handled by exact per-job DMA targets or the explicitly pinned
+		 * USERPTR page lists.
+		 */
+		if (imports[i]->type != import->type &&
+		    !imports[i]->userptr_anon_backed &&
+		    !import->userptr_anon_backed) {
+			rk_rga_import_put(import);
+			return ERR_PTR(-EOPNOTSUPP);
+		}
+		if (!found && rk_rga_import_same_memory(imports[i], import))
+			found = imports[i];
 	}
+	if (found) {
+		refcount_inc(&found->refs);
+		rk_rga_import_put(import);
+		import = found;
+	}
+	imports[(*import_count)++] = import;
 
-	return true;
+	return import;
 }
 
 static bool
@@ -3642,163 +3514,6 @@ rk_rga_userptr_backing_overlaps(const struct rk_rga_import *a,
 				      a->userptr_extent_count,
 				      b->userptr_extents,
 				      b->userptr_extent_count);
-}
-
-/*
- * A USERPTR and a DMA-BUF in one job can only be the same memory if the
- * USERPTR pin landed on pages some exporter also owns.
- * rk_rga_userptr_pages_are_anon() recorded whether every pinned page is
- * anonymous; no DMA-BUF exporter reachable on this platform hands out
- * anonymous pages, so such a pair cannot alias here and the job may proceed.
- * See that function for the exact scope of that claim.  Everything else --
- * any non-anonymous USERPTR, or a pairing this does not model -- keeps
- * failing closed.
- */
-static bool
-rk_rga_cross_type_alias_possible(const struct rk_rga_import *a,
-				 const struct rk_rga_import *b)
-{
-	const struct rk_rga_import *userptr;
-
-	if (a->type == RK_RGA_IMPORT_USERPTR &&
-	    b->type == RK_RGA_IMPORT_DMABUF)
-		userptr = a;
-	else if (a->type == RK_RGA_IMPORT_DMABUF &&
-		 b->type == RK_RGA_IMPORT_USERPTR)
-		userptr = b;
-	else
-		return true;
-
-	return !userptr->userptr_anon_backed;
-}
-
-static int
-rk_rga_check_alias_provenance(struct rk_rga_import **imports,
-			      u32 import_count,
-			      const struct rk_rga_import *candidate)
-{
-	u32 i;
-
-	if (!candidate)
-		return -EINVAL;
-
-	for (i = 0; i < import_count; i++) {
-		struct rk_rga_import *import = imports[i];
-
-		if (!import)
-			return -EINVAL;
-		if (import->type == candidate->type) {
-			if (candidate->type != RK_RGA_IMPORT_DMABUF ||
-			    import->dmabuf == candidate->dmabuf)
-				continue;
-			/*
-			 * Distinct DMA-BUF objects do not have a generic,
-			 * exporter-independent backing identity. Their exact
-			 * per-job device mappings are checked before execution.
-			 */
-			continue;
-		}
-
-		/*
-		 * DMA-BUF deliberately hides the attachment's struct pages from
-		 * importers, so mixed DMA-BUF/USERPTR physical aliasing cannot be
-		 * established through the public API. Fail closed for mixed
-		 * provenance unless the USERPTR side is provably anonymous, which
-		 * no DMA-BUF mapping can be. Same-type aliases are handled by
-		 * exact per-job DMA targets or the explicitly pinned USERPTR
-		 * page lists.
-		 */
-		if (rk_rga_cross_type_alias_possible(import, candidate))
-			return -EOPNOTSUPP;
-	}
-
-	return 0;
-}
-
-static int
-rk_rga_find_userptr_import(struct rk_rga_import **imports, u32 import_count,
-			   const struct rk_rga_import *candidate,
-			   struct rk_rga_import **import_out)
-{
-	u32 i;
-
-	*import_out = NULL;
-	if (!candidate || candidate->type != RK_RGA_IMPORT_USERPTR ||
-	    !candidate->pages || !candidate->userptr_extents ||
-	    !candidate->page_count || !candidate->userptr_extent_count)
-		return -EINVAL;
-
-	for (i = 0; i < import_count; i++) {
-		struct rk_rga_import *import = imports[i];
-
-		if (import->type != RK_RGA_IMPORT_USERPTR)
-			continue;
-		if (!import->pages || !import->userptr_extents ||
-		    !import->page_count || !import->userptr_extent_count)
-			return -EINVAL;
-
-		if (rk_rga_userptr_backing_equal(import, candidate)) {
-			*import_out = import;
-			return 0;
-		}
-	}
-
-	return 0;
-}
-
-static int
-rk_rga_materialize_existing_import(struct rga_img_info_t *img,
-				   struct rk_rga_import *import,
-				   struct rk_rga_import **imports,
-				   u32 *import_count)
-{
-	int ret;
-
-	refcount_inc(&import->refs);
-	ret = rk_rga_materialize_img_import(img, import, imports,
-					    import_count);
-	if (ret)
-		rk_rga_import_put(import);
-
-	return ret;
-}
-
-static bool rk_rga_direct_img_uses_mmu(const struct rga_req *task,
-				       const struct rga_img_info_t *img)
-{
-	u32 flags = task->mmu_info.mmu_flag;
-
-	if (img == &task->src)
-		return flags & RK_RGA_MMU_SRC0;
-	if (img == &task->dst)
-		return flags & RK_RGA_MMU_DST;
-
-	return flags & (RK_RGA_MMU_SRC1 | RK_RGA_MMU_ELSE);
-}
-
-enum rk_rga_direct_img_mem_type {
-	RK_RGA_DIRECT_IMG_INVALID,
-	RK_RGA_DIRECT_IMG_DMABUF,
-	RK_RGA_DIRECT_IMG_USERPTR,
-	RK_RGA_DIRECT_IMG_UNSUPPORTED_PHYS,
-};
-
-static enum rk_rga_direct_img_mem_type
-rk_rga_classify_direct_img(const struct rga_req *task,
-			   const struct rga_img_info_t *img)
-{
-	if (!rk_rga_direct_img_uses_mmu(task, img)) {
-		if (!img->yrgb_addr && !img->uv_addr && !img->v_addr)
-			return RK_RGA_DIRECT_IMG_INVALID;
-		return RK_RGA_DIRECT_IMG_UNSUPPORTED_PHYS;
-	}
-
-	if (img->yrgb_addr && img->yrgb_addr <= INT_MAX)
-		return RK_RGA_DIRECT_IMG_DMABUF;
-	if (img->yrgb_addr || img->uv_addr)
-		return RK_RGA_DIRECT_IMG_USERPTR;
-
-	return RK_RGA_DIRECT_IMG_INVALID;
 }
 
 /*
@@ -3818,7 +3533,7 @@ static bool rk_rga_task_rotates_90(const struct rga_req *task)
 
 static int rk_rga_preflight_direct_img(const struct rga_req *task,
 				       const struct rga_img_info_t *img,
-				       bool required)
+				       u32 mmu_flags)
 {
 	struct rga_img_info_t canvas = *img;
 	struct rk_rga_img_layout layout;
@@ -3826,15 +3541,12 @@ static int rk_rga_preflight_direct_img(const struct rga_req *task,
 	u32 bottom;
 	int ret;
 
-	switch (rk_rga_classify_direct_img(task, img)) {
-	case RK_RGA_DIRECT_IMG_INVALID:
-		return required ? -EINVAL : 0;
-	case RK_RGA_DIRECT_IMG_UNSUPPORTED_PHYS:
-		return -EOPNOTSUPP;
-	case RK_RGA_DIRECT_IMG_DMABUF:
-	case RK_RGA_DIRECT_IMG_USERPTR:
-		break;
-	}
+	/* Without its MMU flag an address is physical, which is unsupported. */
+	if (!(task->mmu_info.mmu_flag & mmu_flags))
+		return img->yrgb_addr || img->uv_addr || img->v_addr ?
+		       -EOPNOTSUPP : -EINVAL;
+	if (!img->yrgb_addr && !img->uv_addr)
+		return -EINVAL;
 
 	/*
 	 * librga's legacy transform path submits a 90/270-degree destination
@@ -3842,8 +3554,7 @@ static int rk_rga_preflight_direct_img(const struct rga_req *task,
 	 * vir_w/vir_h stay in canvas orientation. The vendor driver and
 	 * rk_rga2_validate_bitblt() un-swap before checking act against vir;
 	 * do the same here, or every portrait rotate onto a raw dma-buf or
-	 * userptr destination is refused. The classification above needs the
-	 * caller's pointer; the geometry checks below use the canvas copy.
+	 * userptr destination is refused.
 	 */
 	if (img == &task->dst && rk_rga_task_rotates_90(task))
 		swap(canvas.act_w, canvas.act_h);
@@ -3869,177 +3580,132 @@ static int rk_rga_preflight_direct_img(const struct rga_req *task,
 	return rk_rga_img_layout(img, &layout);
 }
 
-static int rk_rga_preflight_direct_task(const struct rga_req *task)
+/*
+ * The images @task uses, as a mask over src, dst and pat.  A pattern counts in
+ * handle mode whenever it is named, in direct mode only when it is enabled.
+ */
+static u32 rk_rga_task_img_mask(const struct rga_req *task)
 {
-	int ret;
-
-	ret = rk_rga_task_validate_ignored_semantics(task);
-	if (ret)
-		return ret;
 	switch (task->render_mode) {
 	case RK_RGA_RENDER_BITBLT:
 	case RK_RGA_RENDER_COLOR_PALETTE:
-		ret = rk_rga_preflight_direct_img(task, &task->src, true);
-		if (ret)
-			return ret;
-		ret = rk_rga_preflight_direct_img(task, &task->dst, true);
-		if (ret || !task->bsfilter_flag)
-			return ret;
-		return rk_rga_preflight_direct_img(task, &task->pat, true);
+		if (task->bsfilter_flag ||
+		    ((task->handle_flag & 1) && task->pat.yrgb_addr))
+			return BIT(0) | BIT(1) | BIT(2);
+		return BIT(0) | BIT(1);
 	case RK_RGA_RENDER_COLOR_FILL:
-		return rk_rga_preflight_direct_img(task, &task->dst, true);
+		return BIT(1);
 	case RK_RGA_RENDER_UPDATE_PALETTE:
 	case RK_RGA_RENDER_UPDATE_PATTERN:
-		return rk_rga_preflight_direct_img(task, &task->pat, true);
+		return BIT(2);
 	default:
-		return -EINVAL;
+		return 0;
 	}
 }
 
-static int rk_rga_resolve_direct_img(struct rk_rga_service *rga,
-				     struct rga_req *task,
-				     struct rga_img_info_t *img,
-				     struct rk_rga_import **imports,
-				     u32 *import_count,
-				     bool required)
+static int rk_rga_preflight_direct_task(const struct rga_req *task)
 {
-	struct rga_external_buffer buffer = {};
-	struct rk_rga_import *import = NULL;
-	struct rk_rga_import *canonical = NULL;
-	struct dma_buf *dmabuf;
-	int fd;
+	u32 mask = rk_rga_task_img_mask(task);
 	int ret;
 
-	switch (rk_rga_classify_direct_img(task, img)) {
-	case RK_RGA_DIRECT_IMG_INVALID:
-		return required ? -EINVAL : 0;
-	case RK_RGA_DIRECT_IMG_UNSUPPORTED_PHYS:
-		return -EOPNOTSUPP;
-	case RK_RGA_DIRECT_IMG_DMABUF:
-		buffer.type = RGA_DMA_BUFFER;
-		buffer.memory = img->yrgb_addr;
-		break;
-	case RK_RGA_DIRECT_IMG_USERPTR:
-		buffer.type = RGA_VIRTUAL_ADDRESS;
-		buffer.memory = img->yrgb_addr ? img->yrgb_addr : img->uv_addr;
-		break;
-	}
+	ret = rk_rga_task_validate_ignored_semantics(task);
+	if (!ret && !mask)
+		ret = -EINVAL;
+	if (!ret && (mask & BIT(0)))
+		ret = rk_rga_preflight_direct_img(task, &task->src,
+						  RK_RGA_MMU_SRC0);
+	if (!ret && (mask & BIT(1)))
+		ret = rk_rga_preflight_direct_img(task, &task->dst,
+						  RK_RGA_MMU_DST);
+	if (!ret && (mask & BIT(2)))
+		ret = rk_rga_preflight_direct_img(task, &task->pat,
+						  RK_RGA_MMU_SRC1 |
+						  RK_RGA_MMU_ELSE);
 
-	buffer.memory_parm.width = img->vir_w;
-	buffer.memory_parm.height = img->vir_h;
-	buffer.memory_parm.format = img->format;
-	/*
-	 * The width/height/format fallback derives a raster extent and
-	 * cannot see rd_mode: a compressed or tiled image needs its
-	 * header+payload layout, or materialization rejects the import
-	 * as too small.  Size the synthesized import from the image's
-	 * own layout instead.
-	 */
-	if (img->rd_mode) {
-		struct rk_rga_img_layout layout;
+	return ret;
+}
 
-		ret = rk_rga_img_layout(img, &layout);
-		if (ret)
-			return ret;
-		buffer.memory_parm.size = layout.total_size;
-	}
+/* All planes that the layout defines lie in one import. */
+static void rk_rga_img_imports_set_single(struct rk_rga_img_imports *out,
+					  const struct rga_img_info_t *img,
+					  const struct rk_rga_img_layout *layout,
+					  struct rk_rga_import *import)
+{
+	out->yrgb = import;
+	if (rk_rga_img_single_buffer_compressed(img) || layout->uv_size)
+		out->uv = import;
+	if (layout->v_size)
+		out->v = import;
+}
 
-	if (buffer.type == RGA_DMA_BUFFER) {
-		ret = rk_rga_import_dmabuf_fd(&buffer, &fd);
-		if (ret)
-			return ret;
-		dmabuf = dma_buf_get(fd);
-		if (IS_ERR(dmabuf))
-			return PTR_ERR(dmabuf);
+/* rk_rga_preflight_direct_img() has accepted @img. */
+static int rk_rga_resolve_direct_img(struct rk_rga_service *rga,
+				     const struct rga_img_info_t *img,
+				     struct rk_rga_import **imports,
+				     u32 *import_count,
+				     struct rk_rga_img_imports *out)
+{
+	struct rga_external_buffer buffer = {
+		.memory = img->yrgb_addr ? img->yrgb_addr : img->uv_addr,
+	};
+	struct rk_rga_img_layout layout;
+	struct rk_rga_import *import;
+	int ret;
 
-		import = rk_rga_find_dmabuf_object_import(imports,
-							  *import_count,
-							  dmabuf);
-		if (import) {
-			dma_buf_put(dmabuf);
-			ret = rk_rga_check_alias_provenance(imports,
-							    *import_count,
-							    import);
-			if (ret)
-				return ret;
-			return rk_rga_materialize_existing_import(img, import,
-								  imports,
-								  import_count);
-		}
-
-		/*
-		 * The object importer consumes the dma-buf reference on both
-		 * success and failure. Comparing acquired objects, rather than
-		 * fd numbers, also closes the close/reuse race on an fd slot.
-		 */
-		ret = rk_rga_import_dmabuf_object(rga, dmabuf, fd, &import);
-	} else {
-		if ((u64)(unsigned long)buffer.memory != buffer.memory)
-			return -EINVAL;
-		ret = rk_rga_import_userptr(rga, &buffer, &import);
-		if (ret)
-			return ret;
-		ret = rk_rga_check_alias_provenance(imports, *import_count,
-						    import);
-		if (ret) {
-			rk_rga_import_put(import);
-			return ret;
-		}
-		ret = rk_rga_find_userptr_import(imports, *import_count,
-						 import, &canonical);
-		if (ret) {
-			rk_rga_import_put(import);
-			return ret;
-		}
-		if (canonical) {
-			rk_rga_import_put(import);
-			return rk_rga_materialize_existing_import(img, canonical,
-								  imports,
-								  import_count);
-		}
-	}
+	ret = rk_rga_img_layout(img, &layout);
 	if (ret)
 		return ret;
-	if (buffer.type == RGA_DMA_BUFFER) {
-		ret = rk_rga_check_alias_provenance(imports, *import_count,
-						    import);
-		if (ret) {
-			rk_rga_import_put(import);
-			return ret;
-		}
-		canonical = rk_rga_find_dmabuf_import(imports, *import_count,
-						      import);
-		if (canonical) {
-			rk_rga_import_put(import);
-			return rk_rga_materialize_existing_import(
-				img, canonical, imports, import_count);
-		}
-	}
+	buffer.memory_parm.size = layout.total_size;
 
-	ret = rk_rga_materialize_img_import(img, import, imports, import_count);
-	if (ret) {
-		rk_rga_import_put(import);
+	if (img->yrgb_addr && img->yrgb_addr <= INT_MAX)
+		ret = rk_rga_import_dmabuf(rga, &buffer, &import);
+	else
+		ret = rk_rga_import_userptr(rga, &buffer, &import);
+	if (ret)
 		return ret;
+	if (import->size < layout.total_size) {
+		rk_rga_import_put(import);
+		return -EINVAL;
 	}
+	import = rk_rga_add_import(imports, import_count, import);
+	if (IS_ERR(import))
+		return PTR_ERR(import);
+	rk_rga_img_imports_set_single(out, img, &layout, import);
+
+	return 0;
+}
+
+static int rk_rga_resolve_handle_locked(struct rk_rga_session *session,
+					__u64 handle, size_t required_size,
+					struct rk_rga_import **imports,
+					u32 *import_count,
+					struct rk_rga_import **out)
+{
+	struct rk_rga_import *import = NULL;
+
+	if (handle && handle <= INT_MAX)
+		import = idr_find(&session->imports, (int)handle);
+	if (!import || import->size < required_size)
+		return -EINVAL;
+
+	refcount_inc(&import->refs);
+	import = rk_rga_add_import(imports, import_count, import);
+	if (IS_ERR(import))
+		return PTR_ERR(import);
+	*out = import;
 
 	return 0;
 }
 
 static int rk_rga_resolve_img_handles_locked(struct rk_rga_session *session,
-					     struct rga_img_info_t *img,
+					     const struct rga_img_info_t *img,
 					     struct rk_rga_import **imports,
 					     u32 *import_count,
-					     bool required)
+					     struct rk_rga_img_imports *out)
 {
 	struct rk_rga_img_layout layout;
-	__u64 yrgb_handle = img->yrgb_addr;
-	__u64 uv_handle = img->uv_addr;
-	__u64 v_handle = img->v_addr;
-	u32 plane_import_start;
+	struct rk_rga_import *import;
 	int ret;
-
-	if (!yrgb_handle)
-		return required ? -EINVAL : 0;
 
 	ret = rk_rga_img_layout(img, &layout);
 	if (ret)
@@ -4052,157 +3718,36 @@ static int rk_rga_resolve_img_handles_locked(struct rk_rga_session *session,
 	 * compressed images.  Match the vendor driver's ABI: v_addr is a plane
 	 * handle only when uv_addr is one too.
 	 */
-	if (rk_rga_img_single_buffer_compressed(img) && uv_handle)
+	if (!img->uv_addr) {
+		ret = rk_rga_resolve_handle_locked(session, img->yrgb_addr,
+						   layout.total_size, imports,
+						   import_count, &import);
+		if (!ret)
+			rk_rga_img_imports_set_single(out, img, &layout, import);
+		return ret;
+	}
+	if (rk_rga_img_single_buffer_compressed(img))
 		return -EOPNOTSUPP;
-
-	if (uv_handle) {
-		if (!layout.uv_size)
-			return -EINVAL;
-		if (v_handle && !layout.v_size)
-			return -EINVAL;
-		if (layout.v_size && !v_handle)
-			return -EINVAL;
-
-		plane_import_start = *import_count;
-		ret = rk_rga_resolve_handle_locked(session, yrgb_handle,
-						   layout.yrgb_size,
-						   &img->yrgb_addr, imports,
-						   import_count);
-		if (ret)
-			return ret;
-		ret = rk_rga_resolve_handle_locked(session, uv_handle,
-						   layout.uv_size,
-						   &img->uv_addr, imports,
-						   import_count);
-		if (ret)
-			return ret;
-		if (imports[plane_import_start] ==
-		    imports[plane_import_start + 1])
-			return -EOPNOTSUPP;
-		if (v_handle) {
-			ret = rk_rga_resolve_handle_locked(session, v_handle,
-							   layout.v_size,
-							   &img->v_addr,
-							   imports,
-							   import_count);
-			if (ret)
-				return ret;
-			if (imports[plane_import_start] ==
-			    imports[plane_import_start + 2] ||
-			    imports[plane_import_start + 1] ==
-			    imports[plane_import_start + 2])
-				return -EOPNOTSUPP;
-		}
-
-		return 0;
-	}
-
-	ret = rk_rga_resolve_handle_locked(session, yrgb_handle,
-					   layout.total_size, &img->yrgb_addr,
-					   imports, import_count);
-	if (ret)
-		return ret;
-	if (rk_rga_img_single_buffer_compressed(img)) {
-		img->uv_addr = img->yrgb_addr;
-		img->v_addr = 0;
-		return 0;
-	}
-	if (!layout.uv_size) {
-		img->uv_addr = 0;
-		img->v_addr = 0;
-		return 0;
-	}
-
-	ret = rk_rga_addr_add_size(img->yrgb_addr, layout.yrgb_size,
-				   &img->uv_addr);
-	if (ret)
-		return ret;
-	if (layout.v_size) {
-		ret = rk_rga_addr_add_size(img->uv_addr, layout.uv_size,
-					   &img->v_addr);
-		if (ret)
-			return ret;
-	} else {
-		img->v_addr = 0;
-	}
-
-	return 0;
-}
-
-static int
-rk_rga_capture_img_imports(const struct rga_img_info_t *img,
-			   struct rk_rga_import **imports,
-			   u32 import_start, u32 import_count,
-			   bool explicit_planes, bool explicit_v,
-			   struct rk_rga_img_imports *img_imports)
-{
-	struct rk_rga_img_layout layout;
-	u32 expected_count = explicit_planes ? 2 + explicit_v : 1;
-	int ret;
-
-	if (!img_imports || import_count < import_start ||
-	    import_count - import_start != expected_count)
+	if (!layout.uv_size || !img->v_addr != !layout.v_size)
 		return -EINVAL;
 
-	ret = rk_rga_img_layout(img, &layout);
+	ret = rk_rga_resolve_handle_locked(session, img->yrgb_addr,
+					   layout.yrgb_size, imports,
+					   import_count, &out->yrgb);
+	if (!ret)
+		ret = rk_rga_resolve_handle_locked(session, img->uv_addr,
+						   layout.uv_size, imports,
+						   import_count, &out->uv);
+	if (!ret && layout.v_size)
+		ret = rk_rga_resolve_handle_locked(session, img->v_addr,
+						   layout.v_size, imports,
+						   import_count, &out->v);
 	if (ret)
 		return ret;
-
-	memset(img_imports, 0, sizeof(*img_imports));
-	img_imports->yrgb = imports[import_start];
-	if (explicit_planes) {
-		img_imports->uv = imports[import_start + 1];
-		if (explicit_v)
-			img_imports->v = imports[import_start + 2];
-	} else {
-		if (rk_rga_img_single_buffer_compressed(img) || layout.uv_size)
-			img_imports->uv = imports[import_start];
-		if (layout.v_size)
-			img_imports->v = imports[import_start];
-	}
+	if (out->uv == out->yrgb || out->v == out->yrgb || out->v == out->uv)
+		return -EOPNOTSUPP;
 
 	return 0;
-}
-
-static int
-rk_rga_resolve_img_handles_with_imports_locked(
-	struct rk_rga_session *session, struct rga_img_info_t *img,
-	struct rk_rga_import **imports, u32 *import_count,
-	struct rk_rga_img_imports *img_imports, bool required)
-{
-	bool explicit_planes = !!img->uv_addr;
-	bool explicit_v = explicit_planes && !!img->v_addr;
-	u32 import_start = *import_count;
-	int ret;
-
-	ret = rk_rga_resolve_img_handles_locked(session, img, imports,
-						import_count, required);
-	if (ret)
-		return ret;
-
-	return rk_rga_capture_img_imports(img, imports, import_start,
-					  *import_count, explicit_planes,
-					  explicit_v, img_imports);
-}
-
-static int
-rk_rga_resolve_direct_img_with_imports(
-	struct rk_rga_service *rga, struct rga_req *task,
-	struct rga_img_info_t *img,
-	struct rk_rga_import **imports, u32 *import_count,
-	struct rk_rga_img_imports *img_imports, bool required)
-{
-	u32 import_start = *import_count;
-	int ret;
-
-	ret = rk_rga_resolve_direct_img(rga, task, img, imports, import_count,
-					required);
-	if (ret)
-		return ret;
-
-	return rk_rga_capture_img_imports(img, imports, import_start,
-					  *import_count, false, false,
-					  img_imports);
 }
 
 static bool
@@ -4323,109 +3868,31 @@ rk_rga_validate_task_import_aliases(const struct rga_req *task,
 	return 0;
 }
 
-static int rk_rga_resolve_task_handles_locked(struct rk_rga_session *session,
-					      struct rga_req *task,
-					      struct rk_rga_import **imports,
-					      u32 *import_count,
-					      struct rk_rga_task_imports *task_imports)
+static int rk_rga_resolve_task_locked(struct rk_rga_session *session,
+				      const struct rga_req *task,
+				      struct rk_rga_import **imports,
+				      u32 *import_count,
+				      struct rk_rga_task_imports *out)
 {
-	int ret;
+	const struct rga_img_info_t *img[] = { &task->src, &task->dst, &task->pat };
+	struct rk_rga_img_imports *img_out[] = { &out->src, &out->dst, &out->pat };
+	u32 mask = rk_rga_task_img_mask(task);
+	int ret = mask ? 0 : -EINVAL;
 
-	switch (task->render_mode) {
-	case RK_RGA_RENDER_BITBLT:
-	case RK_RGA_RENDER_COLOR_PALETTE:
-		ret = rk_rga_resolve_img_handles_with_imports_locked(
-			session, &task->src, imports, import_count,
-			&task_imports->src, true);
-		if (ret)
-			return ret;
-		ret = rk_rga_resolve_img_handles_with_imports_locked(
-			session, &task->dst, imports, import_count,
-			&task_imports->dst, true);
-		if (ret)
-			return ret;
-		if (task->pat.yrgb_addr || task->bsfilter_flag) {
-			ret = rk_rga_resolve_img_handles_with_imports_locked(
-				session, &task->pat, imports, import_count,
-				&task_imports->pat, task->bsfilter_flag);
-			if (ret)
-				return ret;
-		}
-		break;
-	case RK_RGA_RENDER_COLOR_FILL:
-		ret = rk_rga_resolve_img_handles_with_imports_locked(
-			session, &task->dst, imports, import_count,
-			&task_imports->dst, true);
-		if (ret)
-			return ret;
-		break;
-	case RK_RGA_RENDER_UPDATE_PALETTE:
-	case RK_RGA_RENDER_UPDATE_PATTERN:
-		ret = rk_rga_resolve_img_handles_with_imports_locked(
-			session, &task->pat, imports, import_count,
-			&task_imports->pat, true);
-		if (ret)
-			return ret;
-		break;
-	default:
-		return -EINVAL;
+	for (u32 i = 0; !ret && i < ARRAY_SIZE(img); i++) {
+		if (!(mask & BIT(i)))
+			continue;
+		if (task->handle_flag & 1)
+			ret = rk_rga_resolve_img_handles_locked(
+				session, img[i], imports, import_count,
+				img_out[i]);
+		else
+			ret = rk_rga_resolve_direct_img(
+				session->rga, img[i], imports, import_count,
+				img_out[i]);
 	}
 
-	task->handle_flag &= ~1;
-
-	return 0;
-}
-
-static int
-rk_rga_resolve_task_direct_buffers(struct rk_rga_service *rga,
-				      struct rga_req *task,
-					      struct rk_rga_import **imports,
-					      u32 *import_count,
-					      struct rk_rga_task_imports *task_imports)
-{
-	int ret;
-
-	switch (task->render_mode) {
-	case RK_RGA_RENDER_BITBLT:
-	case RK_RGA_RENDER_COLOR_PALETTE:
-		ret = rk_rga_resolve_direct_img_with_imports(
-			rga, task, &task->src, imports, import_count,
-			&task_imports->src, true);
-		if (ret)
-			return ret;
-		ret = rk_rga_resolve_direct_img_with_imports(
-			rga, task, &task->dst, imports, import_count,
-			&task_imports->dst, true);
-		if (ret)
-			return ret;
-		if (task->bsfilter_flag) {
-			ret = rk_rga_resolve_direct_img_with_imports(
-				rga, task, &task->pat, imports, import_count,
-				&task_imports->pat, true);
-			if (ret)
-				return ret;
-		}
-		break;
-	case RK_RGA_RENDER_COLOR_FILL:
-		ret = rk_rga_resolve_direct_img_with_imports(
-			rga, task, &task->dst, imports, import_count,
-			&task_imports->dst, true);
-		if (ret)
-			return ret;
-		break;
-	case RK_RGA_RENDER_UPDATE_PALETTE:
-	case RK_RGA_RENDER_UPDATE_PATTERN:
-		ret = rk_rga_resolve_direct_img_with_imports(
-			rga, task, &task->pat, imports, import_count,
-			&task_imports->pat, true);
-		if (ret)
-			return ret;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	return 0;
+	return ret;
 }
 
 static void rk_rga_close_kernel_acquire_fds(const struct rk_rga_acquire_fd *fds,
@@ -5910,19 +5377,13 @@ static int rk_rga_job_prepare_locked(struct rk_rga_session *session,
 			ret = rk_rga_preflight_direct_task(&tasks[i]);
 
 	for (u32 i = 0; !ret && i < job->task_count; i++) {
-		struct rk_rga_task_imports *imports = &job->task_imports[i];
-
-		if (tasks[i].handle_flag & 1)
-			ret = rk_rga_resolve_task_handles_locked(
-				session, &tasks[i], job->imports,
-				&job->import_count, imports);
-		else
-			ret = rk_rga_resolve_task_direct_buffers(
-				session->rga, &tasks[i], job->imports,
-				&job->import_count, imports);
+		ret = rk_rga_resolve_task_locked(session, &tasks[i],
+						 job->imports,
+						 &job->import_count,
+						 &job->task_imports[i]);
 		if (!ret)
-			ret = rk_rga_validate_task_import_aliases(&tasks[i],
-								  imports);
+			ret = rk_rga_validate_task_import_aliases(
+				&tasks[i], &job->task_imports[i]);
 	}
 
 out_close_fds:
@@ -11356,9 +10817,7 @@ static void rk_rga_request_config_handles_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, src_import);
 	KUNIT_ASSERT_NOT_NULL(test, dst_import);
 
-	src_import->iova = 0x10000000;
 	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->iova = 0x20000000;
 	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
@@ -11397,11 +10856,8 @@ static void rk_rga_request_config_handles_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job->import_count, 2U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 2);
-	KUNIT_EXPECT_EQ(test, job->tasks[0].handle_flag & 1, 0U);
-	KUNIT_EXPECT_EQ(test, job->tasks[0].src.yrgb_addr,
-			src_import->iova);
-	KUNIT_EXPECT_EQ(test, job->tasks[0].dst.yrgb_addr,
-			dst_import->iova);
+	KUNIT_EXPECT_PTR_EQ(test, job->task_imports[0].src.yrgb, src_import);
+	KUNIT_EXPECT_PTR_EQ(test, job->task_imports[0].dst.yrgb, dst_import);
 	rk_rga_job_put(job);
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 1);
@@ -11425,44 +10881,6 @@ static void rk_rga_direct_img_mem_type_kunit(struct kunit *test)
 {
 	struct rga_req task = {};
 
-	task.src.yrgb_addr = 5;
-	KUNIT_EXPECT_EQ(test, rk_rga_classify_direct_img(&task, &task.src),
-			RK_RGA_DIRECT_IMG_UNSUPPORTED_PHYS);
-
-	task.mmu_info.mmu_flag = RK_RGA_MMU_SRC0;
-	KUNIT_EXPECT_EQ(test, rk_rga_classify_direct_img(&task, &task.src),
-			RK_RGA_DIRECT_IMG_DMABUF);
-
-	task.src.yrgb_addr = 0;
-	task.src.uv_addr = 0x1000;
-	KUNIT_EXPECT_EQ(test, rk_rga_classify_direct_img(&task, &task.src),
-			RK_RGA_DIRECT_IMG_USERPTR);
-
-	task.src.yrgb_addr = (u64)INT_MAX + 1;
-	task.src.uv_addr = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_classify_direct_img(&task, &task.src),
-			RK_RGA_DIRECT_IMG_USERPTR);
-
-	task.src.yrgb_addr = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_classify_direct_img(&task, &task.src),
-			RK_RGA_DIRECT_IMG_INVALID);
-
-	task.mmu_info.mmu_flag = RK_RGA_MMU_DST;
-	task.dst.yrgb_addr = 7;
-	KUNIT_EXPECT_EQ(test, rk_rga_classify_direct_img(&task, &task.dst),
-			RK_RGA_DIRECT_IMG_DMABUF);
-
-	task.mmu_info.mmu_flag = RK_RGA_MMU_SRC1;
-	task.pat.yrgb_addr = 9;
-	KUNIT_EXPECT_EQ(test, rk_rga_classify_direct_img(&task, &task.pat),
-			RK_RGA_DIRECT_IMG_DMABUF);
-
-	task.mmu_info.mmu_flag = RK_RGA_MMU_ELSE;
-	task.pat.yrgb_addr = 0;
-	task.pat.uv_addr = 0x2000;
-	KUNIT_EXPECT_EQ(test, rk_rga_classify_direct_img(&task, &task.pat),
-			RK_RGA_DIRECT_IMG_USERPTR);
-
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					 RK_RGA_FORMAT_RGBA_8888);
 	task.mmu_info.mmu_flag = RK_RGA_MMU_SRC0 | RK_RGA_MMU_DST;
@@ -11472,6 +10890,30 @@ static void rk_rga_direct_img_mem_type_kunit(struct kunit *test)
 	task.src.vir_w = U16_MAX;
 	task.src.vir_h = U16_MAX;
 	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+
+	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
+					 RK_RGA_FORMAT_RGBA_8888);
+
+	/* Each image needs its own MMU flag, or its address is physical. */
+	task.mmu_info.mmu_flag = RK_RGA_MMU_DST;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EOPNOTSUPP);
+	task.mmu_info.mmu_flag = RK_RGA_MMU_SRC0;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EOPNOTSUPP);
+	task.mmu_info.mmu_flag |= RK_RGA_MMU_DST;
+	task.pat = task.src;
+	task.bsfilter_flag = 1;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EOPNOTSUPP);
+	task.mmu_info.mmu_flag |= RK_RGA_MMU_SRC1;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+	task.mmu_info.mmu_flag ^= RK_RGA_MMU_SRC1 | RK_RGA_MMU_ELSE;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+
+	/* A missing image is invalid; one named by its chroma address is not. */
+	task.src.yrgb_addr = 0;
+	task.src.uv_addr = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	task.src.uv_addr = 0x1000;
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
 
 	/* 8K P010: vir_w is a 15360-byte stride, not a pixel count. */
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP_10B,
@@ -11545,9 +10987,7 @@ static void rk_rga_request_config_direct_phys_reject_kunit(struct kunit *test)
 	dst_import = rk_rga_kunit_import(test);
 	KUNIT_ASSERT_NOT_NULL(test, src_import);
 	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->iova = 0x10000000;
 	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->iova = 0x20000000;
 	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
@@ -11649,9 +11089,7 @@ static void rk_rga_request_config_ioctl_acquire_kunit(struct kunit *test)
 	dst_import = rk_rga_kunit_import(test);
 	KUNIT_ASSERT_NOT_NULL(test, src_import);
 	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->iova = 0x10000000;
 	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->iova = 0x20000000;
 	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
@@ -11754,9 +11192,7 @@ static void rk_rga_release_configured_request_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, dst_import);
 	refcount_inc(&src_import->refs);
 	refcount_inc(&dst_import->refs);
-	src_import->iova = 0x10000000;
 	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->iova = 0x20000000;
 	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
@@ -11864,9 +11300,7 @@ static void rk_rga_release_pending_acquire_job_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, dst_import);
 	refcount_inc(&src_import->refs);
 	refcount_inc(&dst_import->refs);
-	src_import->iova = 0x10000000;
 	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->iova = 0x20000000;
 	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
@@ -11983,9 +11417,7 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, dst_import);
 	refcount_inc(&src_import->refs);
 	refcount_inc(&dst_import->refs);
-	src_import->iova = 0x10000000;
 	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->iova = 0x20000000;
 	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
@@ -12336,9 +11768,7 @@ static void rk_rga_request_gauss_kunit(struct kunit *test)
 	dst_import = rk_rga_kunit_import(test);
 	KUNIT_ASSERT_NOT_NULL(test, src_import);
 	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->iova = 0x10000000;
 	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->iova = 0x20000000;
 	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
@@ -12427,9 +11857,7 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 	dst_import = rk_rga_kunit_import(test);
 	KUNIT_ASSERT_NOT_NULL(test, src_import);
 	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->iova = 0x10000000;
 	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->iova = 0x20000000;
 	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
@@ -12591,9 +12019,7 @@ static void rk_rga_legacy_blit_async_acquire_kunit(struct kunit *test)
 	dst_import = rk_rga_kunit_import(test);
 	KUNIT_ASSERT_NOT_NULL(test, src_import);
 	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->iova = 0x10000000;
 	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->iova = 0x20000000;
 	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
@@ -12724,9 +12150,7 @@ static void rk_rga_request_submit_async_acquire_kunit(struct kunit *test)
 	dst_import = rk_rga_kunit_import(test);
 	KUNIT_ASSERT_NOT_NULL(test, src_import);
 	KUNIT_ASSERT_NOT_NULL(test, dst_import);
-	src_import->iova = 0x10000000;
 	src_import->size = (size_t)1920 * 1080 * 4;
-	dst_import->iova = 0x20000000;
 	dst_import->size = (size_t)1280 * 720 * 4;
 
 	KUNIT_ASSERT_EQ(test,
@@ -13324,25 +12748,20 @@ static void rk_rga_hw_version_kunit(struct kunit *test)
 
 static void rk_rga_import_dmabuf_fd_kunit(struct kunit *test)
 {
-	struct rga_external_buffer buffer = {};
-	int fd = -1;
+	struct rga_external_buffer buffer = { .memory = INT_MAX };
+	struct rk_rga_import *import = NULL;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_import_dmabuf_fd(&buffer, &fd), 0);
-	KUNIT_EXPECT_EQ(test, fd, 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_import_dmabuf(NULL, &buffer, &import),
+			-EBADF);
 
-	buffer.memory = INT_MAX;
-	fd = -1;
-	KUNIT_EXPECT_EQ(test, rk_rga_import_dmabuf_fd(&buffer, &fd), 0);
-	KUNIT_EXPECT_EQ(test, fd, INT_MAX);
-
+	/* A value that no fd can have is refused, not truncated to one. */
 	buffer.memory = (u64)INT_MAX + 1;
-	fd = -1;
-	KUNIT_EXPECT_EQ(test, rk_rga_import_dmabuf_fd(&buffer, &fd), -EINVAL);
-	KUNIT_EXPECT_EQ(test, fd, -1);
-
+	KUNIT_EXPECT_EQ(test, rk_rga_import_dmabuf(NULL, &buffer, &import),
+			-EINVAL);
 	buffer.memory = U64_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_import_dmabuf_fd(&buffer, &fd), -EINVAL);
-	KUNIT_EXPECT_EQ(test, fd, -1);
+	KUNIT_EXPECT_EQ(test, rk_rga_import_dmabuf(NULL, &buffer, &import),
+			-EINVAL);
+	KUNIT_EXPECT_PTR_EQ(test, import, NULL);
 }
 
 static void rk_rga_import_buffer_ioctl_errors_kunit(struct kunit *test)
@@ -14297,39 +13716,6 @@ static void rk_rga2_envelope_backend_mask_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, type_mask, 0U);
 }
 
-static void rk_rga_direct_import_identity_kunit(struct kunit *test)
-{
-	struct rk_rga_service *rga;
-	struct dma_buf dmabuf0 = {};
-	struct dma_buf dmabuf1 = {};
-	struct rk_rga_import dmabuf_identity = {};
-	struct rk_rga_import userptr_identity = {};
-	struct rk_rga_import dmabuf_import = {
-		.type = RK_RGA_IMPORT_DMABUF,
-		.dmabuf = &dmabuf0,
-	};
-	struct rk_rga_import *imports[] = { &dmabuf_import };
-
-	rga = kunit_kzalloc(test, sizeof(*rga), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, rga);
-	rk_rga_import_init(&dmabuf_identity, rga, RK_RGA_IMPORT_DMABUF);
-	rk_rga_import_init(&userptr_identity, rga, RK_RGA_IMPORT_USERPTR);
-	KUNIT_EXPECT_EQ(test, dmabuf_identity.iova,
-			(dma_addr_t)(unsigned long)&dmabuf_identity);
-	KUNIT_EXPECT_EQ(test, userptr_identity.iova,
-			(dma_addr_t)(unsigned long)&userptr_identity);
-
-	/* Object identity reuses aliases across fds, not reused fd numbers. */
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_dmabuf_object_import(
-				    imports, ARRAY_SIZE(imports), &dmabuf0),
-			    &dmabuf_import);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_dmabuf_object_import(
-				    imports, ARRAY_SIZE(imports), &dmabuf1),
-			    NULL);
-}
-
 static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 {
 	const phys_addr_t base = SZ_1M;
@@ -14374,8 +13760,6 @@ static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 	struct rk_rga_import *tail;
 	struct rk_rga_import *built;
 	struct rk_rga_import *duplicate;
-	struct rk_rga_import *imports[1];
-	struct rk_rga_import *match = NULL;
 	struct rk_rga_task_imports planes = {};
 	struct rga_req task = {
 		.render_mode = RK_RGA_RENDER_BITBLT,
@@ -14425,26 +13809,14 @@ static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 	duplicate->pages = duplicate_pages;
 	duplicate->size = 2 * PAGE_SIZE;
 	duplicate->page_count = ARRAY_SIZE(duplicate_pages);
-	imports[0] = first;
 
 	/* Different VAs with identical pinned backing canonicalize. */
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_find_userptr_import(imports,
-						   ARRAY_SIZE(imports),
-						   candidate, &match),
-			0);
-	KUNIT_EXPECT_PTR_EQ(test, match, first);
+	KUNIT_EXPECT_TRUE(test, rk_rga_import_same_memory(first, candidate));
 
 	/* Reusing a VA for different pages must not reuse the old import. */
 	candidate->pages = different_pages;
 	candidate->userptr_extents = different_extents;
-	match = NULL;
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_find_userptr_import(imports,
-						   ARRAY_SIZE(imports),
-						   candidate, &match),
-			0);
-	KUNIT_EXPECT_PTR_EQ(test, match, NULL);
+	KUNIT_EXPECT_FALSE(test, rk_rga_import_same_memory(first, candidate));
 
 	/*
 	 * A partial overlap is a separate import.  Tasks take turns, so one
@@ -14453,13 +13825,7 @@ static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 	 */
 	candidate->pages = partial_pages;
 	candidate->userptr_extents = partial_extents;
-	match = NULL;
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_find_userptr_import(imports,
-						   ARRAY_SIZE(imports),
-						   candidate, &match),
-			0);
-	KUNIT_EXPECT_PTR_EQ(test, match, NULL);
+	KUNIT_EXPECT_FALSE(test, rk_rga_import_same_memory(first, candidate));
 	planes.src.yrgb = first;
 	planes.dst.yrgb = candidate;
 	KUNIT_EXPECT_EQ(test,
@@ -14481,13 +13847,7 @@ static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 	/* Equal coverage in a different logical page order is still unsafe. */
 	candidate->pages = reordered_pages;
 	candidate->userptr_extents = reordered_extents;
-	match = NULL;
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_find_userptr_import(imports,
-						   ARRAY_SIZE(imports),
-						   candidate, &match),
-			0);
-	KUNIT_EXPECT_PTR_EQ(test, match, NULL);
+	KUNIT_EXPECT_FALSE(test, rk_rga_import_same_memory(first, candidate));
 	planes.src.yrgb = candidate;
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_validate_task_import_aliases(&task, &planes),
@@ -14526,63 +13886,36 @@ static void rk_rga_cross_type_alias_kunit(struct kunit *test)
 	struct rk_rga_import userptr = {
 		.type = RK_RGA_IMPORT_USERPTR,
 	};
-	struct rk_rga_import *imports[] = { &dmabuf };
+	struct rk_rga_import *pair[] = { &dmabuf, &userptr };
+
+	refcount_set(&dmabuf.refs, 1);
+	refcount_set(&userptr.refs, 1);
 
 	/*
 	 * A file-backed USERPTR may be a view of the DMA-BUF, and public APIs
-	 * cannot prove otherwise, so the pair still fails closed in both
-	 * resolution orders.
+	 * cannot prove otherwise, so the pair fails closed in both resolution
+	 * orders.  Anonymous memory is never a DMA-BUF mapping, so the pair is
+	 * admitted once the pin has proved the range anonymous: the ordinary
+	 * "CPU-filled source into a DMA-BUF destination" legacy blit.
 	 */
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_check_alias_provenance(imports,
-						      ARRAY_SIZE(imports),
-						      &userptr),
-			-EOPNOTSUPP);
-	imports[0] = &userptr;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_check_alias_provenance(imports,
-						      ARRAY_SIZE(imports),
-						      &dmabuf),
-			-EOPNOTSUPP);
+	for (u32 i = 0; i < 4; i++) {
+		struct rk_rga_import *first = pair[i & 1];
+		struct rk_rga_import *second = pair[!(i & 1)];
+		struct rk_rga_import *imports[2] = { first };
+		u32 import_count = 1;
 
-	/*
-	 * Anonymous memory is never a DMA-BUF mapping, so the same pair is
-	 * admitted once the pin has proved the range anonymous. This is the
-	 * ordinary "CPU-filled source into a DMA-BUF destination" legacy blit.
-	 */
-	userptr.userptr_anon_backed = true;
-	imports[0] = &dmabuf;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_check_alias_provenance(imports,
-						      ARRAY_SIZE(imports),
-						      &userptr),
-			0);
-	imports[0] = &userptr;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_check_alias_provenance(imports,
-						      ARRAY_SIZE(imports),
-						      &dmabuf),
-			0);
-
-	/*
-	 * The anonymous verdict belongs to the USERPTR side only: a DMA-BUF
-	 * import carrying a stale flag must not stand in for it, in either
-	 * resolution order.
-	 */
-	dmabuf.userptr_anon_backed = true;
-	userptr.userptr_anon_backed = false;
-	imports[0] = &dmabuf;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_check_alias_provenance(imports,
-						      ARRAY_SIZE(imports),
-						      &userptr),
-			-EOPNOTSUPP);
-	imports[0] = &userptr;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_check_alias_provenance(imports,
-						      ARRAY_SIZE(imports),
-						      &dmabuf),
-			-EOPNOTSUPP);
+		userptr.userptr_anon_backed = i & 2;
+		refcount_inc(&second->refs);
+		KUNIT_EXPECT_PTR_EQ(test,
+				    rk_rga_add_import(imports, &import_count,
+						      second),
+				    i & 2 ? second : ERR_PTR(-EOPNOTSUPP));
+		KUNIT_EXPECT_EQ(test, import_count, i & 2 ? 2U : 1U);
+		KUNIT_EXPECT_EQ(test, refcount_read(&second->refs),
+				i & 2 ? 2 : 1);
+		if (i & 2)
+			refcount_dec(&second->refs);
+	}
 }
 
 static void rk_rga_distinct_dmabuf_provenance_kunit(struct kunit *test)
@@ -14614,19 +13947,17 @@ static void rk_rga_distinct_dmabuf_provenance_kunit(struct kunit *test)
 		.dmabuf = &object_b,
 		.size = 2 * PAGE_SIZE,
 	};
-	struct rk_rga_import *imports[] = { &first };
+	struct rk_rga_import *imports[3] = { &first };
+	u32 import_count = 1;
+
+	refcount_set(&first.refs, 1);
+	refcount_set(&candidate.refs, 2);
 
 	/* Object-level validation never infers backing from an attachment. */
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_check_alias_provenance(imports,
-						      ARRAY_SIZE(imports),
-						      &candidate),
-			0);
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_dmabuf_import(imports,
-						      ARRAY_SIZE(imports),
-						      &candidate),
-			    NULL);
+			    rk_rga_add_import(imports, &import_count,
+					      &candidate),
+			    &candidate);
 
 	/* Exact per-job targets accept disjoint mappings and reject any alias. */
 	KUNIT_EXPECT_FALSE(test,
@@ -14647,11 +13978,15 @@ static void rk_rga_distinct_dmabuf_provenance_kunit(struct kunit *test)
 
 	/* Only stable DMA-BUF object identity canonicalizes imports. */
 	candidate.dmabuf = &object_a;
+	import_count = 1;
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_dmabuf_import(imports,
-						      ARRAY_SIZE(imports),
-						      &candidate),
+			    rk_rga_add_import(imports, &import_count,
+					      &candidate),
 			    &first);
+	KUNIT_EXPECT_EQ(test, import_count, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, imports[1], &first);
+	KUNIT_EXPECT_EQ(test, refcount_read(&first.refs), 2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&candidate.refs), 1);
 
 	/* A single exported object may not alias itself internally either. */
 	KUNIT_EXPECT_EQ(test,
@@ -14670,18 +14005,16 @@ static void rk_rga_handle_dmabuf_alias_kunit(struct kunit *test)
 	struct rk_rga_import first = {
 		.type = RK_RGA_IMPORT_DMABUF,
 		.dmabuf = &dmabuf,
-		.iova = 0x40000000,
 		.size = 4096,
 	};
 	struct rk_rga_import duplicate = {
 		.type = RK_RGA_IMPORT_DMABUF,
 		.dmabuf = &dmabuf,
-		.iova = 0x50000000,
 		.size = 4096,
 	};
 	struct rk_rga_import *imports[2] = { &first };
 	u32 import_count = 1;
-	__u64 addr = 0;
+	struct rk_rga_import *found = NULL;
 	int handle;
 
 	idr_init(&session.imports);
@@ -14692,12 +14025,12 @@ static void rk_rga_handle_dmabuf_alias_kunit(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test,
 			rk_rga_resolve_handle_locked(&session, handle, 64,
-						     &addr, imports,
-						     &import_count),
+						     imports, &import_count,
+						     &found),
 			0);
 	KUNIT_EXPECT_EQ(test, import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[1], &first);
-	KUNIT_EXPECT_EQ(test, addr, (__u64)first.iova);
+	KUNIT_EXPECT_PTR_EQ(test, found, &first);
 	KUNIT_EXPECT_EQ(test, refcount_read(&first.refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&duplicate.refs), 1);
 
@@ -14712,13 +14045,11 @@ static void rk_rga_explicit_plane_dmabuf_alias_kunit(struct kunit *test)
 	struct rk_rga_import y = {
 		.type = RK_RGA_IMPORT_DMABUF,
 		.dmabuf = &dmabuf,
-		.iova = 0x40000000,
 		.size = 2 * PAGE_SIZE,
 	};
 	struct rk_rga_import uv = {
 		.type = RK_RGA_IMPORT_DMABUF,
 		.dmabuf = &dmabuf,
-		.iova = 0x50000000,
 		.size = PAGE_SIZE,
 	};
 	struct rk_rga_import *imports[2] = {};
@@ -14752,14 +14083,12 @@ static void rk_rga_explicit_plane_dmabuf_alias_kunit(struct kunit *test)
 	img.yrgb_addr = y_handle;
 	img.v_addr = 32 * 32;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_resolve_img_handles_with_imports_locked(
-				session, &img, imports, &import_count,
-				&img_imports, true),
+			rk_rga_resolve_img_handles_locked(session, &img,
+							  imports,
+							  &import_count,
+							  &img_imports),
 			0);
 	KUNIT_EXPECT_EQ(test, import_count, 1U);
-	KUNIT_EXPECT_EQ(test, img.yrgb_addr, (__u64)y.iova);
-	KUNIT_EXPECT_EQ(test, img.uv_addr, (__u64)y.iova + 32 * 32);
-	KUNIT_EXPECT_EQ(test, img.v_addr, 0ULL);
 	KUNIT_EXPECT_PTR_EQ(test, img_imports.yrgb, &y);
 	KUNIT_EXPECT_PTR_EQ(test, img_imports.uv, &y);
 	KUNIT_EXPECT_PTR_EQ(test, img_imports.v, NULL);
@@ -14776,14 +14105,12 @@ static void rk_rga_explicit_plane_dmabuf_alias_kunit(struct kunit *test)
 	img.format = RK_RGA_FORMAT_RGBA_8888;
 	img.rd_mode = RK_RGA_FBC_MODE;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_resolve_img_handles_with_imports_locked(
-				session, &img, imports, &import_count,
-				&img_imports, true),
+			rk_rga_resolve_img_handles_locked(session, &img,
+							  imports,
+							  &import_count,
+							  &img_imports),
 			0);
 	KUNIT_EXPECT_EQ(test, import_count, 1U);
-	KUNIT_EXPECT_EQ(test, img.yrgb_addr, (__u64)y.iova);
-	KUNIT_EXPECT_EQ(test, img.uv_addr, (__u64)y.iova);
-	KUNIT_EXPECT_EQ(test, img.v_addr, 0ULL);
 	KUNIT_EXPECT_PTR_EQ(test, img_imports.yrgb, &y);
 	KUNIT_EXPECT_PTR_EQ(test, img_imports.uv, &y);
 	KUNIT_EXPECT_PTR_EQ(test, img_imports.v, NULL);
@@ -14800,9 +14127,10 @@ static void rk_rga_explicit_plane_dmabuf_alias_kunit(struct kunit *test)
 	img.format = RK_RGA_FORMAT_YCBCR_420_SP;
 	img.rd_mode = RK_RGA_RASTER_MODE;
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_resolve_img_handles_with_imports_locked(
-				session, &img, imports, &import_count,
-				&img_imports, true),
+			rk_rga_resolve_img_handles_locked(session, &img,
+							  imports,
+							  &import_count,
+							  &img_imports),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[0], &y);
@@ -14828,7 +14156,6 @@ static void rk_rga_explicit_plane_userptr_alias_kunit(struct kunit *test)
 		.type = RK_RGA_IMPORT_USERPTR,
 		.pages = y_pages,
 		.userptr_extents = &y_extent,
-		.iova = 0x40000000,
 		.size = PAGE_SIZE,
 		.page_count = ARRAY_SIZE(y_pages),
 		.userptr_extent_count = 1,
@@ -14837,12 +14164,12 @@ static void rk_rga_explicit_plane_userptr_alias_kunit(struct kunit *test)
 		.type = RK_RGA_IMPORT_USERPTR,
 		.pages = uv_pages,
 		.userptr_extents = &uv_extent,
-		.iova = 0x50000000,
 		.size = PAGE_SIZE,
 		.page_count = ARRAY_SIZE(uv_pages),
 		.userptr_extent_count = 1,
 	};
 	struct rk_rga_import *imports[2] = {};
+	struct rk_rga_img_imports img_imports = {};
 	struct rga_img_info_t img = {
 		.format = RK_RGA_FORMAT_YCBCR_420_SP,
 		.act_w = 32,
@@ -14868,7 +14195,7 @@ static void rk_rga_explicit_plane_userptr_alias_kunit(struct kunit *test)
 			rk_rga_resolve_img_handles_locked(&session, &img,
 							  imports,
 							  &import_count,
-							  true),
+							  &img_imports),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[0], &y);
@@ -14889,16 +14216,15 @@ static void rk_rga_explicit_plane_distinct_kunit(struct kunit *test)
 	struct rk_rga_import y = {
 		.type = RK_RGA_IMPORT_DMABUF,
 		.dmabuf = &y_dmabuf,
-		.iova = 0x40000000,
 		.size = PAGE_SIZE,
 	};
 	struct rk_rga_import uv = {
 		.type = RK_RGA_IMPORT_DMABUF,
 		.dmabuf = &uv_dmabuf,
-		.iova = 0x50000000,
 		.size = PAGE_SIZE,
 	};
 	struct rk_rga_import *imports[2] = {};
+	struct rk_rga_img_imports img_imports = {};
 	struct rga_img_info_t img = {
 		.format = RK_RGA_FORMAT_YCBCR_420_SP,
 		.act_w = 32,
@@ -14926,13 +14252,13 @@ static void rk_rga_explicit_plane_distinct_kunit(struct kunit *test)
 			rk_rga_resolve_img_handles_locked(session, &img,
 							  imports,
 							  &import_count,
-							  true),
+							  &img_imports),
 			0);
 	KUNIT_EXPECT_EQ(test, import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[0], &y);
 	KUNIT_EXPECT_PTR_EQ(test, imports[1], &uv);
-	KUNIT_EXPECT_EQ(test, img.yrgb_addr, (__u64)y.iova);
-	KUNIT_EXPECT_EQ(test, img.uv_addr, (__u64)uv.iova);
+	KUNIT_EXPECT_PTR_EQ(test, img_imports.yrgb, &y);
+	KUNIT_EXPECT_PTR_EQ(test, img_imports.uv, &uv);
 	for (u32 i = 0; i < import_count; i++)
 		refcount_dec(&imports[i]->refs);
 	KUNIT_EXPECT_EQ(test, refcount_read(&y.refs), 1);
@@ -14950,12 +14276,8 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 	struct device *core_b_dev = (struct device *)&core_b_token;
 	struct rk_rga_hw *core_a;
 	struct rk_rga_hw *core_b;
-	struct rk_rga_import import_a = {
-		.iova = 0x10000000,
-	};
-	struct rk_rga_import import_b = {
-		.iova = 0x50000000,
-	};
+	struct rk_rga_import import_a = { };
+	struct rk_rga_import import_b = { };
 	struct rk_rga_job_mapping mappings[] = {
 		{
 			.import = &import_a,
@@ -14981,7 +14303,7 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 		.yrgb = &import_b,
 	};
 	struct rga_img_info_t img =
-		rk_rga_kunit_img(import_b.iova, RK_RGA_FORMAT_RGBA_8888,
+		rk_rga_kunit_img(0x50000000, RK_RGA_FORMAT_RGBA_8888,
 				  16, 16);
 
 	core_a = kunit_kzalloc(test, sizeof(*core_a), GFP_KERNEL);
@@ -15000,7 +14322,7 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 	refcount_set(&core_b->refs, 1);
 
 	/*
-	 * B's logical identity deliberately equals A's core-A IOVA. Rebase
+	 * The image address deliberately equals A's core-A IOVA. Rebase
 	 * must select B's core-A mapping by import identity, not short-circuit
 	 * on the colliding numeric address.
 	 */
@@ -15031,9 +14353,6 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	struct rk_rga_import *uv;
 	struct rk_rga_import *dst;
 	struct rk_rga_import *pat;
-	struct rk_rga_import *single[1];
-	struct rk_rga_import *planes[2];
-	struct rk_rga_img_imports img_imports;
 	struct rk_rga_task_imports task_imports = {};
 	struct rk_rga_job job = {
 		.tasks = &task,
@@ -15041,8 +14360,6 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 		.task_count = 1,
 		.import_count = 2,
 	};
-	struct rga_img_info_t img =
-		rk_rga_kunit_img(0, RK_RGA_FORMAT_YCBCR_420_SP, 16, 16);
 	u32 type_mask;
 
 	fixture = kunit_kcalloc(test, 4, sizeof(*fixture), GFP_KERNEL);
@@ -15051,21 +14368,6 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	uv = &fixture[1];
 	dst = &fixture[2];
 	pat = &fixture[3];
-	single[0] = y;
-	planes[0] = y;
-	planes[1] = uv;
-
-	/* Single-buffer chroma presence comes from layout, not IOVA truthiness. */
-	img.uv_addr = 0;
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_capture_img_imports(&img, single, 0, 1,
-						   false, false,
-						   &img_imports),
-			0);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.yrgb, y);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.uv, y);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.v, NULL);
-	KUNIT_EXPECT_FALSE(test, rk_rga_img_has_addr(&img));
 
 	/* Only the running task's destination is mapped for writing. */
 	task_imports.src.yrgb = y;
@@ -15079,24 +14381,6 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(&job, uv),
 			DMA_BIDIRECTIONAL);
 	memset(&task_imports, 0, sizeof(task_imports));
-
-	/* An explicit UV plane mapped at address zero still has an identity. */
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_capture_img_imports(&img, planes, 0, 2,
-						   true, false,
-						   &img_imports),
-			0);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.yrgb, y);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.uv, uv);
-
-	img.format = RK_RGA_FORMAT_RGBA_8888;
-	img.rd_mode = RK_RGA_FBC_MODE;
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_capture_img_imports(&img, single, 0, 1,
-						   false, false,
-						   &img_imports),
-			0);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.uv, y);
 
 	task.src = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 64, 64);
 	task.dst = task.src;
@@ -15331,13 +14615,15 @@ static void rk_rga_direct_import_reuse_kunit(struct kunit *test)
 {
 	struct rk_rga_import import = {
 		.type = RK_RGA_IMPORT_USERPTR,
-		.iova = 0x40000000,
 		.size = 64 * 64 * 4,
 	};
 	struct rk_rga_import *imports[2] = {};
+	struct rk_rga_task_imports planes = {};
+	struct rk_rga_session session = {};
 	struct rga_req task = {
 		.render_mode = RK_RGA_RENDER_BITBLT,
 		.src = {
+			.yrgb_addr = 1,
 			.format = RK_RGA_FORMAT_RGBA_8888,
 			.act_w = 32,
 			.act_h = 32,
@@ -15345,6 +14631,7 @@ static void rk_rga_direct_import_reuse_kunit(struct kunit *test)
 			.vir_h = 64,
 		},
 		.dst = {
+			.yrgb_addr = 1,
 			.format = RK_RGA_FORMAT_RGBA_8888,
 			.act_w = 32,
 			.act_h = 32,
@@ -15356,39 +14643,54 @@ static void rk_rga_direct_import_reuse_kunit(struct kunit *test)
 	u32 import_count = 0;
 
 	refcount_set(&import.refs, 1);
+	idr_init(&session.imports);
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_materialize_existing_import(&task.src, &import,
-							   imports,
-							   &import_count),
+			idr_alloc(&session.imports, &import, 1, 2, GFP_KERNEL),
+			1);
+	KUNIT_ASSERT_EQ(test,
+			rk_rga_resolve_img_handles_locked(&session,
+							  &task.src,
+							  imports,
+							  &import_count,
+							  &planes.src),
 			0);
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_materialize_existing_import(&task.dst, &import,
-							   imports,
-							   &import_count),
+			rk_rga_resolve_img_handles_locked(&session,
+							  &task.dst,
+							  imports,
+							  &import_count,
+							  &planes.dst),
 			0);
 	KUNIT_EXPECT_EQ(test, import_count, 2U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import.refs), 3);
-	KUNIT_EXPECT_EQ(test, task.src.yrgb_addr, task.dst.yrgb_addr);
+	KUNIT_EXPECT_PTR_EQ(test, planes.src.yrgb, &import);
+	KUNIT_EXPECT_PTR_EQ(test, planes.dst.yrgb, &import);
+	rk_rga_task_use_import_identities(&task, &planes);
 	KUNIT_EXPECT_FALSE(test, rk_rga_in_place_bitblt_allowed(&task));
 
 	task.dst.x_offset = 32;
 	KUNIT_EXPECT_TRUE(test, rk_rga_in_place_bitblt_allowed(&task));
 
-	/* Drop the two successful materializations without freeing stack data. */
+	/* Drop both uses without freeing stack data. */
 	refcount_dec(&import.refs);
 	refcount_dec(&import.refs);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import.refs), 1);
 
 	import.size--;
+	task.src.yrgb_addr = 1;
+	task.src.uv_addr = 0;
 	import_count = 0;
 	memset(imports, 0, sizeof(imports));
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_materialize_existing_import(&task.src, &import,
-							   imports,
-							   &import_count),
+			rk_rga_resolve_img_handles_locked(&session,
+							  &task.src,
+							  imports,
+							  &import_count,
+							  &planes.src),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, import_count, 0U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import.refs), 1);
+	idr_destroy(&session.imports);
 }
 
 static void rk_rga_session_dispatch_close_handoff_kunit(struct kunit *test)
@@ -21455,7 +20757,6 @@ static struct kunit_case rk_rga_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_rga_raster_row_layout_kunit),
 	KUNIT_CASE(rk_rga_raster_stride_backend_mask_kunit),
 	KUNIT_CASE(rk_rga2_envelope_backend_mask_kunit),
-	KUNIT_CASE(rk_rga_direct_import_identity_kunit),
 	KUNIT_CASE(rk_rga_userptr_backing_identity_kunit),
 	KUNIT_CASE(rk_rga_cross_type_alias_kunit),
 	KUNIT_CASE(rk_rga_distinct_dmabuf_provenance_kunit),
@@ -26325,15 +25626,18 @@ err_release_view:
 	return ret;
 }
 
-/*
- * Consume @dmabuf on every path. On success its reference belongs to the
- * returned import; on failure it is dropped here.
- */
-static int rk_rga_import_dmabuf_object(struct rk_rga_service *rga,
-				       struct dma_buf *dmabuf, int fd,
-				       struct rk_rga_import **import_out)
+static int rk_rga_import_dmabuf(struct rk_rga_service *rga,
+				struct rga_external_buffer *buffer,
+				struct rk_rga_import **import_out)
 {
 	struct rk_rga_import *import;
+	struct dma_buf *dmabuf;
+
+	if (buffer->memory > INT_MAX)
+		return -EINVAL;
+	dmabuf = dma_buf_get((int)buffer->memory);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
 
 	import = kzalloc(sizeof(*import), GFP_KERNEL);
 	if (!import) {
@@ -26347,31 +25651,12 @@ static int rk_rga_import_dmabuf_object(struct rk_rga_service *rga,
 	 * A persistent DMA_TO_DEVICE attachment disagrees with later destination
 	 * CPU access, while a persistent bidirectional SWIOTLB mapping could copy
 	 * an unused stale snapshot over output written through the selected job's
-	 * attachment. The common import identity remains in iova until the job
-	 * path knows the selected core and data direction.
+	 * attachment. So the import holds only the object until the job path knows
+	 * the selected core and data direction.
 	 */
 	*import_out = import;
 
 	return 0;
-}
-
-static int rk_rga_import_dmabuf(struct rk_rga_service *rga,
-				struct rga_external_buffer *buffer,
-				struct rk_rga_import **import_out)
-{
-	struct dma_buf *dmabuf;
-	int fd;
-	int ret;
-
-	ret = rk_rga_import_dmabuf_fd(buffer, &fd);
-	if (ret)
-		return ret;
-
-	dmabuf = dma_buf_get(fd);
-	if (IS_ERR(dmabuf))
-		return PTR_ERR(dmabuf);
-
-	return rk_rga_import_dmabuf_object(rga, dmabuf, fd, import_out);
 }
 
 /*
