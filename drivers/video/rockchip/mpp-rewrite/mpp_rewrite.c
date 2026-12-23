@@ -2719,6 +2719,10 @@ static_assert(RK_MPP_RKVDEC2_MIN_REG_SIZE >=
 	      RK_MPP_RKVDEC_CACHE2_SIZE_BASE + sizeof(u32));
 static_assert(RK_MPP_RKVDEC2_CCU_MIN_REG_SIZE >=
 	      RK_MPP_RKVDEC_CCU_CORE_ERR_BASE + sizeof(u32));
+static_assert(RK_MPP_AV1_CACHE_MIN_REG_SIZE >=
+	      RK_MPP_AV1_CACHE_MULTI_ID + sizeof(u32));
+static_assert(RK_MPP_AV1_AFBC_MIN_REG_SIZE >=
+	      RK_MPP_AV1_AFBC_COMPRESS_ENABLE + 2 * sizeof(u32));
 
 enum rk_mpp_rkvdec_fmt {
 	RK_MPP_RKVDEC_FMT_H265D	= 0,
@@ -5066,7 +5070,7 @@ static void rk_mpp_rkvdec2_fix_core_rcb_regs(struct rk_mpp_hw *hw)
 	writel_relaxed(irq_val, link + info->irq_base);
 }
 
-static int rk_mpp_rkvdec2_configure_cache(struct rk_mpp_hw *hw)
+static void rk_mpp_rkvdec2_configure_cache(struct rk_mpp_hw *hw)
 {
 	static const u32 cache_size_bases[] = {
 		RK_MPP_RKVDEC_CACHE0_SIZE_BASE,
@@ -5080,20 +5084,6 @@ static int rk_mpp_rkvdec2_configure_cache(struct rk_mpp_hw *hw)
 	};
 	u32 i;
 
-	if (!hw || !hw->regs[0] ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0,
-				       RK_MPP_RKVDEC_MAX_READS_BASE,
-				       sizeof(u32)))
-		return -ENODEV;
-
-	for (i = 0; i < ARRAY_SIZE(cache_size_bases); i++) {
-		if (!rk_mpp_hw_reg_range_valid(hw, 0, cache_size_bases[i],
-					       sizeof(u32)) ||
-		    !rk_mpp_hw_reg_range_valid(hw, 0, cache_clear_bases[i],
-					       sizeof(u32)))
-			return -ENODEV;
-	}
-
 	rk_mpp_hw_assert_powered(hw);
 	for (i = 0; i < ARRAY_SIZE(cache_size_bases); i++)
 		writel_relaxed(RK_MPP_RKVDEC_CACHE_CFG,
@@ -5102,8 +5092,6 @@ static int rk_mpp_rkvdec2_configure_cache(struct rk_mpp_hw *hw)
 		writel_relaxed(1, hw->regs[0] + cache_clear_bases[i]);
 	writel_relaxed(RK_MPP_RKVDEC_MAX_READS,
 		       hw->regs[0] + RK_MPP_RKVDEC_MAX_READS_BASE);
-
-	return 0;
 }
 
 static void rk_mpp_rkvdec2_prepare_core_for_ccu(struct rk_mpp_hw *hw)
@@ -8922,16 +8910,10 @@ static void rk_mpp_rkvdec2_cache_config_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 
 	hw->regs[0] = (void __iomem *)regs;
-	hw->reg_size[0] = RK_MPP_RKVDEC2_MIN_REG_SIZE - sizeof(u32);
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_configure_cache(hw), -ENODEV);
-	KUNIT_EXPECT_EQ(test,
-			regs[RK_MPP_RKVDEC_CACHE0_SIZE_BASE / sizeof(*regs)],
-			0U);
-
 	hw->reg_size[0] = RK_MPP_RKVDEC2_MIN_REG_SIZE;
 	/* The success path issues MMIO; simulate powered clocks for the assert. */
 	atomic_set(&hw->power_count, 1);
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_configure_cache(hw), 0);
+	rk_mpp_rkvdec2_configure_cache(hw);
 	KUNIT_EXPECT_EQ(test,
 			regs[RK_MPP_RKVDEC_CACHE0_SIZE_BASE / sizeof(*regs)],
 			(u32)RK_MPP_RKVDEC_CACHE_CFG);
@@ -17616,19 +17598,6 @@ static bool rk_mpp_rkvdec2_ccu_regs_ready(struct rk_mpp_hw *ccu)
 					 sizeof(u32));
 }
 
-static bool rk_mpp_rkvdec2_soft_ccu_regs_ready(struct rk_mpp_hw *ccu)
-{
-	return ccu &&
-	       rk_mpp_hw_reg_range_valid(ccu, 0, RK_MPP_RKVDEC_CCU_WORK_BASE,
-					 sizeof(u32)) &&
-	       rk_mpp_hw_reg_range_valid(ccu, 0, RK_MPP_RKVDEC_CCU_WORK_MODE_BASE,
-					 sizeof(u32)) &&
-	       rk_mpp_hw_reg_range_valid(ccu, 0, RK_MPP_RKVDEC_CCU_CORE_WORK_BASE,
-					 sizeof(u32)) &&
-	       rk_mpp_hw_reg_range_valid(ccu, 0, RK_MPP_RKVDEC_CCU_CORE_STA_BASE,
-					 sizeof(u32));
-}
-
 static int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_rkvdec2_link_info *link_info =
@@ -17639,8 +17608,7 @@ static int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job)
 	void __iomem *ccu_regs;
 	void __iomem *link;
 
-	if (!hw || !ccu || !rk_mpp_rkvdec2_link_regs_ready(hw, link_info) ||
-	    !rk_mpp_rkvdec2_soft_ccu_regs_ready(ccu))
+	if (!hw || !ccu || !rk_mpp_rkvdec2_link_regs_ready(hw, link_info))
 		return -EOPNOTSUPP;
 	cluster = READ_ONCE(ccu->cluster);
 	if (rk_mpp_cluster_validate_job(cluster, job))
@@ -17697,9 +17665,6 @@ rk_mpp_cluster_publish_soft_ccu_job(struct rk_mpp_job *job, u64 generation,
 		return PTR_ERR(image);
 	if (rk_mpp_cluster_validate_job(cluster, job))
 		return -EXDEV;
-	if (!rk_mpp_rkvdec2_soft_ccu_regs_ready(ccu))
-		return -EOPNOTSUPP;
-
 	if (!rk_mpp_hw_usable(ccu) || !rk_mpp_hw_usable(hw) ||
 	    READ_ONCE(job->canceled))
 		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
@@ -17765,9 +17730,6 @@ static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_job *job)
 			return -ENODEV;
 	}
 	ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
-	if (!rk_mpp_rkvdec2_soft_ccu_regs_ready(ccu))
-		return -EOPNOTSUPP;
-
 	ret = rk_mpp_rkvdec2_acquire_ccu_power(job, ccu, NULL);
 	if (ret)
 		return ret;
@@ -18539,15 +18501,8 @@ rk_mpp_rkvdec2_reset_soft_ccu_job(struct rk_mpp_job *job,
 
 	if (!hw)
 		return -EINVAL;
-	if (!ccu ||
-	    !rk_mpp_hw_reg_range_valid(ccu, 0,
-				       RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(ccu, 0,
-				       RK_MPP_RKVDEC_CCU_CORE_ERR_BASE,
-				       sizeof(u32))) {
+	if (!ccu)
 		return rk_mpp_hw_stop_and_recover(hw, job, result);
-	}
 
 	core_mask = hw->core_mask & RK_MPP_RKVDEC_CCU_CORE_RW_MASK;
 	mutex_lock(&ccu->run_lock);
@@ -20212,9 +20167,7 @@ static int rk_mpp_cluster_start_ccu_job(struct rk_mpp_job *job)
 			cores_powered_now = true;
 		}
 
-		ret = rk_mpp_rkvdec2_configure_cache(hw);
-		if (ret)
-			goto err_unlock_ccu;
+		rk_mpp_rkvdec2_configure_cache(hw);
 		rk_mpp_rkvdec2_prepare_core_for_ccu(hw);
 		for (i = 0; i < rk_mpp_cluster_power_lease_core_count(job); i++) {
 			struct rk_mpp_hw *core =
@@ -20222,9 +20175,7 @@ static int rk_mpp_cluster_start_ccu_job(struct rk_mpp_job *job)
 
 			if (core == hw)
 				continue;
-			ret = rk_mpp_rkvdec2_configure_cache(core);
-			if (ret)
-				goto err_unlock_ccu;
+			rk_mpp_rkvdec2_configure_cache(core);
 			rk_mpp_rkvdec2_prepare_core_for_ccu(core);
 		}
 
@@ -20446,9 +20397,7 @@ static int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw, bool *checked)
 
 	if (checked)
 		*checked = false;
-	if (atomic_read(&hw->power_count) <= 0 ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVDEC_DEBUG_INT_BASE,
-				       sizeof(u32)))
+	if (atomic_read(&hw->power_count) <= 0)
 		return -EOPNOTSUPP;
 	if (checked)
 		*checked = true;
@@ -22330,12 +22279,6 @@ static int rk_mpp_rkvenc2_program_watchdog(struct rk_mpp_hw *hw)
 	u32 resolution;
 	u32 watchdog;
 
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_WATCHDOG_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_RESOLUTION_BASE,
-				       sizeof(u32)))
-		return -ENODEV;
-
 	core_clk = rk_mpp_hw_find_clk(hw, "clk_core");
 	if (!core_clk)
 		return -ENODEV;
@@ -22357,15 +22300,7 @@ static int rk_mpp_rkvenc2_validate(
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	int ret;
 
-	if (hw->irq < 0 || !hw->regs[0])
-		return -ENODEV;
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_START_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_WATCHDOG_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_RESOLUTION_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_find_clk(hw, "clk_core"))
+	if (!rk_mpp_hw_find_clk(hw, "clk_core"))
 		return -ENODEV;
 
 	ret = rk_mpp_job_validate_readbacks(job, image, hw);
@@ -22400,6 +22335,32 @@ static int rk_mpp_rkvenc2_publish_and_start(struct rk_mpp_job *job,
 	return 0;
 }
 
+/*
+ * Drain any interrupt status the encoder latched after the top half sampled
+ * it, while the clocks are still running.
+ *
+ * INT_CLR is write-1-to-clear (BSP mpp_rkvenc2.c writes 0xffffffff to it on
+ * reset), so the top half's writel(status, INT_CLR) clears exactly the bits it
+ * read and nothing else. A bit the hardware raises between that read and that
+ * write therefore survives, and holds the level line asserted. With
+ * IRQF_ONESHOT the redelivery lands after this thread has returned -- i.e.
+ * after rk_mpp_hw_power_off() -- so the line is asserted against a core whose
+ * clocks are gated. The regs-live gate in rk_mpp_hw_irq() keeps that from
+ * becoming MMIO, but an asserted level line nobody handles still ends in
+ * "irq NN: nobody cared" and a dead encoder IRQ for the rest of the boot.
+ *
+ * Clearing what is actually latched, here, is the only place both facts hold:
+ * the clocks are on, and the top half cannot run again until we return.
+ */
+static void rk_mpp_rkvenc2_drain_int_status(struct rk_mpp_hw *hw)
+{
+	u32 status;
+
+	status = readl_relaxed(hw->regs[0] + RK_MPP_RKVENC_INT_STA_BASE);
+	if (status)
+		writel(status, hw->regs[0] + RK_MPP_RKVENC_INT_CLR_BASE);
+}
+
 static int rk_mpp_rkvenc2_submit(
 	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image)
 {
@@ -22417,15 +22378,6 @@ static int rk_mpp_rkvenc2_submit(
 
 	if (!hw)
 		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-	if (hw->irq < 0 || !hw->regs[0]) {
-		ret = -ENODEV;
-		goto out_put_hw;
-	}
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_START_BASE,
-				       sizeof(u32))) {
-		ret = -ENODEV;
-		goto out_put_hw;
-	}
 
 	ret = rk_mpp_job_validate_readbacks(job, image, hw);
 	if (ret)
@@ -22449,11 +22401,9 @@ static int rk_mpp_rkvenc2_submit(
 		goto err_power_off;
 	}
 
-	if (rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_CLR_BASE, sizeof(u32))) {
-		writel_relaxed(0x2, hw->regs[0] + RK_MPP_RKVENC_CLR_BASE);
-		udelay(5);
-		writel_relaxed(0x0, hw->regs[0] + RK_MPP_RKVENC_CLR_BASE);
-	}
+	writel_relaxed(0x2, hw->regs[0] + RK_MPP_RKVENC_CLR_BASE);
+	udelay(5);
+	writel_relaxed(0x0, hw->regs[0] + RK_MPP_RKVENC_CLR_BASE);
 
 	/*
 	 * This job owns the active slot from here on, but the core is not
@@ -22468,21 +22418,8 @@ static int rk_mpp_rkvenc2_submit(
 	 * cannot re-raise; a delivery that still arrives before the start
 	 * write then reads an empty status and is ignored as IRQ_NONE.
 	 */
-	if (rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_INT_STA_BASE,
-				      sizeof(u32)) &&
-	    rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_INT_CLR_BASE,
-				      sizeof(u32))) {
-		u32 stale = readl_relaxed(hw->regs[0] +
-					  RK_MPP_RKVENC_INT_STA_BASE);
-
-		if (stale)
-			writel(stale,
-			       hw->regs[0] + RK_MPP_RKVENC_INT_CLR_BASE);
-	}
-
-	if (rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_COUNTER_CLR_BASE,
-				      sizeof(u32)))
-		writel_relaxed(0x2, hw->regs[0] + RK_MPP_RKVENC_COUNTER_CLR_BASE);
+	rk_mpp_rkvenc2_drain_int_status(hw);
+	writel_relaxed(0x2, hw->regs[0] + RK_MPP_RKVENC_COUNTER_CLR_BASE);
 
 	/*
 	 * A producer completion runs on another core's IRQ thread. Keep its
@@ -22631,11 +22568,6 @@ static bool rk_mpp_rkvenc2_read_slice_len(struct rk_mpp_hw *hw,
 
 	if (!job->rkvenc_slice_mode)
 		return false;
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_SLICE_NUM_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_SLICE_LEN_BASE,
-				       sizeof(u32)))
-		return false;
 
 	sli_num = readl_relaxed(hw->regs[0] + RK_MPP_RKVENC_SLICE_NUM_BASE) &
 		  RK_MPP_RKVENC_SLICE_NUM_MASK;
@@ -22646,11 +22578,7 @@ static bool rk_mpp_rkvenc2_read_slice_len(struct rk_mpp_hw *hw,
 		sli_num = readl_relaxed(hw->regs[0] +
 					RK_MPP_RKVENC_SLICE_NUM_BASE) &
 			  RK_MPP_RKVENC_SLICE_NUM_MASK;
-		if (rk_mpp_hw_reg_range_valid(hw, 0,
-					       RK_MPP_RKVENC_INT_CLR_BASE,
-					       sizeof(u32)))
-			writel(new_irq_status,
-			       hw->regs[0] + RK_MPP_RKVENC_INT_CLR_BASE);
+		writel(new_irq_status, hw->regs[0] + RK_MPP_RKVENC_INT_CLR_BASE);
 	}
 
 	last = *irq_status & RK_MPP_RKVENC_INT_END;
@@ -22696,7 +22624,7 @@ static u32 rk_mpp_rkvdec2_decoded_length(u32 dec_get, u32 stream_addr)
 	return (dec_get - stream_addr) << 10;
 }
 
-static bool
+static void
 rk_mpp_rkvenc2_handle_bs_overflow(struct rk_mpp_hw *hw,
 				  struct rk_mpp_job *job)
 {
@@ -22705,18 +22633,6 @@ rk_mpp_rkvenc2_handle_bs_overflow(struct rk_mpp_hw *hw,
 	u32 state;
 	u32 top;
 	u32 write;
-
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_BS_TOP_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_BS_BOTTOM_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_BS_READ_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_BS_WRITE_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_BS_STATE_BASE,
-				       sizeof(u32)))
-		return false;
 
 	read = readl_relaxed(hw->regs[0] + RK_MPP_RKVENC_BS_READ_BASE);
 	state = readl_relaxed(hw->regs[0] + RK_MPP_RKVENC_BS_STATE_BASE);
@@ -22728,8 +22644,6 @@ rk_mpp_rkvenc2_handle_bs_overflow(struct rk_mpp_hw *hw,
 	dev_warn_ratelimited(hw->dev,
 			     "job %u bitstream overflow [%#x %#x %#x %#x]\n",
 			     job->id, top, bottom, write, read);
-
-	return true;
 }
 
 static irqreturn_t
@@ -22738,21 +22652,13 @@ rk_mpp_rkvenc2_irq(struct rk_mpp_hw *hw,
 {
 	u32 status;
 
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_INT_STA_BASE,
-				       sizeof(u32)))
-		return IRQ_NONE;
-
 	status = readl_relaxed(hw->regs[0] + RK_MPP_RKVENC_INT_STA_BASE);
 	if (!status)
 		return IRQ_NONE;
 	atomic_inc(&hw->srv->irq_count);
 
-	if (rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_INT_CLR_BASE,
-				      sizeof(u32)))
-		writel(status, hw->regs[0] + RK_MPP_RKVENC_INT_CLR_BASE);
-	if ((status & RK_MPP_RKVENC_INT_WATCHDOG) &&
-	    rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_INT_MASK_BASE,
-				      sizeof(u32)))
+	writel(status, hw->regs[0] + RK_MPP_RKVENC_INT_CLR_BASE);
+	if (status & RK_MPP_RKVENC_INT_WATCHDOG)
 		writel(RK_MPP_RKVENC_INT_WATCHDOG,
 		       hw->regs[0] + RK_MPP_RKVENC_INT_MASK_BASE);
 
@@ -22760,38 +22666,6 @@ rk_mpp_rkvenc2_irq(struct rk_mpp_hw *hw,
 
 	/* Slice/overflow processing may notify or log, so it belongs in thread. */
 	return IRQ_WAKE_THREAD;
-}
-
-/*
- * Drain any interrupt status the encoder latched after the top half sampled
- * it, while the clocks are still running.
- *
- * INT_CLR is write-1-to-clear (BSP mpp_rkvenc2.c writes 0xffffffff to it on
- * reset), so the top half's writel(status, INT_CLR) clears exactly the bits it
- * read and nothing else. A bit the hardware raises between that read and that
- * write therefore survives, and holds the level line asserted. With
- * IRQF_ONESHOT the redelivery lands after this thread has returned -- i.e.
- * after rk_mpp_hw_power_off() -- so the line is asserted against a core whose
- * clocks are gated. The regs-live gate in rk_mpp_hw_irq() keeps that from
- * becoming MMIO, but an asserted level line nobody handles still ends in
- * "irq NN: nobody cared" and a dead encoder IRQ for the rest of the boot.
- *
- * Clearing what is actually latched, here, is the only place both facts hold:
- * the clocks are on, and the top half cannot run again until we return.
- */
-static void rk_mpp_rkvenc2_drain_int_status(struct rk_mpp_hw *hw)
-{
-	u32 status;
-
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_INT_STA_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVENC_INT_CLR_BASE,
-				       sizeof(u32)))
-		return;
-
-	status = readl_relaxed(hw->regs[0] + RK_MPP_RKVENC_INT_STA_BASE);
-	if (status)
-		writel(status, hw->regs[0] + RK_MPP_RKVENC_INT_CLR_BASE);
 }
 
 static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
@@ -22946,17 +22820,6 @@ static int rk_mpp_rkvdec2_submit(
 
 	if (!hw)
 		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-	if (hw->irq < 0 || !hw->regs[0]) {
-		ret = -ENODEV;
-		goto out_put_hw;
-	}
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVDEC_START_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVDEC_INT_STA_BASE,
-				       sizeof(u32))) {
-		ret = -ENODEV;
-		goto out_put_hw;
-	}
 
 	ret = rk_mpp_job_validate_readbacks(job, image, hw);
 	if (ret)
@@ -23059,9 +22922,7 @@ static int rk_mpp_rkvdec2_submit(
 		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 		goto err_power_off;
 	}
-	ret = rk_mpp_rkvdec2_configure_cache(hw);
-	if (ret)
-		goto err_deregister_soft_ccu;
+	rk_mpp_rkvdec2_configure_cache(hw);
 	/*
 	 * Match rkvdec2_soft_ccu_enqueue(): invalidate the shared IOTLB after
 	 * cache setup and before the task-register writes, CORE_STA, and START.
@@ -23103,7 +22964,7 @@ err_deregister_soft_ccu:
 	 * program and start a clock-gated register file -- a silent AXI stall
 	 * or, at best, a watchdog timeout per frame until something resets it.
 	 */
-	if (soft_ccu && rk_mpp_rkvdec2_soft_ccu_regs_ready(soft_ccu)) {
+	if (soft_ccu) {
 		writel(hw->core_mask,
 		       soft_ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE);
 		writel(hw->core_mask & RK_MPP_RKVDEC_CCU_CORE_RW_MASK,
@@ -23160,14 +23021,6 @@ static int rk_mpp_rkvdec2_validate(
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	int ret;
 
-	if (hw->irq < 0 || !hw->regs[0])
-		return -ENODEV;
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVDEC_START_BASE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVDEC_INT_STA_BASE,
-				       sizeof(u32)))
-		return -ENODEV;
-
 	ret = rk_mpp_job_validate_readbacks(job, image, hw);
 	if (ret)
 		return ret;
@@ -23185,9 +23038,7 @@ rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw,
 	u32 status;
 
 	if (rk_mpp_rkvdec2_hard_ccu_enabled(hw) &&
-	    rk_mpp_rkvdec2_link_regs_ready(hw, link_info) &&
-	    rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVDEC_INT_STA_BASE,
-				      sizeof(u32))) {
+	    rk_mpp_rkvdec2_link_regs_ready(hw, link_info)) {
 		void __iomem *link = hw->regs[RK_MPP_RKVDEC_LINK_REGION];
 		u32 irq_val = readl_relaxed(link + link_info->irq_base);
 		u32 core_status = readl_relaxed(hw->regs[0] +
@@ -23203,10 +23054,6 @@ rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw,
 			return IRQ_WAKE_THREAD;
 		}
 	}
-
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_RKVDEC_INT_STA_BASE,
-				       sizeof(u32)))
-		return IRQ_NONE;
 
 	status = readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_INT_STA_BASE);
 	if (!(status & RK_MPP_RKVDEC_IRQ_RAW))
@@ -23628,13 +23475,6 @@ rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw,
 		*generation_observed = hw->av1_afbc_armed_generation &&
 			hw->av1_afbc_status_generation ==
 			hw->av1_afbc_armed_generation;
-	if (!rk_mpp_hw_reg_range_valid(hw, 2,
-				       RK_MPP_AV1_AFBC_ACKNOWLEDGE,
-				       sizeof(u32)) ||
-	    !rk_mpp_hw_reg_range_valid(hw, 2, RK_MPP_AV1_AFBC_CONTROL,
-				       sizeof(u32)))
-		return false;
-
 	status = readl(afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
 	if (!(status & BIT(0)))
 		return false;
@@ -23691,10 +23531,6 @@ static void rk_mpp_av1_quiesce_aux_irqs(struct rk_mpp_hw *hw)
 	unsigned long flags;
 	bool observed;
 
-	if (!rk_mpp_hw_reg_range_valid(hw, 2, RK_MPP_AV1_AFBC_INT_ENABLE,
-				       sizeof(u32)))
-		return;
-
 	raw_spin_lock_irqsave(&hw->aux_lock, flags);
 	/*
 	 * Stop the level source while clocks are still available.  The read
@@ -23737,7 +23573,7 @@ static irqreturn_t rk_mpp_av1_afbc_irq(struct rk_mpp_hw *hw)
 	return IRQ_HANDLED;
 }
 
-static int
+static void
 rk_mpp_av1_program_afbc(struct rk_mpp_hw *hw,
 			const struct rk_mpp_av1_afbc_config *config)
 {
@@ -23746,11 +23582,7 @@ rk_mpp_av1_program_afbc(struct rk_mpp_hw *hw,
 	u32 i;
 
 	if (!config->enabled)
-		return 0;
-	if (!rk_mpp_hw_reg_range_valid(hw, 2,
-				       RK_MPP_AV1_AFBC_COMPRESS_ENABLE +
-				       sizeof(u32), sizeof(u32)))
-		return -ENODEV;
+		return;
 
 	raw_spin_lock_irqsave(&hw->aux_lock, flags);
 	writel_relaxed(RK_MPP_AV1_AFBC_CONTROL_STREAMS,
@@ -23784,8 +23616,6 @@ rk_mpp_av1_program_afbc(struct rk_mpp_hw *hw,
 	writel(RK_MPP_AV1_AFBC_CONTROL_STREAMS,
 	       afbc + RK_MPP_AV1_AFBC_CONTROL);
 	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
-
-	return 0;
 }
 
 static void rk_mpp_av1_disarm_afbc(struct rk_mpp_hw *hw)
@@ -23918,11 +23748,8 @@ static void rk_mpp_av1_clear_cache(struct rk_mpp_hw *hw)
 	};
 	u32 i;
 
-	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
-		if (rk_mpp_hw_reg_range_valid(hw, 1, offsets[i],
-					      sizeof(u32)))
-			writel_relaxed(0, hw->regs[1] + offsets[i]);
-	}
+	for (i = 0; i < ARRAY_SIZE(offsets); i++)
+		writel_relaxed(0, hw->regs[1] + offsets[i]);
 }
 
 static int rk_mpp_av1_validate(
@@ -23931,13 +23758,6 @@ static int rk_mpp_av1_validate(
 	struct rk_mpp_av1_afbc_config config;
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	int ret;
-
-	if (hw->irq < 0 || !hw->regs[0] || !hw->regs[1] || !hw->regs[2] ||
-	    !hw->aux_irq_count)
-		return -ENODEV;
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_AV1_IRQ_BASE,
-				       sizeof(u32)))
-		return -ENODEV;
 
 	ret = rk_mpp_job_validate_readbacks(job, image, hw);
 	if (ret)
@@ -24008,9 +23828,7 @@ static int rk_mpp_av1_submit(
 		ret = -EINVAL;
 		goto err_power_off;
 	}
-	ret = rk_mpp_av1_program_afbc(hw, &config);
-	if (ret)
-		goto err_power_off;
+	rk_mpp_av1_program_afbc(hw, &config);
 	if (hw->iommu_provider == RK_MPP_IOMMU_VSI) {
 		ret = vsi_iommu_reserve_dma(hw->dev);
 		if (ret)
@@ -24130,10 +23948,6 @@ rk_mpp_av1_irq(struct rk_mpp_hw *hw,
 {
 	unsigned long flags;
 	u32 status;
-
-	if (!rk_mpp_hw_reg_range_valid(hw, 0, RK_MPP_AV1_IRQ_BASE,
-				       sizeof(u32)))
-		return IRQ_NONE;
 
 	status = readl_relaxed(hw->regs[0] + RK_MPP_AV1_IRQ_BASE);
 	if (!status)
