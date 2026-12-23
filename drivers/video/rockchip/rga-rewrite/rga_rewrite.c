@@ -6758,37 +6758,7 @@ static bool rk_rga_format_is_yuv10(u32 format)
 	}
 }
 
-static bool rk_rga_format_is_rga3_yuv422_rotate_blocked(u32 format)
-{
-	switch (format) {
-	case RK_RGA_FORMAT_YCBCR_422_SP:
-	case RK_RGA_FORMAT_YCRCB_422_SP:
-	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
-	case RK_RGA_FORMAT_YVYU_422:
-	case RK_RGA_FORMAT_VYUY_422:
-	case RK_RGA_FORMAT_YUYV_422:
-	case RK_RGA_FORMAT_UYVY_422:
-		return true;
-	default:
-		return false;
-	}
-}
-
 static bool rk_rga_format_is_alpha(u32 format)
-{
-	switch (format) {
-	case RK_RGA_FORMAT_RGBA_8888:
-	case RK_RGA_FORMAT_BGRA_8888:
-	case RK_RGA_FORMAT_ARGB_8888:
-	case RK_RGA_FORMAT_ABGR_8888:
-		return true;
-	default:
-		return false;
-	}
-}
-
-static bool rk_rga2_format_is_alpha(u32 format)
 {
 	switch (format) {
 	case RK_RGA_FORMAT_RGBA_8888:
@@ -6948,53 +6918,6 @@ static bool rk_rga_img_yuv10_compact(const struct rga_img_info_t *img)
 	return img->compact_mode != RK_RGA_10BIT_INCOMPACT;
 }
 
-static bool rk_rga3_fbc_format_supported(u32 format, bool write)
-{
-	switch (format) {
-	case RK_RGA_FORMAT_RGBA_8888:
-	case RK_RGA_FORMAT_RGBX_8888:
-	case RK_RGA_FORMAT_BGRA_8888:
-	case RK_RGA_FORMAT_BGRX_8888:
-	case RK_RGA_FORMAT_RGB_888:
-	case RK_RGA_FORMAT_BGR_888:
-	case RK_RGA_FORMAT_RGB_565:
-	case RK_RGA_FORMAT_BGR_565:
-	case RK_RGA_FORMAT_YCBCR_422_SP:
-	case RK_RGA_FORMAT_YCBCR_420_SP:
-	case RK_RGA_FORMAT_YCRCB_422_SP:
-	case RK_RGA_FORMAT_YCRCB_420_SP:
-	case RK_RGA_FORMAT_YCBCR_420_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_420_SP_10B:
-	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
-		return true;
-	case RK_RGA_FORMAT_ARGB_8888:
-	case RK_RGA_FORMAT_XRGB_8888:
-	case RK_RGA_FORMAT_ABGR_8888:
-	case RK_RGA_FORMAT_XBGR_8888:
-		return !write;
-	default:
-		return false;
-	}
-}
-
-static bool rk_rga3_tile_format_supported(u32 format)
-{
-	switch (format) {
-	case RK_RGA_FORMAT_YCBCR_422_SP:
-	case RK_RGA_FORMAT_YCRCB_422_SP:
-	case RK_RGA_FORMAT_YCBCR_420_SP:
-	case RK_RGA_FORMAT_YCRCB_420_SP:
-	case RK_RGA_FORMAT_YCBCR_420_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_420_SP_10B:
-	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
-		return true;
-	default:
-		return false;
-	}
-}
-
 static int rk_rga2_format_info(u32 format, bool write,
 			       struct rk_rga2_format_info *info)
 {
@@ -7003,7 +6926,7 @@ static int rk_rga2_format_info(u32 format, bool write,
 	info->x_div = 1;
 	info->y_div = 1;
 	info->yuv = rk_rga_format_is_yuv(format);
-	info->alpha = rk_rga2_format_is_alpha(format);
+	info->alpha = rk_rga_format_is_alpha(format);
 
 	switch (format) {
 	case RK_RGA_FORMAT_RGBA_8888:
@@ -7317,57 +7240,6 @@ static int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
 		return -EINVAL;
 
 	return 0;
-}
-
-static int rk_rga2_fill_format_info(u32 format,
-				    struct rk_rga2_fill_profile *profile)
-{
-	memset(profile, 0, sizeof(*profile));
-
-	switch (format) {
-	case RK_RGA_FORMAT_RGBA_8888:
-	case RK_RGA_FORMAT_BGRA_8888:
-	case RK_RGA_FORMAT_RGBX_8888:
-	case RK_RGA_FORMAT_BGRX_8888:
-	case RK_RGA_FORMAT_RGB_888:
-	case RK_RGA_FORMAT_BGR_888:
-	case RK_RGA_FORMAT_RGB_565:
-	case RK_RGA_FORMAT_BGR_565:
-	case RK_RGA_FORMAT_RGBA_5551:
-	case RK_RGA_FORMAT_BGRA_5551:
-	case RK_RGA_FORMAT_RGBA_4444:
-	case RK_RGA_FORMAT_BGRA_4444:
-	case RK_RGA_FORMAT_ARGB_8888:
-	case RK_RGA_FORMAT_ABGR_8888:
-	case RK_RGA_FORMAT_XRGB_8888:
-	case RK_RGA_FORMAT_XBGR_8888:
-	case RK_RGA_FORMAT_ARGB_5551:
-	case RK_RGA_FORMAT_ABGR_5551:
-	case RK_RGA_FORMAT_ARGB_4444:
-	case RK_RGA_FORMAT_ABGR_4444:
-	case RK_RGA_FORMAT_YVYU_422:
-	case RK_RGA_FORMAT_YVYU_420:
-	case RK_RGA_FORMAT_VYUY_422:
-	case RK_RGA_FORMAT_VYUY_420:
-	case RK_RGA_FORMAT_YUYV_422:
-	case RK_RGA_FORMAT_YUYV_420:
-	case RK_RGA_FORMAT_UYVY_422:
-	case RK_RGA_FORMAT_UYVY_420:
-	case RK_RGA_FORMAT_YCBCR_422_SP:
-	case RK_RGA_FORMAT_YCRCB_422_SP:
-	case RK_RGA_FORMAT_YCBCR_422_P:
-	case RK_RGA_FORMAT_YCRCB_422_P:
-	case RK_RGA_FORMAT_YCBCR_420_SP:
-	case RK_RGA_FORMAT_YCRCB_420_SP:
-	case RK_RGA_FORMAT_YCBCR_420_P:
-	case RK_RGA_FORMAT_YCRCB_420_P:
-	case RK_RGA_FORMAT_YCBCR_444_SP:
-	case RK_RGA_FORMAT_YCRCB_444_SP:
-	case RK_RGA_FORMAT_YCBCR_400:
-		return rk_rga2_format_info(format, true, &profile->dst_fmt);
-	default:
-		return -EOPNOTSUPP;
-	}
 }
 
 static int rk_rga3_hw_rd_mode(u32 user_mode, u32 *hw_mode)
@@ -7809,6 +7681,25 @@ rk_rga3_validate_yuv_geometry(const struct rga_img_info_t *img,
 	return 0;
 }
 
+/* FBC has no packed YUV layout, and TILE8x8 only the semiplanar ones. */
+static int rk_rga3_decode_format(const struct rga_img_info_t *img, bool write,
+				 u32 mode, struct rk_rga3_format_info *fmt)
+{
+	int ret;
+
+	ret = rk_rga3_format_info(img->format, write, fmt);
+	if (ret)
+		return ret;
+	ret = rk_rga3_validate_yuv_geometry(img, fmt);
+	if (ret)
+		return ret;
+	if ((mode == 1 && fmt->yuv && !fmt->yuv_sp) ||
+	    (mode == 2 && !fmt->yuv_sp))
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
 static bool rk_rga_img_has_addr(const struct rga_img_info_t *img)
 {
 	return img->yrgb_addr || img->uv_addr || img->v_addr;
@@ -8158,19 +8049,6 @@ static bool rk_rga2_task_uses_alpha_bitmap(const struct rga_req *task)
 	return task->rgba5551_alpha.flags & BIT(0);
 }
 
-static bool rk_rga2_alpha_bitmap_format(u32 format)
-{
-	switch (format) {
-	case RK_RGA_FORMAT_RGBA_5551:
-	case RK_RGA_FORMAT_BGRA_5551:
-	case RK_RGA_FORMAT_ARGB_5551:
-	case RK_RGA_FORMAT_ABGR_5551:
-		return true;
-	default:
-		return false;
-	}
-}
-
 static bool rk_rga2_rop_bitblt_allowed(const struct rga_req *task)
 {
 	struct rk_rga2_transform transform;
@@ -8401,7 +8279,9 @@ static int rk_rga2_validate_alpha_bitmap(const struct rga_req *task)
 	if (task->mosaic_info.enable || task->osd_info.enable ||
 	    task->gauss_config.size)
 		return -EOPNOTSUPP;
-	if (!rk_rga2_alpha_bitmap_format(task->pat.format))
+	/* The read side has only the alpha-first 5551 layouts. */
+	if (task->pat.format != RK_RGA_FORMAT_ARGB_5551 &&
+	    task->pat.format != RK_RGA_FORMAT_ABGR_5551)
 		return -EOPNOTSUPP;
 
 	return 0;
@@ -8410,19 +8290,6 @@ static int rk_rga2_validate_alpha_bitmap(const struct rga_req *task)
 static bool rk_rga2_task_uses_osd(const struct rga_req *task)
 {
 	return task->osd_info.enable;
-}
-
-static bool rk_rga2_osd_format(u32 format)
-{
-	switch (format) {
-	case RK_RGA_FORMAT_RGBA_8888:
-	case RK_RGA_FORMAT_BGRA_8888:
-	case RK_RGA_FORMAT_ARGB_8888:
-	case RK_RGA_FORMAT_ABGR_8888:
-		return true;
-	default:
-		return false;
-	}
 }
 
 static bool rk_rga2_osd_in_place_allowed(const struct rga_req *task)
@@ -8492,9 +8359,6 @@ static int rk_rga2_validate_osd(const struct rga_req *task)
 		return -EOPNOTSUPP;
 	if (task->pat.act_w != task->src.act_w ||
 	    task->pat.act_h != task->src.act_h)
-		return -EOPNOTSUPP;
-	if (!rk_rga2_osd_format(task->src.format) ||
-	    !rk_rga2_osd_format(task->pat.format))
 		return -EOPNOTSUPP;
 
 	return rk_rga2_validate_osd_info(&task->osd_info);
@@ -20743,9 +20607,11 @@ static int rk_rga2_validate_color_fill(const struct rga_req *task,
 	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
 		return -EOPNOTSUPP;
 
-	ret = rk_rga2_fill_format_info(task->dst.format, profile);
+	ret = rk_rga2_format_info(task->dst.format, true, &profile->dst_fmt);
 	if (ret)
 		return ret;
+	if (profile->dst_fmt.y4_lut)
+		return -EOPNOTSUPP;
 	ret = rk_rga2_validate_fill_csc(task, &profile->dst_fmt);
 	if (ret)
 		return ret;
@@ -20793,35 +20659,6 @@ static int rk_rga2_palette_shift(const struct rga_req *task, u8 *shift)
 	return 0;
 }
 
-static bool rk_rga2_palette_dst_format(u32 format)
-{
-	switch (format) {
-	case RK_RGA_FORMAT_RGBA_8888:
-	case RK_RGA_FORMAT_BGRA_8888:
-	case RK_RGA_FORMAT_RGBX_8888:
-	case RK_RGA_FORMAT_BGRX_8888:
-	case RK_RGA_FORMAT_RGB_888:
-	case RK_RGA_FORMAT_BGR_888:
-	case RK_RGA_FORMAT_RGB_565:
-	case RK_RGA_FORMAT_BGR_565:
-	case RK_RGA_FORMAT_RGBA_5551:
-	case RK_RGA_FORMAT_BGRA_5551:
-	case RK_RGA_FORMAT_RGBA_4444:
-	case RK_RGA_FORMAT_BGRA_4444:
-	case RK_RGA_FORMAT_ARGB_8888:
-	case RK_RGA_FORMAT_ABGR_8888:
-	case RK_RGA_FORMAT_XRGB_8888:
-	case RK_RGA_FORMAT_XBGR_8888:
-	case RK_RGA_FORMAT_ARGB_5551:
-	case RK_RGA_FORMAT_ABGR_5551:
-	case RK_RGA_FORMAT_ARGB_4444:
-	case RK_RGA_FORMAT_ABGR_4444:
-		return true;
-	default:
-		return false;
-	}
-}
-
 static int rk_rga2_validate_color_palette(const struct rga_req *task,
 					  struct rk_rga2_palette_profile *profile)
 {
@@ -20854,8 +20691,6 @@ static int rk_rga2_validate_color_palette(const struct rga_req *task,
 		return -EOPNOTSUPP;
 	if (rk_rga2_palette_source_mode(task))
 		return -EOPNOTSUPP;
-	if (!rk_rga2_palette_dst_format(task->dst.format))
-		return -EOPNOTSUPP;
 	if (rk_rga_img_has_addr(&task->pat) &&
 	    (task->pat.format != RK_RGA_FORMAT_RGBA_8888 ||
 	     (task->pat.rd_mode && task->pat.rd_mode != RK_RGA_RASTER_MODE) ||
@@ -20867,6 +20702,8 @@ static int rk_rga2_validate_color_palette(const struct rga_req *task,
 	ret = rk_rga2_format_info(task->dst.format, true, &profile->dst_fmt);
 	if (ret)
 		return ret;
+	if (profile->dst_fmt.yuv || profile->dst_fmt.yuv400)
+		return -EOPNOTSUPP;
 	ret = rk_rga2_validate_image(&task->src, &(struct rk_rga2_format_info) {
 		.hw_format = 0xf,
 		.pixel_width = 1,
@@ -21241,6 +21078,11 @@ static int rk_rga2_validate_bitblt(const struct rga_req *task,
 	     profile->src_fmt.yuv10 || profile->dst_fmt.yuv ||
 	     profile->dst_fmt.yuv400 || profile->dst_fmt.yuv10))
 		return -EOPNOTSUPP;
+	/* OSD blends 8888 formats with alpha only. */
+	if (uses_osd &&
+	    (!profile->src_fmt.alpha || profile->src_fmt.pixel_width != 4 ||
+	     !profile->pat_fmt.alpha || profile->pat_fmt.pixel_width != 4))
+		return -EOPNOTSUPP;
 	if (uses_gauss &&
 	    (profile->src_fmt.yuv || profile->src_fmt.yuv400 ||
 	     profile->src_fmt.yuv10 || profile->dst_fmt.yuv ||
@@ -21392,9 +21234,6 @@ static int rk_rga3_validate_bitblt(const struct rga_req *task,
 	      (task->rotate_mode != 1 || task->sina ||
 	       task->cosa != 65536))))
 		return -EOPNOTSUPP;
-	if ((profile->rotate_flags & RK_RGA3_ROT_BIT_ROT_90) &&
-	    rk_rga_format_is_rga3_yuv422_rotate_blocked(task->src.format))
-		return -EOPNOTSUPP;
 
 	/*
 	 * The legacy librga transform path submits the 90/270-degree
@@ -21470,36 +21309,21 @@ static int rk_rga3_validate_bitblt(const struct rga_req *task,
 	if (ret)
 		return ret;
 
-	ret = rk_rga3_format_info(task->src.format, false,
-				  &profile->src_fmt);
+	ret = rk_rga3_decode_format(&task->src, false, profile->src_mode,
+				    &profile->src_fmt);
 	if (ret)
 		return ret;
-	ret = rk_rga3_validate_yuv_geometry(&task->src,
-						   &profile->src_fmt);
-	if (ret)
-		return ret;
-	if (profile->src_mode == 1 &&
-	    !rk_rga3_fbc_format_supported(task->src.format, false))
+	/* The engine cannot turn a 4:2:2 source by 90 or 270 degrees. */
+	if ((profile->rotate_flags & RK_RGA3_ROT_BIT_ROT_90) &&
+	    profile->src_fmt.yuv && !profile->src_fmt.yuv420_sp)
 		return -EOPNOTSUPP;
-	if (profile->src_mode == 2 &&
-	    !rk_rga3_tile_format_supported(task->src.format))
-		return -EOPNOTSUPP;
-	ret = rk_rga3_format_info(task->dst.format, true,
-				  &profile->dst_fmt);
-	if (ret)
-		return ret;
-	ret = rk_rga3_validate_yuv_geometry(&dst, &profile->dst_fmt);
+	ret = rk_rga3_decode_format(&dst, true, profile->dst_mode,
+				    &profile->dst_fmt);
 	if (ret)
 		return ret;
 	if (task->full_csc.flag &&
 	    !rk_rga3_full_csc_is_r2y_bt709l_compat(task, &profile->src_fmt,
 						      &profile->dst_fmt))
-		return -EOPNOTSUPP;
-	if (profile->dst_mode == 1 &&
-	    !rk_rga3_fbc_format_supported(task->dst.format, true))
-		return -EOPNOTSUPP;
-	if (profile->dst_mode == 2 &&
-	    !rk_rga3_tile_format_supported(task->dst.format))
 		return -EOPNOTSUPP;
 	if (profile->color_key &&
 	    (profile->src_mode || profile->dst_mode ||
@@ -21511,21 +21335,10 @@ static int rk_rga3_validate_bitblt(const struct rga_req *task,
 	if (!profile->alpha_blend && !profile->overlap_copy)
 		return 0;
 
-	ret = rk_rga3_format_info(profile->pattern_blend ? task->pat.format :
-				  task->dst.format, false,
-				  &profile->bg_fmt);
+	ret = rk_rga3_decode_format(profile->pattern_blend ? &task->pat : &dst,
+				    false, profile->bg_mode, &profile->bg_fmt);
 	if (ret)
 		return ret;
-	ret = rk_rga3_validate_yuv_geometry(profile->pattern_blend ?
-						   &task->pat : &dst,
-						   &profile->bg_fmt);
-	if (ret)
-		return ret;
-	if (profile->bg_mode == 1 &&
-	    !rk_rga3_fbc_format_supported(profile->pattern_blend ?
-					  task->pat.format : task->dst.format,
-					  false))
-		return -EOPNOTSUPP;
 	if (!profile->alpha_blend)
 		return 0;
 
@@ -22338,32 +22151,26 @@ static int rk_rga2_scale_factor(u32 src, u32 dst, u8 interp, u32 *mode,
 	return 0;
 }
 
-static bool rk_rga2_format_needs_force_tile(u32 format)
+/* 10-bit and 4:4:4 semiplanar images need the scaler in the path. */
+static bool rk_rga2_format_needs_force_tile(const struct rk_rga2_format_info *fmt)
 {
-	switch (format) {
-	case RK_RGA_FORMAT_YCBCR_420_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_420_SP_10B:
-	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
-	case RK_RGA_FORMAT_YCBCR_444_SP:
-	case RK_RGA_FORMAT_YCRCB_444_SP:
-		return true;
-	default:
-		return false;
-	}
+	return fmt->yuv10 || (fmt->plane_width && fmt->x_div == 1);
 }
 
 static bool rk_rga2_plan_needs_force_tile(const struct rk_rga_task_plan *task,
 				     const struct rk_rga2_transform *transform,
 				     u32 dst_w, u32 dst_h)
 {
+	const struct rk_rga2_bitblt_profile *profile =
+		&task->profile.rga2_bitblt;
+
 	if (task->src.act_w != dst_w || task->src.act_h != dst_h)
 		return false;
 	if (transform->src_rot_mode || transform->src_mir_mode)
 		return false;
 
-	return rk_rga2_format_needs_force_tile(task->src.format) ||
-	       rk_rga2_format_needs_force_tile(task->dst.format);
+	return rk_rga2_format_needs_force_tile(&profile->src_fmt) ||
+	       rk_rga2_format_needs_force_tile(&profile->dst_fmt);
 }
 
 static int rk_rga2_emit_src(struct rk_rga_job *job,
