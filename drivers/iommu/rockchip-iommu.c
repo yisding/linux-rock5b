@@ -1450,12 +1450,18 @@ static const struct of_device_id rk_iommu_dt_ids[] = {
 		.data = &iommu_data_ops_v1,
 	},
 	/*
-	 * The RK3576/RK3588 nodes list "rockchip,rk3568-iommu" as a fallback
+	 * The RK3562/RK3576/RK3588 nodes list "rockchip,rk3568-iommu" as a fallback
 	 * compatible.  of_match_device() picks the highest-specificity
 	 * match, so listing the SoC-specific compatibles explicitly keeps
 	 * them on the plain v2 ops.
 	 */
+	{	.compatible = "rockchip,rk3562-iommu",
+		.data = &iommu_data_ops_v2,
+	},
 	{	.compatible = "rockchip,rk3576-iommu",
+		.data = &iommu_data_ops_v2,
+	},
+	{	.compatible = "rockchip,rk3576-npu-iommu",
 		.data = &iommu_data_ops_v2,
 	},
 	{	.compatible = "rockchip,rk3588-iommu",
