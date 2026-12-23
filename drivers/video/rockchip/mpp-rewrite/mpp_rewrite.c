@@ -1239,14 +1239,11 @@ struct rk_mpp_reg_offset {
 	u32 offset;
 };
 
+/* The address the kernel put in one register, and what keeps it valid. */
 struct rk_mpp_reg_binding {
 	u32 index;
 	u32 offset;
-	struct rk_mpp_import *import;
-};
-
-struct rk_mpp_kernel_reg_binding {
-	u32 index;
+	struct rk_mpp_import *import;	/* owned; NULL for the core's RCB memory */
 	dma_addr_t iova;
 };
 
@@ -1277,9 +1274,6 @@ struct rk_mpp_reg_image {
 	struct rk_mpp_reg_binding *bindings;
 	u32 binding_count;
 	u32 binding_capacity;
-	struct rk_mpp_kernel_reg_binding
-		kernel_bindings[RK_MPP_MAX_RCB_ELEMS];
-	u32 kernel_binding_count;
 	struct rk_mpp_rcb_desc rcb_descs[RK_MPP_MAX_RCB_ELEMS];
 	u32 rcb_count;
 	u32 rkvdec_perf_sel[RK_MPP_RKVDEC_PERF_SEL_NUM];
@@ -1302,6 +1296,7 @@ struct rk_mpp_reg_result {
 struct rk_mpp_trans_table {
 	const u16 *regs;
 	u32 count;
+	u32 base_words;
 };
 
 struct rk_mpp_backend_ops {
@@ -1360,9 +1355,6 @@ struct rk_mpp_job {
 	/* Built before rk_mpp_job_submit() queues the job; only read after. */
 	struct rk_mpp_reg_image reg_image;
 	struct rk_mpp_reg_result reg_result;
-	struct rk_mpp_import **imports;
-	u32 import_count;
-	u32 import_capacity;
 	struct rk_mpp_job_req reqs[RK_MPP_MAX_MSG_NUM];
 };
 
@@ -2520,7 +2512,6 @@ MODULE_DEVICE_TABLE(of, rk_mpp_hw_of_match);
 /* 0x02d8: external line buffer top address (VEPU580 ebuft_addr). */
 #define RK_MPP_RKVENC_EXT_LINE_BUF_WORD	(RK_MPP_RKVENC_PIC_BASE_WORDS + 22)
 #define RK_MPP_RKVENC_FMT_WORD			(0x0300 / sizeof(u32))
-#define RK_MPP_RKVENC_FMT_MASK			0x1
 #define RK_MPP_RKVENC_DCHS_WORD		(0x0304 / sizeof(u32))
 #define RK_MPP_RKVENC_START_BASE		0x0010
 #define RK_MPP_RKVENC_CLR_BASE			0x0014
@@ -2653,28 +2644,16 @@ enum rk_mpp_rkvdec_fmt {
 	RK_MPP_RKVDEC_FMT_AVS2	= 3,
 };
 
-enum rk_mpp_rkvenc_fmt {
-	RK_MPP_RKVENC_FMT_H264E	= 0,
-	RK_MPP_RKVENC_FMT_H265E	= 1,
-};
-
 /*
  * Per-codec register indices that carry a buffer address and therefore need fd
  * to IOVA translation. These are a property of the VDPU381 register file, not
  * a design choice: the sets match the vendor driver's trans_tbl_* tables in
  * mpp_rkvdec2.c element for element, because any driver that translated a
- * different set would program the hardware wrongly. The format selector that
- * chooses between them is RK_MPP_RKVDEC_REG_FMT.
+ * different set would program the hardware wrongly. Its H.264, H.265 and AVS2
+ * tables hold the same registers, so they are one table here. The format
+ * selector that chooses between them is RK_MPP_RKVDEC_REG_FMT.
  */
-static const u16 rk_mpp_rkvdec_h264d_regs[] = {
-	128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
-	141, 142, 161, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172,
-	173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185,
-	186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198,
-	199,
-};
-
-static const u16 rk_mpp_rkvdec_h265d_regs[] = {
+static const u16 rk_mpp_rkvdec_h26x_regs[] = {
 	128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
 	141, 142, 161, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172,
 	173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185,
@@ -2689,31 +2668,14 @@ static const u16 rk_mpp_rkvdec_vp9d_regs[] = {
 	193, 194, 195, 196, 197, 198, 199,
 };
 
-static const u16 rk_mpp_rkvdec_avs2d_regs[] = {
-	128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
-	141, 142, 161, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172,
-	173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185,
-	186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198,
-	199,
-};
+#define RK_MPP_TRANS_TABLE(_regs, _base_words)				\
+	{ .regs = _regs, .count = ARRAY_SIZE(_regs), .base_words = _base_words }
 
 static const struct rk_mpp_trans_table rk_mpp_rkvdec_tables[] = {
-	[RK_MPP_RKVDEC_FMT_H265D] = {
-		.regs = rk_mpp_rkvdec_h265d_regs,
-		.count = ARRAY_SIZE(rk_mpp_rkvdec_h265d_regs),
-	},
-	[RK_MPP_RKVDEC_FMT_H264D] = {
-		.regs = rk_mpp_rkvdec_h264d_regs,
-		.count = ARRAY_SIZE(rk_mpp_rkvdec_h264d_regs),
-	},
-	[RK_MPP_RKVDEC_FMT_VP9D] = {
-		.regs = rk_mpp_rkvdec_vp9d_regs,
-		.count = ARRAY_SIZE(rk_mpp_rkvdec_vp9d_regs),
-	},
-	[RK_MPP_RKVDEC_FMT_AVS2] = {
-		.regs = rk_mpp_rkvdec_avs2d_regs,
-		.count = ARRAY_SIZE(rk_mpp_rkvdec_avs2d_regs),
-	},
+	[RK_MPP_RKVDEC_FMT_H265D] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_h26x_regs, 0),
+	[RK_MPP_RKVDEC_FMT_H264D] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_h26x_regs, 0),
+	[RK_MPP_RKVDEC_FMT_VP9D] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_vp9d_regs, 0),
+	[RK_MPP_RKVDEC_FMT_AVS2] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_h26x_regs, 0),
 };
 
 static const u16 rk_mpp_av1_vcd_regs[] = {
@@ -2741,24 +2703,17 @@ static const u16 rk_mpp_av1_afbc_geometry_regs[] = {
 	RK_MPP_AV1_PADDING_WORD,
 };
 
-static const struct rk_mpp_trans_table rk_mpp_av1_afbc_geometry = {
-	.regs = rk_mpp_av1_afbc_geometry_regs,
-	.count = ARRAY_SIZE(rk_mpp_av1_afbc_geometry_regs),
-};
+static const struct rk_mpp_trans_table rk_mpp_av1_afbc_geometry =
+	RK_MPP_TRANS_TABLE(rk_mpp_av1_afbc_geometry_regs, 0);
 
+/* One table for each register region of rk_mpp_av1_reg_layout. */
 static const struct rk_mpp_trans_table rk_mpp_av1_tables[] = {
-	{
-		.regs = rk_mpp_av1_vcd_regs,
-		.count = ARRAY_SIZE(rk_mpp_av1_vcd_regs),
-	},
-	{
-		.regs = rk_mpp_av1_cache_regs,
-		.count = ARRAY_SIZE(rk_mpp_av1_cache_regs),
-	},
-	{
-		.regs = rk_mpp_av1_afbc_regs,
-		.count = ARRAY_SIZE(rk_mpp_av1_afbc_regs),
-	},
+	RK_MPP_TRANS_TABLE(rk_mpp_av1_vcd_regs,
+			   RK_MPP_AV1_VCD_ABI_OFFSET / sizeof(u32)),
+	RK_MPP_TRANS_TABLE(rk_mpp_av1_cache_regs,
+			   RK_MPP_AV1_CACHE_ABI_OFFSET / sizeof(u32)),
+	RK_MPP_TRANS_TABLE(rk_mpp_av1_afbc_regs,
+			   RK_MPP_AV1_AFBC_ABI_OFFSET / sizeof(u32)),
 };
 
 /* RK3588 VDPU381 link hardware, matching vendor rkvdec_link_v2_hw_info. */
@@ -2800,26 +2755,10 @@ static const u16 rk_mpp_rkvenc_osd_regs[] = {
 	20, 21, 22, 23, 24, 25, 26, 27,
 };
 
-static const struct rk_mpp_trans_table rk_mpp_rkvenc_pic_tables[] = {
-	[RK_MPP_RKVENC_FMT_H264E] = {
-		.regs = rk_mpp_rkvenc_pic_regs,
-		.count = ARRAY_SIZE(rk_mpp_rkvenc_pic_regs),
-	},
-	[RK_MPP_RKVENC_FMT_H265E] = {
-		.regs = rk_mpp_rkvenc_pic_regs,
-		.count = ARRAY_SIZE(rk_mpp_rkvenc_pic_regs),
-	},
-};
-
-static const struct rk_mpp_trans_table rk_mpp_rkvenc_osd_tables[] = {
-	[RK_MPP_RKVENC_FMT_H264E] = {
-		.regs = rk_mpp_rkvenc_osd_regs,
-		.count = ARRAY_SIZE(rk_mpp_rkvenc_osd_regs),
-	},
-	[RK_MPP_RKVENC_FMT_H265E] = {
-		.regs = rk_mpp_rkvenc_osd_regs,
-		.count = ARRAY_SIZE(rk_mpp_rkvenc_osd_regs),
-	},
+/* H.264 and H.265 encoding use the same address registers. */
+static const struct rk_mpp_trans_table rk_mpp_rkvenc_tables[] = {
+	RK_MPP_TRANS_TABLE(rk_mpp_rkvenc_pic_regs, RK_MPP_RKVENC_PIC_BASE_WORDS),
+	RK_MPP_TRANS_TABLE(rk_mpp_rkvenc_osd_regs, RK_MPP_RKVENC_OSD_BASE_WORDS),
 };
 
 static bool rk_mpp_rkvdec2_ccu_mode_valid(u32 mode)
@@ -5650,13 +5589,13 @@ static bool rk_mpp_rkvenc2_read_slice_len(struct rk_mpp_hw *hw,
 static int rk_mpp_execute_jobs(struct rk_mpp_batch_state *batch);
 static int rk_mpp_job_store_reg_write(struct rk_mpp_job *job,
 				      const struct rk_mpp_job_req *job_req);
-static int rk_mpp_job_hold_import(struct rk_mpp_job *job,
-				  struct rk_mpp_import *import);
 static struct rk_mpp_reg_binding *
 rk_mpp_job_find_reg_binding(struct rk_mpp_job *job, u32 index);
-static struct rk_mpp_reg_binding *
-rk_mpp_job_append_reg_binding(struct rk_mpp_job *job);
-static int rk_mpp_job_hold_explicit_iova(struct rk_mpp_job *job, u32 index);
+static int rk_mpp_job_bind_reg(struct rk_mpp_job *job, u32 index,
+			       struct rk_mpp_import *import, u32 offset,
+			       dma_addr_t iova);
+static int rk_mpp_job_hold_explicit_iova(struct rk_mpp_job *job, u32 index,
+					 void *unused);
 static int rk_mpp_job_store_reg_offsets(struct rk_mpp_job *job,
 					const struct rk_mpp_job_req *job_req);
 static int rk_mpp_job_apply_reg_offsets(struct rk_mpp_job *job);
@@ -5823,13 +5762,13 @@ struct rk_mpp_kunit_vp9_cleanup {
 static void rk_mpp_kunit_vp9_cleanup(void *data)
 {
 	struct rk_mpp_kunit_vp9_cleanup *cleanup = data;
-	struct rk_mpp_job *job = cleanup->job;
+	struct rk_mpp_reg_image *image = &cleanup->job->reg_image;
 
-	while (job->import_count)
-		rk_mpp_import_put(job->imports[--job->import_count]);
-	kfree(job->imports);
-	job->imports = NULL;
-	job->import_capacity = 0;
+	while (image->binding_count)
+		rk_mpp_import_put(image->bindings[--image->binding_count].import);
+	kfree(image->bindings);
+	image->bindings = NULL;
+	image->binding_capacity = 0;
 	if (!list_empty(&cleanup->import->link))
 		list_del_init(&cleanup->import->link);
 	rk_mpp_import_put(cleanup->import);
@@ -6472,16 +6411,13 @@ static void rk_mpp_av1_dynamic_metadata_kunit(struct kunit *test)
 	     region_index++) {
 		const struct rk_mpp_trans_table *table =
 			&rk_mpp_av1_tables[region_index];
-		const struct rk_mpp_reg_region_desc *region =
-			&rk_mpp_av1_reg_layout.regions[region_index];
 		u32 i;
 
 		for (i = 0; i < table->count; i++) {
 			struct rk_mpp_reg_binding *binding;
 			u32 mapped_region;
 			u32 region_offset;
-			u32 index = region->abi_offset / sizeof(u32) +
-				    table->regs[i];
+			u32 index = table->base_words + table->regs[i];
 			int ret;
 
 			ret = rk_mpp_reg_region_for_span(&rk_mpp_av1_reg_layout,
@@ -6493,30 +6429,24 @@ static void rk_mpp_av1_dynamic_metadata_kunit(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, mapped_region, region_index);
 			KUNIT_EXPECT_EQ(test, region_offset,
 					(u32)table->regs[i] * sizeof(u32));
-			ret = rk_mpp_job_hold_import(job,
-						     &imports[binding_index]);
+			ret = rk_mpp_job_bind_reg(job, index,
+						  &imports[binding_index], 0,
+						  0);
 			KUNIT_ASSERT_EQ(test, ret, 0);
-			binding = rk_mpp_job_append_reg_binding(job);
-			KUNIT_ASSERT_FALSE(test, IS_ERR(binding));
-			binding->index = index;
-			binding->import = &imports[binding_index];
-			KUNIT_EXPECT_PTR_EQ(test,
-					    rk_mpp_job_find_reg_binding(job,
-									index),
-					    binding);
+			binding = rk_mpp_job_find_reg_binding(job, index);
+			KUNIT_ASSERT_NOT_NULL(test, binding);
+			KUNIT_EXPECT_PTR_EQ(test, binding->import,
+					    &imports[binding_index]);
 			binding_index++;
 		}
 	}
 
 	KUNIT_EXPECT_EQ(test, binding_index, av1_binding_count);
-	KUNIT_EXPECT_EQ(test, job->import_count, av1_binding_count);
-	KUNIT_EXPECT_GE(test, job->import_capacity, av1_binding_count);
 	KUNIT_EXPECT_EQ(test, job->reg_image.binding_count,
 			av1_binding_count);
 	KUNIT_EXPECT_GE(test, job->reg_image.binding_capacity,
 			av1_binding_count);
 
-	kfree(job->imports);
 	kfree(job->reg_image.bindings);
 }
 
@@ -7635,24 +7565,16 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	job->reqs[0].req.offset = RK_MPP_RKVDEC_START_BASE;
 	job->reqs[0].req.size = sizeof(u32);
 
-	ret = rk_mpp_job_translate_reg_image(job);
-	if (job->reg_image.bindings) {
-		int action_ret;
-
-		action_ret =
-			kunit_add_action_or_reset(test, rk_mpp_kunit_kfree,
-						  job->reg_image.bindings);
-		KUNIT_ASSERT_EQ(test, action_ret, 0);
-	}
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_ASSERT_NOT_NULL(test, job->reg_image.bindings);
+	KUNIT_ASSERT_EQ(test, rk_mpp_job_translate_reg_image(job), 0);
 	KUNIT_EXPECT_TRUE(test, job->reg_image.translated);
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[160], 0x80000004U);
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[162], 0x80000008U);
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[173], raw_h264_only_173);
-	KUNIT_EXPECT_EQ(test, job->import_count, 1U);
-	KUNIT_EXPECT_PTR_EQ(test, job->imports[0], import);
-	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 2);
+	/* Two registers use the buffer; each binding holds it. */
+	KUNIT_ASSERT_EQ(test, job->reg_image.binding_count, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, job->reg_image.bindings[0].import, import);
+	KUNIT_EXPECT_PTR_EQ(test, job->reg_image.bindings[1].import, import);
+	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 3);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_rkvdec2_validate(job,
 						 &job->reg_image),
@@ -11398,21 +11320,22 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 	regs[17] = 0x1000;
 	regs[128] = 0x1080;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_validate_explicit_iovas(job), 0);
-	KUNIT_EXPECT_EQ(test, job->import_count, 1U);
-	KUNIT_EXPECT_PTR_EQ(test, job->imports[0], import);
-	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 2);
+	KUNIT_ASSERT_EQ(test, job->reg_image.binding_count, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, job->reg_image.bindings[0].import, import);
+	KUNIT_EXPECT_PTR_EQ(test, job->reg_image.bindings[1].import, import);
+	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 3);
 
 	/* A custom table cannot omit a known decoder DMA-address register. */
 	regs[130] = 0x1100;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_validate_explicit_iovas(job),
 			-ERANGE);
-	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 3);
 
 	regs[130] = 0;
 	regs[128] = 0x0fff;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_validate_explicit_iovas(job),
 			-ERANGE);
-	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 3);
 
 	/* NO_TRANS still applies SET_REG_ADDR_OFFSET before final validation. */
 	regs[128] = 0x1080;
@@ -11427,10 +11350,8 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, regs[17], 0x1020U);
 	KUNIT_EXPECT_TRUE(test, job->reg_image.translated);
 
-	job->import_count = 0;
-	refcount_dec(&import->refs);
+	refcount_set(&import->refs, 1);
 	kfree(job->reg_image.bindings);
-	kfree(job->imports);
 
 	/* Repeat NO_TRANS offset validation with no preexisting bindings. */
 	for (i = 0; i < ARRAY_SIZE(offset_jobs); i++) {
@@ -11469,6 +11390,7 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 	job->reg_image.translated = false;
 	job->reg_image.bindings = NULL;
 	job->reg_image.binding_count = 0;
+	job->reg_image.binding_capacity = 0;
 	job->reg_image.offsets[0].offset = 0x20;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_translate_reg_image(job), 0);
 	KUNIT_EXPECT_EQ(test, regs[17], 0U);
@@ -11479,17 +11401,14 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, offset_jobs[0]->reg_image.binding_count, 1U);
 	KUNIT_EXPECT_EQ(test, offset_jobs[0]->reg_image.bindings[0].index, 128U);
 	KUNIT_EXPECT_EQ(test, offset_jobs[0]->reg_image.bindings[0].offset, 0x20U);
-	KUNIT_EXPECT_EQ(test, offset_jobs[0]->import_count, 1U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 2);
 	KUNIT_EXPECT_EQ(test, offset_jobs[1]->reg_image.regs[128], 0xfffffff0U);
 	KUNIT_EXPECT_EQ(test, offset_jobs[2]->reg_image.regs[128], 0x1110U);
 
 	refcount_dec(&import->refs);
 	list_del_init(&import->link);
-	for (i = 0; i < ARRAY_SIZE(offset_jobs); i++) {
+	for (i = 0; i < ARRAY_SIZE(offset_jobs); i++)
 		kfree(offset_jobs[i]->reg_image.bindings);
-		kfree(offset_jobs[i]->imports);
-	}
 }
 
 static void rk_mpp_iommu_fault_match_kunit(struct kunit *test)
@@ -12312,10 +12231,10 @@ static void rk_mpp_rcb_invalid_index_kunit(struct kunit *test)
 	KUNIT_ASSERT_GT(test, job->reg_image.reg_words, 4U);
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[2], 0x80000000U);
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[4], 0x80000100U);
-	KUNIT_EXPECT_EQ(test, job->reg_image.kernel_binding_count, 2U);
-	KUNIT_EXPECT_EQ(test, rk_mpp_job_hold_explicit_iova(job, 4), 0);
+	KUNIT_EXPECT_EQ(test, job->reg_image.binding_count, 2U);
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_hold_explicit_iova(job, 4, NULL), 0);
 	job->reg_image.regs[4]++;
-	KUNIT_EXPECT_EQ(test, rk_mpp_job_hold_explicit_iova(job, 4), -ERANGE);
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_hold_explicit_iova(job, 4, NULL), -ERANGE);
 	job->reg_image.regs[4] = 0x80000100U;
 
 	hw->rcb_iova = 0;
@@ -12325,7 +12244,7 @@ static void rk_mpp_rcb_invalid_index_kunit(struct kunit *test)
 	job->reg_image.regs[4] = 0xdeadbeef;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_apply_rcb_info(job), 0);
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[4], 0U);
-	KUNIT_EXPECT_EQ(test, rk_mpp_job_hold_explicit_iova(job, 4), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_hold_explicit_iova(job, 4, NULL), 0);
 
 	/*
 	 * An index past the client's own register region must be skipped like
@@ -12362,11 +12281,14 @@ static void rk_mpp_rcb_invalid_index_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_apply_rcb_info(job), 0);
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[4], 0xa5a5a5a5U);
 
+	kfree(job->reg_image.bindings);
 	kfree(job->reg_image.regs);
 }
 
 static void rk_mpp_rcb_trusted_extent_kunit(struct kunit *test)
 {
+	struct rk_mpp_reg_binding *binding;
+	struct rk_mpp_import import = {};
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_job *job;
 	u32 *regs;
@@ -12412,17 +12334,33 @@ static void rk_mpp_rcb_trusted_extent_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_apply_rcb_info(job), 0);
 	KUNIT_EXPECT_EQ(test, regs[2], 0x80000000U);
 	KUNIT_EXPECT_EQ(test, regs[4], 0xa5a5a5a5U);
-	KUNIT_EXPECT_EQ(test, job->reg_image.kernel_binding_count, 1U);
+	KUNIT_EXPECT_EQ(test, job->reg_image.binding_count, 1U);
 
 	/* With enough room, the duplicate is ignored and consumes no extent. */
 	hw->rcb_size = 0x300;
-	job->reg_image.kernel_binding_count = 0;
+	job->reg_image.binding_count = 0;
 	regs[2] = 0;
 	regs[4] = 0;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_apply_rcb_info(job), 0);
 	KUNIT_EXPECT_EQ(test, regs[2], 0x80000000U);
 	KUNIT_EXPECT_EQ(test, regs[4], 0x80000180U);
-	KUNIT_EXPECT_EQ(test, job->reg_image.kernel_binding_count, 2U);
+	KUNIT_EXPECT_EQ(test, job->reg_image.binding_count, 2U);
+
+	/* RCB memory replaces a client's address, but the buffer stays held. */
+	job->reg_image.binding_count = 0;
+	KUNIT_ASSERT_EQ(test,
+			rk_mpp_job_bind_reg(job, 4, &import, 0x10, 0x90000010),
+			0);
+	regs[4] = 0x90000010;
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_apply_rcb_info(job), 0);
+	KUNIT_EXPECT_EQ(test, regs[4], 0x80000180U);
+	KUNIT_EXPECT_EQ(test, job->reg_image.binding_count, 2U);
+	binding = rk_mpp_job_find_reg_binding(job, 4);
+	KUNIT_ASSERT_NOT_NULL(test, binding);
+	KUNIT_EXPECT_PTR_EQ(test, binding->import, &import);
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_hold_explicit_iova(job, 4, NULL), 0);
+
+	kfree(job->reg_image.bindings);
 }
 
 static void rk_mpp_rkvdec_rcb_width_gate_kunit(struct kunit *test)
@@ -13726,14 +13664,10 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 	rk_mpp_activation_init(active);
 	active->current_activation->selected_hw = hw;
 	/* Freed with the job by the production release path. */
-	active->imports = kcalloc(1, sizeof(*active->imports), GFP_KERNEL);
+	KUNIT_ASSERT_EQ(test, rk_mpp_job_bind_reg(active, 0, import, 0, 0), 0);
 	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_kfree,
-					active->imports);
+					active->reg_image.bindings);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_ASSERT_NOT_NULL(test, active->imports);
-	active->imports[0] = import;
-	active->import_count = 1;
-	active->import_capacity = 1;
 	active->state = RK_MPP_JOB_ACTIVE;
 	active->result = -EINPROGRESS;
 	refcount_set(&active->refs, 1);
@@ -13748,7 +13682,8 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 			  rk_mpp_activation_ref_get(&hw->active_ref,
 						    active->current_activation));
 
-	kunit_remove_action(test, rk_mpp_kunit_kfree, active->imports);
+	kunit_remove_action(test, rk_mpp_kunit_kfree,
+			    active->reg_image.bindings);
 	kunit_remove_action(test, rk_mpp_kunit_kfree, active);
 	kunit_remove_action(test, rk_mpp_kunit_kfree, import);
 	KUNIT_EXPECT_EQ(test,
@@ -15060,96 +14995,38 @@ rk_mpp_job_find_reg_binding(struct rk_mpp_job *job, u32 index)
 	return NULL;
 }
 
-static struct rk_mpp_kernel_reg_binding *
-rk_mpp_job_find_kernel_binding(struct rk_mpp_job *job, u32 index)
+/*
+ * Record the address the kernel put in register @index.  The binding takes over
+ * the caller's reference to @import, which is dropped here on failure.
+ */
+static int rk_mpp_job_bind_reg(struct rk_mpp_job *job, u32 index,
+			       struct rk_mpp_import *import, u32 offset,
+			       dma_addr_t iova)
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;
-	u32 i;
 
-	for (i = 0; i < image->kernel_binding_count; i++) {
-		if (image->kernel_bindings[i].index == index)
-			return &image->kernel_bindings[i];
-	}
+	if (image->binding_count == image->binding_capacity) {
+		u32 capacity = max(16U, image->binding_capacity * 2);
+		struct rk_mpp_reg_binding *bindings;
 
-	return NULL;
-}
-
-static int rk_mpp_job_record_kernel_binding(struct rk_mpp_job *job, u32 index,
-					    dma_addr_t iova)
-{
-	struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_kernel_reg_binding *binding;
-
-	binding = rk_mpp_job_find_kernel_binding(job, index);
-	if (!binding) {
-		if (image->kernel_binding_count >=
-		    ARRAY_SIZE(image->kernel_bindings))
-			return -EOVERFLOW;
-		binding = &image->kernel_bindings[image->kernel_binding_count++];
-		binding->index = index;
-	}
-	binding->iova = iova;
-
-	return 0;
-}
-
-static int rk_mpp_job_hold_import(struct rk_mpp_job *job,
-				  struct rk_mpp_import *import)
-{
-	struct rk_mpp_import **imports;
-	u32 capacity;
-	u32 i;
-
-	for (i = 0; i < job->import_count; i++) {
-		if (job->imports[i] == import) {
-			rk_mpp_import_put(import);
-			return 0;
-		}
-	}
-
-	if (job->import_count == job->import_capacity) {
-		capacity = job->import_capacity ?
-			   job->import_capacity * 2 : 16;
-		if (capacity < job->import_capacity) {
-			rk_mpp_import_put(import);
-			return -EOVERFLOW;
-		}
-		imports = krealloc_array(job->imports, capacity,
-					 sizeof(*job->imports), GFP_KERNEL);
-		if (!imports) {
+		bindings = krealloc_array(image->bindings, capacity,
+					  sizeof(*image->bindings), GFP_KERNEL);
+		if (!bindings) {
 			rk_mpp_import_put(import);
 			return -ENOMEM;
 		}
-		job->imports = imports;
-		job->import_capacity = capacity;
-	}
-
-	job->imports[job->import_count++] = import;
-
-	return 0;
-}
-
-static struct rk_mpp_reg_binding *
-rk_mpp_job_append_reg_binding(struct rk_mpp_job *job)
-{
-	struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_reg_binding *bindings;
-	u32 capacity;
-
-	if (image->binding_count == image->binding_capacity) {
-		capacity = image->binding_capacity ?
-			   image->binding_capacity * 2 : 16;
-		if (capacity < image->binding_capacity)
-			return ERR_PTR(-EOVERFLOW);
-		bindings = krealloc_array(image->bindings, capacity,
-					  sizeof(*image->bindings), GFP_KERNEL);
-		if (!bindings)
-			return ERR_PTR(-ENOMEM);
 		image->bindings = bindings;
 		image->binding_capacity = capacity;
 	}
 
-	return &image->bindings[image->binding_count++];
+	image->bindings[image->binding_count++] = (struct rk_mpp_reg_binding) {
+		.index = index,
+		.offset = offset,
+		.import = import,
+		.iova = iova,
+	};
+
+	return 0;
 }
 
 /*
@@ -15172,15 +15049,14 @@ static void rk_mpp_job_reject_reg(struct rk_mpp_job *job, u32 index, u32 offset,
 			    index, offset, ret, size);
 }
 
-static int rk_mpp_job_hold_explicit_iova(struct rk_mpp_job *job, u32 index)
+static int rk_mpp_job_hold_explicit_iova(struct rk_mpp_job *job, u32 index,
+					 void *unused)
 {
-	struct rk_mpp_reg_binding *binding;
-	struct rk_mpp_kernel_reg_binding *kernel_binding;
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_reg_binding *binding;
 	struct rk_mpp_import *import;
 	dma_addr_t iova;
 	u32 *word;
-	u32 offset;
 	int ret;
 
 	ret = rk_mpp_job_reg_word(job, index, false, &word);
@@ -15188,29 +15064,13 @@ static int rk_mpp_job_hold_explicit_iova(struct rk_mpp_job *job, u32 index)
 		return ret;
 	if (!word)
 		return 0;
-	kernel_binding = rk_mpp_job_find_kernel_binding(job, index);
-	if (kernel_binding) {
-		if (*word != lower_32_bits(kernel_binding->iova)) {
-			rk_mpp_job_reject_reg(job, index, 0, NULL, -ERANGE);
-			return -ERANGE;
-		}
-		return 0;
-	}
 	binding = rk_mpp_job_find_reg_binding(job, index);
 	if (binding) {
-		ret = rk_mpp_job_iova_at_offset(job, index, binding->import,
-						binding->offset, &iova);
-		if (ret) {
-			rk_mpp_job_reject_reg(job, index, binding->offset,
-					      binding->import, ret);
-			return ret;
-		}
-		if (*word != lower_32_bits(iova)) {
-			rk_mpp_job_reject_reg(job, index, binding->offset,
-					      binding->import, -ERANGE);
-			return -ERANGE;
-		}
-		return 0;
+		if (*word == lower_32_bits(binding->iova))
+			return 0;
+		rk_mpp_job_reject_reg(job, index, binding->offset,
+				      binding->import, -ERANGE);
+		return -ERANGE;
 	}
 	if (!hw)
 		return -ENODEV;
@@ -15232,49 +15092,8 @@ static int rk_mpp_job_hold_explicit_iova(struct rk_mpp_job *job, u32 index)
 		return -ERANGE;
 	}
 
-	if (iova < import->iova ||
-	    iova - import->iova > U32_MAX) {
-		rk_mpp_import_put(import);
-		return -EOVERFLOW;
-	}
-	offset = iova - import->iova;
-	ret = rk_mpp_job_hold_import(job, import);
-	if (ret)
-		return ret;
-
-	binding = rk_mpp_job_append_reg_binding(job);
-	if (IS_ERR(binding))
-		return PTR_ERR(binding);
-	binding->index = index;
-	binding->offset = offset;
-	binding->import = import;
-
-	return 0;
-}
-
-static int
-rk_mpp_job_validate_explicit_table(struct rk_mpp_job *job,
-				   const struct rk_mpp_trans_table *table,
-				   u32 base_words)
-{
-	u32 i;
-	int ret;
-
-	if (!table || !table->regs)
-		return -EINVAL;
-
-	for (i = 0; i < table->count; i++) {
-		u32 index = table->regs[i];
-
-		if (check_add_overflow(base_words, index, &index))
-			return -EOVERFLOW;
-
-		ret = rk_mpp_job_hold_explicit_iova(job, index);
-		if (ret)
-			return ret;
-	}
-
-	return 0;
+	return rk_mpp_job_bind_reg(job, index, import, iova - import->iova,
+				   iova);
 }
 
 static void rk_mpp_job_drop_reg_offsets(struct rk_mpp_job *job, u32 index)
@@ -15288,9 +15107,9 @@ static void rk_mpp_job_drop_reg_offsets(struct rk_mpp_job *job, u32 index)
 	}
 }
 
-static int rk_mpp_job_translate_reg(struct rk_mpp_job *job, u32 index)
+static int rk_mpp_job_translate_reg(struct rk_mpp_job *job, u32 index,
+				    void *unused)
 {
-	struct rk_mpp_reg_binding *binding;
 	struct rk_mpp_import *import;
 	u32 *word;
 	u32 embedded_offset;
@@ -15347,41 +15166,10 @@ static int rk_mpp_job_translate_reg(struct rk_mpp_job *job, u32 index)
 		rk_mpp_import_put(import);
 		return ret;
 	}
-	ret = rk_mpp_job_hold_import(job, import);
+	ret = rk_mpp_job_bind_reg(job, index, import, embedded_offset, iova);
 	if (ret)
 		return ret;
-
-	binding = rk_mpp_job_append_reg_binding(job);
-	if (IS_ERR(binding))
-		return PTR_ERR(binding);
-	binding->index = index;
-	binding->offset = embedded_offset;
-	binding->import = import;
 	*word = lower_32_bits(iova);
-
-	return 0;
-}
-
-static int rk_mpp_job_translate_table(struct rk_mpp_job *job,
-				      const struct rk_mpp_trans_table *table,
-				      u32 base_words)
-{
-	u32 i;
-	int ret;
-
-	if (!table || !table->regs)
-		return -EINVAL;
-
-	for (i = 0; i < table->count; i++) {
-		u32 index = table->regs[i];
-
-		if (check_add_overflow(base_words, index, &index))
-			return -EOVERFLOW;
-
-		ret = rk_mpp_job_translate_reg(job, index);
-		if (ret)
-			return ret;
-	}
 
 	return 0;
 }
@@ -15438,6 +15226,7 @@ static int rk_mpp_job_apply_reg_offsets(struct rk_mpp_job *job)
 					index, offset);
 
 		binding->offset = offset;
+		binding->iova = iova;
 		*word = lower_32_bits(iova);
 	}
 
@@ -15506,6 +15295,7 @@ static int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 	for (i = 0; i < image->rcb_count; i++) {
 		const struct rk_mpp_rcb_desc *desc = &image->rcb_descs[i];
 		const struct rk_mpp_rcb_desc *trusted;
+		struct rk_mpp_reg_binding *binding;
 		u32 max_words = rk_mpp_client_reg_words(job->client_type);
 		u32 trusted_index;
 		u32 next_offset;
@@ -15551,10 +15341,16 @@ static int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 			return ret;
 		}
 
-		ret = rk_mpp_job_record_kernel_binding(job, desc->index,
-						       rcb_iova);
-		if (ret)
-			return ret;
+		binding = rk_mpp_job_find_reg_binding(job, desc->index);
+		if (binding) {
+			/* The client's buffer stays held until release. */
+			binding->iova = rcb_iova;
+		} else {
+			ret = rk_mpp_job_bind_reg(job, desc->index, NULL, 0,
+						  rcb_iova);
+			if (ret)
+				return ret;
+		}
 		image->regs[desc->index] = lower_32_bits(rcb_iova);
 		__set_bit(trusted_index, used);
 		rcb_offset = next_offset;
@@ -15563,69 +15359,92 @@ static int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 	return 0;
 }
 
-static int rk_mpp_job_translate_custom_table(struct rk_mpp_job *job)
+typedef int (*rk_mpp_reg_fn)(struct rk_mpp_job *job, u32 index, void *ctx);
+
+static int rk_mpp_job_walk_table(struct rk_mpp_job *job,
+				 const struct rk_mpp_trans_table *table,
+				 rk_mpp_reg_fn fn, void *ctx)
 {
-	struct rk_mpp_trans_table table = {
-		.regs = job->trans_table,
-		.count = job->trans_count,
-	};
-
-	if (table.count > ARRAY_SIZE(job->trans_table))
-		return -EOVERFLOW;
-	if (!table.count)
-		return -ENOENT;
-
-	return rk_mpp_job_translate_table(job, &table, 0);
-}
-
-static int rk_mpp_job_validate_explicit_custom_table(struct rk_mpp_job *job)
-{
-	struct rk_mpp_trans_table table = {
-		.regs = job->trans_table,
-		.count = job->trans_count,
-	};
-
-	if (table.count > ARRAY_SIZE(job->trans_table))
-		return -EOVERFLOW;
-	if (!table.count)
-		return 0;
-
-	return rk_mpp_job_validate_explicit_table(job, &table, 0);
-}
-
-static int rk_mpp_job_translate_rkvdec(struct rk_mpp_job *job)
-{
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	u32 fmt = 0;
-
-	if (image->reg_words > RK_MPP_RKVDEC_REG_FMT)
-		fmt = image->regs[RK_MPP_RKVDEC_REG_FMT] & 0x3ff;
-	if (fmt >= ARRAY_SIZE(rk_mpp_rkvdec_tables))
-		return -EINVAL;
-
-	return rk_mpp_job_translate_table(job, &rk_mpp_rkvdec_tables[fmt], 0);
-}
-
-static int rk_mpp_job_translate_rkvenc(struct rk_mpp_job *job)
-{
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	u32 fmt;
+	u32 i;
 	int ret;
 
-	if (image->reg_words <= RK_MPP_RKVENC_FMT_WORD)
-		return -EINVAL;
+	for (i = 0; i < table->count; i++) {
+		ret = fn(job, table->base_words + table->regs[i], ctx);
+		if (ret)
+			return ret;
+	}
 
-	fmt = image->regs[RK_MPP_RKVENC_FMT_WORD] & RK_MPP_RKVENC_FMT_MASK;
-	if (fmt >= ARRAY_SIZE(rk_mpp_rkvenc_pic_tables))
-		return -EINVAL;
+	return 0;
+}
 
-	ret = rk_mpp_job_translate_table(job, &rk_mpp_rkvenc_pic_tables[fmt],
-					RK_MPP_RKVENC_PIC_BASE_WORDS);
+/* The address registers the client declared with MPP_CMD_INIT_TRANS_TABLE. */
+static int rk_mpp_job_walk_custom_addresses(struct rk_mpp_job *job,
+					    rk_mpp_reg_fn fn, void *ctx)
+{
+	const struct rk_mpp_trans_table table = {
+		.regs = job->trans_table,
+		.count = job->trans_count,
+	};
+
+	return rk_mpp_job_walk_table(job, &table, fn, ctx);
+}
+
+/* The address registers of the codec the image selects. */
+static int rk_mpp_job_walk_codec_addresses(struct rk_mpp_job *job,
+					   rk_mpp_reg_fn fn, void *ctx)
+{
+	const struct rk_mpp_reg_image *image = &job->reg_image;
+	const struct rk_mpp_trans_table *table;
+	u32 table_count = 1;
+	u32 fmt = 0;
+	int ret;
+
+	switch (job->client_type) {
+	case RK_MPP_DEVICE_AV1DEC:
+		table = rk_mpp_av1_tables;
+		table_count = ARRAY_SIZE(rk_mpp_av1_tables);
+		break;
+	case RK_MPP_DEVICE_RKVDEC:
+		if (image->reg_words > RK_MPP_RKVDEC_REG_FMT)
+			fmt = image->regs[RK_MPP_RKVDEC_REG_FMT] & 0x3ff;
+		if (fmt >= ARRAY_SIZE(rk_mpp_rkvdec_tables))
+			return -EINVAL;
+		table = &rk_mpp_rkvdec_tables[fmt];
+		break;
+	case RK_MPP_DEVICE_RKVENC:
+		if (image->reg_words <= RK_MPP_RKVENC_FMT_WORD)
+			return -EINVAL;
+		table = rk_mpp_rkvenc_tables;
+		table_count = ARRAY_SIZE(rk_mpp_rkvenc_tables);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	for (; table_count; table_count--, table++) {
+		ret = rk_mpp_job_walk_table(job, table, fn, ctx);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * Run @fn on every register that carries a buffer address.  Translation,
+ * validation and register programming use the same walk, so a register cannot
+ * be known to one of them and missed by another.
+ */
+static int rk_mpp_job_walk_addresses(struct rk_mpp_job *job, rk_mpp_reg_fn fn,
+				     void *ctx)
+{
+	int ret;
+
+	ret = rk_mpp_job_walk_custom_addresses(job, fn, ctx);
 	if (ret)
 		return ret;
 
-	return rk_mpp_job_translate_table(job, &rk_mpp_rkvenc_osd_tables[fmt],
-					 RK_MPP_RKVENC_OSD_BASE_WORDS);
+	return rk_mpp_job_walk_codec_addresses(job, fn, ctx);
 }
 
 static void rk_mpp_import_sync_for_device(const struct rk_mpp_import *import)
@@ -15664,108 +15483,17 @@ static void rk_mpp_job_sync_rkvenc_inputs(const struct rk_mpp_job *job)
 		    binding->index < RK_MPP_RKVENC_OSD_BASE_WORDS)
 			continue;
 		/* Planes, and regions, are normally offsets into one buffer. */
-		if (binding->import == synced)
+		if (!binding->import || binding->import == synced)
 			continue;
 		synced = binding->import;
 		rk_mpp_import_sync_for_device(synced);
 	}
 }
 
-static int rk_mpp_job_translate_av1(struct rk_mpp_job *job)
-{
-	u32 i;
-
-	for (i = 0; i < ARRAY_SIZE(rk_mpp_av1_tables); i++) {
-		const struct rk_mpp_reg_region_desc *region =
-			&rk_mpp_av1_reg_layout.regions[i];
-		int ret;
-
-		ret = rk_mpp_job_translate_table(job, &rk_mpp_av1_tables[i],
-						 region->abi_offset /
-						 sizeof(u32));
-		if (ret)
-			return ret;
-	}
-
-	return 0;
-}
-
-static int rk_mpp_job_validate_explicit_rkvdec(struct rk_mpp_job *job)
-{
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	u32 fmt = 0;
-
-	if (image->reg_words > RK_MPP_RKVDEC_REG_FMT)
-		fmt = image->regs[RK_MPP_RKVDEC_REG_FMT] & 0x3ff;
-	if (fmt >= ARRAY_SIZE(rk_mpp_rkvdec_tables))
-		return -EINVAL;
-
-	return rk_mpp_job_validate_explicit_table(job,
-						  &rk_mpp_rkvdec_tables[fmt], 0);
-}
-
-static int rk_mpp_job_validate_explicit_rkvenc(struct rk_mpp_job *job)
-{
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	u32 fmt;
-	int ret;
-
-	if (image->reg_words <= RK_MPP_RKVENC_FMT_WORD)
-		return -EINVAL;
-
-	fmt = image->regs[RK_MPP_RKVENC_FMT_WORD] & RK_MPP_RKVENC_FMT_MASK;
-	if (fmt >= ARRAY_SIZE(rk_mpp_rkvenc_pic_tables))
-		return -EINVAL;
-
-	ret = rk_mpp_job_validate_explicit_table(job,
-						 &rk_mpp_rkvenc_pic_tables[fmt],
-						 RK_MPP_RKVENC_PIC_BASE_WORDS);
-	if (ret)
-		return ret;
-
-	return rk_mpp_job_validate_explicit_table(job,
-						 &rk_mpp_rkvenc_osd_tables[fmt],
-						 RK_MPP_RKVENC_OSD_BASE_WORDS);
-}
-
-static int rk_mpp_job_validate_explicit_av1(struct rk_mpp_job *job)
-{
-	u32 i;
-
-	for (i = 0; i < ARRAY_SIZE(rk_mpp_av1_tables); i++) {
-		const struct rk_mpp_reg_region_desc *region =
-			&rk_mpp_av1_reg_layout.regions[i];
-		int ret;
-
-		ret = rk_mpp_job_validate_explicit_table(job,
-							 &rk_mpp_av1_tables[i],
-							 region->abi_offset /
-							 sizeof(u32));
-		if (ret)
-			return ret;
-	}
-
-	return 0;
-}
-
 static int rk_mpp_job_validate_explicit_iovas(struct rk_mpp_job *job)
 {
-	int ret;
-
-	ret = rk_mpp_job_validate_explicit_custom_table(job);
-	if (ret)
-		return ret;
-
-	switch (job->client_type) {
-	case RK_MPP_DEVICE_AV1DEC:
-		return rk_mpp_job_validate_explicit_av1(job);
-	case RK_MPP_DEVICE_RKVDEC:
-		return rk_mpp_job_validate_explicit_rkvdec(job);
-	case RK_MPP_DEVICE_RKVENC:
-		return rk_mpp_job_validate_explicit_rkvenc(job);
-	default:
-		return -EINVAL;
-	}
+	return rk_mpp_job_walk_addresses(job, rk_mpp_job_hold_explicit_iova,
+					 NULL);
 }
 
 static bool rk_mpp_job_has_reg_image(const struct rk_mpp_job *job)
@@ -16046,7 +15774,8 @@ static void rk_mpp_rkvenc2_dchs_release(struct rk_mpp_job *job)
 static int rk_mpp_job_translate_reg_image(struct rk_mpp_job *job)
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;
-	int ret = 0;
+	bool no_trans = job->flags & MPP_FLAGS_REG_FD_NO_TRANS;
+	int ret;
 
 	if (image->translated)
 		return 0;
@@ -16056,48 +15785,18 @@ static int rk_mpp_job_translate_reg_image(struct rk_mpp_job *job)
 
 	image->fail_index = -1;
 
-	if (job->flags & MPP_FLAGS_REG_FD_NO_TRANS) {
-		/*
-		 * SET_REG_ADDR_OFFSET is part of the register-image contract, not
-		 * an fd-translation side effect. Apply it to caller-supplied IOVAs
-		 * too, then validate the final addresses against retained imports.
-		 * The forward port silently skipped these offsets in NO_TRANS mode.
-		 */
-		ret = rk_mpp_job_apply_reg_offsets(job);
-		if (ret)
-			return ret;
-		ret = rk_mpp_job_apply_rcb_info(job);
-		if (ret)
-			return ret;
-		ret = rk_mpp_job_validate_explicit_iovas(job);
-		if (!ret)
-			image->translated = true;
-		return ret;
-	}
-
-	if (rk_mpp_job_has_reg_image(job)) {
-		ret = rk_mpp_job_translate_custom_table(job);
-		if (ret != -ENOENT && ret)
-			return ret;
-
-		switch (job->client_type) {
-		case RK_MPP_DEVICE_AV1DEC:
-			ret = rk_mpp_job_translate_av1(job);
-			break;
-		case RK_MPP_DEVICE_RKVDEC:
-			ret = rk_mpp_job_translate_rkvdec(job);
-			break;
-		case RK_MPP_DEVICE_RKVENC:
-			ret = rk_mpp_job_translate_rkvenc(job);
-			break;
-		default:
-			ret = -EINVAL;
-			break;
-		}
+	if (!no_trans && rk_mpp_job_has_reg_image(job)) {
+		ret = rk_mpp_job_walk_addresses(job, rk_mpp_job_translate_reg,
+						NULL);
 		if (ret)
 			return ret;
 	}
 
+	/*
+	 * SET_REG_ADDR_OFFSET is part of the register-image contract, not an
+	 * fd-translation side effect, so it applies to caller-supplied IOVAs
+	 * too. The forward port silently skipped it in NO_TRANS mode.
+	 */
 	ret = rk_mpp_job_apply_reg_offsets(job);
 	if (ret)
 		return ret;
@@ -16115,10 +15814,11 @@ static int rk_mpp_job_translate_reg_image(struct rk_mpp_job *job)
 
 	/*
 	 * Offsets are applied after fd translation for BSP ABI compatibility.
-	 * Revalidate the final address-table values so an optional zero fd plus
-	 * a later offset cannot become an unretained literal DMA address.
+	 * Validate the final address-table values against retained imports, so
+	 * neither a caller-supplied IOVA nor an optional zero fd plus a later
+	 * offset can become an unretained literal DMA address.
 	 */
-	if (rk_mpp_job_has_reg_image(job)) {
+	if (no_trans || rk_mpp_job_has_reg_image(job)) {
 		ret = rk_mpp_job_validate_explicit_iovas(job);
 		if (ret)
 			return ret;
@@ -16384,8 +16084,8 @@ static void rk_mpp_job_release(struct rk_mpp_job *job)
 
 	for (i = 0; i < job->req_cnt; i++)
 		kfree(job->reqs[i].payload);
-	for (i = 0; i < job->import_count; i++)
-		rk_mpp_import_put(job->imports[i]);
+	for (i = 0; i < job->reg_image.binding_count; i++)
+		rk_mpp_import_put(job->reg_image.bindings[i].import);
 	WARN_ON_ONCE(rk_mpp_rkvdec2_job_has_live_leases(job));
 	rk_mpp_rkvdec2_release_link_table(job);
 	rk_mpp_job_release_activation_storage(job);
@@ -16393,7 +16093,6 @@ static void rk_mpp_job_release(struct rk_mpp_job *job)
 		kfree(job->reg_image.regions[i].regs);
 	rk_mpp_reg_result_release(&job->reg_result);
 	kfree(job->reg_image.bindings);
-	kfree(job->imports);
 	rk_mpp_session_put(job->session);
 	kfree(job);
 }
@@ -21693,19 +21392,23 @@ static int rk_mpp_job_validate_write_regs(
 	return rk_mpp_job_write_span_covers(job, start_offset) ? 0 : -EINVAL;
 }
 
+/* What the span loop did: the word it held back and the blocks it wrote. */
+struct rk_mpp_owned_write {
+	u32 start_offset;
+	u32 written;	/* one bit per register block */
+};
+
 /*
  * Program one kernel-answered word from the validated image when no
  * SET_REG_WRITE span carries it.  A word the image does not reach is the
- * validated empty value, zero.  @written has one bit per register block the
- * job's spans program; a block the job leaves alone altogether (only the AV1
- * L2 cache can be, the start word pins the others) is not touched here
+ * validated empty value, zero.  A block the job leaves alone altogether (only
+ * the AV1 L2 cache can be, the start word pins the others) is not touched here
  * either.
  */
-static void rk_mpp_job_write_owned_word(struct rk_mpp_job *job,
-					const struct rk_mpp_reg_image *image,
-					u32 index, u32 start_offset,
-					u32 written)
+static int rk_mpp_job_write_owned_word(struct rk_mpp_job *job, u32 index,
+				       void *ctx)
 {
+	const struct rk_mpp_owned_write *owned = ctx;
 	struct rk_mpp_activation_resources *resources =
 		rk_mpp_job_resources(job);
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
@@ -21719,23 +21422,23 @@ static void rk_mpp_job_write_owned_word(struct rk_mpp_job *job,
 	u32 value = 0;
 
 	/* The span loop wrote it, or holds it back as the start value. */
-	if (req.offset == start_offset ||
+	if (req.offset == owned->start_offset ||
 	    rk_mpp_job_write_span_covers(job, req.offset))
-		return;
+		return 0;
 	if (rk_mpp_job_request_reg_region(job, &req, &region_index,
 					  &region_offset))
-		return;
-	if (!(written & BIT(region_index)))
-		return;
+		return 0;
+	if (!(owned->written & BIT(region_index)))
+		return 0;
 	/* The AV1 AFBC block is programmed from the kernel's own config. */
 	if (job->client_type == RK_MPP_DEVICE_AV1DEC &&
 	    region_index == RK_MPP_AV1_AFBC_REGION)
-		return;
+		return 0;
 	if (!rk_mpp_hw_reg_range_valid(hw, region_index, region_offset,
 				       sizeof(u32)))
-		return;
+		return 0;
 
-	region = &image->regions[region_index];
+	region = &job->reg_image.regions[region_index];
 	if (region_offset + sizeof(u32) <= region->reg_bytes)
 		value = region->regs[region_offset / sizeof(u32)];
 	if (job->client_type == RK_MPP_DEVICE_RKVENC &&
@@ -21744,20 +21447,8 @@ static void rk_mpp_job_write_owned_word(struct rk_mpp_job *job,
 		value = resources->rkvenc_dchs_value;
 
 	writel_relaxed(value, hw->regs[region_index] + region_offset);
-}
 
-static void rk_mpp_job_write_owned_table(struct rk_mpp_job *job,
-					 const struct rk_mpp_reg_image *image,
-					 const struct rk_mpp_trans_table *table,
-					 u32 base_words, u32 start_offset,
-					 u32 written)
-{
-	u32 i;
-
-	for (i = 0; i < table->count; i++)
-		rk_mpp_job_write_owned_word(job, image,
-					    base_words + table->regs[i],
-					    start_offset, written);
+	return 0;
 }
 
 /*
@@ -21777,85 +21468,44 @@ static void rk_mpp_job_write_owned_table(struct rk_mpp_job *job,
  * BSP; they carry no address.
  */
 static int rk_mpp_job_write_owned_regs(struct rk_mpp_job *job,
-				       const struct rk_mpp_reg_image *image,
-				       u32 start_offset, u32 written)
+				       struct rk_mpp_owned_write *owned)
 {
-	const struct rk_mpp_trans_table custom = {
-		.regs = job->trans_table,
-		.count = min_t(u32, job->trans_count,
-			       ARRAY_SIZE(job->trans_table)),
-	};
+	const struct rk_mpp_reg_image *image = &job->reg_image;
 	u32 pp_config = 0;
-	u32 fmt = 0;
-	u32 i;
+	int ret;
 
-	rk_mpp_job_write_owned_table(job, image, &custom, 0, start_offset,
-				     written);
+	ret = rk_mpp_job_walk_custom_addresses(job, rk_mpp_job_write_owned_word,
+					       owned);
+	if (ret)
+		return ret;
 
-	switch (job->client_type) {
-	case RK_MPP_DEVICE_AV1DEC:
-		for (i = 0; i < ARRAY_SIZE(rk_mpp_av1_tables); i++) {
-			const struct rk_mpp_reg_region_desc *region =
-				&rk_mpp_av1_reg_layout.regions[i];
-
-			rk_mpp_job_write_owned_table(job, image,
-						     &rk_mpp_av1_tables[i],
-						     region->abi_offset /
-						     sizeof(u32),
-						     start_offset, written);
-		}
-		/*
-		 * The post-processor word decides whether the kernel programs
-		 * the AFBC block, and the geometry words size the output that
-		 * block is then given.  A stale tile mode could run the block
-		 * on an earlier job's addresses; stale geometry could outgrow
-		 * the span the output buffer was checked against.
-		 */
-		rk_mpp_job_write_owned_word(job, image,
-					    RK_MPP_AV1_PP_CONFIG_WORD,
-					    start_offset, written);
-		if (image->reg_words > RK_MPP_AV1_PP_CONFIG_WORD)
-			pp_config = image->regs[RK_MPP_AV1_PP_CONFIG_WORD];
-		if ((pp_config & RK_MPP_AV1_PP_TILE_MASK) !=
-		    RK_MPP_AV1_PP_TILE_16X16)
-			return 0;
-		rk_mpp_job_write_owned_table(job, image,
-					     &rk_mpp_av1_afbc_geometry, 0,
-					     start_offset, written);
-		return 0;
-	case RK_MPP_DEVICE_RKVDEC:
-		if (image->reg_words > RK_MPP_RKVDEC_REG_FMT)
-			fmt = image->regs[RK_MPP_RKVDEC_REG_FMT] & 0x3ff;
-		if (fmt >= ARRAY_SIZE(rk_mpp_rkvdec_tables))
-			return -EINVAL;
-
-		rk_mpp_job_write_owned_word(job, image, RK_MPP_RKVDEC_REG_FMT,
-					    start_offset, written);
-		rk_mpp_job_write_owned_table(job, image,
-					     &rk_mpp_rkvdec_tables[fmt], 0,
-					     start_offset, written);
-		return 0;
-	case RK_MPP_DEVICE_RKVENC:
-		if (image->reg_words > RK_MPP_RKVENC_FMT_WORD)
-			fmt = image->regs[RK_MPP_RKVENC_FMT_WORD] &
-			      RK_MPP_RKVENC_FMT_MASK;
-
-		rk_mpp_job_write_owned_word(job, image, RK_MPP_RKVENC_FMT_WORD,
-					    start_offset, written);
-		rk_mpp_job_write_owned_word(job, image, RK_MPP_RKVENC_DCHS_WORD,
-					    start_offset, written);
-		rk_mpp_job_write_owned_table(job, image,
-					     &rk_mpp_rkvenc_pic_tables[fmt],
-					     RK_MPP_RKVENC_PIC_BASE_WORDS,
-					     start_offset, written);
-		rk_mpp_job_write_owned_table(job, image,
-					     &rk_mpp_rkvenc_osd_tables[fmt],
-					     RK_MPP_RKVENC_OSD_BASE_WORDS,
-					     start_offset, written);
-		return 0;
-	default:
-		return -EINVAL;
+	if (job->client_type == RK_MPP_DEVICE_RKVDEC) {
+		rk_mpp_job_write_owned_word(job, RK_MPP_RKVDEC_REG_FMT, owned);
+	} else if (job->client_type == RK_MPP_DEVICE_RKVENC) {
+		rk_mpp_job_write_owned_word(job, RK_MPP_RKVENC_FMT_WORD, owned);
+		rk_mpp_job_write_owned_word(job, RK_MPP_RKVENC_DCHS_WORD, owned);
 	}
+
+	ret = rk_mpp_job_walk_codec_addresses(job, rk_mpp_job_write_owned_word,
+					      owned);
+	if (ret || job->client_type != RK_MPP_DEVICE_AV1DEC)
+		return ret;
+
+	/*
+	 * The post-processor word decides whether the kernel programs the AFBC
+	 * block, and the geometry words size the output that block is then
+	 * given.  A stale tile mode could run the block on an earlier job's
+	 * addresses; stale geometry could outgrow the span the output buffer
+	 * was checked against.
+	 */
+	rk_mpp_job_write_owned_word(job, RK_MPP_AV1_PP_CONFIG_WORD, owned);
+	if (image->reg_words > RK_MPP_AV1_PP_CONFIG_WORD)
+		pp_config = image->regs[RK_MPP_AV1_PP_CONFIG_WORD];
+	if ((pp_config & RK_MPP_AV1_PP_TILE_MASK) != RK_MPP_AV1_PP_TILE_16X16)
+		return 0;
+
+	return rk_mpp_job_walk_table(job, &rk_mpp_av1_afbc_geometry,
+				     rk_mpp_job_write_owned_word, owned);
 }
 
 static int rk_mpp_job_write_regs(
@@ -21863,7 +21513,7 @@ static int rk_mpp_job_write_regs(
 	u32 start_offset, u32 *start_value)
 {
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
-	u32 written = 0;
+	struct rk_mpp_owned_write owned = { .start_offset = start_offset };
 	u32 i;
 
 	/* Task-register writes land in the core's own register file. */
@@ -21890,7 +21540,7 @@ static int rk_mpp_job_write_regs(
 		if (!rk_mpp_hw_reg_range_valid(hw, region_index,
 					       region_offset, req->size))
 			return -EINVAL;
-		written |= BIT(region_index);
+		owned.written |= BIT(region_index);
 
 		end = req->offset + req->size;
 		for (offset = req->offset; offset < end; offset += sizeof(u32)) {
@@ -21921,7 +21571,7 @@ static int rk_mpp_job_write_regs(
 		}
 	}
 
-	return rk_mpp_job_write_owned_regs(job, image, start_offset, written);
+	return rk_mpp_job_write_owned_regs(job, &owned);
 }
 
 static void rk_mpp_rkvdec2_read_perf_sel(struct rk_mpp_job *job,
