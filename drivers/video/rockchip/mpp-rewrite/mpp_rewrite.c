@@ -80,6 +80,7 @@ struct rk_mpp_request {
 #include <linux/fdtable.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
+#include <kunit/device.h>
 #include <kunit/test.h>
 #endif
 
@@ -5454,6 +5455,10 @@ static int rk_mpp_poll_irq_check_size(s32 count_max, u32 req_size)
 #if IS_ENABLED(CONFIG_ROCKCHIP_MPP_REWRITE_KUNIT_TEST)
 static int rk_mpp_job_take_rkvenc_slice(struct rk_mpp_job *job, u32 *value,
 					bool hold_last);
+static void rk_mpp_session_init(struct rk_mpp_session *session,
+				struct rk_mpp_service *srv);
+static void rk_mpp_job_init(struct rk_mpp_job *job,
+			    struct rk_mpp_session *session);
 static bool rk_mpp_hw_active_retry_ready(struct rk_mpp_hw *hw,
 					 struct rk_mpp_job *job,
 					 struct rk_mpp_activation *old);
@@ -5573,7 +5578,6 @@ static int rk_mpp_av1_publish_and_start(struct rk_mpp_hw *hw,
 					u64 generation, bool afbc_enabled,
 					u32 start_value);
 static int rk_mpp_job_select_hw(struct rk_mpp_job *job);
-static void rk_mpp_kunit_device_release(struct device *dev);
 
 static struct sg_table *
 rk_mpp_kunit_dmabuf_map(struct dma_buf_attachment *attach,
@@ -5602,11 +5606,6 @@ static const struct dma_buf_ops rk_mpp_kunit_dmabuf_ops = {
 static void rk_mpp_kunit_close_fd(void *data)
 {
 	close_fd((unsigned long)data);
-}
-
-static void rk_mpp_kunit_put_device(void *data)
-{
-	put_device(data);
 }
 
 static void rk_mpp_kunit_pm_runtime_disable(void *data)
@@ -5653,10 +5652,36 @@ rk_mpp_kunit_alloc_hw(struct kunit *test, bool coordinator)
 	struct rk_mpp_hw *hw;
 
 	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	if (!hw || rk_mpp_kunit_hw_init(test, hw, coordinator))
-		return NULL;
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	KUNIT_ASSERT_EQ(test, rk_mpp_kunit_hw_init(test, hw, coordinator), 0);
 
 	return hw;
+}
+
+static struct rk_mpp_session *
+rk_mpp_kunit_alloc_session(struct kunit *test, struct rk_mpp_service *srv)
+{
+	struct rk_mpp_session *session;
+
+	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, session);
+	rk_mpp_session_init(session, srv);
+
+	return session;
+}
+
+static struct rk_mpp_job *
+rk_mpp_kunit_alloc_job(struct kunit *test, struct rk_mpp_session *session,
+		       struct rk_mpp_hw *hw)
+{
+	struct rk_mpp_job *job;
+
+	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	rk_mpp_job_init(job, session);
+	job->current_activation->selected_hw = hw;
+
+	return job;
 }
 
 static bool rk_mpp_kunit_put_active_ref(struct rk_mpp_hw *hw)
@@ -5670,6 +5695,15 @@ static bool rk_mpp_kunit_put_active_ref(struct rk_mpp_hw *hw)
 	spin_unlock_irqrestore(&hw->lock, flags);
 
 	return moved && rk_mpp_activation_ref_put(&ref);
+}
+
+static struct device *rk_mpp_kunit_device(struct kunit *test, const char *name)
+{
+	struct device *dev = kunit_device_register(test, name);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	return dev;
 }
 
 struct rk_mpp_kunit_service {
@@ -5691,15 +5725,13 @@ rk_mpp_kunit_alloc_service(struct kunit *test)
 	int ret;
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
-		return NULL;
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
 	rk_mpp_service_state_init(&ctx->service);
 	ctx->service.debug_events = ctx->events;
 	ret = kunit_add_action_or_reset(test,
 					rk_mpp_kunit_cancel_service_work,
 					&ctx->service);
-	if (ret)
-		return NULL;
+	KUNIT_ASSERT_EQ(test, ret, 0);
 
 	return &ctx->service;
 }
@@ -5953,7 +5985,7 @@ static void rk_mpp_set_err_ref_hack_kunit(struct kunit *test)
 		.size = sizeof(stack_payload),
 	};
 
-	mutex_init(&session.lock);
+	rk_mpp_session_init(&session, NULL);
 	req.data = rk_mpp_kunit_user_payload(test, &stack_payload,
 					     sizeof(stack_payload));
 	KUNIT_ASSERT_NOT_NULL(test, req.data);
@@ -6014,14 +6046,13 @@ static void rk_mpp_store_codec_info_kunit(struct kunit *test)
 		},
 	};
 	u8 payload[sizeof(elems) + 3] = {};
-	struct rk_mpp_session session = {
-		.client_type = RK_MPP_DEVICE_RKVDEC,
-	};
+	struct rk_mpp_session session = {};
 	struct mpp_request req = {
 		.size = sizeof(payload),
 	};
 
-	mutex_init(&session.lock);
+	rk_mpp_session_init(&session, NULL);
+	session.client_type = RK_MPP_DEVICE_RKVDEC;
 	memcpy(payload, elems, sizeof(elems));
 	req.data = rk_mpp_kunit_user_payload(test, payload, sizeof(payload));
 	KUNIT_ASSERT_NOT_NULL(test, req.data);
@@ -6303,8 +6334,7 @@ static void rk_mpp_av1_lazy_regions_kunit(struct kunit *test)
 	};
 	u32 i;
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job->client_type = RK_MPP_DEVICE_AV1DEC;
 
 	for (i = 0; i < ARRAY_SIZE(reqs); i++)
@@ -6341,8 +6371,7 @@ static void rk_mpp_av1_dynamic_metadata_kunit(struct kunit *test)
 			(u32)RK_MPP_MAX_REG_TRANS_NUM);
 	KUNIT_EXPECT_EQ(test, av1_binding_count, 103U);
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	imports = kunit_kcalloc(test, av1_binding_count, sizeof(*imports),
 				GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, imports);
@@ -6409,23 +6438,15 @@ static void rk_mpp_av1_post_offset_provenance_kunit(struct kunit *test)
 	struct device *dev;
 	u32 *regs;
 
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	session = rk_mpp_kunit_alloc_session(test, NULL);
+	job = rk_mpp_kunit_alloc_job(test, session, NULL);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dev);
 	regs = kunit_kcalloc(test, 512, sizeof(*regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
-	rk_mpp_activation_init(job);
 
-	mutex_init(&session->lock);
-	mutex_init(&session->explicit_map_lock);
-	INIT_LIST_HEAD(&session->imports);
 	hw->dev = dev;
-	job->session = session;
 	job->current_activation->selected_hw = hw;
 	job->client_type = RK_MPP_DEVICE_AV1DEC;
 	job->reg_image.regs = regs;
@@ -6483,8 +6504,7 @@ static void rk_mpp_av1_afbc_config_kunit(struct kunit *test)
 	u32 *regs;
 	int ret;
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	regs = kunit_kcalloc(test, 512, sizeof(*regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 	job->client_type = RK_MPP_DEVICE_AV1DEC;
@@ -6612,9 +6632,7 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	int ret;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	hw->srv = srv;
 
 	regs = kunit_kzalloc(test, RK_MPP_AV1_AFBC_MIN_REG_SIZE, GFP_KERNEL);
@@ -6765,14 +6783,10 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 	struct rk_mpp_hw *enc2;
 	struct rk_mpp_hw *dec0;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	enc0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, enc0);
 	enc2 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, enc2);
 	dec0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, dec0);
 
 	enc0->match = &enc_match;
 	enc0->core_id = 0;
@@ -6782,10 +6796,6 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 	dec0->ccu_node = &ccu0;
 	dec0->core_id = 0;
 	dec0->core_mask = 0x00010001;
-	INIT_LIST_HEAD(&srv->hw_list);
-	INIT_LIST_HEAD(&enc0->link);
-	INIT_LIST_HEAD(&enc2->link);
-	INIT_LIST_HEAD(&dec0->link);
 	list_add_tail(&enc0->link, &srv->hw_list);
 	list_add_tail(&enc2->link, &srv->hw_list);
 
@@ -6833,11 +6843,9 @@ static void rk_mpp_init_trans_table_kunit(struct kunit *test)
 	};
 	int ret;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session.srv = srv;
+	srv = rk_mpp_kunit_alloc_service(test);
 	memset(session.trans_table, 0xa5, sizeof(session.trans_table));
-	mutex_init(&session.lock);
+	rk_mpp_session_init(&session, srv);
 	req.data = rk_mpp_kunit_user_payload(test, entries, sizeof(entries));
 	KUNIT_ASSERT_NOT_NULL(test, req.data);
 
@@ -6946,9 +6954,7 @@ static void rk_mpp_reg_offset_dma_bounds_kunit(struct kunit *test)
 	struct rk_mpp_job *job;
 	struct dma_buf *dmabuf;
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job->client_type = RK_MPP_DEVICE_RKVENC;
 	job->reg_image.regs =
 		kunit_kcalloc(test, RK_MPP_RKVENC_BS_TOP_WORD + 2,
@@ -7126,7 +7132,6 @@ static void rk_mpp_rkvdec2_ccu_mode_kunit(struct kunit *test)
 	struct device_node *ccu_node = (struct device_node *)test;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_normalize_ccu_mode(0),
 			(u32)RK_MPP_RKVDEC_CCU_MODE_SOFT);
 	KUNIT_EXPECT_EQ(test,
@@ -7161,8 +7166,7 @@ static void rk_mpp_job_hw_available_kunit(struct kunit *test)
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_job *job;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	ccu_node = kunit_kzalloc(test, sizeof(*ccu_node), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_node);
 	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);
@@ -7170,22 +7174,14 @@ static void rk_mpp_job_hw_available_kunit(struct kunit *test)
 	core_dev = kunit_kzalloc(test, sizeof(*core_dev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, core_dev);
 	core = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, core);
 
 	ccu_dev->of_node = ccu_node;
 	core->dev = core_dev;
 	core->online = true;
 	ccu->dev = ccu_dev;
 	ccu->online = true;
-	job->current_activation->selected_hw = core;
-	INIT_LIST_HEAD(&srv->hw_list);
-	INIT_LIST_HEAD(&core->link);
-	INIT_LIST_HEAD(&ccu->link);
 	list_add_tail(&core->link, &srv->hw_list);
 
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_hw_available_locked(srv, job));
@@ -7223,14 +7219,9 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, hw);
 	hw->core_mask = 0x00030000;
-	job->current_activation->selected_hw = hw;
 	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
 	cluster->coordinator = ccu;
 	hw->cluster = cluster;
@@ -7330,22 +7321,16 @@ static void rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit(struct kunit *test)
 	struct iommu_domain *domain0;
 	struct iommu_domain *domain1;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	ccu_node = kunit_kzalloc(test, sizeof(*ccu_node), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_node);
 	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core0);
 	core1 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core1);
 	domain0 = kunit_kzalloc(test, sizeof(*domain0), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, domain0);
 	domain1 = kunit_kzalloc(test, sizeof(*domain1), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, domain1);
 
-	INIT_LIST_HEAD(&srv->hw_list);
-	INIT_LIST_HEAD(&core0->link);
-	INIT_LIST_HEAD(&core1->link);
 	core0->ccu_node = ccu_node;
 	core0->rkvdec_ccu_mode = RK_MPP_RKVDEC_CCU_MODE_HARD;
 	core0->iommu_domain = domain0;
@@ -7407,9 +7392,7 @@ static void rk_mpp_rkvdec2_link_info_kunit(struct kunit *test)
 static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv;
-	struct rk_mpp_session session = {
-		.client_type = RK_MPP_DEVICE_RKVDEC,
-	};
+	struct rk_mpp_session session = {};
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_job *job;
 	struct rk_mpp_import *import;
@@ -7422,26 +7405,16 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	int fd;
 	int ret;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session.srv = srv;
-	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dev);
+	srv = rk_mpp_kunit_alloc_service(test);
+	dev = rk_mpp_kunit_device(test, "kunit-dev");
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, &session, hw);
 	job->reg_image.regs = kunit_kcalloc(test, 200, sizeof(u32), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job->reg_image.regs);
 	fd = rk_mpp_kunit_dmabuf_fd(test, PAGE_SIZE, &dmabuf);
 	KUNIT_ASSERT_GT(test, fd, 0);
 	KUNIT_ASSERT_NOT_NULL(test, dmabuf);
 
-	device_initialize(dev);
-	dev->release = rk_mpp_kunit_device_release;
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_put_device, dev);
-	KUNIT_ASSERT_EQ(test, ret, 0);
 	import = kzalloc(sizeof(*import), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, import);
 	cleanup = kunit_kzalloc(test, sizeof(*cleanup), GFP_KERNEL);
@@ -7452,12 +7425,9 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	raw_vp9_160 = fd | (4 << 10);
 	raw_vp9_162 = fd | (8 << 10);
 	raw_h264_only_173 = fd | (12 << 10);
-	mutex_init(&session.lock);
-	mutex_init(&session.explicit_map_lock);
-	INIT_LIST_HEAD(&session.imports);
-	job->session = &session;
+	rk_mpp_session_init(&session, srv);
+	session.client_type = RK_MPP_DEVICE_RKVDEC;
 	job->client_type = RK_MPP_DEVICE_RKVDEC;
-	job->current_activation->selected_hw = hw;
 	job->req_cnt = 1;
 	hw->dev = dev;
 	hw->irq = 42;
@@ -7547,9 +7517,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	u32 i;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, hw);
 	mmio = kunit_kcalloc(test, mmio_words, sizeof(u32), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, mmio);
 	cache_mmio = kunit_kcalloc(test, cache_words, sizeof(u32), GFP_KERNEL);
@@ -7560,8 +7528,6 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 				    GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cache_image);
 
-	rk_mpp_activation_init(job);
-	job->current_activation->selected_hw = hw;
 	image = &job->reg_image;
 	image->regs = regs;
 	hw->regs[0] = (void __iomem *)mmio;
@@ -7796,9 +7762,7 @@ static void rk_mpp_rkvdec2_fill_link_table_kunit(struct kunit *test)
 	table = kunit_kzalloc(test, rk_mpp_rkvdec2_link_node_size(info),
 			      GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	image->regs = regs;
 	job->reg_image = *image;
 	result->regions[0].regs = readback;
@@ -7899,16 +7863,9 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	u32 i;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	job0 = kunit_kzalloc(test, sizeof(*job0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job0);
-	job1 = kunit_kzalloc(test, sizeof(*job1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job1);
-	job2 = kunit_kzalloc(test, sizeof(*job2), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job2);
-	rk_mpp_activation_init(job0);
-	rk_mpp_activation_init(job1);
-	rk_mpp_activation_init(job2);
+	job0 = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	job1 = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	job2 = rk_mpp_kunit_alloc_job(test, NULL, hw);
 	image = kunit_kzalloc(test, sizeof(*image), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, image);
 	image->reg_words = 360;
@@ -7926,11 +7883,8 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	table1 = (void *)((u8 *)tables + hw->rkvdec_link_node_size);
 	table2 = (void *)((u8 *)tables + 2 * hw->rkvdec_link_node_size);
 	image->regs = regs;
-	job0->current_activation->selected_hw = hw;
 	job0->reg_image = *image;
-	job1->current_activation->selected_hw = hw;
 	job1->reg_image = *image;
-	job2->current_activation->selected_hw = hw;
 	job2->reg_image = *image;
 
 	for (i = 0; i < image->reg_words; i++)
@@ -8001,12 +7955,8 @@ static void rk_mpp_rkvdec2_link_table_ccu_ref_kunit(struct kunit *test)
 	struct rk_mpp_job *job;
 
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 
-	refcount_set(&ccu->refs, 1);
 	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
 
 	rk_mpp_rkvdec2_release_link_table(job);
@@ -8031,15 +7981,9 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
 	core = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core);
-	job0 = kunit_kzalloc(test, sizeof(*job0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job0);
-	job1 = kunit_kzalloc(test, sizeof(*job1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job1);
-	rk_mpp_activation_init(job0);
-	rk_mpp_activation_init(job1);
+	job0 = rk_mpp_kunit_alloc_job(test, NULL, core);
+	job1 = rk_mpp_kunit_alloc_job(test, NULL, core);
 	table0 = kunit_kcalloc(test, info->table_words, sizeof(*table0),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table0);
@@ -8050,16 +7994,10 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 	cluster->coordinator = ccu;
 	ccu->cluster = cluster;
 	core->cluster = cluster;
-	INIT_LIST_HEAD(&job0->rkvdec_ccu_node);
-	INIT_LIST_HEAD(&job1->rkvdec_ccu_node);
-	refcount_set(&job0->refs, 1);
-	refcount_set(&job1->refs, 1);
 	rk_mpp_job_resources(job0)->rkvdec_ccu = ccu;
-	job0->current_activation->selected_hw = core;
 	rk_mpp_job_resources(job0)->rkvdec_link_vaddr = table0;
 	rk_mpp_job_resources(job0)->rkvdec_link_iova = 0x1000;
 	rk_mpp_job_resources(job1)->rkvdec_ccu = ccu;
-	job1->current_activation->selected_hw = core;
 	rk_mpp_job_resources(job1)->rkvdec_link_vaddr = table1;
 	rk_mpp_job_resources(job1)->rkvdec_link_iova = 0x2000;
 
@@ -8112,14 +8050,12 @@ static void rk_mpp_rkvdec2_ccu_job_done_kunit(struct kunit *test)
 	struct rk_mpp_job *job;
 	u32 *table;
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	table = kunit_kcalloc(test, info->table_words, sizeof(*table),
 			      GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table);
 
 	KUNIT_EXPECT_FALSE(test, rk_mpp_rkvdec2_ccu_job_done(NULL, info));
-	rk_mpp_activation_init(job);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_rkvdec2_ccu_job_done(job, info));
 
 	rk_mpp_job_resources(job)->rkvdec_link_vaddr = table;
@@ -8165,19 +8101,11 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
 	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core0);
 	core1 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core1);
 	core2 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core2);
-	from = kunit_kzalloc(test, sizeof(*from), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, from);
-	to = kunit_kzalloc(test, sizeof(*to), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, to);
-	rk_mpp_activation_init(from);
-	rk_mpp_activation_init(to);
+	from = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	to = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	refcount_set(&core0->refs, 2);
 	refcount_set(&core1->refs, 3);
 	refcount_set(&core2->refs, 4);
@@ -8199,7 +8127,6 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 
 	cluster->coordinator = ccu;
 	ccu->cluster = cluster;
-	INIT_LIST_HEAD(&to->rkvdec_ccu_node);
 	list_add_tail(&to->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
 	cores[0] = core0;
 	cores[1] = core1;
@@ -8252,29 +8179,17 @@ static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
 	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core0);
 	core1 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core1);
-	from = kunit_kzalloc(test, sizeof(*from), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, from);
-	to = kunit_kzalloc(test, sizeof(*to), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, to);
-	rk_mpp_activation_init(from);
-	rk_mpp_activation_init(to);
+	from = rk_mpp_kunit_alloc_job(test, NULL, core0);
+	to = rk_mpp_kunit_alloc_job(test, NULL, core1);
 
 	cluster->coordinator = ccu;
 	ccu->cluster = cluster;
 	core0->cluster = cluster;
 	core1->cluster = cluster;
-	refcount_set(&ccu->refs, 1);
-	INIT_LIST_HEAD(&from->rkvdec_ccu_node);
-	INIT_LIST_HEAD(&to->rkvdec_ccu_node);
 	list_add_tail(&from->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
 	list_add_tail(&to->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
-	from->current_activation->selected_hw = core0;
-	to->current_activation->selected_hw = core1;
 	rk_mpp_job_resources(from)->rkvdec_ccu = ccu;
 	rk_mpp_job_resources(from)->rkvdec_ccu_started = true;
 	rk_mpp_job_resources(from)->rkvdec_ccu_listed = true;
@@ -8317,16 +8232,9 @@ static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
-	job0 = kunit_kzalloc(test, sizeof(*job0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job0);
-	job1 = kunit_kzalloc(test, sizeof(*job1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job1);
-	job2 = kunit_kzalloc(test, sizeof(*job2), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job2);
-	rk_mpp_activation_init(job0);
-	rk_mpp_activation_init(job1);
-	rk_mpp_activation_init(job2);
+	job0 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	job1 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	job2 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	table0 = kunit_kcalloc(test, info->table_words, sizeof(*table0),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table0);
@@ -8339,9 +8247,6 @@ static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
 
 	cluster->coordinator = ccu;
 	ccu->cluster = cluster;
-	INIT_LIST_HEAD(&job0->rkvdec_ccu_node);
-	INIT_LIST_HEAD(&job1->rkvdec_ccu_node);
-	INIT_LIST_HEAD(&job2->rkvdec_ccu_node);
 	rk_mpp_job_resources(job0)->rkvdec_link_vaddr = table0;
 	rk_mpp_job_resources(job0)->rkvdec_link_iova = 0x1000;
 	rk_mpp_job_resources(job1)->rkvdec_link_vaddr = table1;
@@ -8389,16 +8294,9 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
-	job0 = kunit_kzalloc(test, sizeof(*job0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job0);
-	job1 = kunit_kzalloc(test, sizeof(*job1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job1);
-	job2 = kunit_kzalloc(test, sizeof(*job2), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job2);
-	rk_mpp_activation_init(job0);
-	rk_mpp_activation_init(job1);
-	rk_mpp_activation_init(job2);
+	job0 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	job1 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	job2 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	table0 = kunit_kcalloc(test, info->table_words, sizeof(*table0),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table0);
@@ -8411,12 +8309,6 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 
 	cluster->coordinator = ccu;
 	ccu->cluster = cluster;
-	INIT_LIST_HEAD(&job0->rkvdec_ccu_node);
-	INIT_LIST_HEAD(&job1->rkvdec_ccu_node);
-	INIT_LIST_HEAD(&job2->rkvdec_ccu_node);
-	refcount_set(&job0->refs, 1);
-	refcount_set(&job1->refs, 1);
-	refcount_set(&job2->refs, 1);
 	rk_mpp_job_resources(job0)->rkvdec_link_vaddr = table0;
 	rk_mpp_job_resources(job1)->rkvdec_link_vaddr = table1;
 	rk_mpp_job_resources(job2)->rkvdec_link_vaddr = table2;
@@ -8450,10 +8342,7 @@ static void rk_mpp_rkvdec2_ccu_descriptor_kunit(struct kunit *test)
 	u32 *ccu_regs;
 
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	ccu_regs = kunit_kcalloc(test,
 				 (RK_MPP_RKVDEC_CCU_CFG_DONE_BASE +
 				  sizeof(*ccu_regs)) / sizeof(*ccu_regs),
@@ -8511,24 +8400,14 @@ static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, ccu_node);
 	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_dev);
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
+	srv = rk_mpp_kunit_alloc_service(test);
+	session = rk_mpp_kunit_alloc_session(test, srv);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
 	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core0);
 	core1 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core1);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, session, core0);
 
 	ccu_dev->of_node = ccu_node;
-	mutex_init(&srv->hw_lock);
-	INIT_LIST_HEAD(&srv->hw_list);
-	session->srv = srv;
 	ccu->dev = ccu_dev;
 	ccu->regs[0] = (void __iomem *)0x1;
 	ccu->reg_size[0] = RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE + sizeof(u32);
@@ -8539,13 +8418,9 @@ static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
 	core1->core_mask = 0x00020002;
 	core1->online = true;
 	INIT_LIST_HEAD(&ccu->link);
-	INIT_LIST_HEAD(&core0->link);
-	INIT_LIST_HEAD(&core1->link);
 	list_add_tail(&core0->link, &srv->hw_list);
 	list_add_tail(&core1->link, &srv->hw_list);
 
-	job->session = session;
-	job->current_activation->selected_hw = core0;
 	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
 	rk_mpp_job_resources(job)->rkvdec_link_iova = 0x12345000;
 	rk_mpp_job_resources(job)->rkvdec_link_active = true;
@@ -8590,7 +8465,6 @@ static void rk_mpp_rkvdec2_fixed_rcb_link_kunit(struct kunit *test)
 	u32 *link;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	hw->rcb_iova = 0x80000000;
 	hw->rcb_size = 0x400;
 	hw->rcb_count = 2;
@@ -8639,7 +8513,6 @@ static void rk_mpp_rkvdec2_cache_config_kunit(struct kunit *test)
 	u32 *regs;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	regs = kunit_kcalloc(test,
 			     RK_MPP_RKVDEC2_MIN_REG_SIZE / sizeof(*regs),
 			     sizeof(*regs), GFP_KERNEL);
@@ -8717,19 +8590,10 @@ static void rk_mpp_hw_take_active_if_kunit(struct kunit *test)
 	u32 i;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	job0 = kunit_kzalloc(test, sizeof(*job0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job0);
-	job1 = kunit_kzalloc(test, sizeof(*job1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job1);
+	job0 = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	job1 = rk_mpp_kunit_alloc_job(test, NULL, hw);
 
-	refcount_set(&job0->refs, 1);
-	refcount_set(&job1->refs, 1);
-	rk_mpp_activation_init(job0);
-	rk_mpp_activation_init(job1);
 	active = job0->current_activation;
-	job0->current_activation->selected_hw = hw;
-	job1->current_activation->selected_hw = hw;
 	job0->current_activation->watchdog_deadline = 123;
 	job0->current_activation->watchdog_deadline_valid = true;
 	hw->activation_generation_seq = U64_MAX;
@@ -8945,51 +8809,25 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	bool quarantine_linked;
 	bool storage_released;
 	bool restored;
-	int ret;
 	u64 generation;
 	u64 quarantine_generation;
 	struct rk_mpp_hw *peer;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
+	srv = rk_mpp_kunit_alloc_service(test);
+	session = rk_mpp_kunit_alloc_session(test, srv);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	peer = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, peer);
 	peer->srv = srv;
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
-	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, ccu_dev);
-	hw_dev = kunit_kzalloc(test, sizeof(*hw_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw_dev);
+	ccu_dev = rk_mpp_kunit_device(test, "kunit-phase3h-ccu");
+	hw_dev = rk_mpp_kunit_device(test, "kunit-phase3h-core");
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	group_job = kunit_kzalloc(test, sizeof(*group_job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, group_job);
-	quarantined_job = kunit_kzalloc(test, sizeof(*quarantined_job),
-					GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, quarantined_job);
-	occupant = kunit_kzalloc(test, sizeof(*occupant), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, occupant);
+	job = rk_mpp_kunit_alloc_job(test, session, hw);
+	group_job = rk_mpp_kunit_alloc_job(test, session, hw);
+	quarantined_job = rk_mpp_kunit_alloc_job(test, session, hw);
+	occupant = rk_mpp_kunit_alloc_job(test, session, hw);
 
-	device_initialize(hw_dev);
-	hw_dev->init_name = "kunit-phase3h-core";
-	hw_dev->release = rk_mpp_kunit_device_release;
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_put_device, hw_dev);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	device_initialize(ccu_dev);
-	ccu_dev->init_name = "kunit-phase3h-ccu";
-	ccu_dev->release = rk_mpp_kunit_device_release;
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_put_device, ccu_dev);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	rk_mpp_service_state_init(srv);
-	session->srv = srv;
-	mutex_init(&session->lock);
 	hw->srv = srv;
 	hw->match = &rk_mpp_rkvdec2_core;
 	hw->dev = hw_dev;
@@ -9003,10 +8841,6 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	WRITE_ONCE(hw->cluster, cluster);
 	WRITE_ONCE(ccu->cluster, cluster);
 
-	job->session = session;
-	refcount_set(&job->refs, 1);
-	rk_mpp_activation_init(job);
-	job->current_activation->selected_hw = hw;
 	spin_lock_irqsave(&hw->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, job);
 	spin_unlock_irqrestore(&hw->lock, flags);
@@ -9033,11 +8867,7 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&claim));
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 
-	group_job->session = session;
-	refcount_set(&group_job->refs, 1);
-	rk_mpp_activation_init(group_job);
 	rk_mpp_job_resources(group_job)->rkvdec_ccu = ccu;
-	group_job->current_activation->selected_hw = hw;
 	spin_lock_irqsave(&hw->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, group_job);
 	spin_unlock_irqrestore(&hw->lock, flags);
@@ -9065,11 +8895,7 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&group_claim));
 	KUNIT_EXPECT_EQ(test, refcount_read(&group_job->refs), 1);
 
-	quarantined_job->session = session;
-	refcount_set(&quarantined_job->refs, 1);
-	rk_mpp_activation_init(quarantined_job);
 	rk_mpp_job_resources(quarantined_job)->rkvdec_ccu = ccu;
-	quarantined_job->current_activation->selected_hw = hw;
 	spin_lock_irqsave(&hw->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, quarantined_job);
 	spin_unlock_irqrestore(&hw->lock, flags);
@@ -9082,10 +8908,6 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 						&quarantine_claim);
 	KUNIT_ASSERT_PTR_EQ(test, claimed_job, quarantined_job);
 	quarantine_generation = quarantine_claim.ref.generation;
-	occupant->session = session;
-	refcount_set(&occupant->refs, 1);
-	rk_mpp_activation_init(occupant);
-	occupant->current_activation->selected_hw = hw;
 	spin_lock_irqsave(&hw->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, occupant);
 	spin_unlock_irqrestore(&hw->lock, flags);
@@ -9181,20 +9003,14 @@ static void rk_mpp_activation_observed_terminal_kunit(struct kunit *test)
 	bool finished;
 	u64 generation;
 
-	start_job = kunit_kzalloc(test, sizeof(*start_job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, start_job);
-	irq_job = kunit_kzalloc(test, sizeof(*irq_job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, irq_job);
-	decoder_job = kunit_kzalloc(test, sizeof(*decoder_job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, decoder_job);
-	ccu_job = kunit_kzalloc(test, sizeof(*ccu_job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, ccu_job);
+	start_job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	irq_job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	decoder_job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	ccu_job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 
 	cluster->coordinator = ccu;
 	WRITE_ONCE(hw->cluster, cluster);
@@ -9203,9 +9019,7 @@ static void rk_mpp_activation_observed_terminal_kunit(struct kunit *test)
 	mutex_lock(&ccu->ccu_recovery_lock);
 	mutex_lock(&hw->run_lock);
 
-	refcount_set(&start_job->refs, 1);
 	start_job->client_type = RK_MPP_DEVICE_RKVENC;
-	rk_mpp_activation_init(start_job);
 	start_job->current_activation->selected_hw = hw;
 	spin_lock_irqsave(&hw->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, start_job);
@@ -9269,9 +9083,7 @@ static void rk_mpp_activation_observed_terminal_kunit(struct kunit *test)
 			   rk_mpp_activation_storage_released(start_job->current_activation));
 	KUNIT_EXPECT_EQ(test, refcount_read(&start_job->refs), 1);
 
-	refcount_set(&irq_job->refs, 1);
 	irq_job->client_type = RK_MPP_DEVICE_RKVENC;
-	rk_mpp_activation_init(irq_job);
 	irq_job->current_activation->selected_hw = hw;
 	spin_lock_irqsave(&hw->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, irq_job);
@@ -9296,9 +9108,7 @@ static void rk_mpp_activation_observed_terminal_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&irq_claim));
 	KUNIT_EXPECT_EQ(test, refcount_read(&irq_job->refs), 1);
 
-	refcount_set(&decoder_job->refs, 1);
 	decoder_job->client_type = RK_MPP_DEVICE_RKVDEC;
-	rk_mpp_activation_init(decoder_job);
 	decoder_job->current_activation->selected_hw = hw;
 	spin_lock_irqsave(&hw->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, decoder_job);
@@ -9327,9 +9137,7 @@ static void rk_mpp_activation_observed_terminal_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&decoder_claim));
 	KUNIT_EXPECT_EQ(test, refcount_read(&decoder_job->refs), 1);
 
-	refcount_set(&ccu_job->refs, 1);
 	ccu_job->client_type = RK_MPP_DEVICE_RKVDEC;
-	rk_mpp_activation_init(ccu_job);
 	rk_mpp_job_resources(ccu_job)->rkvdec_ccu = ccu;
 	ccu_job->current_activation->selected_hw = hw;
 	spin_lock_irqsave(&hw->lock, flags);
@@ -9376,10 +9184,7 @@ static void rk_mpp_activation_ref_ownership_kunit(struct kunit *test)
 	struct rk_mpp_job *job;
 	struct rk_mpp_activation *activation;
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	refcount_set(&job->refs, 1);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	activation = job->current_activation;
 	activation->generation = 17;
 
@@ -9507,7 +9312,7 @@ rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 	struct rk_mpp_activation *terminal;
 	bool released;
 
-	mutex_init(&session.lock);
+	rk_mpp_session_init(&session, NULL);
 	uninstalled_hw = kunit_kzalloc(test, sizeof(*uninstalled_hw), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, uninstalled_hw);
 	terminal_hw = kunit_kzalloc(test, sizeof(*terminal_hw), GFP_KERNEL);
@@ -9517,11 +9322,7 @@ rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 	init_completion(&uninstalled_hw->released);
 	init_completion(&terminal_hw->released);
 
-	uninstalled_job = kunit_kzalloc(test, sizeof(*uninstalled_job),
-					GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, uninstalled_job);
-	uninstalled_job->session = &session;
-	rk_mpp_activation_init(uninstalled_job);
+	uninstalled_job = rk_mpp_kunit_alloc_job(test, &session, NULL);
 	uninstalled = uninstalled_job->current_activation;
 	uninstalled->selected_hw = uninstalled_hw;
 	released = rk_mpp_activation_release_selected_hw(uninstalled);
@@ -9534,10 +9335,7 @@ rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 	released = rk_mpp_activation_release_selected_hw(uninstalled);
 	KUNIT_EXPECT_TRUE(test, released);
 
-	terminal_job = kunit_kzalloc(test, sizeof(*terminal_job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, terminal_job);
-	terminal_job->session = &session;
-	rk_mpp_activation_init(terminal_job);
+	terminal_job = rk_mpp_kunit_alloc_job(test, &session, NULL);
 	terminal = terminal_job->current_activation;
 	terminal->selected_hw = terminal_hw;
 	terminal->generation = 3;
@@ -9573,7 +9371,6 @@ static void rk_mpp_hw_take_spurious_irq_kunit(struct kunit *test)
 	struct rk_mpp_hw *hw;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	hw->irq_status = 0x1234;
 
 	KUNIT_EXPECT_PTR_EQ(test,
@@ -9596,12 +9393,8 @@ static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
 	u32 irq_status = 0;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	hw->regs_live_count = 1;
-	refcount_set(&job->refs, 1);
-	rk_mpp_activation_init(job);
 	job->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	job->current_activation->generation = 7;
 	KUNIT_ASSERT_TRUE(test,
@@ -9678,39 +9471,18 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	bool cleanup_ready = false;
 	bool committed;
 	bool finished;
-	int ret;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
+	srv = rk_mpp_kunit_alloc_service(test);
+	session = rk_mpp_kunit_alloc_session(test, srv);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
-	hw_dev = kunit_kzalloc(test, sizeof(*hw_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw_dev);
-	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, ccu_dev);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	hw_dev = rk_mpp_kunit_device(test, "kunit-phase3j-core");
+	ccu_dev = rk_mpp_kunit_device(test, "kunit-phase3j-ccu");
+	job = rk_mpp_kunit_alloc_job(test, session, NULL);
 	successor = kunit_kzalloc(test, sizeof(*successor), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, successor);
 
-	device_initialize(hw_dev);
-	hw_dev->init_name = "kunit-phase3j-core";
-	hw_dev->release = rk_mpp_kunit_device_release;
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_put_device, hw_dev);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	device_initialize(ccu_dev);
-	ccu_dev->init_name = "kunit-phase3j-ccu";
-	ccu_dev->release = rk_mpp_kunit_device_release;
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_put_device, ccu_dev);
-	KUNIT_ASSERT_EQ(test, ret, 0);
 
-	rk_mpp_service_state_init(srv);
-	session->srv = srv;
-	mutex_init(&session->lock);
 	hw->srv = srv;
 	hw->match = &rk_mpp_rkvdec2_core;
 	hw->dev = hw_dev;
@@ -9720,10 +9492,7 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	ccu->dev = ccu_dev;
 	ccu->online = true;
 
-	job->session = session;
-	refcount_set(&job->refs, 1);
 	rk_mpp_hw_get(ccu);
-	rk_mpp_activation_init(job);
 	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
 	initial = job->current_activation;
 	initial->selected_hw = hw;
@@ -9857,16 +9626,10 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	u64 installed;
 
 	srv = rk_mpp_kunit_alloc_service(test);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
-	session.srv = srv;
-	job0 = kunit_kzalloc(test, sizeof(*job0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job0);
-	job1 = kunit_kzalloc(test, sizeof(*job1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job1);
+	job0 = rk_mpp_kunit_alloc_job(test, &session, NULL);
+	job1 = rk_mpp_kunit_alloc_job(test, &session, hw);
 	group = kunit_kzalloc(test, sizeof(*group), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, group);
 	bad_group = kunit_kzalloc(test, sizeof(*bad_group), GFP_KERNEL);
@@ -9898,16 +9661,9 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	 */
 	hw->srv = srv;
 	ccu->srv = srv;
-	mutex_init(&session.lock);
+	rk_mpp_session_init(&session, srv);
 	hw->iommu_domain = &domain;
-	refcount_set(&hw->refs, 1);
-	job0->session = &session;
-	job1->session = &session;
-	refcount_set(&job0->refs, 1);
-	refcount_set(&job1->refs, 1);
 	hw->activation_generation_seq = 7;
-	rk_mpp_activation_init(job0);
-	rk_mpp_activation_init(job1);
 	initial = job0->current_activation;
 	successor = rk_mpp_activation_alloc_successor(job0);
 	KUNIT_ASSERT_NOT_NULL(test, successor);
@@ -9921,7 +9677,6 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	initial->selected_hw = hw;
 	rk_mpp_job_resources(job0)->rkvdec_ccu = ccu;
 	rk_mpp_job_resources(job0)->rkvdec_stream_addr = 0x12345678;
-	job1->current_activation->selected_hw = hw;
 	rk_mpp_hw_get(hw);
 	initial->generation = 7;
 	initial->watchdog_deadline = 123;
@@ -10176,7 +9931,6 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	 * as the counted flush.
 	 */
 	hw->srv = srv;
-	mutex_init(&srv->dma_group_lock);
 	hw->iommu_provider = RK_MPP_IOMMU_ROCKCHIP;
 	mutex_lock(&hw->run_lock);
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_refresh_iommu(hw, job0, true), -ENODEV);
@@ -10233,16 +9987,10 @@ static void rk_mpp_iommu_fault_generation_kunit(struct kunit *test)
 	u32 irq_status = 0;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	target = kunit_kzalloc(test, sizeof(*target), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, target);
-	replacement = kunit_kzalloc(test, sizeof(*replacement), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, replacement);
+	target = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	replacement = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 
 
-	rk_mpp_activation_init(target);
-	refcount_set(&target->refs, 1);
-	target->current_activation->selected_hw = hw;
 	target->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	target->current_activation->generation = 1;
 	KUNIT_ASSERT_TRUE(test,
@@ -10316,8 +10064,6 @@ static void rk_mpp_iommu_fault_generation_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, hw->iommu_fault_pending);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
 
-	rk_mpp_activation_init(replacement);
-	refcount_set(&replacement->refs, 1);
 	replacement->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	replacement->current_activation->generation = 2;
 	KUNIT_ASSERT_TRUE(test,
@@ -10359,23 +10105,14 @@ static void rk_mpp_timeout_target_replacement_kunit(struct kunit *test)
 	u64 generation;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	target = kunit_kzalloc(test, sizeof(*target), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, target);
-	replacement = kunit_kzalloc(test, sizeof(*replacement), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, replacement);
+	target = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	replacement = rk_mpp_kunit_alloc_job(test, NULL, hw);
 
-	refcount_set(&target->refs, 1);
-	refcount_set(&replacement->refs, 1);
 	hw->activation_generation_seq = 2;
-	rk_mpp_activation_init(target);
-	rk_mpp_activation_init(replacement);
 	target->current_activation->slot_state = RK_MPP_ACTIVATION_CLAIMED;
 	target->current_activation->transition_reason = RK_MPP_TRANSITION_IRQ;
 	target->current_activation->generation = 1;
 	replacement->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-	target->current_activation->selected_hw = hw;
-	replacement->current_activation->selected_hw = hw;
 	replacement->current_activation->generation = 2;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&hw->active_ref,
@@ -10454,10 +10191,6 @@ static void rk_mpp_timeout_target_replacement_kunit(struct kunit *test)
 			refcount_read(&replacement->current_activation->refs), 1);
 }
 
-static void rk_mpp_kunit_device_release(struct device *dev)
-{
-}
-
 static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv;
@@ -10475,49 +10208,24 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	int ret;
 
 	srv = rk_mpp_kunit_alloc_service(test);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu_node = kunit_kzalloc(test, sizeof(*ccu_node), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_node);
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
-	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, ccu_dev);
-	core0_dev = kunit_kzalloc(test, sizeof(*core0_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, core0_dev);
-	core1_dev = kunit_kzalloc(test, sizeof(*core1_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, core1_dev);
-	queued = kunit_kzalloc(test, sizeof(*queued), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, queued);
-	active = kunit_kzalloc(test, sizeof(*active), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, active);
+	session = rk_mpp_kunit_alloc_session(test, srv);
+	ccu_dev = rk_mpp_kunit_device(test, "kunit-rkvdec2-ccu");
+	core0_dev = rk_mpp_kunit_device(test, "kunit-rkvdec2-core0");
+	core1_dev = rk_mpp_kunit_device(test, "kunit-rkvdec2-core1");
+	queued = rk_mpp_kunit_alloc_job(test, session, NULL);
+	active = rk_mpp_kunit_alloc_job(test, session, NULL);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
 	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core0);
 	core1 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core1);
 
-	device_initialize(ccu_dev);
+	/* Unregistering the device prints its node, so make it a complete one. */
+	of_node_init(ccu_node);
+	ccu_node->full_name = "ccu";
 	ccu_dev->of_node = ccu_node;
-	ccu_dev->init_name = "kunit-rkvdec2-ccu";
-	ccu_dev->release = rk_mpp_kunit_device_release;
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_put_device,
-					ccu_dev);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	device_initialize(core0_dev);
-	core0_dev->init_name = "kunit-rkvdec2-core0";
-	core0_dev->release = rk_mpp_kunit_device_release;
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_put_device,
-					core0_dev);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	device_initialize(core1_dev);
-	core1_dev->init_name = "kunit-rkvdec2-core1";
-	core1_dev->release = rk_mpp_kunit_device_release;
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_put_device,
-					core1_dev);
-	KUNIT_ASSERT_EQ(test, ret, 0);
 	pm_runtime_set_active(core1_dev);
 	pm_runtime_enable(core1_dev);
 	pm_runtime_get_noresume(core1_dev);
@@ -10526,19 +10234,11 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	atomic_set(&srv->queued_job_count, 1);
 
-	session->srv = srv;
 	session->active_job_count = 2;
-	mutex_init(&session->lock);
-	INIT_LIST_HEAD(&session->imports);
-	INIT_LIST_HEAD(&session->active_jobs);
-	init_waitqueue_head(&session->wait);
-	refcount_set(&session->refs, 1);
 
 	ccu->dev = ccu_dev;
 	ccu->srv = srv;
 	ccu->match = &rk_mpp_rkvdec2_ccu;
-	refcount_set(&ccu->refs, 1);
-	INIT_LIST_HEAD(&ccu->link);
 
 	core0->dev = core0_dev;
 	core0->srv = srv;
@@ -10547,7 +10247,6 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	core0->online = true;
 	core0->terminally_stopped = true;
 	refcount_set(&core0->refs, 2);
-	INIT_LIST_HEAD(&core0->link);
 
 	core1->dev = core1_dev;
 	core1->srv = srv;
@@ -10556,35 +10255,21 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	core1->online = true;
 	core1->terminally_stopped = true;
 	refcount_set(&core1->refs, 2);
-	INIT_LIST_HEAD(&core1->link);
 
 	list_add_tail(&core0->link, &srv->hw_list);
 	list_add_tail(&core1->link, &srv->hw_list);
 
-	queued->session = session;
-	rk_mpp_activation_init(queued);
 	queued->current_activation->selected_hw = core0;
 	queued->state = RK_MPP_JOB_ACTIVE;
 	queued->result = -EINPROGRESS;
 	refcount_set(&queued->refs, 2);
-	INIT_LIST_HEAD(&queued->link);
-	INIT_LIST_HEAD(&queued->session_link);
-	INIT_LIST_HEAD(&queued->sched_link);
-	INIT_LIST_HEAD(&queued->rkvdec_ccu_node);
 	list_add_tail(&queued->session_link, &session->active_jobs);
 	list_add_tail(&queued->sched_link, &srv->queued_jobs);
 	atomic_set(&core0->queued_job_count, 1);
 
-	active->session = session;
-	rk_mpp_activation_init(active);
 	active->current_activation->selected_hw = core1;
 	active->state = RK_MPP_JOB_ACTIVE;
 	active->result = -EINPROGRESS;
-	refcount_set(&active->refs, 1);
-	INIT_LIST_HEAD(&active->link);
-	INIT_LIST_HEAD(&active->session_link);
-	INIT_LIST_HEAD(&active->sched_link);
-	INIT_LIST_HEAD(&active->rkvdec_ccu_node);
 	list_add_tail(&active->session_link, &session->active_jobs);
 	active->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	active->current_activation->generation = 1;
@@ -10671,9 +10356,6 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	list_del_init(&core1->link);
 	kunit_release_action(test, rk_mpp_kunit_pm_runtime_disable,
 			     core1_dev);
-	kunit_release_action(test, rk_mpp_kunit_put_device, core1_dev);
-	kunit_release_action(test, rk_mpp_kunit_put_device, core0_dev);
-	kunit_release_action(test, rk_mpp_kunit_put_device, ccu_dev);
 }
 
 static void rk_mpp_core_counter_kunit(struct kunit *test)
@@ -10689,7 +10371,6 @@ static void rk_mpp_core_counter_kunit(struct kunit *test)
 	u32 i;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	hw->match = &rk_mpp_rkvenc2_core;
 	hw->core_id = 1;
 	for (client = 0; client < RK_MPP_DEBUG_CLIENT_COUNT; client++) {
@@ -10773,17 +10454,11 @@ static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
 	struct rk_mpp_hw *hw2;
 	struct rk_mpp_hw *selected;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	session.srv = srv;
-	mutex_init(&srv->hw_lock);
-	INIT_LIST_HEAD(&srv->hw_list);
 	hw0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw0);
 	hw1 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw1);
 	hw2 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw2);
 
 	hw0->match = &rk_mpp_rkvenc2_core;
 	hw0->core_id = 0;
@@ -10794,12 +10469,6 @@ static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
 	hw2->match = &rk_mpp_rkvenc2_core;
 	hw2->core_id = 2;
 	hw2->online = true;
-	refcount_set(&hw0->refs, 1);
-	refcount_set(&hw1->refs, 1);
-	refcount_set(&hw2->refs, 1);
-	INIT_LIST_HEAD(&hw0->link);
-	INIT_LIST_HEAD(&hw1->link);
-	INIT_LIST_HEAD(&hw2->link);
 	list_add_tail(&hw0->link, &srv->hw_list);
 	list_add_tail(&hw1->link, &srv->hw_list);
 	list_add_tail(&hw2->link, &srv->hw_list);
@@ -10848,25 +10517,13 @@ static void rk_mpp_scheduler_skips_recovery_failed_kunit(struct kunit *test)
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_job *job;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
+	srv = rk_mpp_kunit_alloc_service(test);
+	session = rk_mpp_kunit_alloc_session(test, srv);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, session, hw);
 
-	session->srv = srv;
 	hw->online = true;
 	hw->recovery_failed = true;
-	job->session = session;
-	job->current_activation->selected_hw = hw;
-	mutex_init(&srv->sched_lock);
-	INIT_LIST_HEAD(&srv->queued_jobs);
-	INIT_LIST_HEAD(&job->sched_link);
-	INIT_LIST_HEAD(&job->abort_link);
 	list_add_tail(&job->sched_link, &srv->queued_jobs);
 	atomic_set(&hw->queued_job_count, 1);
 	atomic_set(&srv->queued_job_count, 1);
@@ -10898,63 +10555,29 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	unsigned long flags;
 	bool finished;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session_a = kunit_kzalloc(test, sizeof(*session_a), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session_a);
-	session_b = kunit_kzalloc(test, sizeof(*session_b), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session_b);
+	srv = rk_mpp_kunit_alloc_service(test);
+	session_a = rk_mpp_kunit_alloc_session(test, srv);
+	session_b = rk_mpp_kunit_alloc_session(test, srv);
 	busy_hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, busy_hw);
 	idle_hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, idle_hw);
-	active = kunit_kzalloc(test, sizeof(*active), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, active);
-	job1 = kunit_kzalloc(test, sizeof(*job1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job1);
-	job2 = kunit_kzalloc(test, sizeof(*job2), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job2);
-	other = kunit_kzalloc(test, sizeof(*other), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, other);
+	active = rk_mpp_kunit_alloc_job(test, NULL, busy_hw);
+	job1 = rk_mpp_kunit_alloc_job(test, session_a, busy_hw);
+	job2 = rk_mpp_kunit_alloc_job(test, session_a, idle_hw);
+	other = rk_mpp_kunit_alloc_job(test, session_b, idle_hw);
 
-	mutex_init(&session_a->lock);
-	mutex_init(&session_b->lock);
-	session_a->srv = srv;
 	session_a->client_type = RK_MPP_DEVICE_RKVDEC;
-	session_b->srv = srv;
 	session_b->client_type = RK_MPP_DEVICE_RKVDEC;
 	busy_hw->online = true;
-	rk_mpp_activation_init(active);
-	refcount_set(&active->refs, 1);
-	active->current_activation->selected_hw = busy_hw;
 	active->current_activation->generation = 1;
 	active->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&busy_hw->active_ref,
 						    active->current_activation));
 	idle_hw->online = true;
-	mutex_init(&srv->sched_lock);
-	INIT_LIST_HEAD(&srv->queued_jobs);
 
-	job1->session = session_a;
 	job1->client_type = RK_MPP_DEVICE_RKVDEC;
-	refcount_set(&job1->refs, 1);
-	rk_mpp_activation_init(job1);
-	job1->current_activation->selected_hw = busy_hw;
-	job2->session = session_a;
 	job2->client_type = RK_MPP_DEVICE_RKVDEC;
-	rk_mpp_activation_init(job2);
-	job2->current_activation->selected_hw = idle_hw;
-	other->session = session_b;
 	other->client_type = RK_MPP_DEVICE_RKVDEC;
-	rk_mpp_activation_init(other);
-	other->current_activation->selected_hw = idle_hw;
-	INIT_LIST_HEAD(&job1->sched_link);
-	INIT_LIST_HEAD(&job2->sched_link);
-	INIT_LIST_HEAD(&other->sched_link);
-	INIT_LIST_HEAD(&job1->abort_link);
-	INIT_LIST_HEAD(&job2->abort_link);
-	INIT_LIST_HEAD(&other->abort_link);
 	list_add_tail(&job1->sched_link, &srv->queued_jobs);
 	list_add_tail(&job2->sched_link, &srv->queued_jobs);
 	list_add_tail(&other->sched_link, &srv->queued_jobs);
@@ -11055,10 +10678,8 @@ static void rk_mpp_rkvdec2_wait_bus_idle_kunit(struct kunit *test)
 	bool checked = true;
 	u32 *regs;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	regs = kunit_kzalloc(test,
 			     RK_MPP_RKVDEC_DEBUG_INT_BASE + sizeof(u32),
 			     GFP_KERNEL);
@@ -11100,53 +10721,29 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	struct device *other_dev;
 	bool released;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	map_dev = kunit_kzalloc(test, sizeof(*map_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, map_dev);
-	other_dev = kunit_kzalloc(test, sizeof(*other_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, other_dev);
+	srv = rk_mpp_kunit_alloc_service(test);
+	session = rk_mpp_kunit_alloc_session(test, srv);
+	job = rk_mpp_kunit_alloc_job(test, session, NULL);
+	map_dev = rk_mpp_kunit_device(test, "kunit-map-dev");
+	other_dev = rk_mpp_kunit_device(test, "kunit-other-dev");
 	other = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, other);
 	original = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, original);
 	rebound = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, rebound);
 
-	device_initialize(map_dev);
-	map_dev->release = rk_mpp_kunit_device_release;
-	device_initialize(other_dev);
-	other_dev->release = rk_mpp_kunit_device_release;
-	mutex_init(&srv->hw_lock);
-	INIT_LIST_HEAD(&srv->hw_list);
-	session->srv = srv;
 	session->client_type = RK_MPP_DEVICE_RKVENC;
-	mutex_init(&session->lock);
-	mutex_init(&session->explicit_map_lock);
-	job->session = session;
-	rk_mpp_activation_init(job);
 	job->client_type = RK_MPP_DEVICE_RKVENC;
 	job->flags = MPP_FLAGS_REG_FD_NO_TRANS;
-	job->state = RK_MPP_JOB_STAGED;
 
 	other->dev = other_dev;
 	other->match = &rk_mpp_rkvenc2_core;
 	other->core_id = 1;
 	other->online = true;
-	refcount_set(&other->refs, 1);
-	INIT_LIST_HEAD(&other->link);
 	list_add_tail(&other->link, &srv->hw_list);
 
 	original->dev = map_dev;
 	original->match = &rk_mpp_rkvenc2_core;
 	original->core_id = 0;
 	original->online = true;
-	refcount_set(&original->refs, 1);
-	INIT_LIST_HEAD(&original->link);
 	list_add_tail(&original->link, &srv->hw_list);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), -ENODEV);
@@ -11167,8 +10764,6 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	rebound->match = &rk_mpp_rkvenc2_core;
 	rebound->core_id = 2;
 	rebound->online = true;
-	refcount_set(&rebound->refs, 1);
-	INIT_LIST_HEAD(&rebound->link);
 	list_add_tail(&rebound->link, &srv->hw_list);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), 0);
@@ -11178,8 +10773,6 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, NULL);
 
 	put_device(session->explicit_map_dev);
-	put_device(other_dev);
-	put_device(map_dev);
 }
 
 static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
@@ -11204,25 +10797,18 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 	u32 *regs;
 	u32 i;
 
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
+	session = rk_mpp_kunit_alloc_session(test, NULL);
 	import = kunit_kzalloc(test, sizeof(*import), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, import);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, session, NULL);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	dmabuf = kunit_kzalloc(test, sizeof(*dmabuf), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dmabuf);
 	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dev);
 	regs = kunit_kcalloc(test, 200, sizeof(*regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
-	rk_mpp_activation_init(job);
 
-	mutex_init(&session->lock);
-	mutex_init(&session->explicit_map_lock);
-	INIT_LIST_HEAD(&session->imports);
 	session->client_type = RK_MPP_DEVICE_RKVDEC;
 	session->explicit_map_dev = dev;
 	dmabuf->size = 0x100;
@@ -11233,7 +10819,6 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 	INIT_LIST_HEAD(&import->link);
 	list_add_tail(&import->link, &session->imports);
 	hw->dev = dev;
-	job->session = session;
 	job->client_type = RK_MPP_DEVICE_RKVDEC;
 	job->current_activation->selected_hw = hw;
 	job->trans_count = 1;
@@ -11623,7 +11208,6 @@ static void rk_mpp_batch_refused_job_kunit(struct kunit *test)
 	u32 i;
 
 	srv = rk_mpp_kunit_alloc_service(test);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
 	for (i = 0; i < ARRAY_SIZE(sessions); i++) {
 		sessions[i] = kunit_kzalloc(test, sizeof(*sessions[i]),
 					    GFP_KERNEL);
@@ -11731,13 +11315,9 @@ static void rk_mpp_rkvenc_slice_fifo_kunit(struct kunit *test)
 	u32 value = 0;
 	int i;
 
-	full_job = kunit_kzalloc(test, sizeof(*full_job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, full_job);
-	last_job = kunit_kzalloc(test, sizeof(*last_job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, last_job);
+	full_job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	last_job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 
-	spin_lock_init(&last_job->rkvenc_slice_lock);
-	INIT_KFIFO(last_job->rkvenc_slice_fifo);
 
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_rkvenc_slice_ready(last_job));
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_rkvenc_slice_done(last_job));
@@ -11759,8 +11339,6 @@ static void rk_mpp_rkvenc_slice_fifo_kunit(struct kunit *test)
 			rk_mpp_job_take_rkvenc_slice(last_job, &value, false),
 			-ENODATA);
 
-	spin_lock_init(&full_job->rkvenc_slice_lock);
-	INIT_KFIFO(full_job->rkvenc_slice_fifo);
 
 	/* Three records too many: the last slot stays free for the final one. */
 	for (i = 0; i < RK_MPP_RKVENC_MAX_SLICE_FIFO + 2; i++)
@@ -11792,7 +11370,6 @@ static void rk_mpp_rkvenc_slice_fifo_kunit(struct kunit *test)
 
 	/* A frame that ends in an error still ends its slice stream. */
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	regs = kunit_kzalloc(test, RK_MPP_RKVENC_SLICE_LEN_BASE + sizeof(u32),
 			     GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
@@ -11892,36 +11469,20 @@ static void rk_mpp_rkvenc2_dchs_remap_kunit(struct kunit *test)
 	u32 consumer_patched;
 	u32 unrelated_patched;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session0 = kunit_kzalloc(test, sizeof(*session0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session0);
-	session1 = kunit_kzalloc(test, sizeof(*session1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session1);
+	srv = rk_mpp_kunit_alloc_service(test);
+	session0 = rk_mpp_kunit_alloc_session(test, srv);
+	session1 = rk_mpp_kunit_alloc_session(test, srv);
 	ccu_node = kunit_kzalloc(test, sizeof(*ccu_node), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_node);
 	hw0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw0);
 	hw1 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw1);
 	hw2 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw2);
-	producer = kunit_kzalloc(test, sizeof(*producer), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, producer);
-	consumer = kunit_kzalloc(test, sizeof(*consumer), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, consumer);
-	unrelated = kunit_kzalloc(test, sizeof(*unrelated), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, unrelated);
-	rk_mpp_activation_init(producer);
-	rk_mpp_activation_init(consumer);
-	rk_mpp_activation_init(unrelated);
+	producer = rk_mpp_kunit_alloc_job(test, session0, hw0);
+	consumer = rk_mpp_kunit_alloc_job(test, session0, hw1);
+	unrelated = rk_mpp_kunit_alloc_job(test, session1, hw2);
 
-	mutex_init(&srv->rkvenc_dchs_lifecycle_lock);
-	spin_lock_init(&srv->rkvenc_dchs_lock);
-	session0->srv = srv;
 	session0->client_type = RK_MPP_DEVICE_RKVENC;
 	session0->id = 11;
-	session1->srv = srv;
 	session1->client_type = RK_MPP_DEVICE_RKVENC;
 	session1->id = 12;
 
@@ -11932,27 +11493,21 @@ static void rk_mpp_rkvenc2_dchs_remap_kunit(struct kunit *test)
 	hw2->ccu_node = ccu_node;
 	hw2->core_id = 2;
 
-	producer->session = session0;
 	producer->client_type = RK_MPP_DEVICE_RKVENC;
-	producer->current_activation->selected_hw = hw0;
 	producer->id = 100;
 	producer->reg_image.reg_words = reg_words;
 	producer->reg_image.regs =
 		kunit_kcalloc(test, reg_words, sizeof(u32), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, producer->reg_image.regs);
 
-	consumer->session = session0;
 	consumer->client_type = RK_MPP_DEVICE_RKVENC;
-	consumer->current_activation->selected_hw = hw1;
 	consumer->id = 101;
 	consumer->reg_image.reg_words = reg_words;
 	consumer->reg_image.regs =
 		kunit_kcalloc(test, reg_words, sizeof(u32), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, consumer->reg_image.regs);
 
-	unrelated->session = session1;
 	unrelated->client_type = RK_MPP_DEVICE_RKVENC;
-	unrelated->current_activation->selected_hw = hw2;
 	unrelated->id = 102;
 	unrelated->reg_image.reg_words = reg_words;
 	unrelated->reg_image.regs =
@@ -12040,16 +11595,11 @@ static void rk_mpp_rkvenc2_dchs_independent_cores_kunit(struct kunit *test)
 	u32 reg_words = RK_MPP_RKVENC_DCHS_WORD + 1;
 	u32 i;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
+	srv = rk_mpp_kunit_alloc_service(test);
+	session = rk_mpp_kunit_alloc_session(test, srv);
 	ccu_node = kunit_kzalloc(test, sizeof(*ccu_node), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_node);
 
-	mutex_init(&srv->rkvenc_dchs_lifecycle_lock);
-	spin_lock_init(&srv->rkvenc_dchs_lock);
-	session->srv = srv;
 	session->client_type = RK_MPP_DEVICE_RKVENC;
 	session->id = 20;
 
@@ -12119,27 +11669,21 @@ static void rk_mpp_rkvenc2_dchs_independent_cores_kunit(struct kunit *test)
 
 static void rk_mpp_rcb_invalid_index_kunit(struct kunit *test)
 {
-	struct rk_mpp_session session = {
-		.client_type = RK_MPP_DEVICE_RKVENC,
-	};
+	struct rk_mpp_session session = {};
 	struct rk_mpp_hw *hw;
 	u32 max_words = RK_MPP_MAX_REG_IMAGE_BYTES / sizeof(u32);
 	struct rk_mpp_job *job;
 
-	mutex_init(&session.lock);
+	rk_mpp_session_init(&session, NULL);
+	session.client_type = RK_MPP_DEVICE_RKVENC;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	hw->rcb_iova = 0x80000000;
 	hw->rcb_size = 0x300;
 	hw->rcb_count = 2;
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, &session, hw);
 
-	job->session = &session;
 	job->client_type = RK_MPP_DEVICE_RKVENC;
-	job->current_activation->selected_hw = hw;
 	hw->rcb_descs[0].index = 2;
 	hw->rcb_descs[0].size = 0x100;
 	hw->rcb_descs[1].index = 4;
@@ -12220,18 +11764,14 @@ static void rk_mpp_rcb_trusted_extent_kunit(struct kunit *test)
 	u32 *regs;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, hw);
 	regs = kunit_kcalloc(test, 8, sizeof(*regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
-	rk_mpp_activation_init(job);
 
 	hw->rcb_iova = 0x80000000;
 	hw->rcb_size = 0x200;
 	hw->rcb_count = 2;
 	job->client_type = RK_MPP_DEVICE_RKVENC;
-	job->current_activation->selected_hw = hw;
 	job->reg_image.regs = regs;
 	job->reg_image.reg_words = 8;
 	job->reg_image.reg_bytes = 8 * sizeof(*regs);
@@ -12291,22 +11831,16 @@ static void rk_mpp_rcb_trusted_extent_kunit(struct kunit *test)
 
 static void rk_mpp_rkvdec_rcb_width_gate_kunit(struct kunit *test)
 {
-	struct rk_mpp_session session = {
-		.client_type = RK_MPP_DEVICE_RKVDEC,
-	};
+	struct rk_mpp_session session = {};
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_job *job;
 
-	mutex_init(&session.lock);
+	rk_mpp_session_init(&session, NULL);
+	session.client_type = RK_MPP_DEVICE_RKVDEC;
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	hw->rcb_min_width = 1920;
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	job->session = &session;
+	job = rk_mpp_kunit_alloc_job(test, &session, hw);
 	job->client_type = RK_MPP_DEVICE_RKVDEC;
-	rk_mpp_activation_init(job);
-	job->current_activation->selected_hw = hw;
 
 	job->codec_info[RK_MPP_DEC_INFO_WIDTH] = 1919;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_rkvdec_rcb_enabled(job));
@@ -12442,8 +11976,7 @@ static void rk_mpp_batch_server_wait_collect_reject_kunit(struct kunit *test)
 	unsigned long uncopied;
 	uintptr_t base;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	session.srv = srv;
 
 	user = rk_mpp_kunit_user_payload(test, &layout, sizeof(layout));
@@ -12485,8 +12018,7 @@ static void rk_mpp_collect_msg_limit_kunit(struct kunit *test)
 	uintptr_t bat_user;
 	u32 i;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	session.srv = srv;
 	layout = kunit_kzalloc(test, sizeof(*layout), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, layout);
@@ -12524,23 +12056,14 @@ static void rk_mpp_batch_session_switch_split_kunit(struct kunit *test)
 
 	/* Job release proves the dispatch lease under the service lock. */
 	srv = rk_mpp_kunit_alloc_service(test);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session0 = kunit_kzalloc(test, sizeof(*session0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session0);
-	session1 = kunit_kzalloc(test, sizeof(*session1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session1);
+	session0 = rk_mpp_kunit_alloc_session(test, srv);
+	session1 = rk_mpp_kunit_alloc_session(test, srv);
 	batch = kunit_kzalloc(test, sizeof(*batch), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, batch);
 	INIT_LIST_HEAD(&batch->jobs);
 	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_batch_release,
 					batch);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	session0->srv = srv;
-	session1->srv = srv;
-	mutex_init(&session0->lock);
-	mutex_init(&session1->lock);
-	refcount_set(&session0->refs, 1);
-	refcount_set(&session1->refs, 1);
 
 	job0 = rk_mpp_batch_get_job(batch, session0);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(job0));
@@ -12591,19 +12114,14 @@ static void rk_mpp_batch_session_snapshot_kunit(struct kunit *test)
 
 	/* Job release proves the dispatch lease under the service lock. */
 	srv = rk_mpp_kunit_alloc_service(test);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
+	session = rk_mpp_kunit_alloc_session(test, srv);
 	batch = kunit_kzalloc(test, sizeof(*batch), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, batch);
-	session->srv = srv;
 	session->client_type = RK_MPP_DEVICE_RKVDEC;
 	session->initialized = true;
 	session->state_seq = 7;
 	session->trans_count = 2;
 	session->rcb_count = 1;
-	mutex_init(&session->lock);
-	refcount_set(&session->refs, 1);
 	session->trans_table[0] = 17;
 	session->trans_table[1] = 29;
 	session->rcb_descs[0].index = 4;
@@ -12662,35 +12180,16 @@ static void rk_mpp_reset_session_staged_cancel_kunit(struct kunit *test)
 	struct rk_mpp_job *new_job0;
 	int ret;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session0 = kunit_kzalloc(test, sizeof(*session0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session0);
-	session1 = kunit_kzalloc(test, sizeof(*session1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session1);
+	srv = rk_mpp_kunit_alloc_service(test);
+	session0 = rk_mpp_kunit_alloc_session(test, srv);
+	session1 = rk_mpp_kunit_alloc_session(test, srv);
 	batch = kunit_kzalloc(test, sizeof(*batch), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, batch);
-	session0->srv = srv;
 	session0->client_type = RK_MPP_DEVICE_RKVDEC;
 	session0->initialized = true;
 	session0->state_seq = 10;
-	session1->srv = srv;
 	session1->client_type = RK_MPP_DEVICE_RKVENC;
 	session1->initialized = true;
-	mutex_init(&srv->sched_lock);
-	INIT_LIST_HEAD(&srv->queued_jobs);
-	mutex_init(&session0->lock);
-	mutex_init(&session0->explicit_map_lock);
-	mutex_init(&session1->lock);
-	mutex_init(&session1->explicit_map_lock);
-	INIT_LIST_HEAD(&session0->imports);
-	INIT_LIST_HEAD(&session1->imports);
-	INIT_LIST_HEAD(&session0->active_jobs);
-	INIT_LIST_HEAD(&session1->active_jobs);
-	init_waitqueue_head(&session0->wait);
-	init_waitqueue_head(&session1->wait);
-	refcount_set(&session0->refs, 1);
-	refcount_set(&session1->refs, 1);
 	INIT_LIST_HEAD(&batch->jobs);
 	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_batch_release,
 					batch);
@@ -12728,9 +12227,7 @@ static void rk_mpp_reset_session_staged_cancel_kunit(struct kunit *test)
 static void rk_mpp_session_reinit_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv;
-	struct rk_mpp_session session = {
-		.client_type = RK_MPP_DEVICE_BUTT,
-	};
+	struct rk_mpp_session session = {};
 	struct rk_mpp_batch_state batch = {};
 	struct mpp_request req = {
 		.cmd = MPP_CMD_INIT_CLIENT_TYPE,
@@ -12739,13 +12236,10 @@ static void rk_mpp_session_reinit_kunit(struct kunit *test)
 	struct rk_mpp_job *sentinel = (struct rk_mpp_job *)0x1;
 	u32 client_type = RK_MPP_DEVICE_RKVDEC;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	srv->hw_support = BIT(RK_MPP_DEVICE_RKVDEC) |
 			  BIT(RK_MPP_DEVICE_RKVENC);
-	session.srv = srv;
-	mutex_init(&srv->hw_lock);
-	mutex_init(&session.lock);
+	rk_mpp_session_init(&session, srv);
 	req.data = rk_mpp_kunit_user_payload(test, &client_type,
 					     sizeof(client_type));
 	KUNIT_ASSERT_NOT_NULL(test, req.data);
@@ -12782,35 +12276,19 @@ static void rk_mpp_job_queue_current_kunit(struct kunit *test)
 
 	match = kunit_kzalloc(test, sizeof(*match), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, match);
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
+	srv = rk_mpp_kunit_alloc_service(test);
+	session = rk_mpp_kunit_alloc_session(test, srv);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
+	job = rk_mpp_kunit_alloc_job(test, session, hw);
 
 	match->type = RK_MPP_DEVICE_RKVDEC;
-	session->srv = srv;
 	session->state_seq = 7;
 	hw->match = match;
 	hw->core_id = 0;
-	job->session = session;
-	job->current_activation->selected_hw = hw;
 	job->session_seq = 6;
 	job->client_type = RK_MPP_DEVICE_RKVDEC;
 	job->session_initialized = true;
 
-	mutex_init(&srv->sched_lock);
-	INIT_LIST_HEAD(&srv->queued_jobs);
-	mutex_init(&session->lock);
-	INIT_LIST_HEAD(&session->active_jobs);
-	INIT_LIST_HEAD(&job->session_link);
-	INIT_LIST_HEAD(&job->sched_link);
-	INIT_LIST_HEAD(&job->abort_link);
-	refcount_set(&job->refs, 1);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_queue_current_locked(job),
 			-ECANCELED);
@@ -12839,15 +12317,9 @@ static void rk_mpp_job_hw_pin_kunit(struct kunit *test)
 	struct rk_mpp_hw *pinned;
 	bool released;
 
-	mutex_init(&session.lock);
+	rk_mpp_session_init(&session, NULL);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	refcount_set(&hw->refs, 1);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	job->session = &session;
-	rk_mpp_activation_init(job);
-	job->current_activation->selected_hw = hw;
+	job = rk_mpp_kunit_alloc_job(test, &session, hw);
 
 	pinned = rk_mpp_job_get_hw(job);
 	KUNIT_ASSERT_PTR_EQ(test, pinned, hw);
@@ -12964,18 +12436,10 @@ static void rk_mpp_release_fd_all_devices_kunit(struct kunit *test)
 	struct rk_mpp_import *iter;
 	unsigned int remaining = 0;
 
-	mutex_init(&session.lock);
-	mutex_init(&session.explicit_map_lock);
-	INIT_LIST_HEAD(&session.imports);
+	rk_mpp_session_init(&session, NULL);
 
-	dev0 = kunit_kzalloc(test, sizeof(*dev0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dev0);
-	dev1 = kunit_kzalloc(test, sizeof(*dev1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dev1);
-	device_initialize(dev0);
-	dev0->release = rk_mpp_kunit_device_release;
-	device_initialize(dev1);
-	dev1->release = rk_mpp_kunit_device_release;
+	dev0 = rk_mpp_kunit_device(test, "kunit-dev0");
+	dev1 = rk_mpp_kunit_device(test, "kunit-dev1");
 	session.explicit_map_dev = get_device(dev0);
 
 	fd0_dev0 = kunit_kzalloc(test, sizeof(*fd0_dev0), GFP_KERNEL);
@@ -13027,8 +12491,6 @@ static void rk_mpp_release_fd_all_devices_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&fd1_dev0->refs), 1);
 	KUNIT_EXPECT_PTR_EQ(test, session.explicit_map_dev, NULL);
 
-	put_device(dev1);
-	put_device(dev0);
 }
 
 static void rk_mpp_session_poll_nonblock_pending_kunit(struct kunit *test)
@@ -13042,18 +12504,12 @@ static void rk_mpp_session_poll_nonblock_pending_kunit(struct kunit *test)
 	struct rk_mpp_job *job;
 	u32 value;
 
-	mutex_init(&session.lock);
-	INIT_LIST_HEAD(&session.active_jobs);
-	init_waitqueue_head(&session.wait);
+	rk_mpp_session_init(&session, NULL);
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, &session, NULL);
 
-	job->session = &session;
 	job->state = RK_MPP_JOB_ACTIVE;
 	job->result = -EINPROGRESS;
-	refcount_set(&job->refs, 1);
-	INIT_LIST_HEAD(&job->session_link);
 	list_add_tail(&job->session_link, &session.active_jobs);
 
 	KUNIT_EXPECT_EQ(test,
@@ -13069,8 +12525,6 @@ static void rk_mpp_session_poll_nonblock_pending_kunit(struct kunit *test)
 
 	/* Empty-buffer nonblocking slice poll deliberately drains and discards. */
 	job->rkvenc_slice_mode = true;
-	spin_lock_init(&job->rkvenc_slice_lock);
-	INIT_KFIFO(job->rkvenc_slice_fifo);
 	rk_mpp_job_push_rkvenc_slice(job, 0x1234);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_session_poll_irq(&session, &req,
@@ -13100,9 +12554,7 @@ static void rk_mpp_session_poll_irq_nonblock_last_kunit(struct kunit *test)
 	struct rk_mpp_kunit_poll_slice_buf *buf;
 	struct rk_mpp_job *job;
 
-	mutex_init(&session.lock);
-	INIT_LIST_HEAD(&session.active_jobs);
-	init_waitqueue_head(&session.wait);
+	rk_mpp_session_init(&session, NULL);
 
 	buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
@@ -13110,17 +12562,12 @@ static void rk_mpp_session_poll_irq_nonblock_last_kunit(struct kunit *test)
 	req.data = rk_mpp_kunit_user_payload(test, buf, sizeof(*buf));
 	KUNIT_ASSERT_NOT_NULL(test, req.data);
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, &session, NULL);
 
-	job->session = &session;
 	job->state = RK_MPP_JOB_ACTIVE;
 	job->result = -EINPROGRESS;
 	job->rkvenc_slice_mode = true;
 	refcount_set(&job->refs, 2);
-	spin_lock_init(&job->rkvenc_slice_lock);
-	INIT_KFIFO(job->rkvenc_slice_fifo);
-	INIT_LIST_HEAD(&job->session_link);
 	list_add_tail(&job->session_link, &session.active_jobs);
 
 	/*
@@ -13182,20 +12629,15 @@ static void rk_mpp_session_poll_irq_nonslice_kunit(struct kunit *test)
 	struct rk_mpp_job *job;
 	u8 payload = 0;
 
-	mutex_init(&session.lock);
-	INIT_LIST_HEAD(&session.active_jobs);
-	init_waitqueue_head(&session.wait);
+	rk_mpp_session_init(&session, NULL);
 	req.data = rk_mpp_kunit_user_payload(test, &payload, sizeof(payload));
 	KUNIT_ASSERT_NOT_NULL(test, req.data);
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, &session, NULL);
 
-	job->session = &session;
 	job->state = RK_MPP_JOB_DONE;
 	job->result = 0;
 	refcount_set(&job->refs, 2);
-	INIT_LIST_HEAD(&job->session_link);
 	list_add_tail(&job->session_link, &session.active_jobs);
 
 	/* A non-slice job must not interpret the slice-result payload. */
@@ -13221,43 +12663,25 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	u32 i;
 	int ret;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session.srv = srv;
+	srv = rk_mpp_kunit_alloc_service(test);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	mutex_init(&srv->sched_lock);
-	spin_lock_init(&srv->rkvenc_dchs_lock);
-	INIT_LIST_HEAD(&srv->queued_jobs);
 	/* Every completion kicks the scheduler; it finds the queue empty. */
 	INIT_WORK(&srv->sched_work, rk_mpp_scheduler_work);
 	ret = kunit_add_action_or_reset(test,
 					rk_mpp_kunit_cancel_service_work,
 					srv);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	mutex_init(&session.lock);
-	INIT_LIST_HEAD(&session.imports);
-	INIT_LIST_HEAD(&session.active_jobs);
-	init_waitqueue_head(&session.wait);
+	rk_mpp_session_init(&session, srv);
 	hw->srv = srv;
 	/* One selected-core reference per job. */
 	refcount_set(&hw->refs, 2);
 
-	queued = kunit_kzalloc(test, sizeof(*queued), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, queued);
-	active = kunit_kzalloc(test, sizeof(*active), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, active);
+	queued = rk_mpp_kunit_alloc_job(test, &session, hw);
+	active = rk_mpp_kunit_alloc_job(test, &session, hw);
 
-	queued->session = &session;
-	rk_mpp_activation_init(queued);
-	queued->current_activation->selected_hw = hw;
 	queued->state = RK_MPP_JOB_ACTIVE;
 	queued->result = -EINPROGRESS;
 	refcount_set(&queued->refs, 3);
-	INIT_LIST_HEAD(&queued->link);
-	INIT_LIST_HEAD(&queued->session_link);
-	INIT_LIST_HEAD(&queued->sched_link);
-	INIT_LIST_HEAD(&queued->rkvdec_ccu_node);
 	list_add_tail(&queued->session_link, &session.active_jobs);
 	list_add_tail(&queued->sched_link, &srv->queued_jobs);
 	atomic_set(&hw->queued_job_count, 1);
@@ -13268,17 +12692,10 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	 * lease, but has not yet installed it on the core: it is neither
 	 * queued nor active, and the worker's reference keeps it alive.
 	 */
-	active->session = &session;
 	active->client_type = RK_MPP_DEVICE_RKVDEC;
-	rk_mpp_activation_init(active);
-	active->current_activation->selected_hw = hw;
 	active->state = RK_MPP_JOB_ACTIVE;
 	active->result = -EINPROGRESS;
 	refcount_set(&active->refs, 2);
-	INIT_LIST_HEAD(&active->link);
-	INIT_LIST_HEAD(&active->session_link);
-	INIT_LIST_HEAD(&active->sched_link);
-	INIT_LIST_HEAD(&active->rkvdec_ccu_node);
 	list_add_tail(&active->session_link, &session.active_jobs);
 	session.rkvdec_dispatch_owner = active->current_activation;
 
@@ -13322,13 +12739,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	 * Give the core an identity and the service an event ring, so the
 	 * completion below shows which core its DONE event names.
 	 */
-	hw_dev = kunit_kzalloc(test, sizeof(*hw_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw_dev);
-	device_initialize(hw_dev);
-	hw_dev->init_name = "kunit-done-core";
-	hw_dev->release = rk_mpp_kunit_device_release;
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_put_device, hw_dev);
-	KUNIT_ASSERT_EQ(test, ret, 0);
+	hw_dev = rk_mpp_kunit_device(test, "kunit-done-core");
 	hw->match = &rk_mpp_rkvdec2_core;
 	hw->dev = hw_dev;
 	hw->core_id = 1;
@@ -13336,7 +12747,6 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 					  sizeof(*srv->debug_events),
 					  GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, srv->debug_events);
-	raw_spin_lock_init(&srv->debug_lock);
 	WRITE_ONCE(srv->debug_ready, true);
 
 	/* The worker's submit fails on the canceled job; it completes it. */
@@ -13346,7 +12756,9 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 			done = &srv->debug_events[i];
 	KUNIT_ASSERT_NOT_NULL(test, done);
 	KUNIT_EXPECT_EQ(test, done->core_id, 1);
-	KUNIT_EXPECT_STREQ(test, done->dev_name, "kunit-done-core");
+	/* The event keeps as much of the name as fits. */
+	KUNIT_EXPECT_EQ(test, strncmp(done->dev_name, dev_name(hw_dev),
+				      sizeof(done->dev_name) - 1), 0);
 	KUNIT_EXPECT_EQ(test, done->result, -ECANCELED);
 	KUNIT_EXPECT_EQ(test, active->result, -ECANCELED);
 	KUNIT_EXPECT_EQ(test, active->state,
@@ -13367,7 +12779,6 @@ static void rk_mpp_hw_abort_defers_to_frame_kunit(struct kunit *test)
 	struct rk_mpp_hw *hw;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	hw->online = true;
 
 	/* The verdict never depends on match data a fixture may lack. */
@@ -13442,28 +12853,17 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 	struct rk_mpp_job *active;
 	int ret;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	session.srv = srv;
-	mutex_init(&srv->sched_lock);
-	spin_lock_init(&srv->rkvenc_dchs_lock);
-	INIT_LIST_HEAD(&srv->queued_jobs);
 	/* Every completion kicks the scheduler; it finds the queue empty. */
 	INIT_WORK(&srv->sched_work, rk_mpp_scheduler_work);
 	ret = kunit_add_action_or_reset(test,
 					rk_mpp_kunit_cancel_service_work,
 					srv);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	mutex_init(&session.lock);
-	mutex_init(&session.explicit_map_lock);
-	INIT_LIST_HEAD(&session.imports);
-	INIT_LIST_HEAD(&session.active_jobs);
-	init_waitqueue_head(&session.wait);
+	rk_mpp_session_init(&session, srv);
 	INIT_LIST_HEAD(&batch.jobs);
 	hw->srv = srv;
-	refcount_set(&hw->refs, 1);
 
 	import = kzalloc(sizeof(*import), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, import);
@@ -13554,13 +12954,9 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 
 	/* Aborting the active job completes it and kicks the scheduler. */
 	srv = rk_mpp_kunit_alloc_service(test);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
-	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dev);
+	session = rk_mpp_kunit_alloc_session(test, srv);
+	dev = rk_mpp_kunit_device(test, "kunit-dev");
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 	import = kzalloc(sizeof(*import), GFP_KERNEL);
 	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_kfree, import);
 	KUNIT_ASSERT_EQ(test, ret, 0);
@@ -13570,27 +12966,18 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_ASSERT_NOT_NULL(test, active);
 
-	device_initialize(dev);
-	dev->release = rk_mpp_kunit_device_release;
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
 	pm_runtime_get_noresume(dev);
 
-	session->srv = srv;
 	session->initialized = true;
 	session->active_job_count = 1;
-	mutex_init(&session->lock);
-	mutex_init(&session->explicit_map_lock);
-	INIT_LIST_HEAD(&session->imports);
-	INIT_LIST_HEAD(&session->active_jobs);
-	init_waitqueue_head(&session->wait);
 	refcount_set(&session->refs, 2);
 	INIT_LIST_HEAD(&batch.jobs);
 
 	hw->dev = dev;
 	hw->srv = srv;
 	hw->terminally_stopped = true;
-	refcount_set(&hw->refs, 1);
 
 	import->fd = 9;
 	refcount_set(&import->refs, 3);
@@ -13636,7 +13023,6 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 
 	rk_mpp_import_put(import);
 	pm_runtime_disable(dev);
-	put_device(dev);
 }
 
 static void rk_mpp_file_release_public_cleanup_kunit(struct kunit *test)
@@ -13648,10 +13034,7 @@ static void rk_mpp_file_release_public_cleanup_kunit(struct kunit *test)
 	struct file file = {};
 	int final_result = -EINPROGRESS;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	mutex_init(&srv->sched_lock);
-	INIT_LIST_HEAD(&srv->queued_jobs);
+	srv = rk_mpp_kunit_alloc_service(test);
 
 	session = kzalloc(sizeof(*session), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, session);
@@ -13673,17 +13056,10 @@ static void rk_mpp_file_release_public_cleanup_kunit(struct kunit *test)
 	INIT_LIST_HEAD(&import->link);
 	list_add_tail(&import->link, &session->imports);
 
-	active = kunit_kzalloc(test, sizeof(*active), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, active);
-	active->session = session;
-	rk_mpp_activation_init(active);
+	active = rk_mpp_kunit_alloc_job(test, session, NULL);
 	active->state = RK_MPP_JOB_ACTIVE;
 	active->result = -EINPROGRESS;
 	refcount_set(&active->refs, 2);
-	INIT_LIST_HEAD(&active->link);
-	INIT_LIST_HEAD(&active->session_link);
-	INIT_LIST_HEAD(&active->sched_link);
-	INIT_LIST_HEAD(&active->rkvdec_ccu_node);
 	list_add_tail(&active->session_link, &session->active_jobs);
 
 	/*
@@ -13758,9 +13134,7 @@ static void rk_mpp_cluster_registry_kunit(struct kunit *test)
 	bool added;
 	u32 i;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
-	mutex_init(&srv->hw_lock);
+	srv = rk_mpp_kunit_alloc_service(test);
 	for (i = 0; i < ARRAY_SIZE(identities); i++) {
 		identities[i] = kunit_kzalloc(test, 1, GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, identities[i]);
@@ -13816,8 +13190,7 @@ static void rk_mpp_cluster_membership_kunit(struct kunit *test)
 	int duplicate_ret;
 	int ret;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	identity = kunit_kzalloc(test, sizeof(*identity), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, identity);
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
@@ -13831,23 +13204,16 @@ static void rk_mpp_cluster_membership_kunit(struct kunit *test)
 	dma1 = kunit_kzalloc(test, sizeof(*dma1), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dma1);
 	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core0);
 	core1 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core1);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
 	duplicate = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, duplicate);
 	wrong_type = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, wrong_type);
 	wrong_domain = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, wrong_domain);
 	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_dev);
 	duplicate_dev = kunit_kzalloc(test, sizeof(*duplicate_dev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, duplicate_dev);
 
-	mutex_init(&srv->hw_lock);
 	rk_mpp_cluster_init(cluster, identity);
 	rk_mpp_reset_domain_init(domain, identity);
 	rk_mpp_reset_domain_init(other_domain, identity);
@@ -14040,8 +13406,7 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	struct rk_mpp_hw *ccu;
 	int ret;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	group0 = kunit_kzalloc(test, sizeof(*group0), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, group0);
 	group1 = kunit_kzalloc(test, sizeof(*group1), GFP_KERNEL);
@@ -14051,13 +13416,9 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	domain1 = kunit_kzalloc(test, sizeof(*domain1), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, domain1);
 	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core0);
 	core1 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core1);
 	core2 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core2);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
 
 	/*
 	 * The fixture cores have no struct device, so the real providers
@@ -14067,7 +13428,6 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	atomic_set(&rk_mpp_kunit_iotlb_flush_count, 0);
 	domain0->ops = &iommu_ops;
 	domain1->ops = &iommu_ops;
-	mutex_init(&srv->dma_group_lock);
 	group0->dma_domain = domain0;
 	group1->dma_domain = domain1;
 	core0->srv = srv;
@@ -14169,10 +13529,8 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, trace);
 	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, domain);
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
 
 	rk_mpp_reset_domain_init(domain, NULL);
 	domain->backend_ops = &rk_mpp_kunit_reset_ops;
@@ -14207,17 +13565,13 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 
 	/* An unbind resets the core offline; the coordinator still gets it back. */
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
 	ccu_regs = kunit_kzalloc(test, RK_MPP_RKVDEC_CCU_CORE_ERR_BASE +
 				 sizeof(*ccu_regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_regs);
 	ccu->regs[0] = (void __iomem *)ccu_regs;
 	ccu->reg_size[0] = RK_MPP_RKVDEC_CCU_CORE_ERR_BASE + sizeof(*ccu_regs);
 	atomic_set(&ccu->power_count, 1);
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_mpp_activation_init(job);
-	job->current_activation->selected_hw = hw;
+	job = rk_mpp_kunit_alloc_job(test, NULL, hw);
 	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
 	hw->core_mask = 0x00030000;
 	hw->online = false;
@@ -14267,8 +13621,7 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	struct device *ccu_dev;
 	int ret;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, domain);
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
@@ -14276,17 +13629,13 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, trace);
 	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core0);
 	core1 = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, core1);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	KUNIT_ASSERT_NOT_NULL(test, ccu);
 	identity = kunit_kzalloc(test, sizeof(*identity), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, identity);
 	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_dev);
 
-	mutex_init(&srv->hw_lock);
 	rk_mpp_reset_domain_init(domain, identity);
 	domain->backend_ops = &rk_mpp_kunit_reset_ops;
 	domain->backend_data = trace;
@@ -14415,11 +13764,8 @@ static void rk_mpp_reset_domain_registry_kunit(struct kunit *test)
 	int ret;
 	u32 i;
 
-	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv);
+	srv = rk_mpp_kunit_alloc_service(test);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	mutex_init(&srv->hw_lock);
 
 	for (i = 0; i < ARRAY_SIZE(identities); i++) {
 		identities[i] = kunit_kzalloc(test, 1, GFP_KERNEL);
@@ -14476,9 +13822,7 @@ static void rk_mpp_reset_domain_state_kunit(struct kunit *test)
 	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, domain);
 	owner = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, owner);
 	peer = rk_mpp_kunit_alloc_hw(test, false);
-	KUNIT_ASSERT_NOT_NULL(test, peer);
 
 	rk_mpp_reset_domain_init(domain, NULL);
 	owner->core_id = 2;
@@ -14543,8 +13887,7 @@ static void rk_mpp_job_alloc_result_kunit(struct kunit *test)
 {
 	struct rk_mpp_job *job;
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job->client_type = RK_MPP_DEVICE_RKVENC;
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_job_ensure_reg_bytes(job, 2 * sizeof(u32)), 0);
@@ -16356,6 +15699,25 @@ static void rk_mpp_batch_cancel_session_jobs(struct rk_mpp_batch_state *batch,
 	}
 }
 
+/* Everything about a new job that does not depend on the session's state. */
+static void rk_mpp_job_init(struct rk_mpp_job *job,
+			    struct rk_mpp_session *session)
+{
+	job->session = session;
+	rk_mpp_activation_init(job);
+	job->state = RK_MPP_JOB_STAGED;
+	/* Zero is a valid register index, so "none" cannot be the kzalloc value. */
+	job->reg_image.fail_index = -1;
+	refcount_set(&job->refs, 1);
+	spin_lock_init(&job->rkvenc_slice_lock);
+	INIT_KFIFO(job->rkvenc_slice_fifo);
+	INIT_LIST_HEAD(&job->link);
+	INIT_LIST_HEAD(&job->session_link);
+	INIT_LIST_HEAD(&job->sched_link);
+	INIT_LIST_HEAD(&job->abort_link);
+	INIT_LIST_HEAD(&job->rkvdec_ccu_node);
+}
+
 static struct rk_mpp_job *
 rk_mpp_batch_get_job(struct rk_mpp_batch_state *batch,
 		     struct rk_mpp_session *session)
@@ -16369,12 +15731,7 @@ rk_mpp_batch_get_job(struct rk_mpp_batch_state *batch,
 	if (!job)
 		return ERR_PTR(-ENOMEM);
 
-	job->session = session;
-	rk_mpp_activation_init(job);
-	job->state = RK_MPP_JOB_STAGED;
-	/* Zero is a valid register index, so "none" cannot be the kzalloc value. */
-	job->reg_image.fail_index = -1;
-	refcount_set(&job->refs, 1);
+	rk_mpp_job_init(job, session);
 	mutex_lock(&session->lock);
 	job->session_seq = session->state_seq;
 	job->client_type = session->client_type;
@@ -16388,14 +15745,7 @@ rk_mpp_batch_get_job(struct rk_mpp_batch_state *batch,
 	memcpy(job->codec_info, session->codec_info,
 	       sizeof(job->codec_info));
 	mutex_unlock(&session->lock);
-	spin_lock_init(&job->rkvenc_slice_lock);
-	INIT_KFIFO(job->rkvenc_slice_fifo);
 	rk_mpp_session_get(session);
-	INIT_LIST_HEAD(&job->link);
-	INIT_LIST_HEAD(&job->session_link);
-	INIT_LIST_HEAD(&job->sched_link);
-	INIT_LIST_HEAD(&job->abort_link);
-	INIT_LIST_HEAD(&job->rkvdec_ccu_node);
 	list_add_tail(&job->link, &batch->jobs);
 	batch->cur_job = job;
 
@@ -24452,6 +23802,20 @@ static long rk_mpp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	return rk_mpp_collect_msgs(session, cmd, (void __user *)arg);
 }
 
+/* Everything about a new session but its id. */
+static void rk_mpp_session_init(struct rk_mpp_session *session,
+				struct rk_mpp_service *srv)
+{
+	session->srv = srv;
+	session->client_type = RK_MPP_DEVICE_BUTT;
+	mutex_init(&session->lock);
+	mutex_init(&session->explicit_map_lock);
+	init_waitqueue_head(&session->wait);
+	refcount_set(&session->refs, 1);
+	INIT_LIST_HEAD(&session->imports);
+	INIT_LIST_HEAD(&session->active_jobs);
+}
+
 static int rk_mpp_open(struct inode *inode, struct file *filp)
 {
 	struct rk_mpp_session *session;
@@ -24460,16 +23824,8 @@ static int rk_mpp_open(struct inode *inode, struct file *filp)
 	if (!session)
 		return -ENOMEM;
 
-	session->srv = &rk_mpp_srv;
+	rk_mpp_session_init(session, &rk_mpp_srv);
 	session->id = (u32)atomic_inc_return(&rk_mpp_srv.next_session_id);
-	session->client_type = RK_MPP_DEVICE_BUTT;
-	mutex_init(&session->lock);
-	mutex_init(&session->explicit_map_lock);
-	init_waitqueue_head(&session->wait);
-	atomic64_set(&session->poll_seq, 0);
-	refcount_set(&session->refs, 1);
-	INIT_LIST_HEAD(&session->imports);
-	INIT_LIST_HEAD(&session->active_jobs);
 	filp->private_data = session;
 
 	return nonseekable_open(inode, filp);
