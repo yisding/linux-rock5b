@@ -160,7 +160,8 @@ does not guarantee that the blit did not execute.
 Acquire fences are retained by the job.  When
 ``feature.user_close_fence == 0``, the driver closes the submitted acquire-fd
 after taking its own fence reference; when it is set, userspace retains close
-ownership.  Synchronous submission waits for an unsignaled acquire fence.
+ownership.  Synchronous submission waits for an unsignaled acquire fence;
+only a fatal signal ends that wait early.
 Asynchronous submission publishes its release fence while the acquire fence is
 pending and dispatches later.  An already-signaled successful acquire fence
 takes the ready path.  A negative acquire-fence result becomes the job result.

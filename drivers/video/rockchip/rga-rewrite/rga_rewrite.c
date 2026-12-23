@@ -1288,7 +1288,6 @@ enum rk_rga_task_exec_state {
 	RK_RGA_TASK_EXEC_SLOTTED,
 	RK_RGA_TASK_EXEC_CLAIMED,
 	RK_RGA_TASK_EXEC_RETIRED,
-	RK_RGA_TASK_EXEC_RECLAIMABLE,
 	RK_RGA_TASK_EXEC_QUARANTINED,
 };
 
@@ -1458,28 +1457,6 @@ static bool rk_rga_task_exec_ref_move(struct rk_rga_task_exec_ref *dst,
 	return true;
 }
 
-static bool rk_rga_task_exec_try_reclaim(struct rk_rga_task_exec *exec)
-{
-	enum rk_rga_task_exec_state state;
-
-	if (!exec || refcount_read(&exec->refs) != 1)
-		return false;
-	state = READ_ONCE(exec->state);
-	if (state != RK_RGA_TASK_EXEC_RETIRED &&
-	    state != RK_RGA_TASK_EXEC_RECLAIMABLE)
-		return false;
-
-	/*
-	 * A timeout, fault event and threaded IRQ can all retain the same retired
-	 * execution.  Their final puts are deliberately lockless and can observe
-	 * the base reference concurrently.  Keep the bounded per-task storage on
-	 * the job list until final job release so no put can race an eager free.
-	 */
-	WRITE_ONCE(exec->state, RK_RGA_TASK_EXEC_RECLAIMABLE);
-
-	return true;
-}
-
 static bool rk_rga_task_exec_ref_put(struct rk_rga_task_exec_ref *ref)
 {
 	struct rk_rga_task_exec *exec;
@@ -1493,7 +1470,6 @@ static bool rk_rga_task_exec_ref_put(struct rk_rga_task_exec_ref *ref)
 	if (WARN_ON_ONCE(!refcount_dec_not_one(&exec->refs)))
 		return false;
 	memset(ref, 0, sizeof(*ref));
-	rk_rga_task_exec_try_reclaim(exec);
 	rk_rga_job_put(job);
 
 	return true;
@@ -5092,20 +5068,13 @@ static bool rk_rga_update_acquire_fd(struct rk_rga_acquire_fd *acquire_fds,
 	return false;
 }
 
-/* Returns whether any fd was closed: the ioctl must not be restarted then. */
-static bool rk_rga_close_kernel_acquire_fds(const struct rk_rga_acquire_fd *fds,
+static void rk_rga_close_kernel_acquire_fds(const struct rk_rga_acquire_fd *fds,
 					    u32 fd_count)
 {
-	bool closed = false;
-
 	for (u32 i = 0; i < fd_count; i++) {
-		if (fds[i].kernel_close) {
+		if (fds[i].kernel_close)
 			close_fd(fds[i].fd);
-			closed = true;
-		}
 	}
-
-	return closed;
 }
 
 static int rk_rga_get_fence_fd(int fd, bool kernel_close_fd,
@@ -6367,7 +6336,7 @@ static bool rk_rga_job_release_exec_storage(struct rk_rga_job *job)
 				 exec->cmd_hw || exec->cmd_dev ||
 				 exec->userptr_device_owned || exec->power_owned ||
 				 (exec->state != RK_RGA_TASK_EXEC_UNINSTALLED &&
-				  exec->state != RK_RGA_TASK_EXEC_RECLAIMABLE)))
+				  exec->state != RK_RGA_TASK_EXEC_RETIRED)))
 			return false;
 	}
 	WRITE_ONCE(job->current_exec, NULL);
@@ -6910,32 +6879,6 @@ static int rk_rga_job_acquire_status(struct rk_rga_job *job, bool *pending)
 	return 0;
 }
 
-/*
- * The acquire fences come from userspace and carry no completion guarantee:
- * a fence nobody ever signals (a stalled peer device, or a sw_sync fence the
- * submitter simply never advances) would otherwise park this thread in
- * TASK_UNINTERRUPTIBLE forever, immune even to SIGKILL, and wedge the
- * session's uninterruptible release wait behind it.  Wait interruptibly, as
- * the vendor driver does, so a signal can always break the submitter out.
- */
-static int rk_rga_job_wait_acquire_fences(struct rk_rga_job *job)
-{
-	for (u32 i = 0; i < job->acquires.count; i++) {
-		struct dma_fence *fence = job->acquires.fences[i];
-		int ret;
-
-		ret = dma_fence_wait(fence, true);
-		if (ret)
-			return ret;
-
-		ret = dma_fence_get_status(fence);
-		if (ret < 0)
-			return ret;
-	}
-
-	return 0;
-}
-
 static void rk_rga_job_set_acquire_result(struct rk_rga_job *job, int result)
 {
 	if (result < 0 && !READ_ONCE(job->acquires.result))
@@ -7345,14 +7288,16 @@ static int rk_rga_job_replace_exec(struct rk_rga_job *job, u32 task_index)
 	struct rk_rga_task_exec *old = READ_ONCE(job->current_exec);
 	struct rk_rga_task_exec *successor;
 
-	if (!old || (old->state != RK_RGA_TASK_EXEC_RETIRED &&
-		     old->state != RK_RGA_TASK_EXEC_RECLAIMABLE))
+	if (!old || old->state != RK_RGA_TASK_EXEC_RETIRED)
 		return -EUCLEAN;
 	successor = rk_rga_task_exec_alloc_successor(job, task_index);
 	if (!successor)
 		return -ENOMEM;
+	/*
+	 * A timeout, fault event or threaded IRQ can still hold the retired
+	 * execution, so it stays on the job's list until the job is released.
+	 */
 	WRITE_ONCE(job->current_exec, successor);
-	rk_rga_task_exec_try_reclaim(old);
 
 	return 0;
 }
@@ -7800,8 +7745,15 @@ rk_rga_hw_take_timeout_ref(struct rk_rga_hw *hw,
 	unsigned long flags;
 	bool taken;
 
+	/*
+	 * Cancelling does not wait for a worker that is already running, so an
+	 * expiry meant for the last task can get here after the next one armed
+	 * the timer.  The timer is armed under job_lock with its reference:
+	 * while it is pending, the reference belongs to that later expiry.
+	 */
 	spin_lock_irqsave(&hw->job_lock, flags);
-	taken = rk_rga_task_exec_ref_valid(&hw->timeout_ref) &&
+	taken = !delayed_work_pending(&hw->timeout_work) &&
+		rk_rga_task_exec_ref_valid(&hw->timeout_ref) &&
 		rk_rga_task_exec_ref_move(ref, &hw->timeout_ref);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
@@ -7850,16 +7802,14 @@ static int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
 					     &hw->timeout_ref, &next));
 		}
 	}
+	if (!ret)
+		mod_delayed_work(system_wq, &hw->timeout_work,
+				 msecs_to_jiffies(RK_RGA_JOB_TIMEOUT_MS));
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	if (rk_rga_task_exec_ref_valid(&old))
 		WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&old));
-	if (ret)
-		return ret;
 
-	mod_delayed_work(system_wq, &hw->timeout_work,
-			 msecs_to_jiffies(RK_RGA_JOB_TIMEOUT_MS));
-
-	return 0;
+	return ret;
 }
 
 static int rk_rga2_irq_result(const struct rk_rga_task_exec *exec)
@@ -13855,7 +13805,7 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 
 	/* Storage is released only once retirement has been proved. */
 	memset(&hw->active_ref, 0, sizeof(hw->active_ref));
-	active->current_exec->state = RK_RGA_TASK_EXEC_RECLAIMABLE;
+	active->current_exec->state = RK_RGA_TASK_EXEC_RETIRED;
 	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_exec_storage(active));
 	list_del_init(&hw->node);
 	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session.imports, 11),
@@ -14982,7 +14932,6 @@ static void rk_rga_acquire_fence_status_kunit(struct kunit *test)
 	pending = false;
 	KUNIT_EXPECT_EQ(test, rk_rga_job_acquire_status(&job, &pending), 0);
 	KUNIT_EXPECT_FALSE(test, pending);
-	KUNIT_EXPECT_EQ(test, rk_rga_job_wait_acquire_fences(&job), 0);
 
 	kunit_release_action(test, rk_rga_kunit_fence_put, fences[0]);
 	kunit_release_action(test, rk_rga_kunit_fence_put, fences[1]);
@@ -14997,7 +14946,6 @@ static void rk_rga_acquire_fence_status_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga_job_acquire_status(&job, &pending),
 			-EIO);
 	KUNIT_EXPECT_FALSE(test, pending);
-	KUNIT_EXPECT_EQ(test, rk_rga_job_wait_acquire_fences(&job), -EIO);
 
 	kunit_release_action(test, rk_rga_kunit_fence_put, err_fence);
 }
@@ -17552,7 +17500,7 @@ static void rk_rga_mixed_task_core_handoff_kunit(struct kunit *test)
 	rk_rga_job_init_first_exec(&job);
 	old_exec = job.current_exec;
 	job.current_exec->hw = selected;
-	job.current_exec->state = RK_RGA_TASK_EXEC_RECLAIMABLE;
+	job.current_exec->state = RK_RGA_TASK_EXEC_RETIRED;
 	job.unmappable_hw_type_mask = RK_RGA_HW_TYPE_MASK_RGA2;
 	rk_rga_job_release_hw(&job);
 	KUNIT_EXPECT_TRUE(test, rk_rga_kunit_advance_task(&job, 0));
@@ -17562,7 +17510,7 @@ static void rk_rga_mixed_task_core_handoff_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job.unmappable_hw_type_mask, 0U);
 	KUNIT_EXPECT_PTR_NE(test, job.current_exec, old_exec);
 	KUNIT_EXPECT_EQ(test, old_exec->state,
-			RK_RGA_TASK_EXEC_RECLAIMABLE);
+			RK_RGA_TASK_EXEC_RETIRED);
 	KUNIT_EXPECT_EQ(test, refcount_read(&old_exec->refs), 1);
 	KUNIT_EXPECT_FALSE(test, list_empty(&old_exec->job_link));
 
@@ -18509,6 +18457,15 @@ static void rk_rga_timeout_target_replacement_kunit(struct kunit *test)
 			replacement->current_exec->generation);
 	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 3);
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
+
+	/* An expiry left over from the last task leaves the armed one alone. */
+	rk_rga_hw_timeout_work(&hw->timeout_work.work);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.exec,
+			    replacement->current_exec);
+	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.exec,
+			    replacement->current_exec);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
+
 	rk_rga_hw_cancel_timeout_sync(hw);
 	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.exec, NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 2);
@@ -27135,23 +27092,24 @@ static int rk_rga_job_queue(struct rk_rga_job *job)
 	return rk_rga_job_queue_ref(job, true);
 }
 
-static int rk_rga_job_queue_and_wait(struct rk_rga_job *job)
+static int rk_rga_job_wait(struct rk_rga_job *job)
 {
 	int ret;
 
-	ret = rk_rga_job_queue(job);
-	if (ret)
-		return ret;
-
 	/*
-	 * A core whose reset failed keeps its job, so this wait may never end:
-	 * let a fatal signal break it.  The session still owns the job and
-	 * retires it on close, exactly as it does an asynchronous one.
+	 * An acquire fence may never signal, and a core whose reset failed
+	 * keeps its job, so this wait may never end: let a fatal signal break
+	 * it.  The session still owns the job and retires it on close, exactly
+	 * as it does an asynchronous one.  Any other signal has to wait: the
+	 * request is consumed, so the call could not be restarted.  Stay
+	 * freezable, or a fence that is late would keep the system from
+	 * suspending.
 	 *
 	 * The acquire pairs with completion's release store before reading the
 	 * result.
 	 */
-	ret = wait_event_killable(job->wait, smp_load_acquire(&job->done));
+	ret = wait_event_state(job->wait, smp_load_acquire(&job->done),
+			       (TASK_KILLABLE | TASK_FREEZABLE));
 	if (ret)
 		return ret;
 
@@ -27390,10 +27348,30 @@ static void rk_rga_job_acquire_work(struct work_struct *work)
 	rk_rga_job_put(job);
 }
 
+/* Like rk_rga_job_queue(), a failure completes the job. */
+static int rk_rga_job_queue_after_acquires(struct rk_rga_job *job)
+{
+	int ret;
+
+	rk_rga_job_get(job);
+	ret = rk_rga_job_arm_acquire_callbacks(job);
+	if (ret) {
+		rk_rga_job_put(job);
+		rk_rga_job_complete(job, ret);
+		return ret;
+	}
+	if (!rk_rga_pending_job_can_run_on_core_mask(
+		    job, rk_rga_available_core_mask(job->rga)))
+		rk_rga_job_abort_pending_acquire(job, -ENODEV);
+
+	return 0;
+}
+
 static int rk_rga_job_submit(struct rk_rga_session *session,
 			     struct rk_rga_job *job, int *release_fence_fd,
 			     struct sync_file **release_sync_file)
 {
+	struct sync_file *sync_file = NULL;
 	bool acquire_pending = false;
 	int ret;
 
@@ -27419,79 +27397,34 @@ static int rk_rga_job_submit(struct rk_rga_session *session,
 		return ret;
 	}
 
-	if (acquire_pending && job->sync_mode == RGA_BLIT_ASYNC) {
-		struct sync_file *sync_file;
-
-		ret = rk_rga_fence_create_fd(job->release_fence, &sync_file);
-		if (ret < 0) {
-			rk_rga_job_complete(job, ret);
-			return ret;
-		}
-
-		job->release_fence_fd = ret;
-		if (release_fence_fd)
-			*release_fence_fd = ret;
-
-		rk_rga_job_get(job);
-		ret = rk_rga_job_arm_acquire_callbacks(job);
-		if (ret) {
-			rk_rga_job_put(job);
-			rk_rga_fence_abort_fd(job->release_fence_fd,
-					      sync_file);
-			job->release_fence_fd = -1;
-			if (release_fence_fd)
-				*release_fence_fd = -1;
-			rk_rga_job_complete(job, ret);
-			return ret;
-		}
-		if (!rk_rga_pending_job_can_run_on_core_mask(
-			    job, rk_rga_available_core_mask(session->rga)))
-			rk_rga_job_abort_pending_acquire(job, -ENODEV);
-
-		*release_sync_file = sync_file;
-
-		return 0;
-	}
-
-	if (acquire_pending) {
-		ret = rk_rga_job_wait_acquire_fences(job);
-		if (ret) {
-			rk_rga_job_complete(job, ret);
-			return ret;
-		}
-	}
-
 	if (job->sync_mode == RGA_BLIT_ASYNC) {
-		struct sync_file *sync_file;
-
 		ret = rk_rga_fence_create_fd(job->release_fence, &sync_file);
 		if (ret < 0) {
 			rk_rga_job_complete(job, ret);
 			return ret;
 		}
-
 		job->release_fence_fd = ret;
-		if (release_fence_fd)
-			*release_fence_fd = ret;
-
-		ret = rk_rga_job_queue(job);
-		if (ret) {
-			rk_rga_fence_abort_fd(job->release_fence_fd,
-					      sync_file);
-			job->release_fence_fd = -1;
-			if (release_fence_fd)
-				*release_fence_fd = -1;
-			return ret;
-		}
-
-		*release_sync_file = sync_file;
-
-		return 0;
 	}
 
-	ret = rk_rga_job_queue_and_wait(job);
+	if (acquire_pending)
+		ret = rk_rga_job_queue_after_acquires(job);
+	else
+		ret = rk_rga_job_queue(job);
+	if (ret) {
+		if (sync_file) {
+			rk_rga_fence_abort_fd(job->release_fence_fd, sync_file);
+			job->release_fence_fd = -1;
+		}
+		return ret;
+	}
 
-	return ret;
+	if (!sync_file)
+		return rk_rga_job_wait(job);
+
+	*release_fence_fd = job->release_fence_fd;
+	*release_sync_file = sync_file;
+
+	return 0;
 }
 
 static int rk_rga_copy_user_tasks(const struct rga_user_request *user,
@@ -28422,7 +28355,6 @@ static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
 	u32 fence_count = 0;
 	u32 import_count = 0;
 	bool close_acquire_fds = false;
-	bool acquire_fds_closed = false;
 	int ret;
 
 	task = memdup_user((void __user *)arg, sizeof(*task));
@@ -28488,9 +28420,8 @@ static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
 	}
 	mutex_unlock(&session->lock);
 	if (close_acquire_fds)
-		acquire_fds_closed =
-			rk_rga_close_kernel_acquire_fds(acquire_fds,
-							acquire_fd_count);
+		rk_rga_close_kernel_acquire_fds(acquire_fds,
+						acquire_fd_count);
 	rk_rga_put_import_array(imports, import_count);
 	rk_rga_put_fence_array(fences, fence_count);
 	kfree(task_imports);
@@ -28505,9 +28436,6 @@ static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
 	ret = rk_rga_job_submit(session, job, &release_fence_fd,
 				sync_mode == RGA_BLIT_ASYNC ?
 				&release_sync_file : NULL);
-	/* A restarted call would look its acquire fds up again. */
-	if (ret == -ERESTARTSYS && acquire_fds_closed)
-		ret = -EINTR;
 	if (!ret && sync_mode == RGA_BLIT_ASYNC) {
 		if (release_fence_fd < 0 || !release_sync_file) {
 			ret = -EIO;
