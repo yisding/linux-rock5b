@@ -1775,8 +1775,6 @@ module_param_named(userptr_pin_limit_mb, rk_rga_userptr_pin_limit_mb,
 		   uint, 0644);
 MODULE_PARM_DESC(userptr_pin_limit_mb,
 		 "service-wide USERPTR long-term pin limit in MiB");
-static int rk_rga_runtime_register(void);
-static void rk_rga_runtime_unregister(void);
 
 static void rk_rga_service_state_init(struct rk_rga_service *rga)
 {
@@ -1896,9 +1894,6 @@ static void rk_rga_debug_record(struct rk_rga_service *rga,
 		rga->debug_event_count++;
 	raw_spin_unlock_irqrestore(&rga->debug_lock, flags);
 }
-
-static int rk_rga_release(struct inode *inode, struct file *file);
-static bool rk_rga_session_jobs_empty(struct rk_rga_session *session);
 
 static void rk_rga_session_init(struct rk_rga_session *session,
 				struct rk_rga_service *rga)
@@ -3000,8 +2995,6 @@ static int rk_rga_import_dmabuf(struct rk_rga_service *rga,
 static int rk_rga_import_userptr(struct rk_rga_service *rga,
 				 struct rga_external_buffer *buffer,
 				 struct rk_rga_import **import_out);
-static int rk_rga_import_buffer_size(const struct rga_external_buffer *buffer,
-				     size_t *size);
 
 static void rk_rga_put_fence_array(struct dma_fence **fences, u32 fence_count)
 {
@@ -5829,18 +5822,7 @@ static void rk_rga_job_release_hw(struct rk_rga_job *job)
 }
 
 static void rk_rga_hw_dispatch(struct rk_rga_hw *hw);
-static void rk_rga_hw_timeout_work(struct work_struct *work);
-static void rk_rga_hw_iommu_fault_work(struct work_struct *work);
-static bool rk_rga_hw_mark_iommu_fault(struct rk_rga_hw *hw);
-static bool
-rk_rga_hw_take_iommu_fault_ref(struct rk_rga_hw *hw,
-			       struct rk_rga_task_exec_ref *fault);
-static bool
-rk_rga_hw_iommu_fault_matches_locked(
-	struct rk_rga_hw *hw, const struct rk_rga_task_exec_ref *fault);
 static void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result);
-static void rk_rga_hw_fail_resume(struct rk_rga_hw *hw);
-static int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result);
 static int rk_rga_job_queue_ref(struct rk_rga_job *job, bool take_ref);
 static int rk_rga_job_queue_on_hw(struct rk_rga_job *job, struct rk_rga_hw *hw,
 				  bool take_ref);
@@ -8049,12 +8031,4869 @@ static int rk_rga2_validate_feature(const struct rga_req *task,
 	       !task->feature.global_alpha_en ? 0 : -EOPNOTSUPP;
 }
 
-#if IS_ENABLED(CONFIG_ROCKCHIP_RGA_REWRITE_KUNIT_TEST)
-static irqreturn_t rk_rga_irq_thread(int irq, void *data);
+static int rk_rga2_validate_image(const struct rga_img_info_t *img,
+				  const struct rk_rga2_format_info *fmt,
+				  bool write, struct rk_rga_img_layout *layout);
+
+static int
+rk_rga2_validate_fill_csc(const struct rga_req *task,
+			  const struct rk_rga2_format_info *dst_fmt)
+{
+	u8 mode = task->yuv2rgb_mode;
+
+	if (!dst_fmt->yuv)
+		return mode || task->full_csc.flag ? -EOPNOTSUPP : 0;
+	if (!mode)
+		return task->full_csc.flag ? 0 : -EOPNOTSUPP;
+	if (mode & ~GENMASK(4, 2))
+		return -EOPNOTSUPP;
+	if (!((mode >> 2) & 0x3))
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static int rk_rga2_validate_color_fill(const struct rga_req *task,
+				       struct rk_rga2_fill_profile *profile)
+{
+	int ret;
+
+	if (task->render_mode != RK_RGA_RENDER_COLOR_FILL)
+		return -EOPNOTSUPP;
+	if (task->color_fill_mode)
+		return -EOPNOTSUPP;
+	if (task->src.yrgb_addr || task->src.uv_addr || task->src.v_addr)
+		return -EOPNOTSUPP;
+	if (task->pat.yrgb_addr || task->pat.uv_addr || task->pat.v_addr)
+		return -EOPNOTSUPP;
+	if (task->rop_mask_addr || task->LUT_addr || task->bsfilter_flag ||
+	    task->color_key_min || task->color_key_max)
+		return -EOPNOTSUPP;
+	if (task->alpha_rop_flag || task->PD_mode ||
+	    task->feature.global_alpha_en)
+		return -EOPNOTSUPP;
+	if (!rk_rga2_transform_is_identity(task))
+		return -EOPNOTSUPP;
+	if (task->mosaic_info.enable || task->osd_info.enable ||
+	    task->gauss_config.size)
+		return -EOPNOTSUPP;
+	ret = rk_rga2_validate_full_csc(task);
+	if (ret)
+		return ret;
+	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
+		return -EOPNOTSUPP;
+
+	ret = rk_rga2_format_info(task->dst.format, true, &profile->dst_fmt);
+	if (ret)
+		return ret;
+	if (profile->dst_fmt.y4_lut)
+		return -EOPNOTSUPP;
+	ret = rk_rga2_validate_fill_csc(task, &profile->dst_fmt);
+	if (ret)
+		return ret;
+
+	return rk_rga2_validate_image(&task->dst, &profile->dst_fmt, true,
+				      &profile->dst_layout);
+}
+
+static int rk_rga2_palette_source_mode(const struct rga_req *task)
+{
+	u8 expected;
+
+	switch (task->src.format) {
+	case RK_RGA_FORMAT_BPP1:
+		expected = 0;
+		break;
+	case RK_RGA_FORMAT_BPP2:
+		expected = 1;
+		break;
+	case RK_RGA_FORMAT_BPP4:
+		expected = 2;
+		break;
+	case RK_RGA_FORMAT_BPP8:
+	case RK_RGA_FORMAT_YCBCR_400:
+		expected = 3;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	if (task->palette_mode != expected)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static int rk_rga2_validate_color_palette(const struct rga_req *task,
+					  struct rk_rga2_palette_profile *profile)
+{
+	int ret;
+
+	if (task->render_mode != RK_RGA_RENDER_COLOR_PALETTE)
+		return -EOPNOTSUPP;
+	if (task->rop_mask_addr || task->LUT_addr || task->bsfilter_flag ||
+	    task->color_key_min || task->color_key_max)
+		return -EOPNOTSUPP;
+	if (task->alpha_rop_flag || task->PD_mode ||
+	    task->feature.global_alpha_en || task->rop_code ||
+	    task->alpha_rop_mode)
+		return -EOPNOTSUPP;
+	if (task->src.rd_mode && task->src.rd_mode != RK_RGA_RASTER_MODE)
+		return -EOPNOTSUPP;
+	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
+		return -EOPNOTSUPP;
+	if (!rk_rga2_transform_is_identity(task))
+		return -EOPNOTSUPP;
+	if (task->interp.horiz || task->interp.verti)
+		return -EOPNOTSUPP;
+	if (task->yuv2rgb_mode || task->full_csc.flag)
+		return -EOPNOTSUPP;
+	if (task->mosaic_info.enable || task->osd_info.enable ||
+	    task->gauss_config.size)
+		return -EOPNOTSUPP;
+	if (task->src.act_w != task->dst.act_w ||
+	    task->src.act_h != task->dst.act_h)
+		return -EOPNOTSUPP;
+	if (rk_rga2_palette_source_mode(task))
+		return -EOPNOTSUPP;
+	if (rk_rga_img_has_addr(&task->pat) &&
+	    (task->pat.format != RK_RGA_FORMAT_RGBA_8888 ||
+	     (task->pat.rd_mode && task->pat.rd_mode != RK_RGA_RASTER_MODE) ||
+	     task->pat.x_offset || task->pat.y_offset ||
+	     task->pat.act_w != 16 || task->pat.act_h != 16 ||
+	     task->pat.vir_w < 16 || task->pat.vir_h < 16))
+		return -EOPNOTSUPP;
+
+	ret = rk_rga2_format_info(task->dst.format, true, &profile->dst_fmt);
+	if (ret)
+		return ret;
+	if (profile->dst_fmt.yuv || profile->dst_fmt.yuv400)
+		return -EOPNOTSUPP;
+	ret = rk_rga2_validate_image(&task->src, &(struct rk_rga2_format_info) {
+		.hw_format = 0xf,
+		.pixel_width = 1,
+		.x_div = 1,
+		.y_div = 1,
+	}, false, &profile->src_layout);
+	if (ret)
+		return ret;
+
+	return rk_rga2_validate_image(&task->dst, &profile->dst_fmt, true,
+				      &profile->dst_layout);
+}
+
+static int rk_rga2_validate_update_palette(const struct rga_req *task)
+{
+	if (task->render_mode != RK_RGA_RENDER_UPDATE_PALETTE)
+		return -EOPNOTSUPP;
+	if (task->palette_mode > 3)
+		return -EOPNOTSUPP;
+	if (task->fading.g != 0xff)
+		return -EOPNOTSUPP;
+	if (!rk_rga_img_has_addr(&task->pat))
+		return -EINVAL;
+	if (task->src.yrgb_addr || task->src.uv_addr || task->src.v_addr ||
+	    task->dst.yrgb_addr || task->dst.uv_addr || task->dst.v_addr)
+		return -EOPNOTSUPP;
+	if (task->rop_mask_addr || task->LUT_addr || task->bsfilter_flag ||
+	    task->color_key_min || task->color_key_max)
+		return -EOPNOTSUPP;
+	if (task->alpha_rop_flag || task->PD_mode ||
+	    task->feature.global_alpha_en || task->rop_code ||
+	    task->alpha_rop_mode)
+		return -EOPNOTSUPP;
+	if (task->pat.format != RK_RGA_FORMAT_RGBA_8888 ||
+	    (task->pat.rd_mode && task->pat.rd_mode != RK_RGA_RASTER_MODE))
+		return -EOPNOTSUPP;
+	if (task->pat.x_offset || task->pat.y_offset ||
+	    task->pat.act_w != 16 || task->pat.act_h != 16 ||
+	    task->pat.vir_w < 16 || task->pat.vir_h < 16)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static int rk_rga2_validate_image(const struct rga_img_info_t *img,
+				  const struct rk_rga2_format_info *fmt,
+				  bool write, struct rk_rga_img_layout *layout)
+{
+	u32 width;
+	u32 height;
+	int ret;
+
+	if (!img->act_w || !img->act_h || !img->vir_w || !img->vir_h)
+		return -EINVAL;
+
+	if (check_add_overflow((u32)img->x_offset, (u32)img->act_w, &width) ||
+	    check_add_overflow((u32)img->y_offset, (u32)img->act_h, &height))
+		return -EOVERFLOW;
+
+	if (width > img->vir_w || height > img->vir_h)
+		return -EINVAL;
+	if (width > 8192 || height > 8192)
+		return -EINVAL;
+
+	/*
+	 * Mirror the BSP rga_check_channel() gate for rga2e_data: every active
+	 * window is at least 2x2 and the written window at most 4096x4096.
+	 * Like the BSP, only the active size is bounded; the offset is folded
+	 * into the base address and stays under the 8192 canvas bound above.
+	 * These are capability verdicts, so report them as unsupported rather
+	 * than invalid: a wide destination then stays eligible for RGA3, and
+	 * RGA3's own verdict wins when both backends refuse.
+	 */
+	if (img->act_w < RK_RGA2_MIN_ACT_SIZE ||
+	    img->act_h < RK_RGA2_MIN_ACT_SIZE)
+		return -EOPNOTSUPP;
+	if (write && (img->act_w > RK_RGA2_OUTPUT_MAX_SIZE ||
+		      img->act_h > RK_RGA2_OUTPUT_MAX_SIZE))
+		return -EOPNOTSUPP;
+
+	if (fmt->y4_lut &&
+	    ((img->x_offset | img->y_offset | img->act_w | img->act_h |
+	      img->vir_w | img->vir_h) & 0x1))
+		return -EINVAL;
+	if (fmt->y4 && (img->vir_w & 0x7))
+		return -EINVAL;
+
+	ret = rk_rga_validate_virtual_row_strides(img);
+	if (ret)
+		return ret;
+
+	/*
+	 * Four compact 10-bit pixels share five bytes, so a window can only
+	 * start on a multiple of four; rk_rga2_image_offsets() would round any
+	 * other start down and fetch shifted samples.
+	 */
+	if (fmt->yuv10 && (img->x_offset & 3))
+		return -EINVAL;
+
+	if (fmt->plane_width) {
+		if ((img->x_offset % fmt->x_div) || (img->act_w % fmt->x_div) ||
+		    (img->vir_w % fmt->x_div))
+			return -EINVAL;
+		if ((img->y_offset % fmt->y_div) || (img->act_h % fmt->y_div) ||
+		    (img->vir_h % fmt->y_div))
+			return -EINVAL;
+	}
+	/* A packed 4:2:2 macropixel holds two pixels and one chroma pair. */
+	if (fmt->packed_yuv422 && ((img->x_offset | img->act_w) & 1))
+		return -EINVAL;
+
+	return rk_rga_raster_layout(img, 4, layout);
+}
+
+/*
+ * RGA2E's scaler covers 1/16x..16x per axis.  Mirror the BSP
+ * rga_check_scale() policy gate so an out-of-range request drops the RGA2
+ * bit from the eligible type mask instead of reaching rk_rga2_scale_factor().
+ * The comparisons are strict so an exact 16x ratio stays accepted, matching
+ * the BSP, except for a bilinear downscale: rk_rga2_scale_factor() refuses
+ * one whose 4.12 step does not fit 16 bits, which is 16x and beyond, so the
+ * gate refuses it too rather than letting the emitter fail the job later.
+ */
+static int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp)
+{
+	if (src > dst && (src >> RK_RGA2_SCALE_SHIFT) > dst)
+		return -EOPNOTSUPP;
+	if (dst > src && (src << RK_RGA2_SCALE_SHIFT) < dst)
+		return -EOPNOTSUPP;
+	if (src > dst && dst && interp == RK_RGA2_INTERP_LINEAR &&
+	    div_u64((u64)src << RK_RGA2_BILINEAR_PREC, dst) > 0xffff)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+/*
+ * The scaler runs before the turn, so it pairs the source window with the raw
+ * wire destination window, which librga submits pre-swapped.
+ */
+static int rk_rga2_check_scale(const struct rga_req *task)
+{
+	int ret;
+
+	ret = rk_rga2_check_scale_axis(task->src.act_w, task->dst.act_w,
+				       task->interp.horiz);
+	if (ret)
+		return ret;
+
+	return rk_rga2_check_scale_axis(task->src.act_h, task->dst.act_h,
+					task->interp.verti);
+}
+
+static int rk_rga2_validate_bitblt(const struct rga_req *task,
+				   struct rk_rga2_bitblt_profile *profile)
+{
+	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
+	bool uses_pat;
+	int ret;
+
+	memset(profile, 0, sizeof(*profile));
+
+	if (task->render_mode != RK_RGA_RENDER_BITBLT)
+		return -EOPNOTSUPP;
+	if (task->rop_mask_addr || task->LUT_addr)
+		return -EOPNOTSUPP;
+	ret = rk_rga2_decode_feature(task, &profile->feature);
+	if (ret)
+		return ret;
+	uses_pat = profile->feature == RK_RGA2_FEATURE_ALPHA_BITMAP ||
+		   profile->feature == RK_RGA2_FEATURE_OSD;
+	if (!uses_pat &&
+	    (task->bsfilter_flag || rk_rga_img_has_addr(&task->pat)))
+		return -EOPNOTSUPP;
+	ret = rk_rga2_validate_feature(task, profile->feature);
+	if (ret)
+		return ret;
+	ret = rk_rga_decode_transform(task, RK_RGA_HW_RGA2, &profile->transform);
+	if (ret)
+		return ret;
+	ret = rk_rga2_validate_full_csc(task);
+	if (ret)
+		return ret;
+	if (task->src.rd_mode && task->src.rd_mode != RK_RGA_RASTER_MODE)
+		return -EOPNOTSUPP;
+	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
+		return -EOPNOTSUPP;
+	if (task->interp.horiz > RK_RGA2_INTERP_AVERAGE ||
+	    task->interp.verti > RK_RGA2_INTERP_AVERAGE)
+		return -EOPNOTSUPP;
+
+	ret = rk_rga2_format_info(task->src.format, false,
+				  &profile->src_fmt);
+	if (ret)
+		return ret;
+	ret = rk_rga2_format_info(task->dst.format, true,
+				  &profile->dst_fmt);
+	if (ret)
+		return ret;
+	if (uses_pat) {
+		ret = rk_rga2_format_info(task->pat.format, false,
+					  &profile->pat_fmt);
+		if (ret)
+			return ret;
+	}
+	if (profile->src_fmt.yuv10 &&
+	    !rk_rga_img_yuv10_compact(&task->src))
+		return -EOPNOTSUPP;
+	ret = rk_rga2_validate_image(&task->src, &profile->src_fmt, false,
+				     &profile->src_layout);
+	if (ret)
+		return ret;
+	ret = rk_rga2_validate_image(&dst, &profile->dst_fmt, true,
+				     &profile->dst_layout);
+	if (ret)
+		return ret;
+	ret = rk_rga2_check_scale(task);
+	if (ret)
+		return ret;
+	if (uses_pat) {
+		ret = rk_rga2_validate_image(&task->pat, &profile->pat_fmt,
+					     false, &profile->pat_layout);
+		if (ret)
+			return ret;
+	}
+	if (profile->feature != RK_RGA2_FEATURE_NONE &&
+	    (profile->src_fmt.yuv || profile->dst_fmt.yuv ||
+	     profile->pat_fmt.yuv))
+		return -EOPNOTSUPP;
+	if (profile->feature == RK_RGA2_FEATURE_COLOR_KEY &&
+	    (!profile->src_fmt.alpha || !profile->dst_fmt.alpha))
+		return -EOPNOTSUPP;
+	/* OSD blends 8888 formats with alpha only. */
+	if (profile->feature == RK_RGA2_FEATURE_OSD &&
+	    (!profile->src_fmt.alpha || profile->src_fmt.pixel_width != 4 ||
+	     !profile->pat_fmt.alpha || profile->pat_fmt.pixel_width != 4))
+		return -EOPNOTSUPP;
+	/* No feature reaches a Y4/Y8 destination: none can read one. */
+	if (profile->dst_fmt.y4_lut &&
+	    (task->dither_mode > 1 || !rk_rga2_transform_is_identity(task) ||
+	     task->src.act_w != dst.act_w || task->src.act_h != dst.act_h))
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+/*
+ * Whether @img, read from further up and left, can cover @dst's surface from
+ * the origin to the end of its window without being scaled.  Four pixels is a
+ * step every YUV layout can start at.
+ */
+static bool rk_rga3_img_can_be_bottom(const struct rga_img_info_t *img,
+				      const struct rga_img_info_t *dst)
+{
+	return img->act_w == dst->act_w && img->act_h == dst->act_h &&
+	       img->x_offset >= dst->x_offset &&
+	       img->y_offset >= dst->y_offset &&
+	       !((img->x_offset - dst->x_offset) & 3) &&
+	       !((img->y_offset - dst->y_offset) & 3);
+}
+
+/*
+ * A three-image blend writes the bottom layer's whole window from the surface
+ * origin; OVLP_OFF only places the top layer on it.  To reach a destination
+ * window that starts elsewhere, the bottom layer is read from as far above and
+ * left of its own window.  Take the image the blend mode puts underneath, as
+ * its surroundings are the ones worth keeping, and the other if it cannot.
+ */
+static int rk_rga3_choose_blend_layers(const struct rga_req *task,
+				       struct rk_rga3_bitblt_profile *profile)
+{
+	/* The DST modes, which put the source underneath, are the even ones. */
+	bool src_below = !(task->PD_mode & 1);
+	bool src_fits = rk_rga3_img_can_be_bottom(&task->src, &task->dst);
+	bool pat_fits = rk_rga3_img_can_be_bottom(&task->pat, &task->dst);
+
+	profile->swap_layers = false;
+	if (!profile->pattern_blend ||
+	    (!task->dst.x_offset && !task->dst.y_offset))
+		return 0;
+	if (!src_fits && !pat_fits)
+		return -EOPNOTSUPP;
+
+	profile->swap_layers = src_fits && (src_below || !pat_fits);
+	return 0;
+}
+
+static int rk_rga3_validate_bitblt(const struct rga_req *task,
+				   struct rk_rga3_bitblt_profile *profile)
+{
+	bool has_pat = rk_rga_img_has_addr(&task->pat);
+	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
+	int ret;
+
+	if (task->render_mode != RK_RGA_RENDER_BITBLT)
+		return -EOPNOTSUPP;
+	if (task->rop_mask_addr || task->LUT_addr)
+		return -EOPNOTSUPP;
+	if (task->bsfilter_flag != has_pat)
+		return -EOPNOTSUPP;
+	if (!rk_rga_in_place_bitblt_allowed(task))
+		return -EOPNOTSUPP;
+	if (task->mosaic_info.enable ||
+	    task->osd_info.enable || task->pre_intr_info.enable ||
+	    task->gauss_config.size)
+		return -EOPNOTSUPP;
+	if (task->alpha_rop_flag & BIT(8))
+		return -EOPNOTSUPP;
+	if (task->rgba5551_alpha.flags)
+		return -EOPNOTSUPP;
+
+	ret = rk_rga3_validate_alpha_blend(task);
+	if (ret)
+		return ret;
+	ret = rk_rga3_validate_color_key(task, has_pat);
+	if (ret)
+		return ret;
+
+	profile->alpha_blend = rk_rga3_task_uses_alpha_blend(task);
+	profile->pattern_blend = has_pat;
+	profile->color_key = rk_rga3_task_uses_color_key(task);
+	profile->overlap_copy = false;
+	if (profile->pattern_blend && !profile->alpha_blend)
+		return -EOPNOTSUPP;
+	if (profile->pattern_blend && task->pat.rotate_mode)
+		return -EOPNOTSUPP;
+	ret = rk_rga3_choose_blend_layers(task, profile);
+	if (ret)
+		return ret;
+
+	ret = rk_rga_decode_transform(task, RK_RGA_HW_RGA3, &profile->transform);
+	if (ret)
+		return ret;
+	/* The BSP wire/canvas transform for pattern blend is not established. */
+	if (profile->pattern_blend &&
+	    task->rotate_mode &&
+	    (task->rotate_mode != 1 || task->sina || task->cosa != 65536))
+		return -EOPNOTSUPP;
+
+	ret = rk_rga3_hw_rd_mode(task->src.rd_mode, &profile->src_mode);
+	if (ret)
+		return ret;
+	ret = rk_rga3_hw_rd_mode(task->dst.rd_mode, &profile->dst_mode);
+	if (ret)
+		return ret;
+	if (profile->pattern_blend) {
+		ret = rk_rga3_hw_rd_mode(task->pat.rd_mode, &profile->bg_mode);
+		if (ret)
+			return ret;
+	} else {
+		profile->bg_mode = profile->dst_mode;
+	}
+	if (profile->src_mode == 2 || profile->dst_mode == 2 ||
+	    profile->bg_mode == 2) {
+		if (profile->alpha_blend || profile->pattern_blend ||
+		    profile->color_key)
+			return -EOPNOTSUPP;
+		if (task->src.yrgb_addr == task->dst.yrgb_addr)
+			return -EOPNOTSUPP;
+	}
+	if (profile->dst_mode == 2 &&
+	    (task->dst.x_offset || task->dst.y_offset))
+		return -EOPNOTSUPP;
+	if (profile->alpha_blend && !profile->pattern_blend &&
+	    profile->bg_mode == 1 && profile->dst_mode == 1)
+		return -EOPNOTSUPP;
+
+	ret = rk_rga3_validate_image(&task->src, false);
+	if (ret)
+		return ret;
+	ret = rk_rga3_validate_tile_image(&task->src, true);
+	if (ret)
+		return ret;
+
+	ret = rk_rga3_validate_image(&dst, true);
+	if (ret)
+		return ret;
+	ret = rk_rga3_validate_tile_image(&dst, false);
+	if (ret)
+		return ret;
+	if (profile->pattern_blend) {
+		ret = rk_rga3_validate_image(&task->pat, false);
+		if (ret)
+			return ret;
+		ret = rk_rga3_validate_tile_image(&task->pat, true);
+		if (ret)
+			return ret;
+		if (task->pat.act_w != task->dst.act_w ||
+		    task->pat.act_h != task->dst.act_h)
+			return -EOPNOTSUPP;
+	}
+
+	ret = rk_rga3_check_scale(task);
+	if (ret)
+		return ret;
+
+	ret = rk_rga3_decode_format(&task->src, false, profile->src_mode,
+				    &profile->src_fmt);
+	if (ret)
+		return ret;
+	/* The engine cannot turn a 4:2:2 source by 90 or 270 degrees. */
+	if (profile->transform.rot_90 &&
+	    profile->src_fmt.yuv && !profile->src_fmt.yuv420_sp)
+		return -EOPNOTSUPP;
+	ret = rk_rga3_decode_format(&dst, true, profile->dst_mode,
+				    &profile->dst_fmt);
+	if (ret)
+		return ret;
+	/* The one full-CSC request RGA3's own R2Y conversion covers. */
+	if (task->full_csc.flag &&
+	    (task->full_csc.flag != RK_RGA_FULL_CSC_ENABLE ||
+	     task->yuv2rgb_mode != (3 << 2) ||
+	     !profile->src_fmt.rgb || !profile->dst_fmt.yuv))
+		return -EOPNOTSUPP;
+	if (profile->color_key &&
+	    (profile->src_mode || profile->dst_mode ||
+	     !profile->src_fmt.rgb || !profile->dst_fmt.rgb))
+		return -EOPNOTSUPP;
+	profile->overlap_copy = !profile->alpha_blend &&
+				(task->src.yrgb_addr == task->dst.yrgb_addr ||
+				 task->dst.x_offset || task->dst.y_offset);
+	if (!profile->alpha_blend && !profile->overlap_copy)
+		return 0;
+
+	ret = rk_rga3_decode_format(profile->pattern_blend ? &task->pat : &dst,
+				    false, profile->bg_mode, &profile->bg_fmt);
+	if (ret)
+		return ret;
+	if (!profile->alpha_blend)
+		return 0;
+
+	/*
+	 * Keep the alpha subset to the formats emitted by librga/ffmpeg:
+	 * RGB/RGBA pattern over an RGB destination, the default RKMPP overlay
+	 * path where RGB/RGBA pattern data converts into a YUV write domain,
+	 * and librga no-pattern A+B->B updates where foreground/background/
+	 * writeback are semiplanar YUV formats.
+	 */
+	if (profile->pattern_blend) {
+		if (!profile->bg_fmt.rgb)
+			return -EOPNOTSUPP;
+		if (!profile->dst_fmt.rgb &&
+		    !(profile->dst_fmt.yuv &&
+		      (profile->src_fmt.yuv || profile->src_fmt.rgb)))
+			return -EOPNOTSUPP;
+	} else if (profile->dst_fmt.yuv) {
+		if (!profile->src_fmt.yuv || !profile->src_fmt.yuv_sp ||
+		    !profile->dst_fmt.yuv_sp)
+			return -EOPNOTSUPP;
+	} else if (!profile->bg_fmt.rgb) {
+		return -EOPNOTSUPP;
+	}
+
+	return 0;
+}
+
+/*
+ * Make the source the bottom layer.  The global alphas stay where they are:
+ * they belong to the layers, not the images, in the vendor driver, and ffmpeg's
+ * overlay relies on the source's value fading the image that ends up on top.
+ */
+static void rk_rga3_swap_blend_layers(struct rk_rga_task_plan *plan)
+{
+	struct rk_rga3_bitblt_profile *profile = &plan->profile.rga3_bitblt;
+
+	swap(plan->req.src, plan->req.pat);
+	swap(profile->src_fmt, profile->bg_fmt);
+	swap(profile->src_mode, profile->bg_mode);
+	/* SRC/DST modes come in pairs; XOR and CLEAR treat both layers alike. */
+	if (plan->req.PD_mode >= RK_RGA_ALPHA_BLEND_SRC &&
+	    plan->req.PD_mode < RK_RGA_ALPHA_BLEND_XOR)
+		plan->req.PD_mode = ((plan->req.PD_mode - 1) ^ 1) + 1;
+}
+
+/* Can @type run @task, and with which profile? */
+static int rk_rga_task_select_profile(const struct rga_req *task,
+				      enum rk_rga_hw_type type,
+				      union rk_rga_task_profile *profile)
+{
+	if (type == RK_RGA_HW_RGA3)
+		return task->render_mode == RK_RGA_RENDER_BITBLT ?
+		       rk_rga3_validate_bitblt(task, &profile->rga3_bitblt) :
+		       -EOPNOTSUPP;
+
+	switch (task->render_mode) {
+	case RK_RGA_RENDER_BITBLT:
+		return rk_rga2_validate_bitblt(task, &profile->rga2_bitblt);
+	case RK_RGA_RENDER_COLOR_FILL:
+		return rk_rga2_validate_color_fill(task, &profile->rga2_fill);
+	case RK_RGA_RENDER_COLOR_PALETTE:
+		return rk_rga2_validate_color_palette(task,
+						      &profile->rga2_palette);
+	case RK_RGA_RENDER_UPDATE_PALETTE:
+		return rk_rga2_validate_update_palette(task);
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static int rk_rga_task_plan_build(struct rk_rga_job *job,
+				  enum rk_rga_hw_type hw_type)
+{
+	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	struct rga_req validation_task;
+	const struct rga_req *validate_task;
+	const struct rga_req *task;
+	struct rk_rga_task_plan *plan;
+	int ret;
+
+	if (!exec || !job->tasks || job->current_task >= job->task_count)
+		return -EINVAL;
+	if (exec->plan)
+		return exec->plan->hw_type == hw_type ? 0 : -EXDEV;
+
+	task = &job->tasks[job->current_task];
+	validate_task = rk_rga_job_validation_task(job, job->current_task,
+						   &validation_task);
+	plan = kzalloc(sizeof(*plan), GFP_KERNEL);
+	if (!plan)
+		return -ENOMEM;
+	plan->hw_type = hw_type;
+	plan->req = *task;
+	/* Emitters see the destination as it lies in memory. */
+	plan->req.dst = rk_rga_canvas_dst(task);
+
+	ret = rk_rga_task_select_profile(validate_task, hw_type, &plan->profile);
+	if (!ret && task->gauss_config.size && !job->gauss_coeffs)
+		ret = -EINVAL;
+	if (ret)
+		goto err_free;
+
+	if (hw_type == RK_RGA_HW_RGA3 && plan->profile.rga3_bitblt.swap_layers)
+		rk_rga3_swap_blend_layers(plan);
+
+	/* A fully validated immutable plan becomes visible as one publication. */
+	smp_store_release(&exec->plan, plan);
+	return 0;
+
+err_free:
+	kfree(plan);
+	return ret;
+}
+
+static const struct rk_rga_task_plan *
+rk_rga_task_exec_plan(const struct rk_rga_task_exec *exec)
+{
+	/* Pair with task-plan release publication after validation completes. */
+	return exec ? smp_load_acquire(&exec->plan) : NULL;
+}
+
+/*
+ * WIN0 reads the only or the bottom layer, WIN1 the top one.  A window without
+ * a @transform is a bottom layer and is never scaled.
+ */
+static void rk_rga3_emit_read_window(struct rk_rga_job *job,
+				     const struct rga_req *task, u32 base,
+				     const struct rga_img_info_t *img,
+				     const struct rk_rga3_format_info *rd_fmt,
+				     const struct rk_rga3_format_info *dst_fmt,
+				     u32 rd_mode,
+				     const struct rk_rga_transform *transform)
+{
+	static const struct rk_rga_transform no_transform;
+	u32 dst_w = transform ? task->dst.act_w : img->act_w;
+	u32 dst_h = transform ? task->dst.act_h : img->act_h;
+	u32 hw_src_w = img->act_w;
+	u32 hw_src_h = img->act_h;
+	u32 x_factor;
+	u32 y_factor;
+	u32 stride;
+	u32 uv_stride;
+	u32 src_size;
+	u32 act_off;
+	u32 act_size;
+	u32 dst_size;
+	u32 width;
+	u32 height;
+	u32 reg = 0;
+	bool x_up;
+	bool y_up;
+	bool x_bypass;
+	bool y_bypass;
+
+	if (!transform)
+		transform = &no_transform;
+	if (transform->rot_90)
+		swap(hw_src_w, hw_src_h);
+
+	rk_rga3_scale_axis(hw_src_w, dst_w, &x_factor, &x_up, &x_bypass);
+	rk_rga3_scale_axis(hw_src_h, dst_h, &y_factor, &y_up, &y_bypass);
+	rk_rga3_strides(img, rd_fmt, rd_mode, &stride, &uv_stride);
+
+	width = img->act_w + img->x_offset;
+	height = img->act_h + img->y_offset;
+	if (base == RK_RGA3_WIN0_RD_CTRL_OFFSET || rd_mode == 1) {
+		width = ALIGN(width, 16);
+		height = ALIGN(height, 16);
+	}
+
+	src_size = rk_rga3_pack_pair(width, height);
+	act_off = rk_rga3_pack_pair(img->x_offset, img->y_offset);
+	act_size = rk_rga3_pack_pair(img->act_w, img->act_h);
+	dst_size = rk_rga3_pack_pair(dst_w, dst_h);
+
+	reg = RK_RGA3_WIN0_ENABLE |
+	      FIELD_PREP(RK_RGA3_WIN0_RD_MODE, rd_mode) |
+	      FIELD_PREP(RK_RGA3_WIN0_PIC_FORMAT, rd_fmt->pic_format) |
+	      FIELD_PREP(RK_RGA3_WIN0_RD_FORMAT, rd_fmt->bus_format) |
+	      FIELD_PREP(RK_RGA3_WIN0_PIX_SWAP, rd_fmt->pix_swap) |
+	      FIELD_PREP(RK_RGA3_WIN0_YC_SWAP, rd_fmt->yc_swap) |
+	      FIELD_PREP(RK_RGA3_WIN0_ROT, transform->rot_90) |
+	      FIELD_PREP(RK_RGA3_WIN0_XMIRROR, transform->x_mirror) |
+	      FIELD_PREP(RK_RGA3_WIN0_YMIRROR, transform->y_mirror) |
+	      FIELD_PREP(RK_RGA3_WIN0_HOR_BY, x_bypass) |
+	      FIELD_PREP(RK_RGA3_WIN0_HOR_UP, x_up) |
+	      FIELD_PREP(RK_RGA3_WIN0_VER_BY, y_bypass) |
+	      FIELD_PREP(RK_RGA3_WIN0_VER_UP, y_up);
+
+	if (rd_fmt->yuv10) {
+		if (rd_mode == 1 || rk_rga_img_yuv10_compact(img))
+			reg |= RK_RGA3_WIN0_YUV10_COMPACT;
+		if (rd_mode == 0 && img->is_10b_endian)
+			reg |= RK_RGA3_WIN0_ENDIAN_MODE;
+	}
+
+	if (rd_fmt->rgb && dst_fmt->yuv)
+		reg |= RK_RGA3_WIN0_R2Y_EN |
+		       FIELD_PREP(RK_RGA3_WIN0_CSC_MODE,
+				  rk_rga3_r2y_mode(task->yuv2rgb_mode));
+	else if (rd_fmt->yuv && dst_fmt->rgb)
+		reg |= RK_RGA3_WIN0_Y2R_EN |
+		       FIELD_PREP(RK_RGA3_WIN0_CSC_MODE,
+				  rk_rga3_y2r_mode(task->yuv2rgb_mode));
+
+	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_RD_CTRL_OFFSET, reg);
+	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_Y_BASE_OFFSET,
+			 lower_32_bits(img->yrgb_addr));
+	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_U_BASE_OFFSET,
+			 lower_32_bits(img->uv_addr));
+	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_V_BASE_OFFSET,
+			 lower_32_bits(img->v_addr));
+	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_VIR_STRIDE_OFFSET,
+			 stride);
+	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_SRC_SIZE_OFFSET,
+			 src_size);
+	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_ACT_OFF_OFFSET,
+			 act_off);
+	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_ACT_SIZE_OFFSET,
+			 act_size);
+	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_DST_SIZE_OFFSET,
+			 dst_size);
+	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_SCL_FAC_OFFSET,
+			 x_factor | (y_factor << 16));
+	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_UV_VIR_STRIDE_OFFSET,
+			 uv_stride);
+}
+
+/*
+ * The write base is the surface's: the engine has no usable write offset, so a
+ * destination window that does not start at the origin is placed by the overlay
+ * unit instead (see overlap_copy).
+ */
+static void rk_rga3_emit_wr(struct rk_rga_job *job,
+			    const struct rga_req *task,
+			    const struct rk_rga3_format_info *dst_fmt,
+			    u32 wr_mode)
+{
+	__u64 y_addr = task->dst.yrgb_addr;
+	__u64 u_addr = task->dst.uv_addr;
+	__u64 v_addr = task->dst.v_addr;
+	u32 stride = 0;
+	u32 uv_stride = 0;
+	u32 reg;
+	u8 pix_swap = dst_fmt->pix_swap;
+
+	if (wr_mode == 1) {
+		/* Validation has refused every format this could fail for. */
+		rk_rga_fbc_strides(&task->dst, &stride, &uv_stride);
+		u_addr += stride * ALIGN((u32)task->dst.vir_h, 16) >> 2;
+
+		switch (task->dst.format) {
+		case RK_RGA_FORMAT_RGBA_8888:
+		case RK_RGA_FORMAT_RGBX_8888:
+			pix_swap = 0;
+			break;
+		case RK_RGA_FORMAT_BGRA_8888:
+		case RK_RGA_FORMAT_BGRX_8888:
+			pix_swap = 1;
+			break;
+		default:
+			break;
+		}
+	} else {
+		rk_rga3_strides(&task->dst, dst_fmt, wr_mode, &stride,
+				&uv_stride);
+	}
+
+	reg = FIELD_PREP(RK_RGA3_WR_MODE, wr_mode) |
+	      RK_RGA3_WR_FBCE_SPARSE_EN |
+	      FIELD_PREP(RK_RGA3_WR_PIC_FORMAT, dst_fmt->pic_format) |
+	      FIELD_PREP(RK_RGA3_WR_FORMAT, dst_fmt->bus_format) |
+	      FIELD_PREP(RK_RGA3_WR_PIX_SWAP, pix_swap) |
+	      FIELD_PREP(RK_RGA3_WR_OUTSTANDING_MAX, 0xf) |
+	      FIELD_PREP(RK_RGA3_WR_YC_SWAP, dst_fmt->yc_swap);
+
+	if (dst_fmt->yuv10) {
+		if (wr_mode == 1 || rk_rga_img_yuv10_compact(&task->dst))
+			reg |= RK_RGA3_WR_YUV10_COMPACT;
+		if (wr_mode == 0 && task->dst.is_10b_endian)
+			reg |= RK_RGA3_WR_ENDIAN_MODE;
+	}
+
+	rk_rga_cmd_write(job, RK_RGA3_WR_CTRL_OFFSET, reg);
+	rk_rga_cmd_write(job, RK_RGA3_WR_FBCE_CTRL_OFFSET, 0);
+	rk_rga_cmd_write(job, RK_RGA3_WR_VIR_STRIDE_OFFSET, stride);
+	rk_rga_cmd_write(job, RK_RGA3_WR_PL_VIR_STRIDE_OFFSET, uv_stride);
+	rk_rga_cmd_write(job, RK_RGA3_WR_Y_BASE_OFFSET,
+			 lower_32_bits(y_addr));
+	rk_rga_cmd_write(job, RK_RGA3_WR_U_BASE_OFFSET,
+			 lower_32_bits(u_addr));
+	rk_rga_cmd_write(job, RK_RGA3_WR_V_BASE_OFFSET,
+			 lower_32_bits(v_addr));
+}
+
+static void rk_rga2_image_offsets(const struct rga_img_info_t *img,
+				  const struct rk_rga2_format_info *fmt,
+				  const struct rk_rga_img_layout *layout,
+				  u32 *y_offset, u32 *uv_offset)
+{
+	u32 x = (u32)img->x_offset * fmt->pixel_width;
+	u32 uv_x;
+
+	if (fmt->y4)
+		x /= 2;
+	/*
+	 * x_offset is a pixel count (ABI.rst) while the row stride is a byte
+	 * stride, so a compact 10-bit raster has to convert.  RGA2 rejects
+	 * incompact 10-bit sources, so yuv10 here always means 10 bits per
+	 * pixel -- the same x_offset * pixel_depth / 8 the BSP applies in
+	 * rga2_reg_info.c.
+	 */
+	if (fmt->yuv10)
+		x = x * 10 / 8;
+	*y_offset = img->y_offset * layout->yrgb_stride + x;
+
+	*uv_offset = 0;
+	if (fmt->plane_width) {
+		uv_x = img->x_offset / fmt->x_div * fmt->plane_width;
+		if (fmt->yuv10)
+			uv_x = uv_x * 10 / 8;
+		*uv_offset = img->y_offset / fmt->y_div * layout->uv_stride +
+			     uv_x;
+	}
+}
+
+/*
+ * The base address is the corner the engine writes first.  It mirrors before
+ * it turns, so a quarter turn starts at the other end of the row.
+ */
+static void
+rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
+			     const struct rk_rga2_format_info *fmt,
+			     const struct rk_rga_transform *transform,
+			     u32 stride, u32 uv_stride,
+			     __u64 *y_addr, __u64 *u_addr, __u64 *v_addr)
+{
+	bool bottom = transform->y_mirror;
+	bool right = transform->x_mirror != transform->rot_90;
+	u32 row_end = (dst->act_w - 1) * fmt->pixel_width;
+	u64 uv = 0;
+
+	if (fmt->y4)
+		row_end = dst->act_w / 2 - 1;
+	else if (fmt->packed_yuv422 || fmt->packed_yuv420)
+		row_end = dst->act_w * 2 - 1;
+
+	if (bottom && fmt->packed_yuv420) {
+		/* As in the vendor driver, the last row counts whole pixels. */
+		*y_addr = dst->yrgb_addr + dst->x_offset +
+			  (u64)(dst->y_offset + dst->act_h - 1) * stride;
+		row_end = dst->act_w - 1;
+	} else if (bottom) {
+		*y_addr += (u64)(dst->act_h - 1) * stride;
+	}
+	if (right)
+		*y_addr += row_end;
+
+	if (!fmt->plane_width)
+		return;
+	if (bottom)
+		uv += (u64)(dst->act_h / fmt->y_div - 1) * uv_stride;
+	if (right)
+		uv += dst->act_w / fmt->x_div * fmt->plane_width - 1;
+	*u_addr += uv;
+	*v_addr += uv;
+}
+
+static void rk_rga2_scale_down_bilinear_protect(u32 src, u32 dst,
+						u32 *factor,
+						u32 *active_src)
+{
+	u32 offset = (1 << RK_RGA2_BILINEAR_PREC) >> 1;
+	u32 param = ((u64)src << RK_RGA2_BILINEAR_PREC) / dst;
+	u64 final_coor;
+	u64 final_limit = (u64)(src - 1) << RK_RGA2_BILINEAR_PREC;
+	u32 final_steps;
+
+	/*
+	 * The last destination point must fall strictly between two source
+	 * pixels, and inside the source; land on one and the step is too big.
+	 */
+	for (;;) {
+		final_coor = offset + (u64)param * (dst - 1);
+		if (final_coor < final_limit &&
+		    (final_coor & ((1 << RK_RGA2_BILINEAR_PREC) - 1)))
+			break;
+		param--;
+	}
+
+	final_steps = DIV_ROUND_UP_ULL(final_coor,
+				       1 << RK_RGA2_BILINEAR_PREC);
+	*factor = param | (offset << 16);
+	*active_src = final_steps + 1;
+}
+
+static u32 rk_rga2_scale_down_average_factor(u32 src, u32 dst)
+{
+	u32 param = div_u64((u64)dst << 16, src) + 1;
+
+	while (param && (u64)param * (src - 1) > (u64)dst << 16)
+		param--;
+
+	return param;
+}
+
+static void rk_rga2_scale_factor(u32 src, u32 dst, u8 interp, u32 *mode,
+				 u32 *factor, bool *filter, u32 *active_src)
+{
+	*filter = src != dst && interp == RK_RGA2_INTERP_LINEAR;
+	*active_src = src;
+	if (src == dst) {
+		*mode = RK_RGA2_SCALE_BYPASS;
+		*factor = 0;
+	} else if (src < dst) {
+		*mode = RK_RGA2_SCALE_UP;
+		*factor = ((src - 1) << 16) / (dst - 1) << 16;
+	} else {
+		*mode = RK_RGA2_SCALE_DOWN;
+		if (*filter)
+			rk_rga2_scale_down_bilinear_protect(src, dst, factor,
+							    active_src);
+		else
+			*factor = rk_rga2_scale_down_average_factor(src, dst);
+	}
+}
+
+/* 10-bit and 4:4:4 semiplanar images need the scaler in the path. */
+static bool rk_rga2_format_needs_force_tile(const struct rk_rga2_format_info *fmt)
+{
+	return fmt->yuv10 || (fmt->plane_width && fmt->x_div == 1);
+}
+
+static bool rk_rga2_plan_needs_force_tile(const struct rga_req *task,
+				     const struct rk_rga2_bitblt_profile *profile,
+				     u32 dst_w, u32 dst_h)
+{
+	const struct rk_rga_transform *transform = &profile->transform;
+
+	if (task->src.act_w != dst_w || task->src.act_h != dst_h)
+		return false;
+	if (transform->turns || transform->mirror)
+		return false;
+
+	return rk_rga2_format_needs_force_tile(&profile->src_fmt) ||
+	       rk_rga2_format_needs_force_tile(&profile->dst_fmt);
+}
+
+static void rk_rga2_emit_src(struct rk_rga_job *job,
+			     const struct rga_req *task,
+			     const struct rk_rga2_bitblt_profile *profile)
+{
+	const struct rk_rga2_format_info *src_fmt = &profile->src_fmt;
+	const struct rk_rga_img_layout *layout = &profile->src_layout;
+	const struct rk_rga_transform *transform = &profile->transform;
+	bool color_key = profile->feature == RK_RGA2_FEATURE_COLOR_KEY;
+	u32 y_offset;
+	u32 uv_offset;
+	/* The scaler runs before the turn. */
+	u32 dst_w = transform->rot_90 ? task->dst.act_h : task->dst.act_w;
+	u32 dst_h = transform->rot_90 ? task->dst.act_w : task->dst.act_h;
+	u32 h_mode;
+	u32 v_mode;
+	u32 x_factor;
+	u32 y_factor;
+	u32 src_info;
+	__u64 y_addr;
+	u32 u_addr = 0;
+	u32 v_addr = 0;
+	bool h_filter;
+	bool v_filter;
+	u32 active_w;
+	u32 active_h;
+
+	rk_rga2_image_offsets(&task->src, src_fmt, layout, &y_offset,
+			      &uv_offset);
+	rk_rga2_scale_factor(task->src.act_w, dst_w, task->interp.horiz,
+			     &h_mode, &x_factor, &h_filter, &active_w);
+	rk_rga2_scale_factor(task->src.act_h, dst_h, task->interp.verti,
+			     &v_mode, &y_factor, &v_filter, &active_h);
+	if (rk_rga2_plan_needs_force_tile(task, profile, dst_w, dst_h)) {
+		h_mode = RK_RGA2_SCALE_FORCE_TILE;
+		v_mode = RK_RGA2_SCALE_FORCE_TILE;
+		x_factor = 0;
+		y_factor = 0;
+		h_filter = false;
+		v_filter = false;
+		active_w = task->src.act_w;
+		active_h = task->src.act_h;
+	}
+
+	/*
+	 * The RGA2 vertical scale-up bicubic filter runs out of a fixed line
+	 * buffer.  The BSP forces bilinear once the line feeding it reaches
+	 * RK_RGA2_VSP_BICUBIC_LIMIT pixels (rga2_reg_info.c) rather than
+	 * programming a mode the scaler cannot execute.  RK_RGA2_INTERP_AVERAGE
+	 * is excluded because the BSP switch has no case for it and leaves the
+	 * selection unclamped.  Force-tile never yields SCALE_UP, so this
+	 * cannot undo the block above.
+	 */
+	if (v_mode == RK_RGA2_SCALE_UP && !v_filter &&
+	    task->interp.verti != RK_RGA2_INTERP_AVERAGE &&
+	    !((h_mode == RK_RGA2_SCALE_DOWN &&
+	       dst_w < RK_RGA2_VSP_BICUBIC_LIMIT) ||
+	      task->src.act_w < RK_RGA2_VSP_BICUBIC_LIMIT))
+		v_filter = true;
+
+	src_info = FIELD_PREP(RK_RGA2_SRC_RB_SWAP, src_fmt->rb_swap) |
+		   FIELD_PREP(RK_RGA2_SRC_ALPHA_SWAP, src_fmt->alpha_swap) |
+		   FIELD_PREP(RK_RGA2_SRC_UV_SWAP, src_fmt->uv_swap) |
+		   FIELD_PREP(RK_RGA2_SRC_CSC_MODE, task->yuv2rgb_mode) |
+		   FIELD_PREP(RK_RGA2_SRC_ROT_MODE,
+			      transform->turns) |
+		   FIELD_PREP(RK_RGA2_SRC_MIR_MODE,
+			      transform->mirror) |
+		   FIELD_PREP(RK_RGA2_SRC_HSCL_MODE, h_mode) |
+		   FIELD_PREP(RK_RGA2_SRC_VSCL_MODE, v_mode);
+	if (h_filter) {
+		if (h_mode == RK_RGA2_SCALE_UP)
+			src_info |= RK_RGA2_SRC_HSP_MODE_SEL;
+		else if (h_mode == RK_RGA2_SCALE_DOWN)
+			src_info |= RK_RGA2_SRC_HSD_MODE_SEL;
+	}
+	if (v_filter) {
+		if (v_mode == RK_RGA2_SCALE_UP)
+			src_info |= RK_RGA2_SRC_VSP_MODE_SEL;
+		else if (v_mode == RK_RGA2_SCALE_DOWN)
+			src_info |= RK_RGA2_SRC_VSD_MODE_SEL;
+	}
+	if (src_fmt->yuv10)
+		src_info |= RK_RGA2_SRC_YUV10_EN |
+			    RK_RGA2_SRC_YUV10_ROUND_EN;
+	if (color_key)
+		src_info |= FIELD_PREP(RK_RGA2_SRC_TRANS_MODE,
+				       task->src_trans_mode) |
+			    FIELD_PREP(RK_RGA2_SRC_TRANS_ENABLE,
+				       task->src_trans_mode >> 1);
+
+	src_info |= FIELD_PREP(RK_RGA2_SRC_FORMAT, src_fmt->hw_format);
+	y_addr = task->src.yrgb_addr + y_offset;
+	if (src_fmt->plane_width) {
+		u_addr = lower_32_bits(task->src.uv_addr + uv_offset);
+		v_addr = lower_32_bits(task->src.v_addr + uv_offset);
+	} else if (src_fmt->yuv400) {
+		u_addr = lower_32_bits(y_addr);
+		v_addr = u_addr;
+	}
+
+	rk_rga_cmd_write(job, RK_RGA2_SRC_INFO_OFFSET, src_info);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE0_OFFSET,
+			 lower_32_bits(y_addr));
+	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE1_OFFSET, u_addr);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE2_OFFSET, v_addr);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE3_OFFSET, 0);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_VIR_INFO_OFFSET,
+			 layout->yrgb_stride >> 2);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_ACT_INFO_OFFSET,
+			 (active_w - 1) | ((active_h - 1) << 16));
+	rk_rga_cmd_write(job, RK_RGA2_SRC_X_FACTOR_OFFSET, x_factor);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_Y_FACTOR_OFFSET, y_factor);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_BG_COLOR_OFFSET, 0);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET, 0);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_TR_COLOR0_OFFSET,
+			 color_key ? task->color_key_min : 0);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_TR_COLOR1_OFFSET,
+			 color_key ? task->color_key_max : 0);
+}
+
+static void rk_rga2_emit_dst(struct rk_rga_job *job,
+			     const struct rga_req *task,
+			     const struct rk_rga2_format_info *dst_fmt,
+			     const struct rk_rga_img_layout *layout,
+			     const struct rk_rga2_format_info *pat_fmt,
+			     const struct rk_rga_img_layout *pat_layout,
+			     enum rk_rga2_feature feature,
+			     const struct rk_rga_transform *transform)
+{
+	const struct rga_img_info_t *dst = &task->dst;
+	u32 y_offset;
+	u32 uv_offset;
+	u32 dst_info;
+	u32 src1_stride = 0;
+	__u64 y_addr;
+	__u64 u_addr = 0;
+	__u64 v_addr = 0;
+
+	rk_rga2_image_offsets(dst, dst_fmt, layout, &y_offset, &uv_offset);
+
+	y_addr = dst->yrgb_addr + y_offset;
+	if (dst_fmt->plane_width) {
+		u_addr = dst->uv_addr + uv_offset;
+		v_addr = dst->v_addr + uv_offset;
+	}
+	rk_rga2_select_dst_addresses(dst, dst_fmt, transform,
+				     layout->yrgb_stride, layout->uv_stride,
+				     &y_addr, &u_addr, &v_addr);
+
+	dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, dst_fmt->hw_format) |
+		   FIELD_PREP(RK_RGA2_DST_RB_SWAP, dst_fmt->rb_swap) |
+		   FIELD_PREP(RK_RGA2_DST_ALPHA_SWAP, dst_fmt->alpha_swap) |
+		   FIELD_PREP(RK_RGA2_DST_UV_SWAP, dst_fmt->uv_swap) |
+		   FIELD_PREP(RK_RGA2_DST_CSC_MODE,
+			      (task->yuv2rgb_mode >> 2) & 0x3) |
+		   FIELD_PREP(RK_RGA2_DST_CSC_CLIP,
+			      (task->yuv2rgb_mode >> 4) & 0x1);
+	if (task->full_csc.flag & RK_RGA_FULL_CSC_ENABLE)
+		dst_info |= RK_RGA2_DST_FULL_CSC_EN;
+	if (dst_fmt->yuv400)
+		dst_info |= RK_RGA2_DST_YUV400_EN;
+	if (dst_fmt->y4)
+		dst_info |= RK_RGA2_DST_Y4_EN;
+	if (dst_fmt->y4_lut)
+		dst_info |=
+			FIELD_PREP(RK_RGA2_DST_DITHER_DOWN_EN,
+				   task->alpha_rop_flag >> 5) |
+			FIELD_PREP(RK_RGA2_DST_DITHER_MODE,
+				   task->dither_mode);
+	else if (rk_rga_format_is_565(task->dst.format) &&
+		 (task->alpha_rop_flag & RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN))
+		dst_info |= RK_RGA2_DST_DITHER_DOWN_EN;
+	if (feature == RK_RGA2_FEATURE_QUANTIZE)
+		dst_info |= RK_RGA2_DST_NN_QUANTIZE_EN;
+	if (pat_fmt) {
+		src1_stride = pat_layout->yrgb_stride;
+		dst_info |= FIELD_PREP(RK_RGA2_DST_SRC1_FORMAT,
+				       pat_fmt->hw_format) |
+			    FIELD_PREP(RK_RGA2_DST_SRC1_RB_SWAP,
+				       pat_fmt->rb_swap) |
+			    FIELD_PREP(RK_RGA2_DST_SRC1_ALPHA_SWAP,
+				       pat_fmt->alpha_swap);
+		if (feature == RK_RGA2_FEATURE_ALPHA_BITMAP)
+			dst_info |= RK_RGA2_DST_SRC1_A1555_ALPHA_EN;
+	}
+
+	rk_rga_cmd_write(job, RK_RGA2_DST_INFO_OFFSET, dst_info);
+	rk_rga_cmd_write(job, RK_RGA2_DST_BASE0_OFFSET, lower_32_bits(y_addr));
+	if (dst_fmt->planar_420 && !dst_fmt->uv_swap) {
+		rk_rga_cmd_write(job, RK_RGA2_DST_BASE1_OFFSET,
+				 lower_32_bits(v_addr));
+		rk_rga_cmd_write(job, RK_RGA2_DST_BASE2_OFFSET,
+				 lower_32_bits(u_addr));
+	} else {
+		rk_rga_cmd_write(job, RK_RGA2_DST_BASE1_OFFSET,
+				 lower_32_bits(u_addr));
+		rk_rga_cmd_write(job, RK_RGA2_DST_BASE2_OFFSET,
+				 lower_32_bits(v_addr));
+	}
+	rk_rga_cmd_write(job, RK_RGA2_DST_VIR_INFO_OFFSET,
+			 (layout->yrgb_stride >> 2) | ((src1_stride >> 2) << 16));
+	rk_rga_cmd_write(job, RK_RGA2_DST_ACT_INFO_OFFSET,
+			 ((u32)dst->act_w - 1) |
+			 (((u32)dst->act_h - 1) << 16));
+	if (dst_fmt->y4_lut) {
+		rk_rga_cmd_write(job, RK_RGA2_DST_Y4MAP_LUT0_OFFSET,
+				 (u16)task->gr_color.gr_x_r |
+				 ((u32)(u16)task->gr_color.gr_x_g << 16));
+		rk_rga_cmd_write(job, RK_RGA2_DST_Y4MAP_LUT1_OFFSET,
+				 (u16)task->gr_color.gr_y_r |
+				 ((u32)(u16)task->gr_color.gr_y_g << 16));
+	}
+}
+
+static u32 rk_rga2_pack_nn_quantize(__s16 r, __s16 g, __s16 b)
+{
+	return ((u32)r & RK_RGA2_NN_QUANTIZE_MASK) |
+	       (((u32)g & RK_RGA2_NN_QUANTIZE_MASK) << 10) |
+	       (((u32)b & RK_RGA2_NN_QUANTIZE_MASK) << 20);
+}
+
+static void rk_rga2_emit_color_palette(struct rk_rga_job *job,
+				       const struct rk_rga_task_plan *plan)
+{
+	const struct rga_req *task = &plan->req;
+	const struct rk_rga2_palette_profile *profile =
+		&plan->profile.rga2_palette;
+	static const struct rk_rga_transform no_transform;
+	u32 src_stride;
+	u32 src_offset;
+	u32 src_info;
+
+	src_stride = profile->src_layout.yrgb_stride;
+	src_offset = task->src.y_offset * src_stride +
+		     (task->src.x_offset >> (3 - task->palette_mode));
+
+	src_info = FIELD_PREP(RK_RGA2_SRC_FORMAT,
+			      task->palette_mode | 0xc) |
+		   FIELD_PREP(RK_RGA2_SRC_CP_ENDIAN,
+			      task->endian_mode & 0x1);
+
+	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET,
+			 FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
+				    RK_RGA_RENDER_COLOR_PALETTE) |
+			 RK_RGA2_MODE_INTR_CF_E);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE0_OFFSET,
+			 lower_32_bits(task->src.yrgb_addr + src_offset));
+	rk_rga_cmd_write(job, RK_RGA2_SRC_INFO_OFFSET, src_info);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_VIR_INFO_OFFSET, src_stride >> 2);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_ACT_INFO_OFFSET,
+			 ((u32)task->src.act_w - 1) |
+			 (((u32)task->src.act_h - 1) << 16));
+	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET, task->fg_color);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_BG_COLOR_OFFSET, task->bg_color);
+
+	rk_rga2_emit_dst(job, task, &profile->dst_fmt, &profile->dst_layout,
+			 NULL, NULL, RK_RGA2_FEATURE_NONE, &no_transform);
+}
+
+static void rk_rga2_emit_update_palette(struct rk_rga_job *job,
+					const struct rk_rga_task_plan *plan)
+{
+	const struct rga_req *task = &plan->req;
+
+	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET,
+			 FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
+				    RK_RGA2_HW_RENDER_UPDATE_PALETTE) |
+			 RK_RGA2_MODE_INTR_CF_E);
+	/* Validation pins the table to 16x16 at the pattern origin. */
+	rk_rga_cmd_write(job, RK_RGA2_PAT_CON_OFFSET,
+			 ((u32)task->pat.act_w - 1) |
+			 (((u32)task->pat.act_h - 1) << 8));
+	rk_rga_cmd_write(job, RK_RGA2_FADING_CTRL_OFFSET,
+			 (u32)task->fading.g << 8);
+	rk_rga_cmd_write(job, RK_RGA2_MASK_BASE_OFFSET,
+			 lower_32_bits(task->pat.yrgb_addr));
+}
+
+static u32 rk_rga2_alpha_ctrl0(const struct rga_req *task)
+{
+	return FIELD_PREP(RK_RGA2_ALPHA_ROP_0, task->alpha_rop_flag) |
+	       FIELD_PREP(RK_RGA2_ALPHA_ROP_SEL, task->alpha_rop_flag >> 1) |
+	       FIELD_PREP(RK_RGA2_ALPHA_ROP_MODE, task->alpha_rop_mode);
+}
+
+/* The engine blends colour (M0) and alpha (M1) by the same rule here. */
+static u32 rk_rga2_alpha_ctrl1(u32 src_color, u32 dst_factor, u32 src_factor,
+			       u32 dst_blend, u32 src_blend)
+{
+	return FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_COLOR_M0,
+			  RK_RGA2_ALPHA_NO_PRE_MULTIPLIED) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_COLOR_M0, src_color) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_FACTOR_M0, dst_factor) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_FACTOR_M0, src_factor) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_BLEND_M0, dst_blend) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_BLEND_M0, src_blend) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_ALPHA_M0,
+			  RK_RGA2_ALPHA_STRAIGHT) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_ALPHA_M0,
+			  RK_RGA2_ALPHA_STRAIGHT) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_FACTOR_M1, dst_factor) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_FACTOR_M1, src_factor) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_BLEND_M1, dst_blend) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_BLEND_M1, src_blend) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_ALPHA_M1,
+			  RK_RGA2_ALPHA_STRAIGHT) |
+	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_ALPHA_M1,
+			  RK_RGA2_ALPHA_STRAIGHT);
+}
+
+static u32 rk_rga2_alpha_bitmap_ctrl1(void)
+{
+	return rk_rga2_alpha_ctrl1(RK_RGA2_ALPHA_NO_PRE_MULTIPLIED,
+				   RK_RGA2_ALPHA_ONE,
+				   RK_RGA2_ALPHA_OPPOSITE_INVERSE,
+				   RK_RGA2_ALPHA_PER_PIXEL,
+				   RK_RGA2_ALPHA_PER_PIXEL);
+}
+
+static u32 rk_rga2_osd_alpha_ctrl1(void)
+{
+	return rk_rga2_alpha_ctrl1(RK_RGA2_ALPHA_PRE_MULTIPLIED,
+				   RK_RGA2_ALPHA_ONE,
+				   RK_RGA2_ALPHA_OPPOSITE_INVERSE,
+				   RK_RGA2_ALPHA_PER_PIXEL,
+				   RK_RGA2_ALPHA_PER_PIXEL);
+}
+
+static void rk_rga2_emit_src1_base(struct rk_rga_job *job,
+				   const struct rga_img_info_t *img,
+				   const struct rk_rga2_format_info *fmt,
+				   const struct rk_rga_img_layout *layout)
+{
+	u32 y_offset;
+	u32 uv_offset;
+
+	rk_rga2_image_offsets(img, fmt, layout, &y_offset, &uv_offset);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE3_OFFSET,
+			 lower_32_bits(img->yrgb_addr + y_offset));
+}
+
+static void
+rk_rga2_emit_color_key(struct rk_rga_job *job,
+		       const struct rga_req *task)
+{
+	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
+			 rk_rga2_alpha_ctrl0(task));
+	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
+			 rk_rga2_alpha_ctrl1(RK_RGA2_ALPHA_NO_PRE_MULTIPLIED,
+					     RK_RGA2_ALPHA_ZERO,
+					     RK_RGA2_ALPHA_ONE,
+					     RK_RGA2_ALPHA_PER_PIXEL,
+					     RK_RGA2_ALPHA_PER_PIXEL));
+}
+
+static void rk_rga2_emit_alpha_bitmap(struct rk_rga_job *job,
+				      const struct rga_req *task,
+				      const struct rk_rga2_format_info *pat_fmt,
+				      const struct rk_rga_img_layout *pat_layout)
+{
+	rk_rga2_emit_src1_base(job, &task->pat, pat_fmt, pat_layout);
+
+	rk_rga_cmd_write(job, RK_RGA2_SRC_BG_COLOR_OFFSET,
+			 (u32)task->rgba5551_alpha.alpha0 << 24);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET,
+			 (u32)task->rgba5551_alpha.alpha1 << 24);
+	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
+			 rk_rga2_alpha_ctrl0(task));
+	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
+			 rk_rga2_alpha_bitmap_ctrl1());
+}
+
+static void rk_rga2_emit_osd(struct rk_rga_job *job,
+			     const struct rga_req *task,
+			     const struct rk_rga2_format_info *pat_fmt,
+			     const struct rk_rga_img_layout *pat_layout)
+{
+	const struct rga_osd_mode_ctrl *mode = &task->osd_info.mode_ctrl;
+	const struct rga_osd_invert_factor *cal = &task->osd_info.cal_factor;
+	u32 fix_width = mode->block_fix_width / 2 - 1;
+	u32 ctrl0;
+	u32 ctrl1;
+
+	rk_rga2_emit_src1_base(job, &task->pat, pat_fmt, pat_layout);
+
+	ctrl0 = FIELD_PREP(RK_RGA2_OSD_CTRL0_MODE, mode->mode) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL0_DIRECTION,
+			   mode->direction_mode) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL0_WIDTH_MODE,
+			   mode->width_mode) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL0_BLOCK_COUNT,
+			   mode->block_num - 1) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL0_FLAGS_INDEX,
+			   mode->flags_index) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL0_FIX_WIDTH, fix_width);
+	ctrl1 = FIELD_PREP(RK_RGA2_OSD_CTRL1_COLOR_MODE,
+			   mode->color_mode) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL1_FLAGS_MODE,
+			   mode->invert_flags_mode) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL1_DEFAULT_COLOR,
+			   mode->default_color_sel) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL1_INVERT_MODE,
+			   mode->invert_mode) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL1_THRESH,
+			   mode->invert_thresh) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL1_INVERT_A,
+			   mode->invert_enable) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL1_INVERT_Y,
+			   mode->invert_enable >> 1) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL1_INVERT_C,
+			   mode->invert_enable >> 2) |
+		FIELD_PREP(RK_RGA2_OSD_CTRL1_UNFIX_INDEX,
+			   mode->unfix_index);
+
+	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
+			 rk_rga2_alpha_ctrl0(task));
+	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
+			 rk_rga2_osd_alpha_ctrl1());
+	rk_rga_cmd_write(job, RK_RGA2_OSD_CTRL0_OFFSET, ctrl0);
+	rk_rga_cmd_write(job, RK_RGA2_OSD_CTRL1_OFFSET, ctrl1);
+	rk_rga_cmd_write(job, RK_RGA2_OSD_INVERSION_CAL0_OFFSET,
+			 ((u32)cal->crb_max << 24) |
+			 ((u32)cal->crb_min << 16) |
+			 ((u32)cal->yg_max << 8) |
+			 cal->yg_min);
+	rk_rga_cmd_write(job, RK_RGA2_OSD_INVERSION_CAL1_OFFSET,
+			 ((u32)cal->alpha_max << 8) | cal->alpha_min);
+	rk_rga_cmd_write(job, RK_RGA2_OSD_LAST_FLAGS0_OFFSET,
+			 task->osd_info.last_flags0);
+	rk_rga_cmd_write(job, RK_RGA2_OSD_LAST_FLAGS1_OFFSET,
+			 task->osd_info.last_flags1);
+
+	if (mode->color_mode) {
+		u32 color0 = task->osd_info.bpp2_info.color0.value & 0xffffff;
+		u32 color1 = task->osd_info.bpp2_info.color1.value & 0xffffff;
+
+		rk_rga_cmd_write(job, RK_RGA2_OSD_COLOR0_OFFSET, color0);
+		rk_rga_cmd_write(job, RK_RGA2_OSD_COLOR1_OFFSET, color1);
+	}
+}
+
+static void rk_rga2_emit_simple_bitblt(struct rk_rga_job *job,
+				       const struct rk_rga_task_plan *plan)
+{
+	const struct rga_req *task = &plan->req;
+	const struct rk_rga2_bitblt_profile *profile =
+		&plan->profile.rga2_bitblt;
+	bool uses_pat;
+
+	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET,
+			 FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
+				    RK_RGA_RENDER_BITBLT) |
+			 FIELD_PREP(RK_RGA2_MODE_BITBLT_MODE,
+				    !!task->bsfilter_flag) |
+			 /*
+			  * BSP rga2_reg_info.c derives alpha_zero_key from
+			  * alpha_rop_mode >> 4; librga's imcolorkey sets it
+			  * through NormalRgaSetSrcTransModeInfo(zero_mode_en).
+			  * Every other accepted RGA2 profile pins
+			  * alpha_rop_mode to 0 or 1, so this is a no-op
+			  * outside the color-key path.
+			  */
+			 FIELD_PREP(RK_RGA2_MODE_ALPHA_ZERO_KEY,
+				    (task->alpha_rop_mode >> 4) & 0x1) |
+			 RK_RGA2_MODE_INTR_CF_E |
+			 FIELD_PREP(RK_RGA2_MODE_OSD_EN, profile->feature ==
+				    RK_RGA2_FEATURE_OSD) |
+			 FIELD_PREP(RK_RGA2_MODE_MOSAIC_EN, profile->feature ==
+				    RK_RGA2_FEATURE_MOSAIC) |
+			 FIELD_PREP(RK_RGA2_MODE_SRC_GAUSS_EN, profile->feature ==
+				    RK_RGA2_FEATURE_GAUSS));
+
+	rk_rga2_emit_src(job, task, profile);
+	uses_pat = profile->feature == RK_RGA2_FEATURE_ALPHA_BITMAP ||
+		   profile->feature == RK_RGA2_FEATURE_OSD;
+	rk_rga2_emit_dst(job, task, &profile->dst_fmt, &profile->dst_layout,
+			 uses_pat ? &profile->pat_fmt : NULL,
+			 &profile->pat_layout, profile->feature,
+			 &profile->transform);
+
+	switch (profile->feature) {
+	case RK_RGA2_FEATURE_ALPHA_BITMAP:
+		rk_rga2_emit_alpha_bitmap(job, task, &profile->pat_fmt,
+					  &profile->pat_layout);
+		break;
+	case RK_RGA2_FEATURE_OSD:
+		rk_rga2_emit_osd(job, task, &profile->pat_fmt,
+				 &profile->pat_layout);
+		break;
+	case RK_RGA2_FEATURE_COLOR_KEY:
+		rk_rga2_emit_color_key(job, task);
+		break;
+	case RK_RGA2_FEATURE_ROP:
+		rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
+				 rk_rga2_alpha_ctrl0(task) |
+				 FIELD_PREP(RK_RGA2_ALPHA_ROP_ENDIAN,
+					    (task->endian_mode >> 1) & 0x1));
+		rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);
+		rk_rga_cmd_write(job, RK_RGA2_ROP_CTRL0_OFFSET,
+				 rk_rga2_rop_ctrl(task->rop_code));
+		rk_rga_cmd_write(job, RK_RGA2_ROP_CTRL1_OFFSET, 0);
+		break;
+	case RK_RGA2_FEATURE_GAUSS:
+		/*
+		 * The vendor defaults the gauss path's source global alpha to
+		 * opaque when the caller does not enable a global alpha, so
+		 * an unset flag cannot zero the blurred output's alpha.
+		 */
+		rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
+				 FIELD_PREP(RK_RGA2_ALPHA_SRC_GLOBAL,
+					    task->feature.global_alpha_en ?
+					    task->fg_global_alpha : 0xff));
+		rk_rga_cmd_write(job, RK_RGA2_GAUSS_COE_OFFSET,
+				 job->gauss_coeffs[job->current_task]);
+		break;
+	case RK_RGA2_FEATURE_QUANTIZE:
+		rk_rga_cmd_write(job, RK_RGA2_DST_QUANTIZE_SCALE_OFFSET,
+			rk_rga2_pack_nn_quantize(task->gr_color.gr_x_r,
+						 task->gr_color.gr_x_g,
+						 task->gr_color.gr_x_b));
+		rk_rga_cmd_write(job, RK_RGA2_DST_QUANTIZE_OFFSET_OFFSET,
+			rk_rga2_pack_nn_quantize(task->gr_color.gr_y_r,
+						 task->gr_color.gr_y_g,
+						 task->gr_color.gr_y_b));
+		break;
+	case RK_RGA2_FEATURE_MOSAIC:
+		rk_rga_cmd_write(job, RK_RGA2_MOSAIC_MODE_OFFSET,
+				 task->mosaic_info.mode & 0x7);
+		break;
+	case RK_RGA2_FEATURE_NONE:
+		break;
+	}
+}
+
+static u32 rk_rga2_pack_gr(__s16 x, __s16 y)
+{
+	return (u16)x | ((u32)(u16)y << 16);
+}
+
+static void rk_rga2_emit_color_fill(struct rk_rga_job *job,
+				    const struct rk_rga_task_plan *plan)
+{
+	const struct rga_req *task = &plan->req;
+	const struct rk_rga2_fill_profile *profile =
+		&plan->profile.rga2_fill;
+	static const struct rk_rga_transform no_transform;
+	u32 mode;
+
+	mode = FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
+			  RK_RGA_RENDER_COLOR_FILL) |
+	       RK_RGA2_MODE_INTR_CF_E;
+
+	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET, mode);
+	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET, task->fg_color);
+	rk_rga_cmd_write(job, RK_RGA2_CF_GR_A_OFFSET,
+			 rk_rga2_pack_gr(task->gr_color.gr_x_a,
+					 task->gr_color.gr_y_a));
+	rk_rga_cmd_write(job, RK_RGA2_CF_GR_B_OFFSET,
+			 rk_rga2_pack_gr(task->gr_color.gr_x_b,
+					 task->gr_color.gr_y_b));
+	rk_rga_cmd_write(job, RK_RGA2_CF_GR_G_OFFSET,
+			 rk_rga2_pack_gr(task->gr_color.gr_x_g,
+					 task->gr_color.gr_y_g));
+	rk_rga_cmd_write(job, RK_RGA2_CF_GR_R_OFFSET,
+			 rk_rga2_pack_gr(task->gr_color.gr_x_r,
+					 task->gr_color.gr_y_r));
+
+	rk_rga2_emit_dst(job, task, &profile->dst_fmt, &profile->dst_layout,
+			 NULL, NULL, RK_RGA2_FEATURE_NONE, &no_transform);
+
+	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET, 0);
+	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);
+}
+
+static u32 rk_rga3_alpha_global_ctrl(void)
+{
+	return FIELD_PREP(RK_RGA3_ALPHA_GLOBAL, 0xff);
+}
+
+static u32 rk_rga3_alpha_pass_ctrl(void)
+{
+	return FIELD_PREP(RK_RGA3_ALPHA_BLEND_MODE,
+			  RK_RGA3_ALPHA_PER_PIXEL) |
+	       FIELD_PREP(RK_RGA3_ALPHA_CAL_MODE,
+			  RK_RGA3_ALPHA_NO_SATURATION);
+}
+
+static u32 rk_rga3_alpha_blend_mode(bool pixel_alpha, bool global_alpha)
+{
+	if (!pixel_alpha)
+		return RK_RGA3_ALPHA_GLOBAL_BLEND;
+	return global_alpha ? RK_RGA3_ALPHA_PER_PIXEL_GLOBAL :
+			      RK_RGA3_ALPHA_PER_PIXEL;
+}
+
+static u32 rk_rga3_alpha_color_ctrl(bool pixel_alpha, bool global_alpha_en,
+				    u8 global_alpha, bool pre_multiplied,
+				    u32 factor)
+{
+	return FIELD_PREP(RK_RGA3_ALPHA_COLOR_MODE,
+			  pre_multiplied ? RK_RGA3_ALPHA_PRE_MULTIPLIED :
+					   RK_RGA3_ALPHA_NO_PRE_MULTIPLIED) |
+	       FIELD_PREP(RK_RGA3_ALPHA_MODE, RK_RGA3_ALPHA_STRAIGHT) |
+	       FIELD_PREP(RK_RGA3_ALPHA_BLEND_MODE,
+			  rk_rga3_alpha_blend_mode(pixel_alpha,
+						   global_alpha_en)) |
+	       FIELD_PREP(RK_RGA3_ALPHA_CAL_MODE,
+			  RK_RGA3_ALPHA_SATURATION) |
+	       FIELD_PREP(RK_RGA3_ALPHA_FACTOR, factor) |
+	       FIELD_PREP(RK_RGA3_ALPHA_GLOBAL, global_alpha);
+}
+
+static u32 rk_rga3_alpha_factor_ctrl(bool pixel_alpha, bool global_alpha_en,
+				     u32 factor)
+{
+	return FIELD_PREP(RK_RGA3_ALPHA_MODE, RK_RGA3_ALPHA_STRAIGHT) |
+	       FIELD_PREP(RK_RGA3_ALPHA_BLEND_MODE,
+			  rk_rga3_alpha_blend_mode(pixel_alpha,
+						   global_alpha_en)) |
+	       FIELD_PREP(RK_RGA3_ALPHA_CAL_MODE,
+			  RK_RGA3_ALPHA_SATURATION) |
+	       FIELD_PREP(RK_RGA3_ALPHA_FACTOR, factor);
+}
+
+static u32 rk_rga3_color_key_8_to_10(u32 color)
+{
+	return ((color & 0xff) << 22) |
+	       (((color >> 8) & 0xff) << 2) |
+	       (((color >> 16) & 0xff) << 12);
+}
+
+static void rk_rga3_emit_alpha_overlap(struct rk_rga_job *job,
+				       const struct rga_req *task,
+				       const struct rk_rga3_bitblt_profile *profile)
+{
+	bool fg_global_en = false;
+	bool bg_global_en = false;
+	bool pre_multiplied = !(task->alpha_rop_flag & BIT(9));
+	u8 fg_global = 0xff;
+	u8 bg_global = 0xff;
+	u32 top_factor = rk_rga3_alpha_factors[task->PD_mode].top;
+	u32 bottom_factor = rk_rga3_alpha_factors[task->PD_mode].bottom;
+	u32 top_ctrl;
+	u32 bottom_ctrl;
+	u32 top_alpha;
+	u32 bottom_alpha;
+	u32 ovlp_off;
+	u32 reg;
+
+	if (task->feature.global_alpha_en) {
+		if (task->fg_global_alpha < 0xff) {
+			fg_global_en = true;
+			fg_global = task->fg_global_alpha;
+		} else if (!profile->src_fmt.alpha) {
+			fg_global_en = true;
+		}
+
+		if (task->bg_global_alpha < 0xff) {
+			bg_global_en = true;
+			bg_global = task->bg_global_alpha;
+		} else if (!profile->bg_fmt.alpha) {
+			bg_global_en = true;
+		}
+	}
+
+	top_ctrl = rk_rga3_alpha_color_ctrl(profile->src_fmt.alpha,
+					    fg_global_en, fg_global,
+					    pre_multiplied, top_factor);
+	bottom_ctrl = rk_rga3_alpha_color_ctrl(profile->bg_fmt.alpha,
+					       bg_global_en, bg_global,
+					       pre_multiplied,
+					       bottom_factor);
+	top_alpha = rk_rga3_alpha_factor_ctrl(profile->src_fmt.alpha,
+					      fg_global_en, top_factor);
+	bottom_alpha = rk_rga3_alpha_factor_ctrl(profile->bg_fmt.alpha,
+						 bg_global_en,
+						 bottom_factor);
+
+	ovlp_off = rk_rga3_pack_pair(task->dst.x_offset, task->dst.y_offset);
+
+	reg = FIELD_PREP(RK_RGA3_OVLP_MODE, !profile->pattern_blend) |
+	      RK_RGA3_OVLP_TOP_ALPHA_EN;
+	if (profile->dst_fmt.yuv)
+		reg |= RK_RGA3_OVLP_FIELD;
+	if (profile->color_key)
+		reg |= FIELD_PREP(RK_RGA3_OVLP_TOP_KEY_EN, 1);
+
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_CTRL_OFFSET, reg);
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_OFF_OFFSET, ovlp_off);
+	if (profile->color_key) {
+		rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_KEY_MIN_OFFSET,
+				 rk_rga3_color_key_8_to_10(task->color_key_min));
+		rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_KEY_MAX_OFFSET,
+				 rk_rga3_color_key_8_to_10(task->color_key_max));
+	}
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_CTRL_OFFSET, top_ctrl);
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_CTRL_OFFSET, bottom_ctrl);
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_ALPHA_OFFSET, top_alpha);
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_ALPHA_OFFSET, bottom_alpha);
+}
+
+/*
+ * A copy keeps the source's alpha when both sides have one and writes opaque
+ * otherwise.  The source is the bottom layer, or the top one when the overlay
+ * unit places it (see overlap_copy).
+ */
+static void rk_rga3_emit_copy_overlap(struct rk_rga_job *job,
+				      const struct rga_req *task,
+				      const struct rk_rga3_bitblt_profile *profile)
+{
+	bool keep_alpha = profile->src_fmt.alpha && profile->dst_fmt.alpha;
+	u32 ctrl = keep_alpha ? 0 : rk_rga3_alpha_global_ctrl();
+	u32 alpha = keep_alpha ? rk_rga3_alpha_pass_ctrl() : 0;
+	bool on_top = profile->overlap_copy;
+
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_CTRL_OFFSET,
+			 FIELD_PREP(RK_RGA3_OVLP_MODE, on_top) |
+			 (profile->dst_fmt.yuv ? RK_RGA3_OVLP_FIELD : 0));
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_OFF_OFFSET,
+			 task->dst.x_offset | ((u32)task->dst.y_offset << 16));
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_CTRL_OFFSET, on_top ? ctrl : 0);
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_CTRL_OFFSET, on_top ? 0 : ctrl);
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_ALPHA_OFFSET, on_top ? alpha : 0);
+	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_ALPHA_OFFSET,
+			 on_top ? rk_rga3_alpha_pass_ctrl() : alpha);
+}
+
+static void rk_rga3_emit_two_layers(struct rk_rga_job *job,
+				    const struct rga_req *task,
+				    const struct rk_rga3_bitblt_profile *profile)
+{
+	struct rga_img_info_t bg = profile->pattern_blend ? task->pat :
+							    task->dst;
+
+	if (profile->pattern_blend) {
+		/* See rk_rga3_choose_blend_layers(). */
+		bg.x_offset -= task->dst.x_offset;
+		bg.y_offset -= task->dst.y_offset;
+		bg.act_w += task->dst.x_offset;
+		bg.act_h += task->dst.y_offset;
+	}
+
+	rk_rga3_emit_read_window(job, task, RK_RGA3_WIN0_RD_CTRL_OFFSET, &bg,
+				 &profile->bg_fmt, &profile->dst_fmt,
+				 profile->bg_mode, NULL);
+
+	rk_rga3_emit_read_window(job, task, RK_RGA3_WIN1_RD_CTRL_OFFSET,
+				 &task->src, &profile->src_fmt,
+				 &profile->dst_fmt, profile->src_mode,
+				 &profile->transform);
+}
+
+static void rk_rga3_emit_simple_bitblt(struct rk_rga_job *job,
+				       const struct rk_rga_task_plan *plan)
+{
+	const struct rga_req *task = &plan->req;
+	const struct rk_rga3_bitblt_profile *profile =
+		&plan->profile.rga3_bitblt;
+
+	if (profile->alpha_blend || profile->overlap_copy)
+		rk_rga3_emit_two_layers(job, task, profile);
+	else
+		rk_rga3_emit_read_window(job, task, RK_RGA3_WIN0_RD_CTRL_OFFSET,
+					 &task->src, &profile->src_fmt,
+					 &profile->dst_fmt, profile->src_mode,
+					 &profile->transform);
+
+	if (profile->alpha_blend) {
+		rk_rga3_emit_alpha_overlap(job, task, profile);
+	} else {
+		rk_rga3_emit_copy_overlap(job, task, profile);
+	}
+
+	rk_rga3_emit_wr(job, task, &profile->dst_fmt, profile->dst_mode);
+}
+
+static void rk_rga2_emit_mmu(struct rk_rga_job *job)
+{
+	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	const struct rk_rga_task_plan *plan = rk_rga_task_exec_plan(exec);
+	struct rk_rga2_mmu_table *src0;
+	struct rk_rga2_mmu_table *src1;
+	struct rk_rga2_mmu_table *dst;
+	struct rk_rga2_mmu_table *els;
+	u32 ctrl = 0;
+
+	if (!exec->rga2_mmu || !plan)
+		return;
+	src0 = &exec->rga2_mmu[RK_RGA2_MMU_SRC0];
+	src1 = &exec->rga2_mmu[RK_RGA2_MMU_SRC1];
+	dst = &exec->rga2_mmu[RK_RGA2_MMU_DST];
+	els = &exec->rga2_mmu[RK_RGA2_MMU_ELS];
+
+	/* RGA2 alpha mode reads destination through the src1 MMU channel. */
+	if (dst->vaddr && (plan->req.alpha_rop_flag & BIT(0)) &&
+	    !plan->req.bsfilter_flag)
+		src1 = dst;
+
+	if (src0->vaddr)
+		ctrl |= BIT(0);
+	if (src1->vaddr)
+		ctrl |= BIT(4);
+	if (dst->vaddr)
+		ctrl |= BIT(8);
+	if (els->vaddr)
+		ctrl |= BIT(12);
+
+	/* Publish coherent page-table writes before the command can be queued. */
+	dma_wmb();
+	rk_rga_cmd_write(job, RK_RGA2_MMU_CTRL1_OFFSET, ctrl);
+	rk_rga_cmd_write(job, RK_RGA2_MMU_SRC_BASE_OFFSET,
+			 src0->vaddr ? lower_32_bits(src0->dma) >> 4 : 0);
+	rk_rga_cmd_write(job, RK_RGA2_MMU_SRC1_BASE_OFFSET,
+			 src1->vaddr ? lower_32_bits(src1->dma) >> 4 : 0);
+	rk_rga_cmd_write(job, RK_RGA2_MMU_DST_BASE_OFFSET,
+			 dst->vaddr ? lower_32_bits(dst->dma) >> 4 : 0);
+	rk_rga_cmd_write(job, RK_RGA2_MMU_ELS_BASE_OFFSET,
+			 els->vaddr ? lower_32_bits(els->dma) >> 4 : 0);
+}
+
+/* Write the commands of the planned task.  Planning is what can fail. */
+static void rk_rga_job_emit_cmd(struct rk_rga_job *job)
+{
+	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	const struct rk_rga_task_plan *plan = rk_rga_task_exec_plan(exec);
+
+	memset(exec->cmd_vaddr, 0, exec->cmd_size);
+	if (plan->hw_type == RK_RGA_HW_RGA3) {
+		rk_rga3_emit_simple_bitblt(job, plan);
+		return;
+	}
+
+	if (plan->req.render_mode == RK_RGA_RENDER_BITBLT)
+		rk_rga2_emit_simple_bitblt(job, plan);
+	else if (plan->req.render_mode == RK_RGA_RENDER_COLOR_FILL)
+		rk_rga2_emit_color_fill(job, plan);
+	else if (plan->req.render_mode == RK_RGA_RENDER_COLOR_PALETTE)
+		rk_rga2_emit_color_palette(job, plan);
+	else
+		rk_rga2_emit_update_palette(job, plan);
+	rk_rga2_emit_mmu(job);
+}
+
+static int rk_rga_job_prepare_hw_mappings(struct rk_rga_hw *hw,
+					  struct rk_rga_job *job)
+{
+	struct rga_req *task;
+	struct rk_rga_task_imports *task_imports;
+	int ret;
+
+	if (!job->tasks || !job->task_imports ||
+	    job->current_task >= job->task_count)
+		return -EINVAL;
+
+	task = &job->tasks[job->current_task];
+	task_imports = &job->task_imports[job->current_task];
+
+	if (task->render_mode == RK_RGA_RENDER_BITBLT ||
+	    task->render_mode == RK_RGA_RENDER_COLOR_PALETTE) {
+		ret = rk_rga_job_rebase_img_to_hw(job, &task->src,
+						  &task_imports->src, hw,
+						  RK_RGA2_MMU_SRC0);
+		if (ret)
+			return ret;
+		ret = rk_rga_job_rebase_img_to_hw(job, &task->dst,
+						  &task_imports->dst, hw,
+						  RK_RGA2_MMU_DST);
+		if (ret)
+			return ret;
+		if (task_imports->pat.yrgb)
+			return rk_rga_job_rebase_img_to_hw(
+				job, &task->pat, &task_imports->pat, hw,
+				RK_RGA2_MMU_SRC1);
+		return 0;
+	}
+
+	if (task->render_mode == RK_RGA_RENDER_COLOR_FILL)
+		return rk_rga_job_rebase_img_to_hw(job, &task->dst,
+						   &task_imports->dst, hw,
+						   RK_RGA2_MMU_DST);
+	if (task->render_mode == RK_RGA_RENDER_UPDATE_PALETTE)
+		return rk_rga_job_rebase_img_to_hw(job, &task->pat,
+						   &task_imports->pat, hw,
+						   RK_RGA2_MMU_ELS);
+
+	return -EOPNOTSUPP;
+}
+
+static u32 rk_rga_hw_load(struct rk_rga_hw *hw)
+{
+	unsigned long flags;
+	u32 load;
+
+	spin_lock_irqsave(&hw->job_lock, flags);
+	load = hw->queued_jobs;
+	if (rk_rga_hw_active_job_locked(hw) && load < U32_MAX)
+		load++;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+
+	return load;
+}
+
+/*
+ * Break a tie on load.  RGA3 wins over RGA2 whatever order the cores probed
+ * in: it sits behind an IOMMU, while RGA2 bounces every page above 4 GiB.
+ * Cores of one type take turns.
+ */
+static bool rk_rga_hw_tie_better(const struct rk_rga_hw *best,
+				 const struct rk_rga_hw *hw, u32 rr_start)
+{
+	if (!best)
+		return true;
+	if (hw->type != best->type)
+		return hw->type == RK_RGA_HW_RGA3;
+
+	return rk_rga_core_distance(hw, rr_start) <
+	       rk_rga_core_distance(best, rr_start);
+}
+
+static struct rk_rga_hw *
+rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start)
+{
+	struct rk_rga_hw *best = NULL;
+	struct rk_rga_hw *hw;
+	u32 best_load = U32_MAX;
+
+	list_for_each_entry(hw, hw_list, node) {
+		u32 load;
+
+		if (!rk_rga_hw_accepting_jobs(hw) ||
+		    !(core_mask & hw->core_mask))
+			continue;
+
+		load = rk_rga_hw_load(hw);
+		if (best) {
+			if (load > best_load)
+				continue;
+			if (load == best_load &&
+			    !rk_rga_hw_tie_better(best, hw, rr_start))
+				continue;
+		}
+
+		best = hw;
+		best_load = load;
+	}
+
+	return best;
+}
+
+static u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
+				      enum rk_rga_hw_type type)
+{
+	struct rk_rga_hw *hw;
+	u32 free_mask;
+
+	if (type == RK_RGA_HW_RGA3)
+		free_mask = RK_RGA_CORE_RGA3_MASK;
+	else if (type == RK_RGA_HW_RGA2)
+		free_mask = RK_RGA_CORE_RGA2_MASK;
+	else
+		return 0;
+
+	list_for_each_entry(hw, hw_list, node) {
+		if (hw->type == type)
+			free_mask &= ~hw->core_mask;
+	}
+	if (!free_mask)
+		return 0;
+
+	return BIT(__ffs(free_mask));
+}
+
+static bool rk_rga_task_clip_is_default(const struct rga_req *task)
+{
+	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
+	u32 right;
+	u32 bottom;
+
+	/*
+	 * A LUT load writes no destination window for a clip to cut, and
+	 * librga's generate_update_lut_req() sends its clip uninitialized.
+	 */
+	if (task->render_mode == RK_RGA_RENDER_UPDATE_PALETTE)
+		return true;
+
+	if (!memchr_inv(&task->clip, 0, sizeof(task->clip)))
+		return true;
+	if (task->clip.xmin || task->clip.ymin)
+		return false;
+
+	/*
+	 * The vendor driver never reads clip, and its uapi documents the
+	 * default as the destination canvas. librga's RgaBlit sends exactly
+	 * that, [0, vir_w - 1] x [0, vir_h - 1], in canvas orientation even
+	 * for a 90/270 degree rotate whose dst act_w/act_h it pre-swaps, so
+	 * the window check below would refuse every librga rotate. A clip
+	 * covering the whole canvas cannot cut an in-bounds window.
+	 */
+	if (task->dst.vir_w && task->dst.vir_h &&
+	    task->clip.xmax >= task->dst.vir_w - 1 &&
+	    task->clip.ymax >= task->dst.vir_h - 1)
+		return true;
+
+	/*
+	 * librga's RgaCollorFill sends [0, act_w - 1] x [0, act_h - 1] with no
+	 * offset, so imfill/imrectangle at a non-zero offset never cover the
+	 * window. The vendor driver fills the window unclipped; do the same
+	 * for this exact librga form only.
+	 */
+	if (task->render_mode == RK_RGA_RENDER_COLOR_FILL &&
+	    task->dst.act_w && task->dst.act_h &&
+	    task->clip.xmax == task->dst.act_w - 1 &&
+	    task->clip.ymax == task->dst.act_h - 1)
+		return true;
+
+	/*
+	 * Compare the window in canvas orientation. The canvas test above
+	 * cannot accept a 10-bit raster dst: im2d keeps clip in pixels but
+	 * converts vir_w to a byte stride, so a 90/270 degree rotate, whose
+	 * act_w/act_h arrive pre-swapped, has to pass here.
+	 */
+	if (check_add_overflow((u32)dst.x_offset, (u32)dst.act_w, &right) ||
+	    check_add_overflow((u32)dst.y_offset, (u32)dst.act_h, &bottom) ||
+	    !right || !bottom)
+		return false;
+
+	/* Ignoring a clip that covers the emitted window is equivalent. */
+	return task->clip.xmax >= right - 1 &&
+	       task->clip.ymax >= bottom - 1;
+}
+
+static int rk_rga_task_validate_ignored_semantics(const struct rga_req *task)
+{
+	if (!rk_rga_task_clip_is_default(task) ||
+	    memchr_inv(&task->line_draw_info, 0,
+		       sizeof(task->line_draw_info)) ||
+	    task->alpha_global_value || task->uvhds_mode || task->uvvds_mode)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
 
 static int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,
-				  u32 *core_mask);
-static int rk_rga_job_validate_tasks(struct rk_rga_job *job);
+				  u32 *core_mask)
+{
+	union rk_rga_task_profile profile;
+	struct rga_req validation_task;
+	const struct rga_req *task;
+	int rga3_ret = -EOPNOTSUPP;
+	int rga2_ret = -EOPNOTSUPP;
+	u32 allowed;
+	int ret;
+
+	task = rk_rga_job_validation_task(job, task_index, &validation_task);
+	ret = rk_rga_task_validate_ignored_semantics(task);
+	if (ret)
+		return ret;
+	if (task->core & ~RK_RGA_CORE_MASK)
+		return -EINVAL;
+
+	allowed = task->core ?: RK_RGA_CORE_MASK;
+	if (allowed & RK_RGA_CORE_RGA3_MASK)
+		rga3_ret = rk_rga_task_select_profile(task, RK_RGA_HW_RGA3,
+						      &profile);
+	if (allowed & RK_RGA_CORE_RGA2_MASK)
+		rga2_ret = rk_rga_task_select_profile(task, RK_RGA_HW_RGA2,
+						      &profile);
+	if (rga3_ret && rga2_ret) {
+		ret = rga3_ret != -EOPNOTSUPP ? rga3_ret : rga2_ret;
+		/*
+		 * Both backends refused, usually for two different reasons.
+		 * The caller keeps one errno and the ioctl wrapper then
+		 * flattens that to -EFAULT, so record both verdicts here while
+		 * they still exist -- "no core matched" is the single most
+		 * common thing an operator needs to explain and the hardest to
+		 * distinguish from every other -EFAULT.
+		 */
+		rk_rga_debug_record(job->rga, RK_RGA_DEBUG_REJECT_VALIDATE,
+				    job, task_index, ret, rga3_ret, rga2_ret);
+		return ret;
+	}
+	/*
+	 * RGA3 would refuse a USERPTR plane that is not 16-byte aligned when it
+	 * maps it, so leave such a task to RGA2 when RGA2 can run it: its
+	 * validator above accepted the task and its own per-format base
+	 * alignment will hold. Otherwise RGA3 keeps the task and refuses it at
+	 * map time.
+	 */
+	if (!rga3_ret && !rga2_ret &&
+	    rk_rga_task_rga3_misaligned(job, task_index) &&
+	    rk_rga2_task_bases_aligned(job, task, task_index))
+		rga3_ret = -EOPNOTSUPP;
+
+	if (rga3_ret)
+		allowed &= ~RK_RGA_CORE_RGA3_MASK;
+	if (rga2_ret)
+		allowed &= ~RK_RGA_CORE_RGA2_MASK;
+	*core_mask = allowed;
+
+	return 0;
+}
+
+static int rk_rga_job_validate_tasks(struct rk_rga_job *job)
+{
+	int ret;
+
+	for (u32 i = 0; i < job->task_count; i++) {
+		ret = rk_rga_task_find_cores(job, i,
+					     &job->task_imports[i].core_mask);
+		if (ret) {
+			/* With no core for its first task, the job never starts. */
+			job->task_imports[0].core_mask = 0;
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static struct rk_rga_hw *rk_rga_hw_get_for_job(struct rk_rga_job *job)
+{
+	struct rk_rga_service *rga = job->rga;
+	struct rk_rga_hw *hw;
+
+	mutex_lock(&rga->hw_lock);
+	hw = rk_rga_find_best_hw(&rga->hw_list,
+				 job->task_imports[job->current_task].core_mask,
+				 rga->core_select_seq);
+	if (hw) {
+		refcount_inc(&hw->refs);
+		rga->core_select_seq = hw->index + 1;
+	}
+	mutex_unlock(&rga->hw_lock);
+
+	return hw;
+}
+
+static int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
+{
+	struct rk_rga_task_exec *exec = READ_ONCE(job->current_exec);
+	int ret;
+
+	lockdep_assert_held(&hw->run_lock);
+	if (WARN_ON_ONCE(!exec || exec->hw != hw))
+		return -EUCLEAN;
+
+	/*
+	 * Power the core before establishing its IOMMU mappings, and keep it
+	 * powered until they are released again. The RGA IOMMU shares this
+	 * core's power domain, and rk_iommu_zap_iova() skips the TLB shootdown
+	 * entirely when pm_runtime_get_if_in_use() finds the IOMMU suspended.
+	 * Mapping with the domain gated therefore installs page-table entries
+	 * whose stale TLB lines are never invalidated. The vendor driver states
+	 * the same rule: "Memory mapping needs to keep pd enabled."
+	 */
+	ret = rk_rga_hw_power_on(hw);
+	if (ret)
+		return ret;
+	exec->power_owned = true;
+
+	ret = rk_rga_job_prepare_hw_mappings(hw, job);
+	if (ret)
+		return ret;
+	ret = rk_rga_task_plan_build(job, hw->type);
+	if (ret)
+		return ret;
+
+	rk_rga_task_exec_sync_userptr_for_device(exec, hw->dev);
+	exec->userptr_device_owned = true;
+
+	ret = rk_rga_task_exec_alloc_cmd(exec, hw);
+	if (ret)
+		return ret;
+
+	rk_rga_job_emit_cmd(job);
+	if (hw->type == RK_RGA_HW_RGA3)
+		ret = rk_rga3_execution_publish_and_start(hw, exec);
+	else
+		ret = rk_rga2_execution_publish_and_start(hw, exec);
+	if (ret)
+		return ret;
+
+	return RK_RGA_BACKEND_QUEUED;
+}
+
+static irqreturn_t rk_rga_irq_handler(int irq, void *data)
+{
+	struct rk_rga_hw *hw = data;
+	struct rk_rga_task_exec *exec;
+	irqreturn_t ret = IRQ_NONE;
+	unsigned long flags;
+
+	/* Teardown may briefly balance a quarantined IRQ before freeing it. */
+	if (unlikely(READ_ONCE(hw->recovery_failed)))
+		return IRQ_HANDLED;
+
+	spin_lock_irqsave(&hw->job_lock, flags);
+	/*
+	 * A peer on the shared level line (the RGA3 IOMMU) can refire after
+	 * this core's clocks are gated, and probe registers the handler
+	 * before the first power-on.  An unpowered core cannot own the
+	 * interrupt, and reading its registers would stall the bus.
+	 */
+	if (!hw->regs_live_count) {
+		spin_unlock_irqrestore(&hw->job_lock, flags);
+		return IRQ_NONE;
+	}
+	exec = rk_rga_hw_active_exec_locked(hw);
+	if (exec)
+		ret = rk_rga_hw_irq_status(hw, exec);
+	else
+		ret = rk_rga_hw_clear_spurious_irq(hw);
+	if (ret == IRQ_WAKE_THREAD) {
+		if (rk_rga_task_exec_ref_empty(&hw->irq_ref)) {
+			if (WARN_ON_ONCE(!rk_rga_task_exec_ref_clone(
+						&hw->irq_ref, &hw->active_ref)))
+				ret = IRQ_HANDLED;
+		} else if (WARN_ON_ONCE(
+			   hw->irq_ref.exec != hw->active_ref.exec ||
+			   hw->irq_ref.generation !=
+				hw->active_ref.generation)) {
+			ret = IRQ_HANDLED;
+		}
+	}
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+
+	if (ret == IRQ_WAKE_THREAD)
+		atomic_inc(&hw->rga->irq_count);
+
+	return ret;
+}
+
+/*
+ * Retire a job whose current task has just ended, and drop hw->run_lock.
+ *
+ * A multi-task request whose task succeeded goes back on the queue for its
+ * next task; anything else completes. Both the completion IRQ and the watchdog
+ * recovery path end this way. The recovery path used to complete
+ * unconditionally, so a salvaged completion reported a request whose remaining
+ * tasks never ran as a success.
+ */
+static void rk_rga_hw_finish_job_locked(struct rk_rga_hw *hw,
+					struct rk_rga_job *job, int result,
+					int reset_ret)
+{
+	struct rk_rga_session *dispatch_session = NULL;
+	bool pending_tasks = job->current_task + 1 < job->task_count;
+	bool requeued = false;
+	int advance_ret;
+
+	/*
+	 * A failed recovery reset quarantines the core, so the remaining tasks
+	 * cannot run on it and the request cannot be called successful. This
+	 * is unreachable from the IRQ thread, which only resets when the task
+	 * already failed, but the watchdog path resets on a salvaged
+	 * completion too.
+	 */
+	if (reset_ret && pending_tasks && !result)
+		result = -EIO;
+
+	if (!reset_ret && !result && pending_tasks)
+		rk_rga_job_release_hw(job);
+	advance_ret = reset_ret ? 0 : rk_rga_job_advance_task(job, result);
+	if (advance_ret < 0)
+		result = advance_ret;
+	if (advance_ret > 0) {
+		dispatch_session = READ_ONCE(job->session);
+		if (dispatch_session &&
+		    rk_rga_session_begin_job_dispatch(dispatch_session)) {
+			requeued = true;
+		} else {
+			result = -EFAULT;
+		}
+	}
+
+	mutex_unlock(&hw->run_lock);
+
+	if (requeued) {
+		rk_rga_job_queue_ref(job, false);
+		rk_rga_session_end_job_dispatch(dispatch_session);
+	} else {
+		rk_rga_job_complete_queued(job, result);
+	}
+	rk_rga_hw_dispatch(hw);
+	/*
+	 * A reset that stopped DMA can still have quarantined the core, when
+	 * its MMU could not be put back into translation.  The dispatch above
+	 * then failed the queue; work blocked in acquire needs the same.
+	 */
+	if (reset_ret || READ_ONCE(hw->recovery_failed))
+		rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -EIO);
+}
+
+static irqreturn_t rk_rga_irq_thread(int irq, void *data)
+{
+	struct rk_rga_hw *hw = data;
+	struct rk_rga_retirement retirement = {};
+	struct rk_rga_task_exec_ref claim = {};
+	struct rk_rga_task_exec_ref trigger = {};
+	struct rk_rga_task_exec *exec;
+	unsigned long flags;
+	int reset_ret = 0;
+	int result;
+
+	atomic_inc(&hw->rga->irq_thread_count);
+	if (!rk_rga_hw_take_irq_ref(hw, &trigger))
+		return IRQ_HANDLED;
+	mutex_lock(&hw->run_lock);
+	spin_lock_irqsave(&hw->job_lock, flags);
+	if (hw->active_ref.generation == trigger.generation &&
+	    trigger.exec->irq_seen)
+		exec = rk_rga_hw_take_active_if_locked(hw, trigger.exec,
+						    &claim);
+	else
+		exec = NULL;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+	if (!exec) {
+		mutex_unlock(&hw->run_lock);
+		WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&trigger));
+		return IRQ_HANDLED;
+	}
+	WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&trigger));
+	rk_rga_hw_cancel_timeout(hw);
+	result = rk_rga_task_exec_terminal_result(exec, exec->irq_result);
+	if (hw->type == RK_RGA_HW_RGA2 &&
+	    (exec->intr_status & RK_RGA2_INT_CONFIG_ERR))
+		rk_rga2_log_parse_error(hw, exec);
+	if (result) {
+		reset_ret = rk_rga_hw_reset_for_recovery(hw);
+		/* Prevent a failed reset from retriggering on powered-off MMIO. */
+		if (reset_ret)
+			rk_rga_hw_quarantine_irq(hw);
+	}
+	if (reset_ret) {
+		WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
+			      hw, &claim, result, false, &retirement));
+		mutex_unlock(&hw->run_lock);
+		rk_rga_hw_abort_queued_jobs(hw, -EIO);
+		rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -EIO);
+		return IRQ_HANDLED;
+	}
+	WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
+			      hw, &claim, result, true, &retirement));
+	rk_rga_hw_finish_job_locked(hw, retirement.job, retirement.result,
+				    reset_ret);
+
+	return IRQ_HANDLED;
+}
+
+static bool rk_rga_hw_mark_iommu_fault(struct rk_rga_hw *hw)
+{
+	struct rk_rga_fault_event *event;
+	struct rk_rga_fault_event *pos;
+	struct rk_rga_task_exec *exec;
+	unsigned long flags;
+	bool marked = false;
+
+	event = kzalloc(sizeof(*event), GFP_ATOMIC);
+	if (event)
+		INIT_LIST_HEAD(&event->node);
+	spin_lock_irqsave(&hw->job_lock, flags);
+	if (rk_rga_task_exec_ref_valid(&hw->active_ref)) {
+		exec = hw->active_ref.exec;
+		exec->iommu_fault_seen = true;
+		exec->iommu_fault_work_pending = true;
+		marked = true;
+		if (!event)
+			goto unlock;
+		list_for_each_entry(pos, &hw->iommu_fault_events, node) {
+			if (pos->ref.exec == hw->active_ref.exec &&
+			    pos->ref.generation == hw->active_ref.generation) {
+				goto unlock;
+			}
+		}
+		if (rk_rga_task_exec_ref_clone(&event->ref, &hw->active_ref)) {
+			list_add_tail(&event->node, &hw->iommu_fault_events);
+			event = NULL;
+		}
+	}
+unlock:
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+	kfree(event);
+
+	return marked;
+}
+
+static bool
+rk_rga_hw_iommu_fault_matches_locked(
+	struct rk_rga_hw *hw, const struct rk_rga_task_exec_ref *fault)
+{
+	lockdep_assert_held(&hw->job_lock);
+
+	return rk_rga_task_exec_ref_valid(fault) &&
+	       hw->active_ref.exec == fault->exec &&
+	       hw->active_ref.generation == fault->generation;
+}
+
+static bool
+rk_rga_hw_take_iommu_fault_ref(struct rk_rga_hw *hw,
+			       struct rk_rga_task_exec_ref *fault)
+{
+	struct rk_rga_fault_event *event = NULL;
+	struct rk_rga_task_exec *exec;
+	unsigned long flags;
+	bool taken = false;
+
+	spin_lock_irqsave(&hw->job_lock, flags);
+	if (!list_empty(&hw->iommu_fault_events)) {
+		event = list_first_entry(&hw->iommu_fault_events,
+					 struct rk_rga_fault_event, node);
+		list_del_init(&event->node);
+		taken = rk_rga_task_exec_ref_move(fault, &event->ref);
+		if (taken)
+			fault->exec->iommu_fault_work_pending = false;
+	} else {
+		/* The provider's atomic fault path may have failed allocation. */
+		exec = rk_rga_hw_active_exec_locked(hw);
+		if (exec && exec->iommu_fault_work_pending) {
+			taken = rk_rga_task_exec_ref_get(fault, exec);
+			if (taken)
+				fault->exec->iommu_fault_work_pending = false;
+		}
+	}
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+	kfree(event);
+
+	return taken;
+}
+
+static void
+rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
+			 const struct rk_rga_task_exec_ref *trigger)
+{
+	struct rk_rga_retirement retirement = {};
+	struct rk_rga_task_exec_ref claim = {};
+	struct rk_rga_task_exec *exec;
+	unsigned long flags;
+	bool irq_disabled;
+	bool recover;
+	int reset_ret;
+	int result;
+
+	irq_disabled = rk_rga_hw_disable_irq(hw);
+	mutex_lock(&hw->run_lock);
+	spin_lock_irqsave(&hw->job_lock, flags);
+	exec = rk_rga_hw_active_exec_locked(hw);
+	if (exec && exec->iommu_fault_seen)
+		iommu_fault = true;
+	if (iommu_fault)
+		recover = rk_rga_hw_iommu_fault_matches_locked(hw, trigger);
+	else
+		/*
+		 * A multi-task job is re-dispatched under the same pointer, so
+		 * match the exact activation this watchdog was armed for.
+		 * Without the generation test a worker that lost the race with
+		 * the completion IRQ would reset the job's *next* task.
+		 */
+		recover = rk_rga_task_exec_ref_valid(trigger) &&
+			  exec == trigger->exec &&
+			  rk_rga_hw_active_generation_locked(hw) ==
+				trigger->generation &&
+			  !exec->irq_seen;
+	if (!recover) {
+		spin_unlock_irqrestore(&hw->job_lock, flags);
+		rk_rga_hw_enable_irq(hw, irq_disabled);
+		mutex_unlock(&hw->run_lock);
+		return;
+	}
+
+	if (hw->type == RK_RGA_HW_RGA3)
+		rk_rga3_read_irq_status(hw, exec);
+	else
+		rk_rga2_read_irq_status(hw, exec);
+
+	if (WARN_ON_ONCE(rk_rga_hw_take_active_locked(hw, &claim) != exec)) {
+		spin_unlock_irqrestore(&hw->job_lock, flags);
+		rk_rga_hw_enable_irq(hw, irq_disabled);
+		mutex_unlock(&hw->run_lock);
+		return;
+	}
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+	if (iommu_fault)
+		rk_rga_hw_cancel_timeout(hw);
+
+	if (iommu_fault) {
+		result = -EIO;
+		dev_err(hw->dev, "job failed on IOMMU fault\n");
+	} else {
+		bool done = hw->type == RK_RGA_HW_RGA3 ?
+			    !!(exec->intr_status & RK_RGA3_INT_DONE_MASK) :
+			    !!(exec->intr_status & RK_RGA2_INT_DONE_MASK);
+
+		atomic_inc(&hw->rga->timeout_count);
+		if (done) {
+			/*
+			 * The blit finished while the watchdog held the IRQ
+			 * line masked, so the latched completion was never
+			 * delivered.  Report what the hardware actually did;
+			 * the recovery reset below still clears the latch.
+			 */
+			result = rk_rga_irq_completion_result(hw->type, exec);
+		} else {
+			result = -EBUSY;
+		}
+	}
+
+	reset_ret = rk_rga_hw_reset_for_recovery(hw);
+	if (reset_ret) {
+		WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
+			      hw, &claim, result, false, &retirement));
+		rk_rga_hw_enable_irq(hw, irq_disabled);
+		mutex_unlock(&hw->run_lock);
+		rk_rga_hw_abort_queued_jobs(hw, -EIO);
+		rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -EIO);
+		return;
+	}
+	WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
+			      hw, &claim, result, true, &retirement));
+	rk_rga_hw_enable_irq(hw, irq_disabled);
+	/*
+	 * Completion moves after the unlock, matching the IRQ thread. The
+	 * shared tail has to advance a multi-task request rather than complete
+	 * it, and it must do that before dropping run_lock so the requeued job
+	 * cannot be dispatched underneath this function.
+	 */
+	rk_rga_hw_finish_job_locked(hw, retirement.job, retirement.result,
+				    reset_ret);
+}
+
+static void rk_rga_hw_timeout_work(struct work_struct *work)
+{
+	struct delayed_work *delayed = to_delayed_work(work);
+	struct rk_rga_hw *hw = container_of(delayed, struct rk_rga_hw,
+					    timeout_work);
+	struct rk_rga_task_exec_ref timeout = {};
+
+	if (!rk_rga_hw_take_timeout_ref(hw, &timeout))
+		return;
+	rk_rga_hw_recover_active(hw, false, &timeout);
+	WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&timeout));
+}
+
+static void rk_rga_hw_iommu_fault_work(struct work_struct *work)
+{
+	struct rk_rga_hw *hw =
+		container_of(work, struct rk_rga_hw, iommu_fault_work);
+	struct rk_rga_task_exec_ref fault = {};
+
+	while (rk_rga_hw_take_iommu_fault_ref(hw, &fault)) {
+		rk_rga_hw_recover_active(hw, true, &fault);
+		WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&fault));
+	}
+}
+
+static struct rk_rga_hw *
+rk_rga_iommu_find_fault_hw(struct list_head *fault_hws,
+			   struct iommu_domain *domain,
+			   struct device *iommu_dev)
+{
+	struct rk_rga_hw *fallback = NULL;
+	struct rk_rga_hw *match = NULL;
+	struct rk_rga_hw *hw;
+
+	list_for_each_entry(hw, fault_hws, fault_node) {
+		if (hw->iommu_domain != domain)
+			continue;
+
+		if (!fallback)
+			fallback = hw;
+		if (iommu_dev &&
+		    (hw->dev == iommu_dev ||
+		     (iommu_dev->of_node &&
+		      hw->iommu_node == iommu_dev->of_node))) {
+			match = hw;
+			break;
+		}
+	}
+
+	/* A reported source must match exactly within a shared domain. */
+	return iommu_dev ? match : fallback;
+}
+
+static int rk_rga_iommu_fault_handler(struct iommu_domain *domain,
+				      struct device *iommu_dev,
+				      unsigned long iova, int status,
+				      void *arg)
+{
+	struct rk_rga_service *rga = arg;
+	struct rk_rga_hw *match = NULL;
+	unsigned long flags;
+
+	atomic_inc(&rga->iommu_fault_count);
+
+	spin_lock_irqsave(&rga->fault_lock, flags);
+	match = rk_rga_iommu_find_fault_hw(&rga->fault_hws, domain,
+					   iommu_dev);
+	if (match) {
+		if (rk_rga_hw_mark_iommu_fault(match))
+			schedule_work(&match->iommu_fault_work);
+		dev_err_ratelimited(match->dev,
+				    "IOMMU fault iova %#lx status %#x\n",
+				    iova, status);
+	}
+	spin_unlock_irqrestore(&rga->fault_lock, flags);
+
+	if (!match) {
+		pr_err_ratelimited("unmatched RGA IOMMU fault iova %#lx status %#x\n",
+				   iova, status);
+		return -ENODEV;
+	}
+
+	return 0;
+}
+
+static int rk_rga_iommu_register_fault_handler(struct rk_rga_hw *hw)
+{
+	unsigned long flags;
+	int ret;
+
+	hw->iommu_domain = iommu_get_domain_for_dev(hw->dev);
+	if (!hw->iommu_domain)
+		return 0;
+
+	/* Publish lookup state before the provider can deliver the first fault. */
+	spin_lock_irqsave(&hw->rga->fault_lock, flags);
+	list_add_tail(&hw->fault_node, &hw->rga->fault_hws);
+	spin_unlock_irqrestore(&hw->rga->fault_lock, flags);
+
+	ret = rockchip_iommu_set_fault_handler(hw->dev,
+					       rk_rga_iommu_fault_handler,
+					       hw->rga);
+	if (ret) {
+		spin_lock_irqsave(&hw->rga->fault_lock, flags);
+		list_del_init(&hw->fault_node);
+		spin_unlock_irqrestore(&hw->rga->fault_lock, flags);
+		return dev_err_probe(hw->dev, ret,
+				     "failed to register IOMMU fault handler\n");
+	}
+	hw->iommu_fault_handler_registered = true;
+
+	return 0;
+}
+
+static int rk_rga_iommu_unregister_fault_handler(struct rk_rga_hw *hw)
+{
+	unsigned long flags;
+	int ret;
+	int sync_ret;
+
+	if (!hw->iommu_fault_handler_registered)
+		return 0;
+
+	/* Provider callbacks are per IOMMU, even when the DMA domain is shared. */
+	/*
+	 * The clear fails only as -ENODEV, when the device has no Rockchip
+	 * IOMMU: there is then no provider IRQ to mask and no stored token to
+	 * invoke, so this path cannot leave a stale callback behind. MPP's
+	 * equivalent teardown reports the same failure and returns.
+	 */
+	ret = rockchip_iommu_set_fault_handler(hw->dev, NULL, NULL);
+	if (ret) {
+		dev_warn(hw->dev, "failed to clear IOMMU fault handler: %pe\n",
+			 ERR_PTR(ret));
+		return ret;
+	}
+	/* rga may be freed after unbind; wait out every in-flight callback. */
+	sync_ret = rockchip_iommu_sync_fault_handler(hw->dev);
+	if (sync_ret) {
+		dev_warn(hw->dev,
+			 "failed to synchronize IOMMU fault handler: %pe\n",
+			 ERR_PTR(sync_ret));
+		return sync_ret;
+	}
+
+	/*
+	 * Keep the lookup node reachable until callback execution is proven
+	 * finished: the provider token points at rga and resolves the core by
+	 * walking this list.
+	 */
+	spin_lock_irqsave(&hw->rga->fault_lock, flags);
+	if (!list_empty(&hw->fault_node))
+		list_del_init(&hw->fault_node);
+	spin_unlock_irqrestore(&hw->rga->fault_lock, flags);
+	hw->iommu_fault_handler_registered = false;
+
+	return 0;
+}
+
+static void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
+{
+	struct rk_rga_service *rga = hw->rga;
+
+	for (;;) {
+		struct rk_rga_retirement retirement = {};
+		struct rk_rga_task_exec_ref claim = {};
+		struct rk_rga_task_exec *exec;
+		struct rk_rga_job *job;
+		struct rk_rga_hw *fallback_hw;
+		struct rk_rga_session *dispatch_session;
+		unsigned long flags;
+		bool recovery_failed;
+		int ret;
+
+		mutex_lock(&hw->run_lock);
+		spin_lock_irqsave(&hw->job_lock, flags);
+		if (hw->removing || hw->suspended ||
+		    rk_rga_hw_active_job_locked(hw) ||
+		    list_empty(&hw->job_queue)) {
+			spin_unlock_irqrestore(&hw->job_lock, flags);
+			mutex_unlock(&hw->run_lock);
+			return;
+		}
+
+		job = list_first_entry(&hw->job_queue, struct rk_rga_job,
+				       node);
+		list_del_init(&job->node);
+		job->queued = false;
+		hw->queued_jobs--;
+		recovery_failed = hw->recovery_failed;
+		exec = READ_ONCE(job->current_exec);
+		if (!recovery_failed &&
+		    !rk_rga_hw_install_active_locked(hw, exec))
+			recovery_failed = true;
+		spin_unlock_irqrestore(&hw->job_lock, flags);
+		if (recovery_failed) {
+			rk_rga_job_complete_queued(job, -EIO);
+			mutex_unlock(&hw->run_lock);
+			continue;
+		}
+
+		atomic_inc(&rga->dispatched_job_count);
+		rk_rga_count_core(rga->dispatched_core_count, hw);
+		ret = rk_rga_backend_start(hw, job);
+		if (ret == RK_RGA_BACKEND_QUEUED) {
+			mutex_unlock(&hw->run_lock);
+			return;
+		}
+
+		spin_lock_irqsave(&hw->job_lock, flags);
+		exec = rk_rga_hw_take_active_if_locked(hw, exec, &claim);
+		spin_unlock_irqrestore(&hw->job_lock, flags);
+		if (WARN_ON_ONCE(!exec)) {
+			mutex_unlock(&hw->run_lock);
+			return;
+		}
+		if (WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
+				      hw, &claim, ret, true, &retirement))) {
+			mutex_unlock(&hw->run_lock);
+			return;
+		}
+		job = retirement.job;
+		ret = retirement.result;
+
+		/* The failed mapping took RGA2 out of the task's core mask. */
+		if (ret == -EIO &&
+		    !(job->task_imports[job->current_task].core_mask &
+		      hw->core_mask)) {
+			dispatch_session = READ_ONCE(job->session);
+			if (dispatch_session &&
+			    rk_rga_session_begin_job_dispatch(dispatch_session)) {
+				fallback_hw = rk_rga_hw_get_for_job(job);
+				if (fallback_hw) {
+					int replace_ret;
+
+					rk_rga_debug_record(rga,
+							    RK_RGA_DEBUG_JOB_REROUTE,
+							    job, job->current_task,
+							    ret, 0, ret);
+					atomic_inc(&rga->dmabuf_rga2_reroute_count);
+					rk_rga_job_release_hw(job);
+					replace_ret = rk_rga_job_replace_exec(
+						job, job->current_task);
+					if (replace_ret) {
+						rk_rga_hw_put(fallback_hw);
+						rk_rga_session_end_job_dispatch(
+							dispatch_session);
+						rk_rga_job_complete_queued(
+							job, replace_ret);
+						mutex_unlock(&hw->run_lock);
+						continue;
+					}
+					mutex_unlock(&hw->run_lock);
+					rk_rga_job_queue_on_hw(job, fallback_hw, false);
+					rk_rga_session_end_job_dispatch(dispatch_session);
+					/*
+					 * Loop, never recurse: every queued job
+					 * can take this path, and the queue
+					 * length is set by userspace.
+					 */
+					continue;
+				}
+				rk_rga_session_end_job_dispatch(dispatch_session);
+			}
+		}
+
+		if (ret)
+			rk_rga_debug_record(rga, RK_RGA_DEBUG_JOB_FAIL, job,
+					    job->current_task, ret, 0, 0);
+
+		rk_rga_job_complete_queued(job, ret);
+		mutex_unlock(&hw->run_lock);
+	}
+}
+
+static void rk_rga_hw_age_jobs_after(struct rk_rga_hw *hw,
+				     struct rk_rga_job *job)
+{
+	struct list_head *entry;
+
+	for (entry = job->node.next; entry != &hw->job_queue;
+	     entry = entry->next) {
+		struct rk_rga_job *pos =
+			list_entry(entry, struct rk_rga_job, node);
+
+		if (pos->priority < RK_RGA_SCHED_PRIORITY_MAX)
+			pos->priority++;
+	}
+}
+
+static void rk_rga_hw_enqueue_job_locked(struct rk_rga_hw *hw,
+					 struct rk_rga_job *job)
+{
+	struct rk_rga_job *pos;
+
+	job->queued = true;
+	if (job->priority) {
+		list_for_each_entry(pos, &hw->job_queue, node) {
+			if (job->priority > pos->priority) {
+				list_add_tail(&job->node, &pos->node);
+				rk_rga_hw_age_jobs_after(hw, job);
+				goto queued;
+			}
+		}
+	}
+
+	list_add_tail(&job->node, &hw->job_queue);
+
+queued:
+	hw->queued_jobs++;
+}
+
+static int rk_rga_job_queue_ref(struct rk_rga_job *job, bool take_ref)
+{
+	struct rk_rga_hw *hw = rk_rga_hw_get_for_job(job);
+
+	if (!hw) {
+		rk_rga_job_complete(job, -ENODEV);
+		if (!take_ref)
+			rk_rga_job_put(job);
+		return -ENODEV;
+	}
+
+	return rk_rga_job_queue_on_hw(job, hw, take_ref);
+}
+
+static int rk_rga_job_queue_on_hw(struct rk_rga_job *job, struct rk_rga_hw *hw,
+				  bool take_ref)
+{
+	struct rk_rga_task_exec *exec = READ_ONCE(job->current_exec);
+	unsigned long flags;
+	int ret;
+
+	if (WARN_ON_ONCE(!exec)) {
+		rk_rga_hw_put(hw);
+		return -EINVAL;
+	}
+	exec->hw = hw;
+	if (!job->rga)
+		job->rga = hw->rga;
+	if (take_ref)
+		rk_rga_job_get(job);
+
+	/*
+	 * A suspended core is not refused here.  Userspace is frozen while it
+	 * sleeps, so this is already admitted work (the next task of a request,
+	 * or a job whose acquire fence just signalled) that must wait for
+	 * resume, not fail: rk_rga_hw_dispatch() leaves it queued.
+	 */
+	spin_lock_irqsave(&hw->job_lock, flags);
+	if (hw->removing || hw->resume_failed || hw->recovery_failed) {
+		ret = hw->removing ? -ENODEV : -EIO;
+		spin_unlock_irqrestore(&hw->job_lock, flags);
+		rk_rga_job_complete_queued(job, ret);
+		return ret;
+	}
+
+	/*
+	 * Once queued, the job owns the caller's hardware reference, and
+	 * another context can finish it and let an unbind free @hw before the
+	 * dispatch below touches it.  Hold a reference of our own across it.
+	 */
+	refcount_inc(&hw->refs);
+	rk_rga_hw_enqueue_job_locked(hw, job);
+	atomic_inc(&hw->rga->scheduled_job_count);
+	rk_rga_count_core(hw->rga->scheduled_core_count, hw);
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+
+	rk_rga_hw_dispatch(hw);
+	rk_rga_hw_put(hw);
+
+	return 0;
+}
+
+static int rk_rga_job_queue(struct rk_rga_job *job)
+{
+	return rk_rga_job_queue_ref(job, true);
+}
+
+static int rk_rga_job_wait(struct rk_rga_job *job)
+{
+	int ret;
+
+	/*
+	 * An acquire fence may never signal, and a core whose reset failed
+	 * keeps its job, so this wait may never end: let a fatal signal break
+	 * it.  The session still owns the job and retires it on close, exactly
+	 * as it does an asynchronous one.  Any other signal has to wait: the
+	 * request is consumed, so the call could not be restarted.  Stay
+	 * freezable, or a fence that is late would keep the system from
+	 * suspending.
+	 *
+	 * The acquire pairs with completion's release store before reading the
+	 * result.
+	 */
+	ret = wait_event_state(job->wait, smp_load_acquire(&job->done),
+			       (TASK_KILLABLE | TASK_FREEZABLE));
+	if (ret)
+		return ret;
+
+	return READ_ONCE(job->result);
+}
+
+static void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result)
+{
+	struct rk_rga_job *job, *tmp;
+	unsigned long flags;
+	LIST_HEAD(aborted);
+
+	spin_lock_irqsave(&hw->job_lock, flags);
+	list_splice_init(&hw->job_queue, &aborted);
+	list_for_each_entry(job, &aborted, node)
+		job->queued = false;
+	hw->queued_jobs = 0;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+
+	list_for_each_entry_safe(job, tmp, &aborted, node) {
+		list_del_init(&job->node);
+		rk_rga_job_complete_queued(job, result);
+	}
+}
+
+/*
+ * A core that did not come back from system sleep keeps its dispatch gate
+ * closed until a later resume succeeds.  Work parked on it while it slept
+ * would wait behind that gate forever, so stop parking and fail what is
+ * queued.
+ */
+static void rk_rga_hw_fail_resume(struct rk_rga_hw *hw)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hw->job_lock, flags);
+	hw->resume_failed = true;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+	rk_rga_hw_abort_queued_jobs(hw, -EIO);
+}
+
+static int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
+{
+	struct rk_rga_retirement retirement = {};
+	struct rk_rga_task_exec_ref claim = {};
+	struct rk_rga_task_exec *active_exec = NULL;
+	struct rk_rga_job *job, *tmp;
+	struct rk_rga_job *active = NULL;
+	unsigned long flags;
+	bool irq_disabled;
+	int reset_ret = 0;
+	LIST_HEAD(aborted);
+
+	rk_rga_hw_cancel_timeout_sync(hw);
+	irq_disabled = rk_rga_hw_disable_irq(hw);
+
+	mutex_lock(&hw->run_lock);
+	spin_lock_irqsave(&hw->job_lock, flags);
+	active_exec = rk_rga_hw_take_active_locked(hw, &claim);
+	if (active_exec)
+		active = active_exec->job;
+	list_for_each_entry_safe(job, tmp, &hw->job_queue, node) {
+		list_del_init(&job->node);
+		job->queued = false;
+		list_add_tail(&job->node, &aborted);
+	}
+	hw->queued_jobs = 0;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+
+	if (active) {
+		reset_ret = rk_rga_hw_reset_for_recovery(hw);
+		if (reset_ret) {
+			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
+				      hw, &claim, result, false, &retirement));
+		} else {
+			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
+				      hw, &claim, result, true, &retirement));
+		}
+	}
+	rk_rga_hw_enable_irq(hw, irq_disabled);
+	mutex_unlock(&hw->run_lock);
+	rk_rga_hw_cancel_timeout_sync(hw);
+
+	if (active && !reset_ret)
+		rk_rga_job_complete_queued(active, result);
+
+	list_for_each_entry_safe(job, tmp, &aborted, node) {
+		list_del_init(&job->node);
+		rk_rga_job_complete_queued(job, result);
+	}
+
+	return reset_ret;
+}
+
+static bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
+					 struct rk_rga_session *session,
+					 int result, int *stop_ret)
+{
+	struct rk_rga_retirement retirement = {};
+	struct rk_rga_task_exec_ref claim = {};
+	struct rk_rga_task_exec *active_exec = NULL;
+	struct rk_rga_job *job, *tmp;
+	struct rk_rga_job *active = NULL;
+	unsigned long flags;
+	bool dispatch = false;
+	bool irq_disabled;
+	int reset_ret = 0;
+	LIST_HEAD(aborted);
+
+	if (stop_ret)
+		*stop_ret = 0;
+
+	irq_disabled = rk_rga_hw_disable_irq(hw);
+	mutex_lock(&hw->run_lock);
+	spin_lock_irqsave(&hw->job_lock, flags);
+	active = rk_rga_hw_active_job_locked(hw);
+	if (active && active->session == session) {
+		active_exec = rk_rga_hw_take_active_locked(hw, &claim);
+		active = active_exec ? active_exec->job : NULL;
+	} else {
+		active = NULL;
+	}
+
+	list_for_each_entry_safe(job, tmp, &hw->job_queue, node) {
+		if (job->session != session)
+			continue;
+
+		list_del_init(&job->node);
+		job->queued = false;
+		hw->queued_jobs--;
+		list_add_tail(&job->node, &aborted);
+	}
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+
+	if (active) {
+		rk_rga_hw_cancel_timeout(hw);
+		reset_ret = rk_rga_hw_reset_for_recovery(hw);
+		if (reset_ret) {
+			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
+				      hw, &claim, result, false, &retirement));
+		} else {
+			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
+				      hw, &claim, result, true, &retirement));
+		}
+	}
+	rk_rga_hw_enable_irq(hw, irq_disabled);
+	mutex_unlock(&hw->run_lock);
+
+	if (active && !reset_ret) {
+		rk_rga_job_complete_queued(active, result);
+		dispatch = true;
+	}
+	if (stop_ret)
+		*stop_ret = reset_ret;
+
+	list_for_each_entry_safe(job, tmp, &aborted, node) {
+		list_del_init(&job->node);
+		rk_rga_job_complete_queued(job, result);
+		dispatch = true;
+	}
+
+	return dispatch;
+}
+
+static void rk_rga_session_abort_hw_jobs(struct rk_rga_session *session,
+					 int result)
+{
+	struct rk_rga_hw *hws[RK_RGA_CORE_COUNTER_COUNT];
+	struct rk_rga_hw *hw;
+	u32 count = 0;
+
+	mutex_lock(&session->rga->hw_lock);
+	list_for_each_entry(hw, &session->rga->hw_list, node) {
+		if (count >= ARRAY_SIZE(hws))
+			break;
+
+		refcount_inc(&hw->refs);
+		hws[count++] = hw;
+	}
+	mutex_unlock(&session->rga->hw_lock);
+
+	for (u32 i = 0; i < count; i++) {
+		unsigned int stop_attempt = 0;
+		int stop_ret;
+
+		hw = hws[i];
+		do {
+			if (rk_rga_hw_abort_session_jobs(hw, session, result,
+						     &stop_ret))
+				rk_rga_hw_dispatch(hw);
+			if (stop_ret) {
+				rk_rga_hw_abort_queued_jobs(hw, -EIO);
+				rk_rga_abort_incompatible_pending_acquire_jobs(
+					session->rga, -EIO);
+				if (!(stop_attempt++ % 10))
+					dev_crit(hw->dev,
+						 "close retrying: active DMA is not yet stopped or isolated: %d\n",
+						 stop_ret);
+				msleep(1000);
+			}
+		} while (stop_ret);
+		if (READ_ONCE(hw->recovery_failed))
+			rk_rga_abort_incompatible_pending_acquire_jobs(
+				session->rga, -EIO);
+		rk_rga_hw_put(hw);
+	}
+}
+
+static void rk_rga_job_acquire_work(struct work_struct *work)
+{
+	struct rk_rga_acquire_set *set =
+		container_of(work, struct rk_rga_acquire_set, work);
+	struct rk_rga_job *job = READ_ONCE(set->job);
+	struct rk_rga_session *session = READ_ONCE(job->session);
+	bool dispatching = false;
+	int ret = READ_ONCE(set->result);
+
+	if (!ret && session)
+		dispatching =
+			rk_rga_session_begin_acquire_dispatch(session, job);
+	else
+		rk_rga_job_set_waiting_acquire(job, false);
+	if (!ret && !dispatching) {
+		rk_rga_job_set_waiting_acquire(job, false);
+		rk_rga_job_set_acquire_result(job, -EFAULT);
+		ret = READ_ONCE(set->result);
+	}
+
+	if (ret)
+		rk_rga_job_complete(job, ret);
+	else
+		rk_rga_job_queue(job);
+	if (dispatching)
+		rk_rga_session_end_job_dispatch(session);
+
+	rk_rga_job_put(job);
+}
+
+/* Like rk_rga_job_queue(), a failure completes the job. */
+static int rk_rga_job_queue_after_acquires(struct rk_rga_job *job)
+{
+	int ret;
+
+	rk_rga_job_get(job);
+	ret = rk_rga_job_arm_acquire_callbacks(job);
+	if (ret) {
+		rk_rga_job_put(job);
+		rk_rga_job_complete(job, ret);
+		return ret;
+	}
+	if (!rk_rga_job_can_finish_on(job, rk_rga_available_core_mask(job->rga)))
+		rk_rga_job_abort_pending_acquire(job, -ENODEV);
+
+	return 0;
+}
+
+/* An async job's fence fd goes to @release_fd, a field of the caller's request. */
+static int rk_rga_job_submit(struct rk_rga_session *session,
+			     struct rk_rga_job *job, __s32 __user *release_fd)
+{
+	struct sync_file *sync_file = NULL;
+	bool acquire_pending = false;
+	int fd = -1;
+	int ret;
+
+	atomic_inc(&job->rga->prepared_job_count);
+	ret = rk_rga_job_prepare_release_fence(job);
+	if (ret)
+		return ret;
+
+	ret = rk_rga_session_track_job(session, job);
+	if (ret)
+		return ret;
+
+	ret = rk_rga_job_acquire_status(job, &acquire_pending);
+	if (!ret) {
+		ret = rk_rga_job_validate_tasks(job);
+		if (ret == -EOPNOTSUPP)
+			atomic_inc(&job->rga->unsupported_count);
+		/* A blocked job is refused below, by way of its fence. */
+		if (acquire_pending)
+			ret = 0;
+	}
+	if (ret) {
+		rk_rga_job_complete(job, ret);
+		return ret;
+	}
+
+	if (job->release_fence) {
+		fd = rk_rga_fence_create_fd(job->release_fence, &sync_file);
+		if (fd < 0) {
+			rk_rga_job_complete(job, fd);
+			return fd;
+		}
+	}
+
+	if (acquire_pending)
+		ret = rk_rga_job_queue_after_acquires(job);
+	else
+		ret = rk_rga_job_queue(job);
+	if (!sync_file)
+		return ret ?: rk_rga_job_wait(job);
+
+	/* The job is already queued: a failed write only withholds its fence. */
+	if (!ret && put_user(fd, release_fd))
+		ret = -EFAULT;
+	if (ret)
+		rk_rga_fence_abort_fd(fd, sync_file);
+	else
+		rk_rga_fence_install_fd(fd, sync_file);
+
+	return ret;
+}
+
+static int rk_rga_import_buffer_size(const struct rga_external_buffer *buffer,
+				     size_t *size)
+{
+	struct rk_rga_img_layout layout;
+	struct rga_img_info_t img = {};
+	int ret;
+
+	if (buffer->memory_parm.size) {
+		*size = buffer->memory_parm.size;
+		return 0;
+	}
+
+	/*
+	 * The geometry fields are u32 in the import ABI but u16 everywhere the
+	 * image is described, so anything wider cannot be represented.  Reject
+	 * it: truncating instead would silently size the import from the low
+	 * 16 bits and pin a fraction of the buffer the caller asked for.
+	 */
+	if (buffer->memory_parm.width > U16_MAX ||
+	    buffer->memory_parm.height > U16_MAX)
+		return -EINVAL;
+
+	img.vir_w = buffer->memory_parm.width;
+	img.vir_h = buffer->memory_parm.height;
+	img.format = buffer->memory_parm.format;
+
+	ret = rk_rga_img_layout(&img, &layout);
+	if (ret)
+		return ret;
+
+	*size = layout.total_size;
+
+	return 0;
+}
+
+static int rk_rga_map_userptr_sgt_iommu(struct rk_rga_import *import,
+					struct device *dev,
+					enum dma_data_direction dma_dir,
+					struct sg_table *sgt,
+					dma_addr_t *iova_out,
+					struct iommu_domain **domain_out,
+					size_t *iova_size_out)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	struct sg_table aligned_sgt;
+	size_t data_size;
+	size_t map_size;
+	dma_addr_t iova;
+	ssize_t mapped;
+	int prot;
+	int ret;
+
+	if (!domain || !(domain->type & __IOMMU_DOMAIN_PAGING))
+		return -EOPNOTSUPP;
+
+	memset(&aligned_sgt, 0, sizeof(aligned_sgt));
+	ret = rk_rga_alloc_aligned_sgt(sgt, &aligned_sgt, &data_size,
+				       &map_size);
+	if (ret)
+		return ret;
+
+	ret = rk_rga_alloc_iommu_iova(domain, dev, map_size, &iova);
+	if (ret)
+		goto err_free_aligned_sgt;
+
+	prot = rk_rga_iommu_prot(dev, dma_dir);
+	if (!prot) {
+		ret = -EINVAL;
+		goto err_free_iova;
+	}
+
+	mapped = iommu_map_sg(domain, iova, aligned_sgt.sgl,
+			      aligned_sgt.orig_nents, prot, GFP_KERNEL);
+	if (mapped < 0) {
+		ret = mapped;
+		goto err_free_iova;
+	}
+	if ((size_t)mapped < map_size) {
+		if (mapped)
+			iommu_unmap(domain, iova, mapped);
+		ret = -EIO;
+		goto err_free_iova;
+	}
+
+	*iova_out = iova + import->page_offset;
+	ret = rk_rga_check_iova_span(*iova_out, data_size,
+				     "driver-owned userptr IOMMU", true);
+	if (ret)
+		goto err_unmap_iova;
+
+	sg_free_table(&aligned_sgt);
+	*domain_out = domain;
+	*iova_size_out = map_size;
+
+	return 0;
+
+err_unmap_iova:
+	iommu_unmap(domain, iova, map_size);
+err_free_iova:
+	rk_rga_free_iommu_iova(domain, iova, map_size);
+err_free_aligned_sgt:
+	sg_free_table(&aligned_sgt);
+	return ret;
+}
+
+static int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
+				  struct device *dev,
+				  enum dma_data_direction dma_dir,
+				  struct sg_table **sgt_out,
+				  struct rk_rga_userptr_view **view_out,
+				  dma_addr_t *iova_out,
+				  struct iommu_domain **domain_out,
+				  size_t *iova_size_out,
+				  bool *iommu_mapped_out,
+				  bool allow_rga2_mmu,
+				  bool *rga2_mmu_out)
+{
+	struct rk_rga_userptr_view *view;
+	struct sg_table *sgt;
+	bool force_iommu;
+	int ret;
+
+	*sgt_out = NULL;
+	*view_out = NULL;
+	*domain_out = NULL;
+	*iova_size_out = 0;
+	*iommu_mapped_out = false;
+	*rga2_mmu_out = false;
+
+	ret = rk_rga_userptr_view_create(import, dev, dma_dir, &view);
+	if (ret)
+		return ret;
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt) {
+		ret = -ENOMEM;
+		goto err_release_view;
+	}
+
+	/*
+	 * RGA2 is limited to 32-bit DMA on a system with memory above 4 GiB, so
+	 * dma_map_sgtable() may bounce USERPTR pages through SWIOTLB.  SWIOTLB has
+	 * a strict per-mapping limit even when its pool is otherwise empty.  Do
+	 * not coalesce physically adjacent pages into an entry larger than the
+	 * selected DMA backend can map; RGA2's internal MMU already consumes the
+	 * resulting multi-entry view.
+	 */
+	ret = sg_alloc_table_from_pages_segment(sgt, view->pages,
+						import->page_count,
+						import->page_offset,
+						import->size,
+						rk_rga_dma_max_segment_size(dev),
+						GFP_KERNEL);
+	if (ret)
+		goto err_free_sgt;
+
+	ret = dma_map_sgtable(dev, sgt, dma_dir, 0);
+	if (ret)
+		goto err_free_table;
+
+	force_iommu = READ_ONCE(import->rga->route_b_force_remap);
+	ret = rk_rga_check_dma_sgt(sgt, "userptr", import->size, iova_out,
+				   false);
+	if (!ret && !force_iommu) {
+		dma_sync_sgtable_for_cpu(dev, sgt, dma_dir);
+		view->cpu_owned = true;
+		*sgt_out = sgt;
+		*view_out = view;
+		return 0;
+	}
+	if (!force_iommu && allow_rga2_mmu &&
+	    (ret == -EOPNOTSUPP || ret == -EOVERFLOW) &&
+	    !rk_rga_check_dma_sgt_coverage(sgt, import->size, iova_out)) {
+		/*
+		 * Keep the RGA2 DMA mapping alive. Its mapped DMA entries may
+		 * include SWIOTLB storage, and the internal RGA MMU page table
+		 * must point at exactly those device-visible addresses.
+		 */
+		dma_sync_sgtable_for_cpu(dev, sgt, dma_dir);
+		view->cpu_owned = true;
+		*iova_out = 0;
+		*sgt_out = sgt;
+		*view_out = view;
+		*rga2_mmu_out = true;
+		return 0;
+	}
+
+	/*
+	 * Route B maps the pinned pages under a driver-owned IOVA, so the
+	 * DMA-API mapping is abandoned here.  Release it and clear its
+	 * bookkeeping before remapping: leaving a SWIOTLB-bounced mapping
+	 * alive would point the later dma_sync_sgtable_*() calls at the bounce
+	 * buffer instead of the pages the device reads and writes, and the
+	 * copy-back in dma_unmap_sgtable() would overwrite the device's output
+	 * with a pre-job snapshot.
+	 */
+	dma_unmap_sgtable(dev, sgt, dma_dir, 0);
+	rk_rga_reset_sgt_dma_state(sgt);
+
+	if (ret && ret != -EOPNOTSUPP && ret != -EOVERFLOW)
+		goto err_free_table;
+
+	atomic_inc(&import->rga->route_b_attempt_count);
+	ret = rk_rga_map_userptr_sgt_iommu(import, dev, dma_dir, sgt, iova_out,
+					   domain_out, iova_size_out);
+	if (ret)
+		goto err_free_table;
+
+	atomic_inc(&import->rga->route_b_ok_count);
+	atomic_inc(&import->rga->route_b_active_count);
+
+	*sgt_out = sgt;
+	*view_out = view;
+	*iommu_mapped_out = true;
+	view->cpu_owned = true;
+
+	return 0;
+
+err_free_table:
+	sg_free_table(sgt);
+err_free_sgt:
+	kfree(sgt);
+err_release_view:
+	rk_rga_userptr_view_release(view);
+	return ret;
+}
+
+static int rk_rga_import_dmabuf(struct rk_rga_service *rga,
+				struct rga_external_buffer *buffer,
+				struct rk_rga_import **import_out)
+{
+	struct rk_rga_import *import;
+	struct dma_buf *dmabuf;
+
+	if (buffer->memory > INT_MAX)
+		return -EINVAL;
+	dmabuf = dma_buf_get((int)buffer->memory);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	import = kzalloc(sizeof(*import), GFP_KERNEL);
+	if (!import) {
+		dma_buf_put(dmabuf);
+		return -ENOMEM;
+	}
+	rk_rga_import_init(import, rga, RK_RGA_IMPORT_DMABUF);
+	import->dmabuf = dmabuf;
+	import->size = dmabuf->size;
+	/*
+	 * A persistent DMA_TO_DEVICE attachment disagrees with later destination
+	 * CPU access, while a persistent bidirectional SWIOTLB mapping could copy
+	 * an unused stale snapshot over output written through the selected job's
+	 * attachment. So the import holds only the object until the job path knows
+	 * the selected core and data direction.
+	 */
+	*import_out = import;
+
+	return 0;
+}
+
+/*
+ * Decide whether a pinned USERPTR range could share memory with a DMA-BUF.
+ *
+ * This asks the pages themselves, not the address range that produced them.
+ * The pages are already pinned, so the answer cannot go stale, and it needs
+ * no mmap_lock and no untagging of the user address -- a VMA scan would have
+ * to re-derive both and would race the pin that follows it.
+ *
+ * The DMA-BUF exporters reachable on this platform allocate their own pages
+ * (dma-heap, DRM/GEM) or wrap page-cache folios (udmabuf over memfd/shmem);
+ * none of those is anonymous, so an all-anonymous pin cannot overlap one.
+ * This is a platform property, not a Linux-wide guarantee: a driver that
+ * pins the caller's anonymous pages and exports them as a DMA-BUF, such as
+ * etnaviv's userptr GEM (amdgpu explicitly refuses that export), would
+ * defeat it.  No such exporter probes on RK3588.  The residual is a
+ * corrupted blit into the caller's own memory, not a kernel-safety problem,
+ * and the vendor driver performs no aliasing check at all.
+ */
+static bool rk_rga_userptr_pages_are_anon(struct page **pages,
+					  unsigned int page_count)
+{
+	unsigned int i;
+
+	if (!pages || !page_count)
+		return false;
+
+	for (i = 0; i < page_count; i++) {
+		if (!pages[i] || !PageAnon(pages[i]))
+			return false;
+	}
+
+	return true;
+}
+
+static int rk_rga_import_userptr(struct rk_rga_service *rga,
+				 struct rga_external_buffer *buffer,
+				 struct rk_rga_import **import_out)
+{
+	struct rk_rga_import *import;
+	struct page **pages;
+	unsigned long start;
+	unsigned long addr;
+	unsigned int page_count;
+	unsigned int page_offset;
+	size_t nr_pages;
+	size_t span;
+	size_t size;
+	int pinned;
+	bool anon_backed;
+	int ret;
+
+	if ((u64)(unsigned long)buffer->memory != buffer->memory)
+		return -EINVAL;
+
+	ret = rk_rga_import_buffer_size(buffer, &size);
+	if (ret)
+		return ret;
+	if (!size)
+		return -EINVAL;
+	if (!access_ok(u64_to_user_ptr(buffer->memory), size))
+		return -EFAULT;
+
+	addr = (unsigned long)buffer->memory;
+	start = addr & PAGE_MASK;
+	page_offset = offset_in_page(addr);
+	if (check_add_overflow(size, (size_t)page_offset, &span))
+		return -EOVERFLOW;
+	nr_pages = DIV_ROUND_UP(span, (size_t)PAGE_SIZE);
+	if (!nr_pages || nr_pages > INT_MAX)
+		return -EOVERFLOW;
+	page_count = nr_pages;
+	if (!rk_rga_charge_userptr_pages(rga, page_count))
+		return -ENOMEM;
+
+	/*
+	 * The page count comes from an unbounded u32 buffer size and is sized
+	 * before anything is pinned, so a bogus size costs the caller nothing
+	 * and must not turn into a huge contiguous kernel allocation: a 4 GiB
+	 * request alone asks for an 8 MiB array, past MAX_PAGE_ORDER, which
+	 * would warn rather than fail cleanly.  Let it fall back to vmalloc.
+	 */
+	pages = kvcalloc(page_count, sizeof(*pages), GFP_KERNEL);
+	if (!pages) {
+		rk_rga_uncharge_userptr_pages(rga, page_count);
+		return -ENOMEM;
+	}
+
+	pinned = pin_user_pages_fast(start, page_count,
+				     FOLL_WRITE | FOLL_LONGTERM, pages);
+	if (pinned != page_count) {
+		if (pinned > 0)
+			unpin_user_pages(pages, pinned);
+		kvfree(pages);
+		rk_rga_uncharge_userptr_pages(rga, page_count);
+		return pinned < 0 ? pinned : -EFAULT;
+	}
+	anon_backed = rk_rga_userptr_pages_are_anon(pages, page_count);
+
+	import = kzalloc(sizeof(*import), GFP_KERNEL);
+	if (!import) {
+		unpin_user_pages(pages, page_count);
+		kvfree(pages);
+		rk_rga_uncharge_userptr_pages(rga, page_count);
+		return -ENOMEM;
+	}
+
+	rk_rga_import_init(import, rga, RK_RGA_IMPORT_USERPTR);
+	import->pages = pages;
+	import->size = size;
+	import->page_count = page_count;
+	import->page_offset = page_offset;
+	import->userptr_anon_backed = anon_backed;
+
+	ret = rk_rga_userptr_build_extents(import);
+	if (ret) {
+		rk_rga_import_put(import);
+		return ret;
+	}
+
+	/*
+	 * Do not map against an arbitrary core here. Legacy requests synthesize
+	 * these imports before scheduling, while Rockchip IOMMU invalidation is
+	 * effective only with the selected core's power domain enabled. The job
+	 * path maps the pinned pages after rk_rga_hw_power_on() and releases that
+	 * mapping before the matching power-off.
+	 */
+	*import_out = import;
+
+	return 0;
+}
+
+static int rk_rga_import_one(struct rk_rga_session *session,
+			     struct rga_external_buffer *buffer,
+			     struct rk_rga_import **import_out)
+{
+	struct rk_rga_import *import;
+	int handle;
+	int ret;
+
+	switch (buffer->type) {
+	case RGA_DMA_BUFFER:
+		ret = rk_rga_import_dmabuf(session->rga, buffer, &import);
+		break;
+	case RGA_VIRTUAL_ADDRESS:
+		ret = rk_rga_import_userptr(session->rga, buffer, &import);
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	if (ret)
+		return ret;
+
+	mutex_lock(&session->lock);
+	handle = idr_alloc(&session->imports, import, 1, 0, GFP_KERNEL);
+	if (handle >= 0) {
+		/* Keep rollback identity stable even if another thread releases it. */
+		refcount_inc(&import->refs);
+	}
+	mutex_unlock(&session->lock);
+	if (handle < 0) {
+		rk_rga_import_put(import);
+		return handle;
+	}
+
+	buffer->handle = handle;
+	*import_out = import;
+
+	return handle;
+}
+
+static long rk_rga_ioctl_import_buffer(unsigned long arg,
+				       struct rk_rga_session *session)
+{
+	struct rk_rga_import *imported_obj[RGA_BUFFER_POOL_SIZE_MAX];
+	struct rga_buffer_pool pool;
+	struct rga_external_buffer *buffers;
+	int imported[RGA_BUFFER_POOL_SIZE_MAX];
+	u32 imported_count = 0;
+	size_t bytes;
+	int ret = 0;
+
+	if (copy_from_user(&pool, (void __user *)arg, sizeof(pool)))
+		return -EFAULT;
+	if (pool.size > RGA_BUFFER_POOL_SIZE_MAX)
+		return -EFBIG;
+	if (!pool.buffers_ptr)
+		return -EFAULT;
+
+	bytes = sizeof(*buffers) * pool.size;
+	buffers = memdup_user(u64_to_user_ptr(pool.buffers_ptr), bytes);
+	if (IS_ERR(buffers))
+		return PTR_ERR(buffers);
+
+	for (u32 i = 0; i < pool.size; i++) {
+		struct rk_rga_import *import = NULL;
+
+		ret = rk_rga_import_one(session, &buffers[i], &import);
+		if (ret < 0)
+			goto rollback;
+		imported_obj[imported_count] = import;
+		imported[imported_count++] = ret;
+	}
+
+	if (copy_to_user(u64_to_user_ptr(pool.buffers_ptr), buffers, bytes)) {
+		ret = -EFAULT;
+		goto rollback;
+	}
+	while (imported_count)
+		rk_rga_import_put(imported_obj[--imported_count]);
+
+out:
+	kfree(buffers);
+	return ret;
+
+rollback:
+	while (imported_count) {
+		void *ptr = NULL;
+		int handle;
+
+		imported_count--;
+		handle = imported[imported_count];
+		/*
+		 * Another thread sharing this fd may have released one of these
+		 * handles and imported its own buffer in the window since we
+		 * allocated it, and idr_alloc() hands out the lowest free id,
+		 * so the same id can already belong to somebody else.  Undo the
+		 * slot only while it still holds the import this call put
+		 * there, or the rollback frees an unrelated live buffer.
+		 */
+		mutex_lock(&session->lock);
+		if (idr_find(&session->imports, handle) ==
+		    imported_obj[imported_count])
+			ptr = idr_remove(&session->imports, handle);
+		mutex_unlock(&session->lock);
+		if (ptr)
+			rk_rga_import_put(ptr);
+		rk_rga_import_put(imported_obj[imported_count]);
+	}
+	goto out;
+}
+
+static long rk_rga_ioctl_release_buffer(unsigned long arg,
+					struct rk_rga_session *session)
+{
+	struct rga_buffer_pool pool;
+	struct rga_external_buffer *buffers;
+	size_t bytes;
+	int ret = 0;
+
+	if (copy_from_user(&pool, (void __user *)arg, sizeof(pool)))
+		return -EFAULT;
+	if (pool.size > RGA_BUFFER_POOL_SIZE_MAX)
+		return -EFBIG;
+	if (!pool.buffers_ptr)
+		return -EFAULT;
+
+	bytes = sizeof(*buffers) * pool.size;
+	buffers = memdup_user(u64_to_user_ptr(pool.buffers_ptr), bytes);
+	if (IS_ERR(buffers))
+		return PTR_ERR(buffers);
+
+	for (u32 i = 0; i < pool.size; i++) {
+		void *ptr;
+
+		mutex_lock(&session->lock);
+		ptr = idr_remove(&session->imports, buffers[i].handle);
+		mutex_unlock(&session->lock);
+		if (!ptr) {
+			ret = -EINVAL;
+			goto out;
+		}
+		rk_rga_import_put(ptr);
+	}
+
+out:
+	kfree(buffers);
+	return ret;
+}
+
+static long rk_rga_ioctl_request_create(unsigned long arg,
+					struct rk_rga_session *session)
+{
+	__u32 flags;
+	int id;
+
+	if (copy_from_user(&flags, (void __user *)arg, sizeof(flags)))
+		return -EFAULT;
+
+	/* The lock keeps the id from being cancelled before it is returned. */
+	mutex_lock(&session->lock);
+	id = idr_alloc(&session->requests, session, 1, 0, GFP_KERNEL);
+	if (id >= 0 && copy_to_user((void __user *)arg, &id, sizeof(id))) {
+		idr_remove(&session->requests, id);
+		id = -EFAULT;
+	}
+	mutex_unlock(&session->lock);
+
+	return id < 0 ? id : 0;
+}
+
+static int rk_rga_request_check(const struct rga_user_request *user)
+{
+	if (!user->id)
+		return -EINVAL;
+	if (!user->task_ptr)
+		return -EINVAL;
+	if (!user->task_num)
+		return -EINVAL;
+	if (user->task_num > RGA_TASK_NUM_MAX)
+		return -EFBIG;
+	if (user->sync_mode != RGA_BLIT_SYNC &&
+	    user->sync_mode != RGA_BLIT_ASYNC)
+		return -EINVAL;
+
+	return 0;
+}
+
+static int rk_rga_request_ioctl_ret(int ret)
+{
+	return ret ? -EFAULT : 0;
+}
+
+/* CONFIG builds the job only to report what a submit of these tasks would. */
+static long rk_rga_ioctl_request_submit(unsigned long arg,
+					struct rk_rga_session *session,
+					bool run)
+{
+	struct rga_user_request __user *uarg = (void __user *)arg;
+	struct rga_user_request user;
+	struct rk_rga_job *job;
+	struct rga_req *tasks;
+	int ret;
+
+	if (copy_from_user(&user, uarg, sizeof(user)))
+		return -EFAULT;
+
+	ret = rk_rga_request_check(&user);
+	if (ret)
+		return ret;
+
+	tasks = memdup_array_user(u64_to_user_ptr(user.task_ptr), user.task_num,
+				  sizeof(*tasks));
+	if (IS_ERR(tasks))
+		job = ERR_CAST(tasks);
+	else
+		job = rk_rga_job_create(session, &user, tasks, run);
+	if (IS_ERR(job)) {
+		/*
+		 * ABI.rst normalizes preparation failures to the BSP wrapper's
+		 * -EFAULT, which is deliberate and stays. Record the real
+		 * errno first: after the wrapper it is the only thing that
+		 * could have distinguished ~340 rejection causes, and it is
+		 * gone.
+		 */
+		rk_rga_debug_record(session->rga, RK_RGA_DEBUG_REJECT_CONFIG,
+				    NULL, 0, PTR_ERR(job), 0, 0);
+		return -EFAULT;
+	}
+
+	if (run) {
+		ret = rk_rga_job_submit(session, job,
+					(__s32 __user *)&uarg->release_fence_fd);
+		if (ret)
+			rk_rga_debug_record(session->rga,
+					    RK_RGA_DEBUG_REJECT_SUBMIT, NULL,
+					    0, ret, 0, 0);
+	}
+	rk_rga_job_put(job);
+
+	return rk_rga_request_ioctl_ret(ret);
+}
+
+static long rk_rga_ioctl_request_cancel(unsigned long arg,
+					struct rk_rga_session *session)
+{
+	void *found;
+	__u32 id;
+
+	if (copy_from_user(&id, (void __user *)arg, sizeof(id)))
+		return -EFAULT;
+
+	mutex_lock(&session->lock);
+	found = idr_remove(&session->requests, id);
+	mutex_unlock(&session->lock);
+
+	return found ? 0 : -EINVAL;
+}
+
+static long rk_rga_ioctl_get_version(struct rk_rga_service *rga,
+				      unsigned long arg)
+{
+	char version[RGA_VERSION_SIZE] = "0.00";
+	struct rk_rga_hw *hw;
+
+	mutex_lock(&rga->hw_lock);
+	hw = list_first_entry_or_null(&rga->hw_list, struct rk_rga_hw, node);
+	if (hw)
+		snprintf(version, sizeof(version), "%x.%02x",
+			 hw->version.major, hw->version.minor);
+	mutex_unlock(&rga->hw_lock);
+
+	if (copy_to_user((void __user *)arg, version, sizeof(version)))
+		return -EFAULT;
+
+	return 0;
+}
+
+static long rk_rga_ioctl_get_rga2_version(struct rk_rga_service *rga,
+					   unsigned long arg)
+{
+	struct rga_version_t version = {};
+	struct rk_rga_hw *hw;
+	bool found = false;
+
+	mutex_lock(&rga->hw_lock);
+	list_for_each_entry(hw, &rga->hw_list, node) {
+		if (hw->type == RK_RGA_HW_RGA2) {
+			version = hw->version;
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&rga->hw_lock);
+
+	if (!found)
+		return -EFAULT;
+	if (copy_to_user((void __user *)arg, version.str, sizeof(version.str)))
+		return -EFAULT;
+
+	/* BSP/librga compatibility: success is reported as a positive result. */
+	return true;
+}
+
+static long rk_rga_ioctl_get_hw_versions(struct rk_rga_service *rga,
+					  unsigned long arg)
+{
+	struct rga_hw_versions_t versions = {};
+	struct rk_rga_hw *hw;
+
+	mutex_lock(&rga->hw_lock);
+	list_for_each_entry(hw, &rga->hw_list, node)
+		versions.version[versions.size++] = hw->version;
+	mutex_unlock(&rga->hw_lock);
+
+	if (copy_to_user((void __user *)arg, &versions, sizeof(versions)))
+		return -EFAULT;
+
+	return true;
+}
+
+static long rk_rga_ioctl_get_driver_version(unsigned long arg)
+{
+	struct rga_version_t version = {
+		.major = DRIVER_MAJOR_VERISON,
+		.minor = DRIVER_MINOR_VERSION,
+		.revision = DRIVER_REVISION_VERSION,
+	};
+
+	strscpy((char *)version.str, DRIVER_VERSION, sizeof(version.str));
+
+	if (copy_to_user((void __user *)arg, &version, sizeof(version)))
+		return -EFAULT;
+
+	return true;
+}
+
+static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
+			      __u32 sync_mode)
+{
+	const struct rga_user_request request = {
+		.task_num = 1,
+		.sync_mode = sync_mode,
+		.acquire_fence_fd = -1,
+	};
+	struct rga_req __user *uarg = (void __user *)arg;
+	struct rk_rga_job *job;
+	struct rga_req *task;
+	int ret;
+
+	task = memdup_user(uarg, sizeof(*task));
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+
+	job = rk_rga_job_create(session, &request, task, false);
+	if (IS_ERR(job))
+		return PTR_ERR(job);
+
+	ret = rk_rga_job_submit(session, job, &uarg->out_fence_fd);
+	rk_rga_job_put(job);
+
+	return ret;
+}
+
+static long rk_rga_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct rk_rga_session *session = file->private_data;
+
+	if (!session)
+		return -EINVAL;
+
+	atomic_inc(&session->rga->ioctl_count);
+
+	switch (cmd) {
+	case RGA_BLIT_SYNC:
+	case RGA_BLIT_ASYNC:
+		return rk_rga_ioctl_blit(arg, session, cmd);
+	case RGA_CACHE_FLUSH:
+	case RGA_FLUSH:
+	case RGA2_FLUSH:
+	case RGA_GET_RESULT:
+	case RGA2_GET_RESULT:
+		return 0;
+	case RGA_GET_VERSION:
+		return rk_rga_ioctl_get_version(session->rga, arg);
+	case RGA2_GET_VERSION:
+		return rk_rga_ioctl_get_rga2_version(session->rga, arg);
+	case RGA_IOC_GET_HW_VERSION:
+		return rk_rga_ioctl_get_hw_versions(session->rga, arg);
+	case RGA_IOC_GET_DRVIER_VERSION:
+		return rk_rga_ioctl_get_driver_version(arg);
+	case RGA_IOC_IMPORT_BUFFER:
+		return rk_rga_ioctl_import_buffer(arg, session);
+	case RGA_IOC_RELEASE_BUFFER:
+		return rk_rga_ioctl_release_buffer(arg, session);
+	case RGA_IOC_REQUEST_CREATE:
+		return rk_rga_ioctl_request_create(arg, session);
+	case RGA_IOC_REQUEST_SUBMIT:
+		return rk_rga_ioctl_request_submit(arg, session, true);
+	case RGA_IOC_REQUEST_CONFIG:
+		return rk_rga_ioctl_request_submit(arg, session, false);
+	case RGA_IOC_REQUEST_CANCEL:
+		return rk_rga_ioctl_request_cancel(arg, session);
+	case RGA_IMPORT_DMA:
+	case RGA_RELEASE_DMA:
+	default:
+		return -EINVAL;
+	}
+}
+
+static const struct rk_rga_hw_match rk_rga2_match = {
+	.type = RK_RGA_HW_RGA2,
+	.name = "rga2",
+	.version_major = 3,
+	.version_minor = 2,
+	.version_revision = 0x63318,
+	.min_reg_size = RK_RGA2_MIN_REG_SIZE,
+	.quirks = RK_RGA_QUIRK_RGA2_DISABLE_AUTO_RST,
+};
+
+static const struct rk_rga_hw_match rk_rga3_match = {
+	.type = RK_RGA_HW_RGA3,
+	.name = "rga3",
+	.version_major = 3,
+	.version_minor = 0,
+	.version_revision = 0x76831,
+	.min_reg_size = RK_RGA3_MIN_REG_SIZE,
+	.quirks = RK_RGA_QUIRK_RGA3_LOGIC_CLK_ON |
+		  RK_RGA_QUIRK_SHARED_IOMMU_IRQ,
+};
+
+static const struct of_device_id rk_rga_of_match[] = {
+	{ .compatible = "rockchip,rga2", .data = &rk_rga2_match },
+	{ .compatible = "rockchip,rga2_core0", .data = &rk_rga2_match },
+	{ .compatible = "rockchip,rk3588-rga", .data = &rk_rga2_match },
+	{ .compatible = "rockchip,rk3288-rga", .data = &rk_rga2_match },
+	{ .compatible = "rockchip,rga3", .data = &rk_rga3_match },
+	{ .compatible = "rockchip,rga3_core0", .data = &rk_rga3_match },
+	{ .compatible = "rockchip,rga3_core1", .data = &rk_rga3_match },
+	{ .compatible = "rockchip,rk3588-rga3", .data = &rk_rga3_match },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, rk_rga_of_match);
+
+static int rk_rga_hw_detect_version(struct rk_rga_hw *hw, u32 *raw_version)
+{
+	int ret;
+
+	ret = rk_rga_hw_power_on_internal(hw, false);
+	if (ret)
+		return ret;
+
+	*raw_version = rk_rga_read(hw,
+				   hw->type == RK_RGA_HW_RGA3 ?
+				   RK_RGA3_VERSION_NUM : RK_RGA2_VERSION_NUM);
+	rk_rga_hw_power_off(hw);
+
+	return rk_rga_validate_hw_version(hw->match, *raw_version,
+					  &hw->version);
+}
+
+/* What a core needs before it can take jobs, whatever hardware it has. */
+static void rk_rga_hw_state_init(struct rk_rga_hw *hw)
+{
+	refcount_set(&hw->refs, 1);
+	atomic_set(&hw->irq_disable_depth, 0);
+	init_waitqueue_head(&hw->idle);
+	spin_lock_init(&hw->job_lock);
+	mutex_init(&hw->run_lock);
+	INIT_DELAYED_WORK(&hw->timeout_work, rk_rga_hw_timeout_work);
+	INIT_WORK(&hw->iommu_fault_work, rk_rga_hw_iommu_fault_work);
+	INIT_LIST_HEAD(&hw->iommu_fault_events);
+	INIT_LIST_HEAD(&hw->fault_node);
+	INIT_LIST_HEAD(&hw->job_queue);
+	INIT_LIST_HEAD(&hw->node);
+}
+
+static int rk_rga_hw_probe(struct platform_device *pdev)
+{
+	const struct rk_rga_hw_match *match;
+	struct device *dev = &pdev->dev;
+	struct resource *res;
+	struct rk_rga_hw *hw;
+	u32 raw_version = 0;
+	unsigned long irq_flags;
+	int irq;
+	int ret;
+
+	match = of_device_get_match_data(dev);
+	if (!match)
+		return -EINVAL;
+
+	hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
+	if (!hw)
+		return -ENOMEM;
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	ret = rk_rga_validate_mmio_size(match->min_reg_size,
+					res ? resource_size(res) : 0);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "%s register window is missing or too small\n",
+				     match->name);
+
+	hw->regs = devm_ioremap_resource(dev, res);
+	if (IS_ERR(hw->regs))
+		return PTR_ERR(hw->regs);
+
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return irq;
+	hw->irq = irq;
+
+	ret = rk_rga_validate_clock_count(devm_clk_bulk_get_all(dev,
+								&hw->clks));
+	if (ret < 0)
+		return ret;
+	hw->num_clks = ret;
+
+	hw->resets = devm_reset_control_array_get_optional_exclusive(dev);
+	if (IS_ERR(hw->resets))
+		return PTR_ERR(hw->resets);
+
+	hw->dev = dev;
+	hw->rga = &rk_rga;
+	hw->type = match->type;
+	hw->match = match;
+	ret = rk_rga_hw_reset_controls(hw);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to reset %s hardware\n",
+				     match->name);
+
+	ret = dma_set_mask(dev, hw->type == RK_RGA_HW_RGA3 ?
+			   DMA_BIT_MASK(40) : DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	ret = dma_set_coherent_mask(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	/*
+	 * RGA2's internal MMU consumes page-granular entries. Preserve a
+	 * USERPTR segment's page offset when SWIOTLB bounces it, so adjacent
+	 * source pages still end and begin on RGA2 page-table boundaries.
+	 */
+	if (hw->type == RK_RGA_HW_RGA2)
+		dma_set_min_align_mask(dev,
+				       rk_rga_hw_min_dma_align_mask(hw->type));
+
+	if (hw->type == RK_RGA_HW_RGA2) {
+		size_t sink_size = RK_RGA2_MMU_SINK_PAGES * PAGE_SIZE;
+
+		hw->rga2_mmu_sink = dmam_alloc_coherent(dev, sink_size,
+							&hw->rga2_mmu_sink_dma,
+							GFP_KERNEL);
+		if (!hw->rga2_mmu_sink)
+			return -ENOMEM;
+		if (upper_32_bits(hw->rga2_mmu_sink_dma + sink_size - 1))
+			return dev_err_probe(dev, -EOVERFLOW,
+					     "RGA2 MMU sink above 4 GiB\n");
+		memset(hw->rga2_mmu_sink, RK_RGA2_MMU_SINK_POISON, sink_size);
+	}
+
+	/*
+	 * Contiguous dma-buf imports routinely exceed the 64 KiB default
+	 * segment size; leaving it in place makes dma_map_sgtable() refuse to
+	 * merge a multi-entry table into the single IOVA span the import path
+	 * requires (and trips DMA-debug on any single span above 64 KiB).
+	 * Advertise a 4 GiB segment ceiling instead.
+	 */
+	dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
+
+	if (hw->type == RK_RGA_HW_RGA3)
+		rk_rga_set_iommu_dma_limit(dev);
+
+	rk_rga_hw_state_init(hw);
+	platform_set_drvdata(pdev, hw);
+
+	hw->iommu_node = of_parse_phandle(dev->of_node, "iommus", 0);
+	if (hw->iommu_node) {
+		ret = devm_add_action_or_reset(dev, rk_rga_of_node_put,
+					       hw->iommu_node);
+		if (ret)
+			return ret;
+	}
+	/*
+	 * RK3588 RGA3 shares its level IRQ with the external IOMMU. The hard
+	 * handler clears RGA status before waking the completion thread, so
+	 * masking the entire shared line until that thread exits is unnecessary
+	 * and conflicts with rockchip-iommu's non-oneshot IRQ registration.
+	 */
+	irq_flags = rk_rga_irq_flags(match->quirks);
+
+	ret = devm_request_threaded_irq(dev, hw->irq, rk_rga_irq_handler,
+					rk_rga_irq_thread, irq_flags,
+					dev_name(dev), hw);
+	if (ret)
+		return ret;
+	hw->irq_registered = true;
+
+	pm_runtime_enable(dev);
+	ret = rk_rga_hw_detect_version(hw, &raw_version);
+	if (ret) {
+		pm_runtime_disable(dev);
+		if (ret == -ENODEV)
+			return dev_err_probe(dev, ret,
+				"unsupported %s hardware version %#010x (%s)\n",
+				match->name, raw_version,
+				(char *)hw->version.str);
+		return dev_err_probe(dev, ret,
+				     "failed to read %s hardware version\n",
+				     match->name);
+	}
+
+	ret = rk_rga_iommu_register_fault_handler(hw);
+	if (ret) {
+		pm_runtime_disable(dev);
+		return ret;
+	}
+
+	mutex_lock(&hw->rga->hw_lock);
+	hw->core_mask =
+		rk_rga_find_free_core_mask(&hw->rga->hw_list, hw->type);
+	if (!hw->core_mask) {
+		mutex_unlock(&hw->rga->hw_lock);
+		ret = -ENOSPC;
+		goto err_unregister_fault_handler;
+	}
+	hw->index = __ffs(hw->core_mask);
+	list_add_tail(&hw->node, &hw->rga->hw_list);
+	hw->rga->hw_count++;
+	mutex_unlock(&hw->rga->hw_lock);
+
+	dev_info(dev,
+		 "registered %s %s core %d mask %#x irq %d clocks %d\n",
+		 match->name, (char *)hw->version.str, hw->index,
+		 hw->core_mask, hw->irq, hw->num_clks);
+
+	return 0;
+
+err_unregister_fault_handler:
+	while (rk_rga_iommu_unregister_fault_handler(hw))
+		msleep(1000);
+	cancel_work_sync(&hw->iommu_fault_work);
+	pm_runtime_disable(dev);
+
+	return dev_err_probe(dev, ret, "no free public core slot\n");
+}
+
+static void rk_rga_hw_remove(struct platform_device *pdev)
+{
+	struct rk_rga_hw *hw = platform_get_drvdata(pdev);
+	unsigned long flags;
+	unsigned int stop_attempt = 0;
+	int stop_ret;
+
+	mutex_lock(&hw->rga->hw_lock);
+	spin_lock_irqsave(&hw->job_lock, flags);
+	hw->removing = true;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+	list_del_init(&hw->node);
+	hw->rga->hw_count--;
+	mutex_unlock(&hw->rga->hw_lock);
+
+	rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -ENODEV);
+	do {
+		stop_ret = rk_rga_hw_abort_jobs(hw, -ENODEV);
+		if (stop_ret) {
+			if (!(stop_attempt++ % 10))
+				dev_crit(hw->dev,
+					 "unbind retrying: active DMA is not yet stopped or isolated: %d\n",
+					 stop_ret);
+			msleep(1000);
+		}
+	} while (stop_ret);
+	while ((stop_ret = rk_rga_iommu_unregister_fault_handler(hw))) {
+		if (!(stop_attempt++ % 10))
+			dev_crit(hw->dev,
+				 "unbind retrying until IOMMU callback ownership is released: %d\n",
+				 stop_ret);
+		msleep(1000);
+	}
+	cancel_work_sync(&hw->iommu_fault_work);
+	wait_event(hw->idle, rk_rga_hw_unreferenced(hw));
+	/* The fail-fast handler makes balancing safe before devres frees the IRQ. */
+	rk_rga_hw_restore_irq_depth(hw);
+	devm_free_irq(&pdev->dev, hw->irq, hw);
+	hw->irq_registered = false;
+	pm_runtime_disable(&pdev->dev);
+}
+
+static bool rk_rga_hw_suspend_busy(struct rk_rga_hw *hw)
+{
+	unsigned long flags;
+	bool busy;
+
+	mutex_lock(&hw->run_lock);
+	spin_lock_irqsave(&hw->job_lock, flags);
+	busy = rk_rga_hw_active_job_locked(hw) || hw->queued_jobs ||
+	       hw->regs_live_count;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+	mutex_unlock(&hw->run_lock);
+
+	return busy;
+}
+
+static int rk_rga_hw_suspend(struct device *dev)
+{
+	struct rk_rga_hw *hw = dev_get_drvdata(dev);
+	int ret;
+
+	if (!hw)
+		return 0;
+
+	/*
+	 * Close the dispatch gate before proving the core idle.  Work that
+	 * becomes runnable from here on parks on the queue: it either turns
+	 * a busy check below into -EBUSY or waits for resume.
+	 */
+	WRITE_ONCE(hw->suspended, true);
+	if (rk_rga_hw_suspend_busy(hw)) {
+		ret = -EBUSY;
+		goto restore_admission;
+	}
+
+	rk_rga_hw_cancel_timeout_sync(hw);
+	flush_work(&hw->iommu_fault_work);
+	if (hw->iommu_fault_handler_registered) {
+		ret = rockchip_iommu_sync_fault_handler(hw->dev);
+		if (ret)
+			goto restore_admission;
+		flush_work(&hw->iommu_fault_work);
+	}
+	/* A callback already in flight may have published work after snapshot 1. */
+	if (rk_rga_hw_suspend_busy(hw)) {
+		ret = -EBUSY;
+		goto restore_admission;
+	}
+
+	ret = rk_rga_iommu_unregister_fault_handler(hw);
+	if (ret) {
+		rk_rga_hw_mark_recovery_failed(hw, ret);
+		goto restore_admission;
+	}
+	hw->suspend_fault_handler_unregistered = true;
+	hw->suspend_irq_disabled = rk_rga_hw_disable_irq(hw);
+	ret = pm_runtime_force_suspend(dev);
+	if (ret) {
+		int register_ret;
+
+		rk_rga_hw_enable_irq(hw, hw->suspend_irq_disabled);
+		hw->suspend_irq_disabled = false;
+		register_ret = rk_rga_iommu_register_fault_handler(hw);
+		if (!register_ret)
+			hw->suspend_fault_handler_unregistered = false;
+		else
+			rk_rga_hw_mark_recovery_failed(hw, register_ret);
+		goto restore_admission;
+	}
+
+	return 0;
+
+restore_admission:
+	WRITE_ONCE(hw->suspended, false);
+	/* Starts parked work; a core quarantined above fails it instead. */
+	rk_rga_hw_dispatch(hw);
+	return ret;
+}
+
+static int rk_rga_hw_resume(struct device *dev)
+{
+	struct rk_rga_hw *hw = dev_get_drvdata(dev);
+	unsigned long flags;
+	int ret;
+
+	if (!hw)
+		return 0;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret) {
+		rk_rga_hw_fail_resume(hw);
+		return ret;
+	}
+	if (hw->suspend_fault_handler_unregistered) {
+		ret = rk_rga_iommu_register_fault_handler(hw);
+		if (ret) {
+			rk_rga_hw_mark_recovery_failed(hw, ret);
+			rk_rga_hw_fail_resume(hw);
+			return ret;
+		}
+		hw->suspend_fault_handler_unregistered = false;
+	}
+	rk_rga_hw_enable_irq(hw, hw->suspend_irq_disabled);
+	hw->suspend_irq_disabled = false;
+	spin_lock_irqsave(&hw->job_lock, flags);
+	hw->resume_failed = false;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+	WRITE_ONCE(hw->suspended, false);
+	/* Starts the work that parked while the core slept. */
+	rk_rga_hw_dispatch(hw);
+
+	return 0;
+}
+
+static void rk_rga_hw_shutdown(struct platform_device *pdev)
+{
+	struct rk_rga_hw *hw = platform_get_drvdata(pdev);
+	unsigned long flags;
+	unsigned int stop_attempt = 0;
+	int ret;
+
+	if (!hw)
+		return;
+
+	spin_lock_irqsave(&hw->job_lock, flags);
+	hw->removing = true;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+	rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -ESHUTDOWN);
+
+	do {
+		ret = rk_rga_hw_abort_jobs(hw, -ESHUTDOWN);
+		if (ret) {
+			if (!(stop_attempt++ % 10))
+				dev_crit(hw->dev,
+					 "shutdown retrying until active DMA is stopped or isolated: %d\n",
+					 ret);
+			msleep(1000);
+		}
+	} while (ret);
+
+	rk_rga_hw_disable_irq(hw);
+	while ((ret = rk_rga_iommu_unregister_fault_handler(hw))) {
+		if (!(stop_attempt++ % 10))
+			dev_crit(hw->dev,
+				 "shutdown retrying until IOMMU callback ownership is released: %d\n",
+				 ret);
+		msleep(1000);
+	}
+	cancel_work_sync(&hw->iommu_fault_work);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(rk_rga_hw_pm_ops,
+				rk_rga_hw_suspend, rk_rga_hw_resume);
+
+static struct platform_driver rk_rga_platform_driver = {
+	.probe = rk_rga_hw_probe,
+	.remove = rk_rga_hw_remove,
+	.shutdown = rk_rga_hw_shutdown,
+	.driver = {
+		.name = "rockchip-rga-rewrite",
+		.of_match_table = rk_rga_of_match,
+		.pm = pm_ptr(&rk_rga_hw_pm_ops),
+	},
+};
+
+static int rk_rga_open(struct inode *inode, struct file *file)
+{
+	struct rk_rga_session *session;
+
+	session = kzalloc(sizeof(*session), GFP_KERNEL);
+	if (!session)
+		return -ENOMEM;
+
+	rk_rga_session_init(session, &rk_rga);
+	rk_rga_session_link(session);
+	file->private_data = session;
+
+	return nonseekable_open(inode, file);
+}
+
+static bool rk_rga_session_jobs_empty(struct rk_rga_session *session)
+{
+	unsigned long flags;
+	bool empty;
+
+	spin_lock_irqsave(&session->job_lock, flags);
+	empty = list_empty(&session->jobs);
+	spin_unlock_irqrestore(&session->job_lock, flags);
+
+	return empty;
+}
+
+static int rk_rga_release(struct inode *inode, struct file *file)
+{
+	struct rk_rga_session *session = file->private_data;
+	struct rk_rga_import *import;
+	int id;
+
+	if (!session)
+		return 0;
+
+	rk_rga_session_unlink(session);
+	rk_rga_session_mark_closing(session);
+	wait_event(session->job_wait,
+		   rk_rga_session_dispatches_idle(session));
+
+	rk_rga_session_abort_pending_acquire_jobs(session, 0, -EFAULT);
+	rk_rga_session_abort_hw_jobs(session, -EFAULT);
+	wait_event(session->job_wait, rk_rga_session_jobs_empty(session));
+
+	idr_for_each_entry(&session->imports, import, id)
+		rk_rga_import_put(import);
+	idr_destroy(&session->imports);
+	idr_destroy(&session->requests);
+	kfree(session);
+	file->private_data = NULL;
+
+	return 0;
+}
+
+static const struct file_operations rk_rga_fops = {
+	.owner		= THIS_MODULE,
+	.open		= rk_rga_open,
+	.release	= rk_rga_release,
+	.unlocked_ioctl	= rk_rga_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl	= rk_rga_ioctl,
+#endif
+	.llseek		= noop_llseek,
+};
+
+static void
+rk_rga_debugfs_create_core_counts(const char *prefix,
+				  atomic_t counters[RK_RGA_CORE_COUNTER_COUNT])
+{
+	static const char * const core_names[RK_RGA_CORE_COUNTER_COUNT] = {
+		"rga3_core0",
+		"rga3_core1",
+		"rga2_core0",
+		"rga2_core1",
+	};
+	char name[48];
+
+	for (u32 i = 0; i < ARRAY_SIZE(core_names); i++) {
+		snprintf(name, sizeof(name), "%s_%s_count", prefix,
+			 core_names[i]);
+		debugfs_create_atomic_t(name, 0444, rk_rga.debugfs_root,
+					&counters[i]);
+	}
+}
+
+static void
+rk_rga_debugfs_create_core_times(const char *prefix,
+				 atomic64_t counters[RK_RGA_CORE_COUNTER_COUNT])
+{
+	static const char * const core_names[RK_RGA_CORE_COUNTER_COUNT] = {
+		"rga3_core0",
+		"rga3_core1",
+		"rga2_core0",
+		"rga2_core1",
+	};
+	char name[48];
+
+	for (u32 i = 0; i < ARRAY_SIZE(core_names); i++) {
+		snprintf(name, sizeof(name), "%s_%s", prefix,
+			 core_names[i]);
+		rk_rga_debugfs_create_atomic64(name, &counters[i]);
+	}
+}
+
+static int rk_rga_debug_events_show(struct seq_file *sf, void *unused)
+{
+	struct rk_rga_service *rga = sf->private;
+	struct rk_rga_debug_event *snapshot;
+	unsigned long flags;
+	u32 count;
+	u32 head;
+	u32 i;
+
+	if (!rga->debug_events)
+		return 0;
+
+	/*
+	 * Copy under the lock and format outside it: the ring is written from
+	 * hard-IRQ context, and seq_printf() into a userspace-sized buffer is
+	 * not something to do with a raw spinlock held.
+	 */
+	snapshot = kcalloc(RK_RGA_DEBUG_EVENT_COUNT, sizeof(*snapshot),
+			   GFP_KERNEL);
+	if (!snapshot)
+		return -ENOMEM;
+
+	raw_spin_lock_irqsave(&rga->debug_lock, flags);
+	count = rga->debug_event_count;
+	head = rga->debug_event_head;
+	memcpy(snapshot, rga->debug_events,
+	       RK_RGA_DEBUG_EVENT_COUNT * sizeof(*snapshot));
+	raw_spin_unlock_irqrestore(&rga->debug_lock, flags);
+
+	seq_puts(sf,
+		 "seq\ttime_ns\tevent\tresult\trga3\trga2\ttask\trender\tjob\tsession\thw\n");
+	for (i = 0; i < count; i++) {
+		u32 idx = (head + RK_RGA_DEBUG_EVENT_COUNT - count + i) %
+			  RK_RGA_DEBUG_EVENT_COUNT;
+		struct rk_rga_debug_event *e = &snapshot[idx];
+
+		seq_printf(sf,
+			   "%llu\t%llu\t%s\t%d\t%d\t%d\t%u\t%u\t%p\t%p\t%s\n",
+			   e->seq, e->timestamp_ns,
+			   rk_rga_debug_event_name(e->type), e->result,
+			   e->rga3_result, e->rga2_result, e->task_index,
+			   e->render_mode, e->job, e->session,
+			   e->hw_name[0] ? e->hw_name : "-");
+	}
+	kfree(snapshot);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(rk_rga_debug_events);
+
+static void rk_rga_debugfs_create_route_b(void)
+{
+	struct dentry *dir;
+
+	dir = debugfs_create_dir("route_b", rk_rga.debugfs_root);
+	debugfs_create_atomic_t("attempt", 0444, dir,
+				&rk_rga.route_b_attempt_count);
+	debugfs_create_atomic_t("ok", 0444, dir, &rk_rga.route_b_ok_count);
+	debugfs_create_atomic_t("active", 0444, dir,
+				&rk_rga.route_b_active_count);
+	debugfs_create_bool("force_remap", 0600, dir, &rk_rga.route_b_force_remap);
+}
+
+static int rk_rga_runtime_register(void)
+{
+	int ret;
+
+	rk_rga_service_state_init(&rk_rga);
+
+	/*
+	 * Allocated before the platform driver so a core probing immediately
+	 * can already record. A failure here is not fatal: rk_rga_debug_record()
+	 * tolerates a NULL ring and the driver simply runs without rejection
+	 * diagnostics.
+	 */
+	rk_rga.debug_events = kcalloc(RK_RGA_DEBUG_EVENT_COUNT,
+				      sizeof(*rk_rga.debug_events), GFP_KERNEL);
+
+	ret = platform_driver_register(&rk_rga_platform_driver);
+	if (ret) {
+		kfree(rk_rga.debug_events);
+		rk_rga.debug_events = NULL;
+		return ret;
+	}
+
+	rk_rga.miscdev.minor = MISC_DYNAMIC_MINOR;
+	rk_rga.miscdev.name = "rga";
+	rk_rga.miscdev.fops = &rk_rga_fops;
+
+	ret = misc_register(&rk_rga.miscdev);
+	if (ret)
+		goto err_unregister_platform;
+
+	rk_rga.debugfs_root = debugfs_create_dir("rk_rga_rewrite", NULL);
+	debugfs_create_file("events", 0444, rk_rga.debugfs_root, &rk_rga,
+			    &rk_rga_debug_events_fops);
+	debugfs_create_u32("trace_mask", 0644, rk_rga.debugfs_root,
+			   &rk_rga.debug_trace_mask);
+	debugfs_create_u32("hw_count", 0444, rk_rga.debugfs_root,
+			   &rk_rga.hw_count);
+	debugfs_create_atomic_t("ioctl_count", 0444, rk_rga.debugfs_root,
+				&rk_rga.ioctl_count);
+	debugfs_create_atomic_t("import_count", 0444, rk_rga.debugfs_root,
+				&rk_rga.import_count);
+	debugfs_create_atomic_t("prepared_job_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.prepared_job_count);
+	debugfs_create_atomic_t("release_fence_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.release_fence_count);
+	debugfs_create_atomic_t("completed_job_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.completed_job_count);
+	debugfs_create_atomic_t("scheduled_job_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.scheduled_job_count);
+	rk_rga_debugfs_create_core_counts("scheduled",
+					  rk_rga.scheduled_core_count);
+	debugfs_create_atomic_t("dispatched_job_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.dispatched_job_count);
+	rk_rga_debugfs_create_core_counts("dispatched",
+					  rk_rga.dispatched_core_count);
+	debugfs_create_atomic_t("started_job_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.started_job_count);
+	rk_rga_debugfs_create_core_counts("started",
+					  rk_rga.started_core_count);
+	rk_rga_debugfs_create_atomic64("hw_total_ns", &rk_rga.hw_total_ns);
+	rk_rga_debugfs_create_atomic64("hw_max_ns", &rk_rga.hw_max_ns);
+	rk_rga_debugfs_create_core_times("hw_total_ns",
+					 rk_rga.hw_total_core_ns);
+	rk_rga_debugfs_create_core_times("hw_max_ns",
+					 rk_rga.hw_max_core_ns);
+	debugfs_create_atomic_t("cmd_alloc_count", 0444, rk_rga.debugfs_root,
+				&rk_rga.cmd_alloc_count);
+	debugfs_create_atomic_t("power_cycle_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.power_cycle_count);
+	debugfs_create_atomic_t("irq_count", 0444, rk_rga.debugfs_root,
+				&rk_rga.irq_count);
+	debugfs_create_atomic_t("irq_thread_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.irq_thread_count);
+	debugfs_create_atomic_t("irq_error_count", 0444, rk_rga.debugfs_root,
+				&rk_rga.irq_error_count);
+	debugfs_create_atomic_t("irq_spurious_count", 0444, rk_rga.debugfs_root,
+				&rk_rga.irq_spurious_count);
+	debugfs_create_atomic_t("misaligned_base_reject_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.misaligned_base_reject_count);
+	debugfs_create_atomic_t("rga2_mmu_sink_hit_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.rga2_mmu_sink_hit_count);
+	debugfs_create_atomic_t("rga2_config_error_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.rga2_config_error_count);
+	debugfs_create_atomic_t("rga2_last_config_intr", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.rga2_last_config_intr);
+	debugfs_create_atomic_t("rga2_last_parse_status", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.rga2_last_parse_status);
+	debugfs_create_atomic_t("timeout_count", 0444, rk_rga.debugfs_root,
+				&rk_rga.timeout_count);
+	debugfs_create_atomic_t("iommu_fault_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.iommu_fault_count);
+	debugfs_create_atomic_t("iommu_refresh_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.iommu_refresh_count);
+	debugfs_create_atomic_t("recovery_failure_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.recovery_failure_count);
+	rk_rga_debugfs_create_route_b();
+	debugfs_create_atomic_t("dmabuf_rga2_map_failure_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.dmabuf_rga2_map_failure_count);
+	debugfs_create_atomic_t("dmabuf_rga2_reroute_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.dmabuf_rga2_reroute_count);
+	debugfs_create_atomic_t("userptr_rga2_map_attempt_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.userptr_rga2_map_attempt_count);
+	debugfs_create_atomic_t("userptr_rga2_map_failure_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.userptr_rga2_map_failure_count);
+	debugfs_create_atomic_t("userptr_rga2_mmu_mapping_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.userptr_rga2_mmu_mapping_count);
+	debugfs_create_atomic_t("userptr_rga2_mmu_prepare_failure_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.userptr_rga2_mmu_prepare_failure_count);
+	debugfs_create_atomic_t("shadow_head_active_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.shadow_head_active_count);
+	debugfs_create_atomic_t("shadow_tail_active_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.shadow_tail_active_count);
+	debugfs_create_atomic_t("shadow_setup_failure_count", 0444,
+				rk_rga.debugfs_root,
+				&rk_rga.shadow_setup_failure_count);
+	rk_rga_debugfs_create_atomic64("shadow_copy_to_bytes",
+				       &rk_rga.shadow_copy_to_bytes);
+	rk_rga_debugfs_create_atomic64("shadow_copy_from_bytes",
+				       &rk_rga.shadow_copy_from_bytes);
+	debugfs_create_atomic_t("unsupported_count", 0444, rk_rga.debugfs_root,
+				&rk_rga.unsupported_count);
+
+	pr_info("registered /dev/rga (%s), hw_count=%u\n",
+		RK_RGA_REWRITE_VERSION, rk_rga.hw_count);
+
+	rk_rga_runtime_registered = true;
+	return 0;
+
+err_unregister_platform:
+	platform_driver_unregister(&rk_rga_platform_driver);
+	kfree(rk_rga.debug_events);
+	rk_rga.debug_events = NULL;
+	return ret;
+}
+
+static void rk_rga_runtime_unregister(void)
+{
+	if (!rk_rga_runtime_registered)
+		return;
+
+	rk_rga_runtime_registered = false;
+	debugfs_remove_recursive(rk_rga.debugfs_root);
+	misc_deregister(&rk_rga.miscdev);
+	platform_driver_unregister(&rk_rga_platform_driver);
+	/* After the driver is gone nothing can reach the ring. */
+	kfree(rk_rga.debug_events);
+	rk_rga.debug_events = NULL;
+}
+
+static int __init rk_rga_init(void)
+{
+	return rk_rga_runtime_register();
+}
+
+static void __exit rk_rga_exit(void)
+{
+	rk_rga_runtime_unregister();
+}
+
+module_init(rk_rga_init);
+module_exit(rk_rga_exit);
+
+MODULE_IMPORT_NS("DMA_BUF");
+MODULE_DESCRIPTION("Minimal Rockchip RGA compatibility rewrite");
+MODULE_AUTHOR("Yi Ding <yi.s.ding@gmail.com>");
+MODULE_LICENSE("GPL");
+MODULE_VERSION(RK_RGA_REWRITE_VERSION);
+
+#if IS_ENABLED(CONFIG_ROCKCHIP_RGA_REWRITE_KUNIT_TEST)
+
 
 /* The types of core that can run one task of a synthetic job. */
 static int rk_rga_kunit_task_type_mask(struct rk_rga_job *job, u32 task_index,
@@ -8152,42 +12991,6 @@ static struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 	return job;
 }
 
-static void
-rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
-			     const struct rk_rga2_format_info *fmt,
-			     const struct rk_rga_transform *transform,
-			     u32 stride, u32 uv_stride,
-			     __u64 *y_addr, __u64 *u_addr, __u64 *v_addr);
-static int rk_rga_task_plan_build(struct rk_rga_job *job,
-				  enum rk_rga_hw_type hw_type);
-static void rk_rga_job_emit_cmd(struct rk_rga_job *job);
-static void rk_rga2_emit_mmu(struct rk_rga_job *job);
-static u32 rk_rga2_alpha_bitmap_ctrl1(void);
-static u32 rk_rga2_osd_alpha_ctrl1(void);
-static u32 rk_rga2_pack_nn_quantize(__s16 r, __s16 g, __s16 b);
-static int rk_rga2_validate_bitblt(const struct rga_req *task,
-				   struct rk_rga2_bitblt_profile *profile);
-static int rk_rga3_validate_bitblt(const struct rga_req *task,
-				   struct rk_rga3_bitblt_profile *profile);
-static int rk_rga_request_check(const struct rga_user_request *user);
-static int rk_rga_request_ioctl_ret(int ret);
-static int rk_rga_import_one(struct rk_rga_session *session,
-			     struct rga_external_buffer *buffer,
-			     struct rk_rga_import **import_out);
-static void rk_rga_hw_state_init(struct rk_rga_hw *hw);
-static struct rk_rga_hw *
-rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start);
-static u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
-				      enum rk_rga_hw_type type);
-static void rk_rga_hw_enqueue_job_locked(struct rk_rga_hw *hw,
-					 struct rk_rga_job *job);
-static bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
-					 struct rk_rga_session *session,
-					 int result, int *stop_ret);
-static struct rk_rga_hw *
-rk_rga_iommu_find_fault_hw(struct list_head *fault_hws,
-			   struct iommu_domain *domain,
-			   struct device *iommu_dev);
 
 /* Plan the synthetic request as it stands now, emit it, drop the plan. */
 static int rk_rga_kunit_emit_on(struct rk_rga_job *job,
@@ -8419,27 +13222,6 @@ static struct rga_req rk_rga_fill_task(u32 core)
 
 static DEFINE_SPINLOCK(rk_rga_kunit_fence_lock);
 
-static long rk_rga_ioctl_get_version(struct rk_rga_service *rga,
-				      unsigned long arg);
-static long rk_rga_ioctl_get_rga2_version(struct rk_rga_service *rga,
-					   unsigned long arg);
-static long rk_rga_ioctl_get_hw_versions(struct rk_rga_service *rga,
-					  unsigned long arg);
-static long rk_rga_ioctl_get_driver_version(unsigned long arg);
-static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
-			      __u32 sync_mode);
-static long rk_rga_ioctl_request_create(unsigned long arg,
-					struct rk_rga_session *session);
-static long rk_rga_ioctl_request_cancel(unsigned long arg,
-					struct rk_rga_session *session);
-static long rk_rga_ioctl_request_submit(unsigned long arg,
-					struct rk_rga_session *session,
-					bool run);
-static long rk_rga_ioctl_import_buffer(unsigned long arg,
-				       struct rk_rga_session *session);
-static long rk_rga_ioctl_release_buffer(unsigned long arg,
-					struct rk_rga_session *session);
-static long rk_rga_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 
 struct rk_rga_kunit_sync_ioctl {
 	struct work_struct work;
@@ -16779,10 +21561,6 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 			-EOPNOTSUPP);
 }
 
-static int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp);
-static int rk_rga2_check_scale(const struct rga_req *task);
-static void rk_rga2_scale_factor(u32 src, u32 dst, u8 interp, u32 *mode,
-				 u32 *factor, bool *filter, u32 *active_src);
 
 static void rk_rga2_bilinear_downscale_gate_kunit(struct kunit *test)
 {
@@ -18865,4864 +23643,3 @@ static struct kunit_suite rk_rga_rewrite_test_suite = {
 
 kunit_test_suite(rk_rga_rewrite_test_suite);
 #endif
-
-static int rk_rga2_validate_image(const struct rga_img_info_t *img,
-				  const struct rk_rga2_format_info *fmt,
-				  bool write, struct rk_rga_img_layout *layout);
-
-static int
-rk_rga2_validate_fill_csc(const struct rga_req *task,
-			  const struct rk_rga2_format_info *dst_fmt)
-{
-	u8 mode = task->yuv2rgb_mode;
-
-	if (!dst_fmt->yuv)
-		return mode || task->full_csc.flag ? -EOPNOTSUPP : 0;
-	if (!mode)
-		return task->full_csc.flag ? 0 : -EOPNOTSUPP;
-	if (mode & ~GENMASK(4, 2))
-		return -EOPNOTSUPP;
-	if (!((mode >> 2) & 0x3))
-		return -EOPNOTSUPP;
-
-	return 0;
-}
-
-static int rk_rga2_validate_color_fill(const struct rga_req *task,
-				       struct rk_rga2_fill_profile *profile)
-{
-	int ret;
-
-	if (task->render_mode != RK_RGA_RENDER_COLOR_FILL)
-		return -EOPNOTSUPP;
-	if (task->color_fill_mode)
-		return -EOPNOTSUPP;
-	if (task->src.yrgb_addr || task->src.uv_addr || task->src.v_addr)
-		return -EOPNOTSUPP;
-	if (task->pat.yrgb_addr || task->pat.uv_addr || task->pat.v_addr)
-		return -EOPNOTSUPP;
-	if (task->rop_mask_addr || task->LUT_addr || task->bsfilter_flag ||
-	    task->color_key_min || task->color_key_max)
-		return -EOPNOTSUPP;
-	if (task->alpha_rop_flag || task->PD_mode ||
-	    task->feature.global_alpha_en)
-		return -EOPNOTSUPP;
-	if (!rk_rga2_transform_is_identity(task))
-		return -EOPNOTSUPP;
-	if (task->mosaic_info.enable || task->osd_info.enable ||
-	    task->gauss_config.size)
-		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_full_csc(task);
-	if (ret)
-		return ret;
-	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
-		return -EOPNOTSUPP;
-
-	ret = rk_rga2_format_info(task->dst.format, true, &profile->dst_fmt);
-	if (ret)
-		return ret;
-	if (profile->dst_fmt.y4_lut)
-		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_fill_csc(task, &profile->dst_fmt);
-	if (ret)
-		return ret;
-
-	return rk_rga2_validate_image(&task->dst, &profile->dst_fmt, true,
-				      &profile->dst_layout);
-}
-
-static int rk_rga2_palette_source_mode(const struct rga_req *task)
-{
-	u8 expected;
-
-	switch (task->src.format) {
-	case RK_RGA_FORMAT_BPP1:
-		expected = 0;
-		break;
-	case RK_RGA_FORMAT_BPP2:
-		expected = 1;
-		break;
-	case RK_RGA_FORMAT_BPP4:
-		expected = 2;
-		break;
-	case RK_RGA_FORMAT_BPP8:
-	case RK_RGA_FORMAT_YCBCR_400:
-		expected = 3;
-		break;
-	default:
-		return -EOPNOTSUPP;
-	}
-
-	if (task->palette_mode != expected)
-		return -EOPNOTSUPP;
-
-	return 0;
-}
-
-static int rk_rga2_validate_color_palette(const struct rga_req *task,
-					  struct rk_rga2_palette_profile *profile)
-{
-	int ret;
-
-	if (task->render_mode != RK_RGA_RENDER_COLOR_PALETTE)
-		return -EOPNOTSUPP;
-	if (task->rop_mask_addr || task->LUT_addr || task->bsfilter_flag ||
-	    task->color_key_min || task->color_key_max)
-		return -EOPNOTSUPP;
-	if (task->alpha_rop_flag || task->PD_mode ||
-	    task->feature.global_alpha_en || task->rop_code ||
-	    task->alpha_rop_mode)
-		return -EOPNOTSUPP;
-	if (task->src.rd_mode && task->src.rd_mode != RK_RGA_RASTER_MODE)
-		return -EOPNOTSUPP;
-	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
-		return -EOPNOTSUPP;
-	if (!rk_rga2_transform_is_identity(task))
-		return -EOPNOTSUPP;
-	if (task->interp.horiz || task->interp.verti)
-		return -EOPNOTSUPP;
-	if (task->yuv2rgb_mode || task->full_csc.flag)
-		return -EOPNOTSUPP;
-	if (task->mosaic_info.enable || task->osd_info.enable ||
-	    task->gauss_config.size)
-		return -EOPNOTSUPP;
-	if (task->src.act_w != task->dst.act_w ||
-	    task->src.act_h != task->dst.act_h)
-		return -EOPNOTSUPP;
-	if (rk_rga2_palette_source_mode(task))
-		return -EOPNOTSUPP;
-	if (rk_rga_img_has_addr(&task->pat) &&
-	    (task->pat.format != RK_RGA_FORMAT_RGBA_8888 ||
-	     (task->pat.rd_mode && task->pat.rd_mode != RK_RGA_RASTER_MODE) ||
-	     task->pat.x_offset || task->pat.y_offset ||
-	     task->pat.act_w != 16 || task->pat.act_h != 16 ||
-	     task->pat.vir_w < 16 || task->pat.vir_h < 16))
-		return -EOPNOTSUPP;
-
-	ret = rk_rga2_format_info(task->dst.format, true, &profile->dst_fmt);
-	if (ret)
-		return ret;
-	if (profile->dst_fmt.yuv || profile->dst_fmt.yuv400)
-		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_image(&task->src, &(struct rk_rga2_format_info) {
-		.hw_format = 0xf,
-		.pixel_width = 1,
-		.x_div = 1,
-		.y_div = 1,
-	}, false, &profile->src_layout);
-	if (ret)
-		return ret;
-
-	return rk_rga2_validate_image(&task->dst, &profile->dst_fmt, true,
-				      &profile->dst_layout);
-}
-
-static int rk_rga2_validate_update_palette(const struct rga_req *task)
-{
-	if (task->render_mode != RK_RGA_RENDER_UPDATE_PALETTE)
-		return -EOPNOTSUPP;
-	if (task->palette_mode > 3)
-		return -EOPNOTSUPP;
-	if (task->fading.g != 0xff)
-		return -EOPNOTSUPP;
-	if (!rk_rga_img_has_addr(&task->pat))
-		return -EINVAL;
-	if (task->src.yrgb_addr || task->src.uv_addr || task->src.v_addr ||
-	    task->dst.yrgb_addr || task->dst.uv_addr || task->dst.v_addr)
-		return -EOPNOTSUPP;
-	if (task->rop_mask_addr || task->LUT_addr || task->bsfilter_flag ||
-	    task->color_key_min || task->color_key_max)
-		return -EOPNOTSUPP;
-	if (task->alpha_rop_flag || task->PD_mode ||
-	    task->feature.global_alpha_en || task->rop_code ||
-	    task->alpha_rop_mode)
-		return -EOPNOTSUPP;
-	if (task->pat.format != RK_RGA_FORMAT_RGBA_8888 ||
-	    (task->pat.rd_mode && task->pat.rd_mode != RK_RGA_RASTER_MODE))
-		return -EOPNOTSUPP;
-	if (task->pat.x_offset || task->pat.y_offset ||
-	    task->pat.act_w != 16 || task->pat.act_h != 16 ||
-	    task->pat.vir_w < 16 || task->pat.vir_h < 16)
-		return -EOPNOTSUPP;
-
-	return 0;
-}
-
-static int rk_rga2_validate_image(const struct rga_img_info_t *img,
-				  const struct rk_rga2_format_info *fmt,
-				  bool write, struct rk_rga_img_layout *layout)
-{
-	u32 width;
-	u32 height;
-	int ret;
-
-	if (!img->act_w || !img->act_h || !img->vir_w || !img->vir_h)
-		return -EINVAL;
-
-	if (check_add_overflow((u32)img->x_offset, (u32)img->act_w, &width) ||
-	    check_add_overflow((u32)img->y_offset, (u32)img->act_h, &height))
-		return -EOVERFLOW;
-
-	if (width > img->vir_w || height > img->vir_h)
-		return -EINVAL;
-	if (width > 8192 || height > 8192)
-		return -EINVAL;
-
-	/*
-	 * Mirror the BSP rga_check_channel() gate for rga2e_data: every active
-	 * window is at least 2x2 and the written window at most 4096x4096.
-	 * Like the BSP, only the active size is bounded; the offset is folded
-	 * into the base address and stays under the 8192 canvas bound above.
-	 * These are capability verdicts, so report them as unsupported rather
-	 * than invalid: a wide destination then stays eligible for RGA3, and
-	 * RGA3's own verdict wins when both backends refuse.
-	 */
-	if (img->act_w < RK_RGA2_MIN_ACT_SIZE ||
-	    img->act_h < RK_RGA2_MIN_ACT_SIZE)
-		return -EOPNOTSUPP;
-	if (write && (img->act_w > RK_RGA2_OUTPUT_MAX_SIZE ||
-		      img->act_h > RK_RGA2_OUTPUT_MAX_SIZE))
-		return -EOPNOTSUPP;
-
-	if (fmt->y4_lut &&
-	    ((img->x_offset | img->y_offset | img->act_w | img->act_h |
-	      img->vir_w | img->vir_h) & 0x1))
-		return -EINVAL;
-	if (fmt->y4 && (img->vir_w & 0x7))
-		return -EINVAL;
-
-	ret = rk_rga_validate_virtual_row_strides(img);
-	if (ret)
-		return ret;
-
-	/*
-	 * Four compact 10-bit pixels share five bytes, so a window can only
-	 * start on a multiple of four; rk_rga2_image_offsets() would round any
-	 * other start down and fetch shifted samples.
-	 */
-	if (fmt->yuv10 && (img->x_offset & 3))
-		return -EINVAL;
-
-	if (fmt->plane_width) {
-		if ((img->x_offset % fmt->x_div) || (img->act_w % fmt->x_div) ||
-		    (img->vir_w % fmt->x_div))
-			return -EINVAL;
-		if ((img->y_offset % fmt->y_div) || (img->act_h % fmt->y_div) ||
-		    (img->vir_h % fmt->y_div))
-			return -EINVAL;
-	}
-	/* A packed 4:2:2 macropixel holds two pixels and one chroma pair. */
-	if (fmt->packed_yuv422 && ((img->x_offset | img->act_w) & 1))
-		return -EINVAL;
-
-	return rk_rga_raster_layout(img, 4, layout);
-}
-
-/*
- * RGA2E's scaler covers 1/16x..16x per axis.  Mirror the BSP
- * rga_check_scale() policy gate so an out-of-range request drops the RGA2
- * bit from the eligible type mask instead of reaching rk_rga2_scale_factor().
- * The comparisons are strict so an exact 16x ratio stays accepted, matching
- * the BSP, except for a bilinear downscale: rk_rga2_scale_factor() refuses
- * one whose 4.12 step does not fit 16 bits, which is 16x and beyond, so the
- * gate refuses it too rather than letting the emitter fail the job later.
- */
-static int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp)
-{
-	if (src > dst && (src >> RK_RGA2_SCALE_SHIFT) > dst)
-		return -EOPNOTSUPP;
-	if (dst > src && (src << RK_RGA2_SCALE_SHIFT) < dst)
-		return -EOPNOTSUPP;
-	if (src > dst && dst && interp == RK_RGA2_INTERP_LINEAR &&
-	    div_u64((u64)src << RK_RGA2_BILINEAR_PREC, dst) > 0xffff)
-		return -EOPNOTSUPP;
-
-	return 0;
-}
-
-/*
- * The scaler runs before the turn, so it pairs the source window with the raw
- * wire destination window, which librga submits pre-swapped.
- */
-static int rk_rga2_check_scale(const struct rga_req *task)
-{
-	int ret;
-
-	ret = rk_rga2_check_scale_axis(task->src.act_w, task->dst.act_w,
-				       task->interp.horiz);
-	if (ret)
-		return ret;
-
-	return rk_rga2_check_scale_axis(task->src.act_h, task->dst.act_h,
-					task->interp.verti);
-}
-
-static int rk_rga2_validate_bitblt(const struct rga_req *task,
-				   struct rk_rga2_bitblt_profile *profile)
-{
-	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
-	bool uses_pat;
-	int ret;
-
-	memset(profile, 0, sizeof(*profile));
-
-	if (task->render_mode != RK_RGA_RENDER_BITBLT)
-		return -EOPNOTSUPP;
-	if (task->rop_mask_addr || task->LUT_addr)
-		return -EOPNOTSUPP;
-	ret = rk_rga2_decode_feature(task, &profile->feature);
-	if (ret)
-		return ret;
-	uses_pat = profile->feature == RK_RGA2_FEATURE_ALPHA_BITMAP ||
-		   profile->feature == RK_RGA2_FEATURE_OSD;
-	if (!uses_pat &&
-	    (task->bsfilter_flag || rk_rga_img_has_addr(&task->pat)))
-		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_feature(task, profile->feature);
-	if (ret)
-		return ret;
-	ret = rk_rga_decode_transform(task, RK_RGA_HW_RGA2, &profile->transform);
-	if (ret)
-		return ret;
-	ret = rk_rga2_validate_full_csc(task);
-	if (ret)
-		return ret;
-	if (task->src.rd_mode && task->src.rd_mode != RK_RGA_RASTER_MODE)
-		return -EOPNOTSUPP;
-	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
-		return -EOPNOTSUPP;
-	if (task->interp.horiz > RK_RGA2_INTERP_AVERAGE ||
-	    task->interp.verti > RK_RGA2_INTERP_AVERAGE)
-		return -EOPNOTSUPP;
-
-	ret = rk_rga2_format_info(task->src.format, false,
-				  &profile->src_fmt);
-	if (ret)
-		return ret;
-	ret = rk_rga2_format_info(task->dst.format, true,
-				  &profile->dst_fmt);
-	if (ret)
-		return ret;
-	if (uses_pat) {
-		ret = rk_rga2_format_info(task->pat.format, false,
-					  &profile->pat_fmt);
-		if (ret)
-			return ret;
-	}
-	if (profile->src_fmt.yuv10 &&
-	    !rk_rga_img_yuv10_compact(&task->src))
-		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_image(&task->src, &profile->src_fmt, false,
-				     &profile->src_layout);
-	if (ret)
-		return ret;
-	ret = rk_rga2_validate_image(&dst, &profile->dst_fmt, true,
-				     &profile->dst_layout);
-	if (ret)
-		return ret;
-	ret = rk_rga2_check_scale(task);
-	if (ret)
-		return ret;
-	if (uses_pat) {
-		ret = rk_rga2_validate_image(&task->pat, &profile->pat_fmt,
-					     false, &profile->pat_layout);
-		if (ret)
-			return ret;
-	}
-	if (profile->feature != RK_RGA2_FEATURE_NONE &&
-	    (profile->src_fmt.yuv || profile->dst_fmt.yuv ||
-	     profile->pat_fmt.yuv))
-		return -EOPNOTSUPP;
-	if (profile->feature == RK_RGA2_FEATURE_COLOR_KEY &&
-	    (!profile->src_fmt.alpha || !profile->dst_fmt.alpha))
-		return -EOPNOTSUPP;
-	/* OSD blends 8888 formats with alpha only. */
-	if (profile->feature == RK_RGA2_FEATURE_OSD &&
-	    (!profile->src_fmt.alpha || profile->src_fmt.pixel_width != 4 ||
-	     !profile->pat_fmt.alpha || profile->pat_fmt.pixel_width != 4))
-		return -EOPNOTSUPP;
-	/* No feature reaches a Y4/Y8 destination: none can read one. */
-	if (profile->dst_fmt.y4_lut &&
-	    (task->dither_mode > 1 || !rk_rga2_transform_is_identity(task) ||
-	     task->src.act_w != dst.act_w || task->src.act_h != dst.act_h))
-		return -EOPNOTSUPP;
-
-	return 0;
-}
-
-/*
- * Whether @img, read from further up and left, can cover @dst's surface from
- * the origin to the end of its window without being scaled.  Four pixels is a
- * step every YUV layout can start at.
- */
-static bool rk_rga3_img_can_be_bottom(const struct rga_img_info_t *img,
-				      const struct rga_img_info_t *dst)
-{
-	return img->act_w == dst->act_w && img->act_h == dst->act_h &&
-	       img->x_offset >= dst->x_offset &&
-	       img->y_offset >= dst->y_offset &&
-	       !((img->x_offset - dst->x_offset) & 3) &&
-	       !((img->y_offset - dst->y_offset) & 3);
-}
-
-/*
- * A three-image blend writes the bottom layer's whole window from the surface
- * origin; OVLP_OFF only places the top layer on it.  To reach a destination
- * window that starts elsewhere, the bottom layer is read from as far above and
- * left of its own window.  Take the image the blend mode puts underneath, as
- * its surroundings are the ones worth keeping, and the other if it cannot.
- */
-static int rk_rga3_choose_blend_layers(const struct rga_req *task,
-				       struct rk_rga3_bitblt_profile *profile)
-{
-	/* The DST modes, which put the source underneath, are the even ones. */
-	bool src_below = !(task->PD_mode & 1);
-	bool src_fits = rk_rga3_img_can_be_bottom(&task->src, &task->dst);
-	bool pat_fits = rk_rga3_img_can_be_bottom(&task->pat, &task->dst);
-
-	profile->swap_layers = false;
-	if (!profile->pattern_blend ||
-	    (!task->dst.x_offset && !task->dst.y_offset))
-		return 0;
-	if (!src_fits && !pat_fits)
-		return -EOPNOTSUPP;
-
-	profile->swap_layers = src_fits && (src_below || !pat_fits);
-	return 0;
-}
-
-static int rk_rga3_validate_bitblt(const struct rga_req *task,
-				   struct rk_rga3_bitblt_profile *profile)
-{
-	bool has_pat = rk_rga_img_has_addr(&task->pat);
-	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
-	int ret;
-
-	if (task->render_mode != RK_RGA_RENDER_BITBLT)
-		return -EOPNOTSUPP;
-	if (task->rop_mask_addr || task->LUT_addr)
-		return -EOPNOTSUPP;
-	if (task->bsfilter_flag != has_pat)
-		return -EOPNOTSUPP;
-	if (!rk_rga_in_place_bitblt_allowed(task))
-		return -EOPNOTSUPP;
-	if (task->mosaic_info.enable ||
-	    task->osd_info.enable || task->pre_intr_info.enable ||
-	    task->gauss_config.size)
-		return -EOPNOTSUPP;
-	if (task->alpha_rop_flag & BIT(8))
-		return -EOPNOTSUPP;
-	if (task->rgba5551_alpha.flags)
-		return -EOPNOTSUPP;
-
-	ret = rk_rga3_validate_alpha_blend(task);
-	if (ret)
-		return ret;
-	ret = rk_rga3_validate_color_key(task, has_pat);
-	if (ret)
-		return ret;
-
-	profile->alpha_blend = rk_rga3_task_uses_alpha_blend(task);
-	profile->pattern_blend = has_pat;
-	profile->color_key = rk_rga3_task_uses_color_key(task);
-	profile->overlap_copy = false;
-	if (profile->pattern_blend && !profile->alpha_blend)
-		return -EOPNOTSUPP;
-	if (profile->pattern_blend && task->pat.rotate_mode)
-		return -EOPNOTSUPP;
-	ret = rk_rga3_choose_blend_layers(task, profile);
-	if (ret)
-		return ret;
-
-	ret = rk_rga_decode_transform(task, RK_RGA_HW_RGA3, &profile->transform);
-	if (ret)
-		return ret;
-	/* The BSP wire/canvas transform for pattern blend is not established. */
-	if (profile->pattern_blend &&
-	    task->rotate_mode &&
-	    (task->rotate_mode != 1 || task->sina || task->cosa != 65536))
-		return -EOPNOTSUPP;
-
-	ret = rk_rga3_hw_rd_mode(task->src.rd_mode, &profile->src_mode);
-	if (ret)
-		return ret;
-	ret = rk_rga3_hw_rd_mode(task->dst.rd_mode, &profile->dst_mode);
-	if (ret)
-		return ret;
-	if (profile->pattern_blend) {
-		ret = rk_rga3_hw_rd_mode(task->pat.rd_mode, &profile->bg_mode);
-		if (ret)
-			return ret;
-	} else {
-		profile->bg_mode = profile->dst_mode;
-	}
-	if (profile->src_mode == 2 || profile->dst_mode == 2 ||
-	    profile->bg_mode == 2) {
-		if (profile->alpha_blend || profile->pattern_blend ||
-		    profile->color_key)
-			return -EOPNOTSUPP;
-		if (task->src.yrgb_addr == task->dst.yrgb_addr)
-			return -EOPNOTSUPP;
-	}
-	if (profile->dst_mode == 2 &&
-	    (task->dst.x_offset || task->dst.y_offset))
-		return -EOPNOTSUPP;
-	if (profile->alpha_blend && !profile->pattern_blend &&
-	    profile->bg_mode == 1 && profile->dst_mode == 1)
-		return -EOPNOTSUPP;
-
-	ret = rk_rga3_validate_image(&task->src, false);
-	if (ret)
-		return ret;
-	ret = rk_rga3_validate_tile_image(&task->src, true);
-	if (ret)
-		return ret;
-
-	ret = rk_rga3_validate_image(&dst, true);
-	if (ret)
-		return ret;
-	ret = rk_rga3_validate_tile_image(&dst, false);
-	if (ret)
-		return ret;
-	if (profile->pattern_blend) {
-		ret = rk_rga3_validate_image(&task->pat, false);
-		if (ret)
-			return ret;
-		ret = rk_rga3_validate_tile_image(&task->pat, true);
-		if (ret)
-			return ret;
-		if (task->pat.act_w != task->dst.act_w ||
-		    task->pat.act_h != task->dst.act_h)
-			return -EOPNOTSUPP;
-	}
-
-	ret = rk_rga3_check_scale(task);
-	if (ret)
-		return ret;
-
-	ret = rk_rga3_decode_format(&task->src, false, profile->src_mode,
-				    &profile->src_fmt);
-	if (ret)
-		return ret;
-	/* The engine cannot turn a 4:2:2 source by 90 or 270 degrees. */
-	if (profile->transform.rot_90 &&
-	    profile->src_fmt.yuv && !profile->src_fmt.yuv420_sp)
-		return -EOPNOTSUPP;
-	ret = rk_rga3_decode_format(&dst, true, profile->dst_mode,
-				    &profile->dst_fmt);
-	if (ret)
-		return ret;
-	/* The one full-CSC request RGA3's own R2Y conversion covers. */
-	if (task->full_csc.flag &&
-	    (task->full_csc.flag != RK_RGA_FULL_CSC_ENABLE ||
-	     task->yuv2rgb_mode != (3 << 2) ||
-	     !profile->src_fmt.rgb || !profile->dst_fmt.yuv))
-		return -EOPNOTSUPP;
-	if (profile->color_key &&
-	    (profile->src_mode || profile->dst_mode ||
-	     !profile->src_fmt.rgb || !profile->dst_fmt.rgb))
-		return -EOPNOTSUPP;
-	profile->overlap_copy = !profile->alpha_blend &&
-				(task->src.yrgb_addr == task->dst.yrgb_addr ||
-				 task->dst.x_offset || task->dst.y_offset);
-	if (!profile->alpha_blend && !profile->overlap_copy)
-		return 0;
-
-	ret = rk_rga3_decode_format(profile->pattern_blend ? &task->pat : &dst,
-				    false, profile->bg_mode, &profile->bg_fmt);
-	if (ret)
-		return ret;
-	if (!profile->alpha_blend)
-		return 0;
-
-	/*
-	 * Keep the alpha subset to the formats emitted by librga/ffmpeg:
-	 * RGB/RGBA pattern over an RGB destination, the default RKMPP overlay
-	 * path where RGB/RGBA pattern data converts into a YUV write domain,
-	 * and librga no-pattern A+B->B updates where foreground/background/
-	 * writeback are semiplanar YUV formats.
-	 */
-	if (profile->pattern_blend) {
-		if (!profile->bg_fmt.rgb)
-			return -EOPNOTSUPP;
-		if (!profile->dst_fmt.rgb &&
-		    !(profile->dst_fmt.yuv &&
-		      (profile->src_fmt.yuv || profile->src_fmt.rgb)))
-			return -EOPNOTSUPP;
-	} else if (profile->dst_fmt.yuv) {
-		if (!profile->src_fmt.yuv || !profile->src_fmt.yuv_sp ||
-		    !profile->dst_fmt.yuv_sp)
-			return -EOPNOTSUPP;
-	} else if (!profile->bg_fmt.rgb) {
-		return -EOPNOTSUPP;
-	}
-
-	return 0;
-}
-
-/*
- * Make the source the bottom layer.  The global alphas stay where they are:
- * they belong to the layers, not the images, in the vendor driver, and ffmpeg's
- * overlay relies on the source's value fading the image that ends up on top.
- */
-static void rk_rga3_swap_blend_layers(struct rk_rga_task_plan *plan)
-{
-	struct rk_rga3_bitblt_profile *profile = &plan->profile.rga3_bitblt;
-
-	swap(plan->req.src, plan->req.pat);
-	swap(profile->src_fmt, profile->bg_fmt);
-	swap(profile->src_mode, profile->bg_mode);
-	/* SRC/DST modes come in pairs; XOR and CLEAR treat both layers alike. */
-	if (plan->req.PD_mode >= RK_RGA_ALPHA_BLEND_SRC &&
-	    plan->req.PD_mode < RK_RGA_ALPHA_BLEND_XOR)
-		plan->req.PD_mode = ((plan->req.PD_mode - 1) ^ 1) + 1;
-}
-
-/* Can @type run @task, and with which profile? */
-static int rk_rga_task_select_profile(const struct rga_req *task,
-				      enum rk_rga_hw_type type,
-				      union rk_rga_task_profile *profile)
-{
-	if (type == RK_RGA_HW_RGA3)
-		return task->render_mode == RK_RGA_RENDER_BITBLT ?
-		       rk_rga3_validate_bitblt(task, &profile->rga3_bitblt) :
-		       -EOPNOTSUPP;
-
-	switch (task->render_mode) {
-	case RK_RGA_RENDER_BITBLT:
-		return rk_rga2_validate_bitblt(task, &profile->rga2_bitblt);
-	case RK_RGA_RENDER_COLOR_FILL:
-		return rk_rga2_validate_color_fill(task, &profile->rga2_fill);
-	case RK_RGA_RENDER_COLOR_PALETTE:
-		return rk_rga2_validate_color_palette(task,
-						      &profile->rga2_palette);
-	case RK_RGA_RENDER_UPDATE_PALETTE:
-		return rk_rga2_validate_update_palette(task);
-	default:
-		return -EOPNOTSUPP;
-	}
-}
-
-static int rk_rga_task_plan_build(struct rk_rga_job *job,
-				  enum rk_rga_hw_type hw_type)
-{
-	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
-	struct rga_req validation_task;
-	const struct rga_req *validate_task;
-	const struct rga_req *task;
-	struct rk_rga_task_plan *plan;
-	int ret;
-
-	if (!exec || !job->tasks || job->current_task >= job->task_count)
-		return -EINVAL;
-	if (exec->plan)
-		return exec->plan->hw_type == hw_type ? 0 : -EXDEV;
-
-	task = &job->tasks[job->current_task];
-	validate_task = rk_rga_job_validation_task(job, job->current_task,
-						   &validation_task);
-	plan = kzalloc(sizeof(*plan), GFP_KERNEL);
-	if (!plan)
-		return -ENOMEM;
-	plan->hw_type = hw_type;
-	plan->req = *task;
-	/* Emitters see the destination as it lies in memory. */
-	plan->req.dst = rk_rga_canvas_dst(task);
-
-	ret = rk_rga_task_select_profile(validate_task, hw_type, &plan->profile);
-	if (!ret && task->gauss_config.size && !job->gauss_coeffs)
-		ret = -EINVAL;
-	if (ret)
-		goto err_free;
-
-	if (hw_type == RK_RGA_HW_RGA3 && plan->profile.rga3_bitblt.swap_layers)
-		rk_rga3_swap_blend_layers(plan);
-
-	/* A fully validated immutable plan becomes visible as one publication. */
-	smp_store_release(&exec->plan, plan);
-	return 0;
-
-err_free:
-	kfree(plan);
-	return ret;
-}
-
-static const struct rk_rga_task_plan *
-rk_rga_task_exec_plan(const struct rk_rga_task_exec *exec)
-{
-	/* Pair with task-plan release publication after validation completes. */
-	return exec ? smp_load_acquire(&exec->plan) : NULL;
-}
-
-/*
- * WIN0 reads the only or the bottom layer, WIN1 the top one.  A window without
- * a @transform is a bottom layer and is never scaled.
- */
-static void rk_rga3_emit_read_window(struct rk_rga_job *job,
-				     const struct rga_req *task, u32 base,
-				     const struct rga_img_info_t *img,
-				     const struct rk_rga3_format_info *rd_fmt,
-				     const struct rk_rga3_format_info *dst_fmt,
-				     u32 rd_mode,
-				     const struct rk_rga_transform *transform)
-{
-	static const struct rk_rga_transform no_transform;
-	u32 dst_w = transform ? task->dst.act_w : img->act_w;
-	u32 dst_h = transform ? task->dst.act_h : img->act_h;
-	u32 hw_src_w = img->act_w;
-	u32 hw_src_h = img->act_h;
-	u32 x_factor;
-	u32 y_factor;
-	u32 stride;
-	u32 uv_stride;
-	u32 src_size;
-	u32 act_off;
-	u32 act_size;
-	u32 dst_size;
-	u32 width;
-	u32 height;
-	u32 reg = 0;
-	bool x_up;
-	bool y_up;
-	bool x_bypass;
-	bool y_bypass;
-
-	if (!transform)
-		transform = &no_transform;
-	if (transform->rot_90)
-		swap(hw_src_w, hw_src_h);
-
-	rk_rga3_scale_axis(hw_src_w, dst_w, &x_factor, &x_up, &x_bypass);
-	rk_rga3_scale_axis(hw_src_h, dst_h, &y_factor, &y_up, &y_bypass);
-	rk_rga3_strides(img, rd_fmt, rd_mode, &stride, &uv_stride);
-
-	width = img->act_w + img->x_offset;
-	height = img->act_h + img->y_offset;
-	if (base == RK_RGA3_WIN0_RD_CTRL_OFFSET || rd_mode == 1) {
-		width = ALIGN(width, 16);
-		height = ALIGN(height, 16);
-	}
-
-	src_size = rk_rga3_pack_pair(width, height);
-	act_off = rk_rga3_pack_pair(img->x_offset, img->y_offset);
-	act_size = rk_rga3_pack_pair(img->act_w, img->act_h);
-	dst_size = rk_rga3_pack_pair(dst_w, dst_h);
-
-	reg = RK_RGA3_WIN0_ENABLE |
-	      FIELD_PREP(RK_RGA3_WIN0_RD_MODE, rd_mode) |
-	      FIELD_PREP(RK_RGA3_WIN0_PIC_FORMAT, rd_fmt->pic_format) |
-	      FIELD_PREP(RK_RGA3_WIN0_RD_FORMAT, rd_fmt->bus_format) |
-	      FIELD_PREP(RK_RGA3_WIN0_PIX_SWAP, rd_fmt->pix_swap) |
-	      FIELD_PREP(RK_RGA3_WIN0_YC_SWAP, rd_fmt->yc_swap) |
-	      FIELD_PREP(RK_RGA3_WIN0_ROT, transform->rot_90) |
-	      FIELD_PREP(RK_RGA3_WIN0_XMIRROR, transform->x_mirror) |
-	      FIELD_PREP(RK_RGA3_WIN0_YMIRROR, transform->y_mirror) |
-	      FIELD_PREP(RK_RGA3_WIN0_HOR_BY, x_bypass) |
-	      FIELD_PREP(RK_RGA3_WIN0_HOR_UP, x_up) |
-	      FIELD_PREP(RK_RGA3_WIN0_VER_BY, y_bypass) |
-	      FIELD_PREP(RK_RGA3_WIN0_VER_UP, y_up);
-
-	if (rd_fmt->yuv10) {
-		if (rd_mode == 1 || rk_rga_img_yuv10_compact(img))
-			reg |= RK_RGA3_WIN0_YUV10_COMPACT;
-		if (rd_mode == 0 && img->is_10b_endian)
-			reg |= RK_RGA3_WIN0_ENDIAN_MODE;
-	}
-
-	if (rd_fmt->rgb && dst_fmt->yuv)
-		reg |= RK_RGA3_WIN0_R2Y_EN |
-		       FIELD_PREP(RK_RGA3_WIN0_CSC_MODE,
-				  rk_rga3_r2y_mode(task->yuv2rgb_mode));
-	else if (rd_fmt->yuv && dst_fmt->rgb)
-		reg |= RK_RGA3_WIN0_Y2R_EN |
-		       FIELD_PREP(RK_RGA3_WIN0_CSC_MODE,
-				  rk_rga3_y2r_mode(task->yuv2rgb_mode));
-
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_RD_CTRL_OFFSET, reg);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_Y_BASE_OFFSET,
-			 lower_32_bits(img->yrgb_addr));
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_U_BASE_OFFSET,
-			 lower_32_bits(img->uv_addr));
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_V_BASE_OFFSET,
-			 lower_32_bits(img->v_addr));
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_VIR_STRIDE_OFFSET,
-			 stride);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_SRC_SIZE_OFFSET,
-			 src_size);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_ACT_OFF_OFFSET,
-			 act_off);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_ACT_SIZE_OFFSET,
-			 act_size);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_DST_SIZE_OFFSET,
-			 dst_size);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_SCL_FAC_OFFSET,
-			 x_factor | (y_factor << 16));
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_UV_VIR_STRIDE_OFFSET,
-			 uv_stride);
-}
-
-/*
- * The write base is the surface's: the engine has no usable write offset, so a
- * destination window that does not start at the origin is placed by the overlay
- * unit instead (see overlap_copy).
- */
-static void rk_rga3_emit_wr(struct rk_rga_job *job,
-			    const struct rga_req *task,
-			    const struct rk_rga3_format_info *dst_fmt,
-			    u32 wr_mode)
-{
-	__u64 y_addr = task->dst.yrgb_addr;
-	__u64 u_addr = task->dst.uv_addr;
-	__u64 v_addr = task->dst.v_addr;
-	u32 stride = 0;
-	u32 uv_stride = 0;
-	u32 reg;
-	u8 pix_swap = dst_fmt->pix_swap;
-
-	if (wr_mode == 1) {
-		/* Validation has refused every format this could fail for. */
-		rk_rga_fbc_strides(&task->dst, &stride, &uv_stride);
-		u_addr += stride * ALIGN((u32)task->dst.vir_h, 16) >> 2;
-
-		switch (task->dst.format) {
-		case RK_RGA_FORMAT_RGBA_8888:
-		case RK_RGA_FORMAT_RGBX_8888:
-			pix_swap = 0;
-			break;
-		case RK_RGA_FORMAT_BGRA_8888:
-		case RK_RGA_FORMAT_BGRX_8888:
-			pix_swap = 1;
-			break;
-		default:
-			break;
-		}
-	} else {
-		rk_rga3_strides(&task->dst, dst_fmt, wr_mode, &stride,
-				&uv_stride);
-	}
-
-	reg = FIELD_PREP(RK_RGA3_WR_MODE, wr_mode) |
-	      RK_RGA3_WR_FBCE_SPARSE_EN |
-	      FIELD_PREP(RK_RGA3_WR_PIC_FORMAT, dst_fmt->pic_format) |
-	      FIELD_PREP(RK_RGA3_WR_FORMAT, dst_fmt->bus_format) |
-	      FIELD_PREP(RK_RGA3_WR_PIX_SWAP, pix_swap) |
-	      FIELD_PREP(RK_RGA3_WR_OUTSTANDING_MAX, 0xf) |
-	      FIELD_PREP(RK_RGA3_WR_YC_SWAP, dst_fmt->yc_swap);
-
-	if (dst_fmt->yuv10) {
-		if (wr_mode == 1 || rk_rga_img_yuv10_compact(&task->dst))
-			reg |= RK_RGA3_WR_YUV10_COMPACT;
-		if (wr_mode == 0 && task->dst.is_10b_endian)
-			reg |= RK_RGA3_WR_ENDIAN_MODE;
-	}
-
-	rk_rga_cmd_write(job, RK_RGA3_WR_CTRL_OFFSET, reg);
-	rk_rga_cmd_write(job, RK_RGA3_WR_FBCE_CTRL_OFFSET, 0);
-	rk_rga_cmd_write(job, RK_RGA3_WR_VIR_STRIDE_OFFSET, stride);
-	rk_rga_cmd_write(job, RK_RGA3_WR_PL_VIR_STRIDE_OFFSET, uv_stride);
-	rk_rga_cmd_write(job, RK_RGA3_WR_Y_BASE_OFFSET,
-			 lower_32_bits(y_addr));
-	rk_rga_cmd_write(job, RK_RGA3_WR_U_BASE_OFFSET,
-			 lower_32_bits(u_addr));
-	rk_rga_cmd_write(job, RK_RGA3_WR_V_BASE_OFFSET,
-			 lower_32_bits(v_addr));
-}
-
-static void rk_rga2_image_offsets(const struct rga_img_info_t *img,
-				  const struct rk_rga2_format_info *fmt,
-				  const struct rk_rga_img_layout *layout,
-				  u32 *y_offset, u32 *uv_offset)
-{
-	u32 x = (u32)img->x_offset * fmt->pixel_width;
-	u32 uv_x;
-
-	if (fmt->y4)
-		x /= 2;
-	/*
-	 * x_offset is a pixel count (ABI.rst) while the row stride is a byte
-	 * stride, so a compact 10-bit raster has to convert.  RGA2 rejects
-	 * incompact 10-bit sources, so yuv10 here always means 10 bits per
-	 * pixel -- the same x_offset * pixel_depth / 8 the BSP applies in
-	 * rga2_reg_info.c.
-	 */
-	if (fmt->yuv10)
-		x = x * 10 / 8;
-	*y_offset = img->y_offset * layout->yrgb_stride + x;
-
-	*uv_offset = 0;
-	if (fmt->plane_width) {
-		uv_x = img->x_offset / fmt->x_div * fmt->plane_width;
-		if (fmt->yuv10)
-			uv_x = uv_x * 10 / 8;
-		*uv_offset = img->y_offset / fmt->y_div * layout->uv_stride +
-			     uv_x;
-	}
-}
-
-/*
- * The base address is the corner the engine writes first.  It mirrors before
- * it turns, so a quarter turn starts at the other end of the row.
- */
-static void
-rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
-			     const struct rk_rga2_format_info *fmt,
-			     const struct rk_rga_transform *transform,
-			     u32 stride, u32 uv_stride,
-			     __u64 *y_addr, __u64 *u_addr, __u64 *v_addr)
-{
-	bool bottom = transform->y_mirror;
-	bool right = transform->x_mirror != transform->rot_90;
-	u32 row_end = (dst->act_w - 1) * fmt->pixel_width;
-	u64 uv = 0;
-
-	if (fmt->y4)
-		row_end = dst->act_w / 2 - 1;
-	else if (fmt->packed_yuv422 || fmt->packed_yuv420)
-		row_end = dst->act_w * 2 - 1;
-
-	if (bottom && fmt->packed_yuv420) {
-		/* As in the vendor driver, the last row counts whole pixels. */
-		*y_addr = dst->yrgb_addr + dst->x_offset +
-			  (u64)(dst->y_offset + dst->act_h - 1) * stride;
-		row_end = dst->act_w - 1;
-	} else if (bottom) {
-		*y_addr += (u64)(dst->act_h - 1) * stride;
-	}
-	if (right)
-		*y_addr += row_end;
-
-	if (!fmt->plane_width)
-		return;
-	if (bottom)
-		uv += (u64)(dst->act_h / fmt->y_div - 1) * uv_stride;
-	if (right)
-		uv += dst->act_w / fmt->x_div * fmt->plane_width - 1;
-	*u_addr += uv;
-	*v_addr += uv;
-}
-
-static void rk_rga2_scale_down_bilinear_protect(u32 src, u32 dst,
-						u32 *factor,
-						u32 *active_src)
-{
-	u32 offset = (1 << RK_RGA2_BILINEAR_PREC) >> 1;
-	u32 param = ((u64)src << RK_RGA2_BILINEAR_PREC) / dst;
-	u64 final_coor;
-	u64 final_limit = (u64)(src - 1) << RK_RGA2_BILINEAR_PREC;
-	u32 final_steps;
-
-	/*
-	 * The last destination point must fall strictly between two source
-	 * pixels, and inside the source; land on one and the step is too big.
-	 */
-	for (;;) {
-		final_coor = offset + (u64)param * (dst - 1);
-		if (final_coor < final_limit &&
-		    (final_coor & ((1 << RK_RGA2_BILINEAR_PREC) - 1)))
-			break;
-		param--;
-	}
-
-	final_steps = DIV_ROUND_UP_ULL(final_coor,
-				       1 << RK_RGA2_BILINEAR_PREC);
-	*factor = param | (offset << 16);
-	*active_src = final_steps + 1;
-}
-
-static u32 rk_rga2_scale_down_average_factor(u32 src, u32 dst)
-{
-	u32 param = div_u64((u64)dst << 16, src) + 1;
-
-	while (param && (u64)param * (src - 1) > (u64)dst << 16)
-		param--;
-
-	return param;
-}
-
-static void rk_rga2_scale_factor(u32 src, u32 dst, u8 interp, u32 *mode,
-				 u32 *factor, bool *filter, u32 *active_src)
-{
-	*filter = src != dst && interp == RK_RGA2_INTERP_LINEAR;
-	*active_src = src;
-	if (src == dst) {
-		*mode = RK_RGA2_SCALE_BYPASS;
-		*factor = 0;
-	} else if (src < dst) {
-		*mode = RK_RGA2_SCALE_UP;
-		*factor = ((src - 1) << 16) / (dst - 1) << 16;
-	} else {
-		*mode = RK_RGA2_SCALE_DOWN;
-		if (*filter)
-			rk_rga2_scale_down_bilinear_protect(src, dst, factor,
-							    active_src);
-		else
-			*factor = rk_rga2_scale_down_average_factor(src, dst);
-	}
-}
-
-/* 10-bit and 4:4:4 semiplanar images need the scaler in the path. */
-static bool rk_rga2_format_needs_force_tile(const struct rk_rga2_format_info *fmt)
-{
-	return fmt->yuv10 || (fmt->plane_width && fmt->x_div == 1);
-}
-
-static bool rk_rga2_plan_needs_force_tile(const struct rga_req *task,
-				     const struct rk_rga2_bitblt_profile *profile,
-				     u32 dst_w, u32 dst_h)
-{
-	const struct rk_rga_transform *transform = &profile->transform;
-
-	if (task->src.act_w != dst_w || task->src.act_h != dst_h)
-		return false;
-	if (transform->turns || transform->mirror)
-		return false;
-
-	return rk_rga2_format_needs_force_tile(&profile->src_fmt) ||
-	       rk_rga2_format_needs_force_tile(&profile->dst_fmt);
-}
-
-static void rk_rga2_emit_src(struct rk_rga_job *job,
-			     const struct rga_req *task,
-			     const struct rk_rga2_bitblt_profile *profile)
-{
-	const struct rk_rga2_format_info *src_fmt = &profile->src_fmt;
-	const struct rk_rga_img_layout *layout = &profile->src_layout;
-	const struct rk_rga_transform *transform = &profile->transform;
-	bool color_key = profile->feature == RK_RGA2_FEATURE_COLOR_KEY;
-	u32 y_offset;
-	u32 uv_offset;
-	/* The scaler runs before the turn. */
-	u32 dst_w = transform->rot_90 ? task->dst.act_h : task->dst.act_w;
-	u32 dst_h = transform->rot_90 ? task->dst.act_w : task->dst.act_h;
-	u32 h_mode;
-	u32 v_mode;
-	u32 x_factor;
-	u32 y_factor;
-	u32 src_info;
-	__u64 y_addr;
-	u32 u_addr = 0;
-	u32 v_addr = 0;
-	bool h_filter;
-	bool v_filter;
-	u32 active_w;
-	u32 active_h;
-
-	rk_rga2_image_offsets(&task->src, src_fmt, layout, &y_offset,
-			      &uv_offset);
-	rk_rga2_scale_factor(task->src.act_w, dst_w, task->interp.horiz,
-			     &h_mode, &x_factor, &h_filter, &active_w);
-	rk_rga2_scale_factor(task->src.act_h, dst_h, task->interp.verti,
-			     &v_mode, &y_factor, &v_filter, &active_h);
-	if (rk_rga2_plan_needs_force_tile(task, profile, dst_w, dst_h)) {
-		h_mode = RK_RGA2_SCALE_FORCE_TILE;
-		v_mode = RK_RGA2_SCALE_FORCE_TILE;
-		x_factor = 0;
-		y_factor = 0;
-		h_filter = false;
-		v_filter = false;
-		active_w = task->src.act_w;
-		active_h = task->src.act_h;
-	}
-
-	/*
-	 * The RGA2 vertical scale-up bicubic filter runs out of a fixed line
-	 * buffer.  The BSP forces bilinear once the line feeding it reaches
-	 * RK_RGA2_VSP_BICUBIC_LIMIT pixels (rga2_reg_info.c) rather than
-	 * programming a mode the scaler cannot execute.  RK_RGA2_INTERP_AVERAGE
-	 * is excluded because the BSP switch has no case for it and leaves the
-	 * selection unclamped.  Force-tile never yields SCALE_UP, so this
-	 * cannot undo the block above.
-	 */
-	if (v_mode == RK_RGA2_SCALE_UP && !v_filter &&
-	    task->interp.verti != RK_RGA2_INTERP_AVERAGE &&
-	    !((h_mode == RK_RGA2_SCALE_DOWN &&
-	       dst_w < RK_RGA2_VSP_BICUBIC_LIMIT) ||
-	      task->src.act_w < RK_RGA2_VSP_BICUBIC_LIMIT))
-		v_filter = true;
-
-	src_info = FIELD_PREP(RK_RGA2_SRC_RB_SWAP, src_fmt->rb_swap) |
-		   FIELD_PREP(RK_RGA2_SRC_ALPHA_SWAP, src_fmt->alpha_swap) |
-		   FIELD_PREP(RK_RGA2_SRC_UV_SWAP, src_fmt->uv_swap) |
-		   FIELD_PREP(RK_RGA2_SRC_CSC_MODE, task->yuv2rgb_mode) |
-		   FIELD_PREP(RK_RGA2_SRC_ROT_MODE,
-			      transform->turns) |
-		   FIELD_PREP(RK_RGA2_SRC_MIR_MODE,
-			      transform->mirror) |
-		   FIELD_PREP(RK_RGA2_SRC_HSCL_MODE, h_mode) |
-		   FIELD_PREP(RK_RGA2_SRC_VSCL_MODE, v_mode);
-	if (h_filter) {
-		if (h_mode == RK_RGA2_SCALE_UP)
-			src_info |= RK_RGA2_SRC_HSP_MODE_SEL;
-		else if (h_mode == RK_RGA2_SCALE_DOWN)
-			src_info |= RK_RGA2_SRC_HSD_MODE_SEL;
-	}
-	if (v_filter) {
-		if (v_mode == RK_RGA2_SCALE_UP)
-			src_info |= RK_RGA2_SRC_VSP_MODE_SEL;
-		else if (v_mode == RK_RGA2_SCALE_DOWN)
-			src_info |= RK_RGA2_SRC_VSD_MODE_SEL;
-	}
-	if (src_fmt->yuv10)
-		src_info |= RK_RGA2_SRC_YUV10_EN |
-			    RK_RGA2_SRC_YUV10_ROUND_EN;
-	if (color_key)
-		src_info |= FIELD_PREP(RK_RGA2_SRC_TRANS_MODE,
-				       task->src_trans_mode) |
-			    FIELD_PREP(RK_RGA2_SRC_TRANS_ENABLE,
-				       task->src_trans_mode >> 1);
-
-	src_info |= FIELD_PREP(RK_RGA2_SRC_FORMAT, src_fmt->hw_format);
-	y_addr = task->src.yrgb_addr + y_offset;
-	if (src_fmt->plane_width) {
-		u_addr = lower_32_bits(task->src.uv_addr + uv_offset);
-		v_addr = lower_32_bits(task->src.v_addr + uv_offset);
-	} else if (src_fmt->yuv400) {
-		u_addr = lower_32_bits(y_addr);
-		v_addr = u_addr;
-	}
-
-	rk_rga_cmd_write(job, RK_RGA2_SRC_INFO_OFFSET, src_info);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE0_OFFSET,
-			 lower_32_bits(y_addr));
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE1_OFFSET, u_addr);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE2_OFFSET, v_addr);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE3_OFFSET, 0);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_VIR_INFO_OFFSET,
-			 layout->yrgb_stride >> 2);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_ACT_INFO_OFFSET,
-			 (active_w - 1) | ((active_h - 1) << 16));
-	rk_rga_cmd_write(job, RK_RGA2_SRC_X_FACTOR_OFFSET, x_factor);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_Y_FACTOR_OFFSET, y_factor);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BG_COLOR_OFFSET, 0);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET, 0);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_TR_COLOR0_OFFSET,
-			 color_key ? task->color_key_min : 0);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_TR_COLOR1_OFFSET,
-			 color_key ? task->color_key_max : 0);
-}
-
-static void rk_rga2_emit_dst(struct rk_rga_job *job,
-			     const struct rga_req *task,
-			     const struct rk_rga2_format_info *dst_fmt,
-			     const struct rk_rga_img_layout *layout,
-			     const struct rk_rga2_format_info *pat_fmt,
-			     const struct rk_rga_img_layout *pat_layout,
-			     enum rk_rga2_feature feature,
-			     const struct rk_rga_transform *transform)
-{
-	const struct rga_img_info_t *dst = &task->dst;
-	u32 y_offset;
-	u32 uv_offset;
-	u32 dst_info;
-	u32 src1_stride = 0;
-	__u64 y_addr;
-	__u64 u_addr = 0;
-	__u64 v_addr = 0;
-
-	rk_rga2_image_offsets(dst, dst_fmt, layout, &y_offset, &uv_offset);
-
-	y_addr = dst->yrgb_addr + y_offset;
-	if (dst_fmt->plane_width) {
-		u_addr = dst->uv_addr + uv_offset;
-		v_addr = dst->v_addr + uv_offset;
-	}
-	rk_rga2_select_dst_addresses(dst, dst_fmt, transform,
-				     layout->yrgb_stride, layout->uv_stride,
-				     &y_addr, &u_addr, &v_addr);
-
-	dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, dst_fmt->hw_format) |
-		   FIELD_PREP(RK_RGA2_DST_RB_SWAP, dst_fmt->rb_swap) |
-		   FIELD_PREP(RK_RGA2_DST_ALPHA_SWAP, dst_fmt->alpha_swap) |
-		   FIELD_PREP(RK_RGA2_DST_UV_SWAP, dst_fmt->uv_swap) |
-		   FIELD_PREP(RK_RGA2_DST_CSC_MODE,
-			      (task->yuv2rgb_mode >> 2) & 0x3) |
-		   FIELD_PREP(RK_RGA2_DST_CSC_CLIP,
-			      (task->yuv2rgb_mode >> 4) & 0x1);
-	if (task->full_csc.flag & RK_RGA_FULL_CSC_ENABLE)
-		dst_info |= RK_RGA2_DST_FULL_CSC_EN;
-	if (dst_fmt->yuv400)
-		dst_info |= RK_RGA2_DST_YUV400_EN;
-	if (dst_fmt->y4)
-		dst_info |= RK_RGA2_DST_Y4_EN;
-	if (dst_fmt->y4_lut)
-		dst_info |=
-			FIELD_PREP(RK_RGA2_DST_DITHER_DOWN_EN,
-				   task->alpha_rop_flag >> 5) |
-			FIELD_PREP(RK_RGA2_DST_DITHER_MODE,
-				   task->dither_mode);
-	else if (rk_rga_format_is_565(task->dst.format) &&
-		 (task->alpha_rop_flag & RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN))
-		dst_info |= RK_RGA2_DST_DITHER_DOWN_EN;
-	if (feature == RK_RGA2_FEATURE_QUANTIZE)
-		dst_info |= RK_RGA2_DST_NN_QUANTIZE_EN;
-	if (pat_fmt) {
-		src1_stride = pat_layout->yrgb_stride;
-		dst_info |= FIELD_PREP(RK_RGA2_DST_SRC1_FORMAT,
-				       pat_fmt->hw_format) |
-			    FIELD_PREP(RK_RGA2_DST_SRC1_RB_SWAP,
-				       pat_fmt->rb_swap) |
-			    FIELD_PREP(RK_RGA2_DST_SRC1_ALPHA_SWAP,
-				       pat_fmt->alpha_swap);
-		if (feature == RK_RGA2_FEATURE_ALPHA_BITMAP)
-			dst_info |= RK_RGA2_DST_SRC1_A1555_ALPHA_EN;
-	}
-
-	rk_rga_cmd_write(job, RK_RGA2_DST_INFO_OFFSET, dst_info);
-	rk_rga_cmd_write(job, RK_RGA2_DST_BASE0_OFFSET, lower_32_bits(y_addr));
-	if (dst_fmt->planar_420 && !dst_fmt->uv_swap) {
-		rk_rga_cmd_write(job, RK_RGA2_DST_BASE1_OFFSET,
-				 lower_32_bits(v_addr));
-		rk_rga_cmd_write(job, RK_RGA2_DST_BASE2_OFFSET,
-				 lower_32_bits(u_addr));
-	} else {
-		rk_rga_cmd_write(job, RK_RGA2_DST_BASE1_OFFSET,
-				 lower_32_bits(u_addr));
-		rk_rga_cmd_write(job, RK_RGA2_DST_BASE2_OFFSET,
-				 lower_32_bits(v_addr));
-	}
-	rk_rga_cmd_write(job, RK_RGA2_DST_VIR_INFO_OFFSET,
-			 (layout->yrgb_stride >> 2) | ((src1_stride >> 2) << 16));
-	rk_rga_cmd_write(job, RK_RGA2_DST_ACT_INFO_OFFSET,
-			 ((u32)dst->act_w - 1) |
-			 (((u32)dst->act_h - 1) << 16));
-	if (dst_fmt->y4_lut) {
-		rk_rga_cmd_write(job, RK_RGA2_DST_Y4MAP_LUT0_OFFSET,
-				 (u16)task->gr_color.gr_x_r |
-				 ((u32)(u16)task->gr_color.gr_x_g << 16));
-		rk_rga_cmd_write(job, RK_RGA2_DST_Y4MAP_LUT1_OFFSET,
-				 (u16)task->gr_color.gr_y_r |
-				 ((u32)(u16)task->gr_color.gr_y_g << 16));
-	}
-}
-
-static u32 rk_rga2_pack_nn_quantize(__s16 r, __s16 g, __s16 b)
-{
-	return ((u32)r & RK_RGA2_NN_QUANTIZE_MASK) |
-	       (((u32)g & RK_RGA2_NN_QUANTIZE_MASK) << 10) |
-	       (((u32)b & RK_RGA2_NN_QUANTIZE_MASK) << 20);
-}
-
-static void rk_rga2_emit_color_palette(struct rk_rga_job *job,
-				       const struct rk_rga_task_plan *plan)
-{
-	const struct rga_req *task = &plan->req;
-	const struct rk_rga2_palette_profile *profile =
-		&plan->profile.rga2_palette;
-	static const struct rk_rga_transform no_transform;
-	u32 src_stride;
-	u32 src_offset;
-	u32 src_info;
-
-	src_stride = profile->src_layout.yrgb_stride;
-	src_offset = task->src.y_offset * src_stride +
-		     (task->src.x_offset >> (3 - task->palette_mode));
-
-	src_info = FIELD_PREP(RK_RGA2_SRC_FORMAT,
-			      task->palette_mode | 0xc) |
-		   FIELD_PREP(RK_RGA2_SRC_CP_ENDIAN,
-			      task->endian_mode & 0x1);
-
-	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET,
-			 FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
-				    RK_RGA_RENDER_COLOR_PALETTE) |
-			 RK_RGA2_MODE_INTR_CF_E);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE0_OFFSET,
-			 lower_32_bits(task->src.yrgb_addr + src_offset));
-	rk_rga_cmd_write(job, RK_RGA2_SRC_INFO_OFFSET, src_info);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_VIR_INFO_OFFSET, src_stride >> 2);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_ACT_INFO_OFFSET,
-			 ((u32)task->src.act_w - 1) |
-			 (((u32)task->src.act_h - 1) << 16));
-	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET, task->fg_color);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BG_COLOR_OFFSET, task->bg_color);
-
-	rk_rga2_emit_dst(job, task, &profile->dst_fmt, &profile->dst_layout,
-			 NULL, NULL, RK_RGA2_FEATURE_NONE, &no_transform);
-}
-
-static void rk_rga2_emit_update_palette(struct rk_rga_job *job,
-					const struct rk_rga_task_plan *plan)
-{
-	const struct rga_req *task = &plan->req;
-
-	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET,
-			 FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
-				    RK_RGA2_HW_RENDER_UPDATE_PALETTE) |
-			 RK_RGA2_MODE_INTR_CF_E);
-	/* Validation pins the table to 16x16 at the pattern origin. */
-	rk_rga_cmd_write(job, RK_RGA2_PAT_CON_OFFSET,
-			 ((u32)task->pat.act_w - 1) |
-			 (((u32)task->pat.act_h - 1) << 8));
-	rk_rga_cmd_write(job, RK_RGA2_FADING_CTRL_OFFSET,
-			 (u32)task->fading.g << 8);
-	rk_rga_cmd_write(job, RK_RGA2_MASK_BASE_OFFSET,
-			 lower_32_bits(task->pat.yrgb_addr));
-}
-
-static u32 rk_rga2_alpha_ctrl0(const struct rga_req *task)
-{
-	return FIELD_PREP(RK_RGA2_ALPHA_ROP_0, task->alpha_rop_flag) |
-	       FIELD_PREP(RK_RGA2_ALPHA_ROP_SEL, task->alpha_rop_flag >> 1) |
-	       FIELD_PREP(RK_RGA2_ALPHA_ROP_MODE, task->alpha_rop_mode);
-}
-
-/* The engine blends colour (M0) and alpha (M1) by the same rule here. */
-static u32 rk_rga2_alpha_ctrl1(u32 src_color, u32 dst_factor, u32 src_factor,
-			       u32 dst_blend, u32 src_blend)
-{
-	return FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_COLOR_M0,
-			  RK_RGA2_ALPHA_NO_PRE_MULTIPLIED) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_COLOR_M0, src_color) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_FACTOR_M0, dst_factor) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_FACTOR_M0, src_factor) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_BLEND_M0, dst_blend) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_BLEND_M0, src_blend) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_ALPHA_M0,
-			  RK_RGA2_ALPHA_STRAIGHT) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_ALPHA_M0,
-			  RK_RGA2_ALPHA_STRAIGHT) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_FACTOR_M1, dst_factor) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_FACTOR_M1, src_factor) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_BLEND_M1, dst_blend) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_BLEND_M1, src_blend) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_DST_ALPHA_M1,
-			  RK_RGA2_ALPHA_STRAIGHT) |
-	       FIELD_PREP(RK_RGA2_ALPHA_CTRL1_SRC_ALPHA_M1,
-			  RK_RGA2_ALPHA_STRAIGHT);
-}
-
-static u32 rk_rga2_alpha_bitmap_ctrl1(void)
-{
-	return rk_rga2_alpha_ctrl1(RK_RGA2_ALPHA_NO_PRE_MULTIPLIED,
-				   RK_RGA2_ALPHA_ONE,
-				   RK_RGA2_ALPHA_OPPOSITE_INVERSE,
-				   RK_RGA2_ALPHA_PER_PIXEL,
-				   RK_RGA2_ALPHA_PER_PIXEL);
-}
-
-static u32 rk_rga2_osd_alpha_ctrl1(void)
-{
-	return rk_rga2_alpha_ctrl1(RK_RGA2_ALPHA_PRE_MULTIPLIED,
-				   RK_RGA2_ALPHA_ONE,
-				   RK_RGA2_ALPHA_OPPOSITE_INVERSE,
-				   RK_RGA2_ALPHA_PER_PIXEL,
-				   RK_RGA2_ALPHA_PER_PIXEL);
-}
-
-static void rk_rga2_emit_src1_base(struct rk_rga_job *job,
-				   const struct rga_img_info_t *img,
-				   const struct rk_rga2_format_info *fmt,
-				   const struct rk_rga_img_layout *layout)
-{
-	u32 y_offset;
-	u32 uv_offset;
-
-	rk_rga2_image_offsets(img, fmt, layout, &y_offset, &uv_offset);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE3_OFFSET,
-			 lower_32_bits(img->yrgb_addr + y_offset));
-}
-
-static void
-rk_rga2_emit_color_key(struct rk_rga_job *job,
-		       const struct rga_req *task)
-{
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
-			 rk_rga2_alpha_ctrl0(task));
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
-			 rk_rga2_alpha_ctrl1(RK_RGA2_ALPHA_NO_PRE_MULTIPLIED,
-					     RK_RGA2_ALPHA_ZERO,
-					     RK_RGA2_ALPHA_ONE,
-					     RK_RGA2_ALPHA_PER_PIXEL,
-					     RK_RGA2_ALPHA_PER_PIXEL));
-}
-
-static void rk_rga2_emit_alpha_bitmap(struct rk_rga_job *job,
-				      const struct rga_req *task,
-				      const struct rk_rga2_format_info *pat_fmt,
-				      const struct rk_rga_img_layout *pat_layout)
-{
-	rk_rga2_emit_src1_base(job, &task->pat, pat_fmt, pat_layout);
-
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BG_COLOR_OFFSET,
-			 (u32)task->rgba5551_alpha.alpha0 << 24);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET,
-			 (u32)task->rgba5551_alpha.alpha1 << 24);
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
-			 rk_rga2_alpha_ctrl0(task));
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
-			 rk_rga2_alpha_bitmap_ctrl1());
-}
-
-static void rk_rga2_emit_osd(struct rk_rga_job *job,
-			     const struct rga_req *task,
-			     const struct rk_rga2_format_info *pat_fmt,
-			     const struct rk_rga_img_layout *pat_layout)
-{
-	const struct rga_osd_mode_ctrl *mode = &task->osd_info.mode_ctrl;
-	const struct rga_osd_invert_factor *cal = &task->osd_info.cal_factor;
-	u32 fix_width = mode->block_fix_width / 2 - 1;
-	u32 ctrl0;
-	u32 ctrl1;
-
-	rk_rga2_emit_src1_base(job, &task->pat, pat_fmt, pat_layout);
-
-	ctrl0 = FIELD_PREP(RK_RGA2_OSD_CTRL0_MODE, mode->mode) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL0_DIRECTION,
-			   mode->direction_mode) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL0_WIDTH_MODE,
-			   mode->width_mode) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL0_BLOCK_COUNT,
-			   mode->block_num - 1) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL0_FLAGS_INDEX,
-			   mode->flags_index) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL0_FIX_WIDTH, fix_width);
-	ctrl1 = FIELD_PREP(RK_RGA2_OSD_CTRL1_COLOR_MODE,
-			   mode->color_mode) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL1_FLAGS_MODE,
-			   mode->invert_flags_mode) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL1_DEFAULT_COLOR,
-			   mode->default_color_sel) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL1_INVERT_MODE,
-			   mode->invert_mode) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL1_THRESH,
-			   mode->invert_thresh) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL1_INVERT_A,
-			   mode->invert_enable) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL1_INVERT_Y,
-			   mode->invert_enable >> 1) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL1_INVERT_C,
-			   mode->invert_enable >> 2) |
-		FIELD_PREP(RK_RGA2_OSD_CTRL1_UNFIX_INDEX,
-			   mode->unfix_index);
-
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
-			 rk_rga2_alpha_ctrl0(task));
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
-			 rk_rga2_osd_alpha_ctrl1());
-	rk_rga_cmd_write(job, RK_RGA2_OSD_CTRL0_OFFSET, ctrl0);
-	rk_rga_cmd_write(job, RK_RGA2_OSD_CTRL1_OFFSET, ctrl1);
-	rk_rga_cmd_write(job, RK_RGA2_OSD_INVERSION_CAL0_OFFSET,
-			 ((u32)cal->crb_max << 24) |
-			 ((u32)cal->crb_min << 16) |
-			 ((u32)cal->yg_max << 8) |
-			 cal->yg_min);
-	rk_rga_cmd_write(job, RK_RGA2_OSD_INVERSION_CAL1_OFFSET,
-			 ((u32)cal->alpha_max << 8) | cal->alpha_min);
-	rk_rga_cmd_write(job, RK_RGA2_OSD_LAST_FLAGS0_OFFSET,
-			 task->osd_info.last_flags0);
-	rk_rga_cmd_write(job, RK_RGA2_OSD_LAST_FLAGS1_OFFSET,
-			 task->osd_info.last_flags1);
-
-	if (mode->color_mode) {
-		u32 color0 = task->osd_info.bpp2_info.color0.value & 0xffffff;
-		u32 color1 = task->osd_info.bpp2_info.color1.value & 0xffffff;
-
-		rk_rga_cmd_write(job, RK_RGA2_OSD_COLOR0_OFFSET, color0);
-		rk_rga_cmd_write(job, RK_RGA2_OSD_COLOR1_OFFSET, color1);
-	}
-}
-
-static void rk_rga2_emit_simple_bitblt(struct rk_rga_job *job,
-				       const struct rk_rga_task_plan *plan)
-{
-	const struct rga_req *task = &plan->req;
-	const struct rk_rga2_bitblt_profile *profile =
-		&plan->profile.rga2_bitblt;
-	bool uses_pat;
-
-	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET,
-			 FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
-				    RK_RGA_RENDER_BITBLT) |
-			 FIELD_PREP(RK_RGA2_MODE_BITBLT_MODE,
-				    !!task->bsfilter_flag) |
-			 /*
-			  * BSP rga2_reg_info.c derives alpha_zero_key from
-			  * alpha_rop_mode >> 4; librga's imcolorkey sets it
-			  * through NormalRgaSetSrcTransModeInfo(zero_mode_en).
-			  * Every other accepted RGA2 profile pins
-			  * alpha_rop_mode to 0 or 1, so this is a no-op
-			  * outside the color-key path.
-			  */
-			 FIELD_PREP(RK_RGA2_MODE_ALPHA_ZERO_KEY,
-				    (task->alpha_rop_mode >> 4) & 0x1) |
-			 RK_RGA2_MODE_INTR_CF_E |
-			 FIELD_PREP(RK_RGA2_MODE_OSD_EN, profile->feature ==
-				    RK_RGA2_FEATURE_OSD) |
-			 FIELD_PREP(RK_RGA2_MODE_MOSAIC_EN, profile->feature ==
-				    RK_RGA2_FEATURE_MOSAIC) |
-			 FIELD_PREP(RK_RGA2_MODE_SRC_GAUSS_EN, profile->feature ==
-				    RK_RGA2_FEATURE_GAUSS));
-
-	rk_rga2_emit_src(job, task, profile);
-	uses_pat = profile->feature == RK_RGA2_FEATURE_ALPHA_BITMAP ||
-		   profile->feature == RK_RGA2_FEATURE_OSD;
-	rk_rga2_emit_dst(job, task, &profile->dst_fmt, &profile->dst_layout,
-			 uses_pat ? &profile->pat_fmt : NULL,
-			 &profile->pat_layout, profile->feature,
-			 &profile->transform);
-
-	switch (profile->feature) {
-	case RK_RGA2_FEATURE_ALPHA_BITMAP:
-		rk_rga2_emit_alpha_bitmap(job, task, &profile->pat_fmt,
-					  &profile->pat_layout);
-		break;
-	case RK_RGA2_FEATURE_OSD:
-		rk_rga2_emit_osd(job, task, &profile->pat_fmt,
-				 &profile->pat_layout);
-		break;
-	case RK_RGA2_FEATURE_COLOR_KEY:
-		rk_rga2_emit_color_key(job, task);
-		break;
-	case RK_RGA2_FEATURE_ROP:
-		rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
-				 rk_rga2_alpha_ctrl0(task) |
-				 FIELD_PREP(RK_RGA2_ALPHA_ROP_ENDIAN,
-					    (task->endian_mode >> 1) & 0x1));
-		rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);
-		rk_rga_cmd_write(job, RK_RGA2_ROP_CTRL0_OFFSET,
-				 rk_rga2_rop_ctrl(task->rop_code));
-		rk_rga_cmd_write(job, RK_RGA2_ROP_CTRL1_OFFSET, 0);
-		break;
-	case RK_RGA2_FEATURE_GAUSS:
-		/*
-		 * The vendor defaults the gauss path's source global alpha to
-		 * opaque when the caller does not enable a global alpha, so
-		 * an unset flag cannot zero the blurred output's alpha.
-		 */
-		rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
-				 FIELD_PREP(RK_RGA2_ALPHA_SRC_GLOBAL,
-					    task->feature.global_alpha_en ?
-					    task->fg_global_alpha : 0xff));
-		rk_rga_cmd_write(job, RK_RGA2_GAUSS_COE_OFFSET,
-				 job->gauss_coeffs[job->current_task]);
-		break;
-	case RK_RGA2_FEATURE_QUANTIZE:
-		rk_rga_cmd_write(job, RK_RGA2_DST_QUANTIZE_SCALE_OFFSET,
-			rk_rga2_pack_nn_quantize(task->gr_color.gr_x_r,
-						 task->gr_color.gr_x_g,
-						 task->gr_color.gr_x_b));
-		rk_rga_cmd_write(job, RK_RGA2_DST_QUANTIZE_OFFSET_OFFSET,
-			rk_rga2_pack_nn_quantize(task->gr_color.gr_y_r,
-						 task->gr_color.gr_y_g,
-						 task->gr_color.gr_y_b));
-		break;
-	case RK_RGA2_FEATURE_MOSAIC:
-		rk_rga_cmd_write(job, RK_RGA2_MOSAIC_MODE_OFFSET,
-				 task->mosaic_info.mode & 0x7);
-		break;
-	case RK_RGA2_FEATURE_NONE:
-		break;
-	}
-}
-
-static u32 rk_rga2_pack_gr(__s16 x, __s16 y)
-{
-	return (u16)x | ((u32)(u16)y << 16);
-}
-
-static void rk_rga2_emit_color_fill(struct rk_rga_job *job,
-				    const struct rk_rga_task_plan *plan)
-{
-	const struct rga_req *task = &plan->req;
-	const struct rk_rga2_fill_profile *profile =
-		&plan->profile.rga2_fill;
-	static const struct rk_rga_transform no_transform;
-	u32 mode;
-
-	mode = FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
-			  RK_RGA_RENDER_COLOR_FILL) |
-	       RK_RGA2_MODE_INTR_CF_E;
-
-	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET, mode);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET, task->fg_color);
-	rk_rga_cmd_write(job, RK_RGA2_CF_GR_A_OFFSET,
-			 rk_rga2_pack_gr(task->gr_color.gr_x_a,
-					 task->gr_color.gr_y_a));
-	rk_rga_cmd_write(job, RK_RGA2_CF_GR_B_OFFSET,
-			 rk_rga2_pack_gr(task->gr_color.gr_x_b,
-					 task->gr_color.gr_y_b));
-	rk_rga_cmd_write(job, RK_RGA2_CF_GR_G_OFFSET,
-			 rk_rga2_pack_gr(task->gr_color.gr_x_g,
-					 task->gr_color.gr_y_g));
-	rk_rga_cmd_write(job, RK_RGA2_CF_GR_R_OFFSET,
-			 rk_rga2_pack_gr(task->gr_color.gr_x_r,
-					 task->gr_color.gr_y_r));
-
-	rk_rga2_emit_dst(job, task, &profile->dst_fmt, &profile->dst_layout,
-			 NULL, NULL, RK_RGA2_FEATURE_NONE, &no_transform);
-
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET, 0);
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);
-}
-
-static u32 rk_rga3_alpha_global_ctrl(void)
-{
-	return FIELD_PREP(RK_RGA3_ALPHA_GLOBAL, 0xff);
-}
-
-static u32 rk_rga3_alpha_pass_ctrl(void)
-{
-	return FIELD_PREP(RK_RGA3_ALPHA_BLEND_MODE,
-			  RK_RGA3_ALPHA_PER_PIXEL) |
-	       FIELD_PREP(RK_RGA3_ALPHA_CAL_MODE,
-			  RK_RGA3_ALPHA_NO_SATURATION);
-}
-
-static u32 rk_rga3_alpha_blend_mode(bool pixel_alpha, bool global_alpha)
-{
-	if (!pixel_alpha)
-		return RK_RGA3_ALPHA_GLOBAL_BLEND;
-	return global_alpha ? RK_RGA3_ALPHA_PER_PIXEL_GLOBAL :
-			      RK_RGA3_ALPHA_PER_PIXEL;
-}
-
-static u32 rk_rga3_alpha_color_ctrl(bool pixel_alpha, bool global_alpha_en,
-				    u8 global_alpha, bool pre_multiplied,
-				    u32 factor)
-{
-	return FIELD_PREP(RK_RGA3_ALPHA_COLOR_MODE,
-			  pre_multiplied ? RK_RGA3_ALPHA_PRE_MULTIPLIED :
-					   RK_RGA3_ALPHA_NO_PRE_MULTIPLIED) |
-	       FIELD_PREP(RK_RGA3_ALPHA_MODE, RK_RGA3_ALPHA_STRAIGHT) |
-	       FIELD_PREP(RK_RGA3_ALPHA_BLEND_MODE,
-			  rk_rga3_alpha_blend_mode(pixel_alpha,
-						   global_alpha_en)) |
-	       FIELD_PREP(RK_RGA3_ALPHA_CAL_MODE,
-			  RK_RGA3_ALPHA_SATURATION) |
-	       FIELD_PREP(RK_RGA3_ALPHA_FACTOR, factor) |
-	       FIELD_PREP(RK_RGA3_ALPHA_GLOBAL, global_alpha);
-}
-
-static u32 rk_rga3_alpha_factor_ctrl(bool pixel_alpha, bool global_alpha_en,
-				     u32 factor)
-{
-	return FIELD_PREP(RK_RGA3_ALPHA_MODE, RK_RGA3_ALPHA_STRAIGHT) |
-	       FIELD_PREP(RK_RGA3_ALPHA_BLEND_MODE,
-			  rk_rga3_alpha_blend_mode(pixel_alpha,
-						   global_alpha_en)) |
-	       FIELD_PREP(RK_RGA3_ALPHA_CAL_MODE,
-			  RK_RGA3_ALPHA_SATURATION) |
-	       FIELD_PREP(RK_RGA3_ALPHA_FACTOR, factor);
-}
-
-static u32 rk_rga3_color_key_8_to_10(u32 color)
-{
-	return ((color & 0xff) << 22) |
-	       (((color >> 8) & 0xff) << 2) |
-	       (((color >> 16) & 0xff) << 12);
-}
-
-static void rk_rga3_emit_alpha_overlap(struct rk_rga_job *job,
-				       const struct rga_req *task,
-				       const struct rk_rga3_bitblt_profile *profile)
-{
-	bool fg_global_en = false;
-	bool bg_global_en = false;
-	bool pre_multiplied = !(task->alpha_rop_flag & BIT(9));
-	u8 fg_global = 0xff;
-	u8 bg_global = 0xff;
-	u32 top_factor = rk_rga3_alpha_factors[task->PD_mode].top;
-	u32 bottom_factor = rk_rga3_alpha_factors[task->PD_mode].bottom;
-	u32 top_ctrl;
-	u32 bottom_ctrl;
-	u32 top_alpha;
-	u32 bottom_alpha;
-	u32 ovlp_off;
-	u32 reg;
-
-	if (task->feature.global_alpha_en) {
-		if (task->fg_global_alpha < 0xff) {
-			fg_global_en = true;
-			fg_global = task->fg_global_alpha;
-		} else if (!profile->src_fmt.alpha) {
-			fg_global_en = true;
-		}
-
-		if (task->bg_global_alpha < 0xff) {
-			bg_global_en = true;
-			bg_global = task->bg_global_alpha;
-		} else if (!profile->bg_fmt.alpha) {
-			bg_global_en = true;
-		}
-	}
-
-	top_ctrl = rk_rga3_alpha_color_ctrl(profile->src_fmt.alpha,
-					    fg_global_en, fg_global,
-					    pre_multiplied, top_factor);
-	bottom_ctrl = rk_rga3_alpha_color_ctrl(profile->bg_fmt.alpha,
-					       bg_global_en, bg_global,
-					       pre_multiplied,
-					       bottom_factor);
-	top_alpha = rk_rga3_alpha_factor_ctrl(profile->src_fmt.alpha,
-					      fg_global_en, top_factor);
-	bottom_alpha = rk_rga3_alpha_factor_ctrl(profile->bg_fmt.alpha,
-						 bg_global_en,
-						 bottom_factor);
-
-	ovlp_off = rk_rga3_pack_pair(task->dst.x_offset, task->dst.y_offset);
-
-	reg = FIELD_PREP(RK_RGA3_OVLP_MODE, !profile->pattern_blend) |
-	      RK_RGA3_OVLP_TOP_ALPHA_EN;
-	if (profile->dst_fmt.yuv)
-		reg |= RK_RGA3_OVLP_FIELD;
-	if (profile->color_key)
-		reg |= FIELD_PREP(RK_RGA3_OVLP_TOP_KEY_EN, 1);
-
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_CTRL_OFFSET, reg);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_OFF_OFFSET, ovlp_off);
-	if (profile->color_key) {
-		rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_KEY_MIN_OFFSET,
-				 rk_rga3_color_key_8_to_10(task->color_key_min));
-		rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_KEY_MAX_OFFSET,
-				 rk_rga3_color_key_8_to_10(task->color_key_max));
-	}
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_CTRL_OFFSET, top_ctrl);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_CTRL_OFFSET, bottom_ctrl);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_ALPHA_OFFSET, top_alpha);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_ALPHA_OFFSET, bottom_alpha);
-}
-
-/*
- * A copy keeps the source's alpha when both sides have one and writes opaque
- * otherwise.  The source is the bottom layer, or the top one when the overlay
- * unit places it (see overlap_copy).
- */
-static void rk_rga3_emit_copy_overlap(struct rk_rga_job *job,
-				      const struct rga_req *task,
-				      const struct rk_rga3_bitblt_profile *profile)
-{
-	bool keep_alpha = profile->src_fmt.alpha && profile->dst_fmt.alpha;
-	u32 ctrl = keep_alpha ? 0 : rk_rga3_alpha_global_ctrl();
-	u32 alpha = keep_alpha ? rk_rga3_alpha_pass_ctrl() : 0;
-	bool on_top = profile->overlap_copy;
-
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_CTRL_OFFSET,
-			 FIELD_PREP(RK_RGA3_OVLP_MODE, on_top) |
-			 (profile->dst_fmt.yuv ? RK_RGA3_OVLP_FIELD : 0));
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_OFF_OFFSET,
-			 task->dst.x_offset | ((u32)task->dst.y_offset << 16));
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_CTRL_OFFSET, on_top ? ctrl : 0);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_CTRL_OFFSET, on_top ? 0 : ctrl);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_ALPHA_OFFSET, on_top ? alpha : 0);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_ALPHA_OFFSET,
-			 on_top ? rk_rga3_alpha_pass_ctrl() : alpha);
-}
-
-static void rk_rga3_emit_two_layers(struct rk_rga_job *job,
-				    const struct rga_req *task,
-				    const struct rk_rga3_bitblt_profile *profile)
-{
-	struct rga_img_info_t bg = profile->pattern_blend ? task->pat :
-							    task->dst;
-
-	if (profile->pattern_blend) {
-		/* See rk_rga3_choose_blend_layers(). */
-		bg.x_offset -= task->dst.x_offset;
-		bg.y_offset -= task->dst.y_offset;
-		bg.act_w += task->dst.x_offset;
-		bg.act_h += task->dst.y_offset;
-	}
-
-	rk_rga3_emit_read_window(job, task, RK_RGA3_WIN0_RD_CTRL_OFFSET, &bg,
-				 &profile->bg_fmt, &profile->dst_fmt,
-				 profile->bg_mode, NULL);
-
-	rk_rga3_emit_read_window(job, task, RK_RGA3_WIN1_RD_CTRL_OFFSET,
-				 &task->src, &profile->src_fmt,
-				 &profile->dst_fmt, profile->src_mode,
-				 &profile->transform);
-}
-
-static void rk_rga3_emit_simple_bitblt(struct rk_rga_job *job,
-				       const struct rk_rga_task_plan *plan)
-{
-	const struct rga_req *task = &plan->req;
-	const struct rk_rga3_bitblt_profile *profile =
-		&plan->profile.rga3_bitblt;
-
-	if (profile->alpha_blend || profile->overlap_copy)
-		rk_rga3_emit_two_layers(job, task, profile);
-	else
-		rk_rga3_emit_read_window(job, task, RK_RGA3_WIN0_RD_CTRL_OFFSET,
-					 &task->src, &profile->src_fmt,
-					 &profile->dst_fmt, profile->src_mode,
-					 &profile->transform);
-
-	if (profile->alpha_blend) {
-		rk_rga3_emit_alpha_overlap(job, task, profile);
-	} else {
-		rk_rga3_emit_copy_overlap(job, task, profile);
-	}
-
-	rk_rga3_emit_wr(job, task, &profile->dst_fmt, profile->dst_mode);
-}
-
-static void rk_rga2_emit_mmu(struct rk_rga_job *job)
-{
-	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
-	const struct rk_rga_task_plan *plan = rk_rga_task_exec_plan(exec);
-	struct rk_rga2_mmu_table *src0;
-	struct rk_rga2_mmu_table *src1;
-	struct rk_rga2_mmu_table *dst;
-	struct rk_rga2_mmu_table *els;
-	u32 ctrl = 0;
-
-	if (!exec->rga2_mmu || !plan)
-		return;
-	src0 = &exec->rga2_mmu[RK_RGA2_MMU_SRC0];
-	src1 = &exec->rga2_mmu[RK_RGA2_MMU_SRC1];
-	dst = &exec->rga2_mmu[RK_RGA2_MMU_DST];
-	els = &exec->rga2_mmu[RK_RGA2_MMU_ELS];
-
-	/* RGA2 alpha mode reads destination through the src1 MMU channel. */
-	if (dst->vaddr && (plan->req.alpha_rop_flag & BIT(0)) &&
-	    !plan->req.bsfilter_flag)
-		src1 = dst;
-
-	if (src0->vaddr)
-		ctrl |= BIT(0);
-	if (src1->vaddr)
-		ctrl |= BIT(4);
-	if (dst->vaddr)
-		ctrl |= BIT(8);
-	if (els->vaddr)
-		ctrl |= BIT(12);
-
-	/* Publish coherent page-table writes before the command can be queued. */
-	dma_wmb();
-	rk_rga_cmd_write(job, RK_RGA2_MMU_CTRL1_OFFSET, ctrl);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_SRC_BASE_OFFSET,
-			 src0->vaddr ? lower_32_bits(src0->dma) >> 4 : 0);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_SRC1_BASE_OFFSET,
-			 src1->vaddr ? lower_32_bits(src1->dma) >> 4 : 0);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_DST_BASE_OFFSET,
-			 dst->vaddr ? lower_32_bits(dst->dma) >> 4 : 0);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_ELS_BASE_OFFSET,
-			 els->vaddr ? lower_32_bits(els->dma) >> 4 : 0);
-}
-
-/* Write the commands of the planned task.  Planning is what can fail. */
-static void rk_rga_job_emit_cmd(struct rk_rga_job *job)
-{
-	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
-	const struct rk_rga_task_plan *plan = rk_rga_task_exec_plan(exec);
-
-	memset(exec->cmd_vaddr, 0, exec->cmd_size);
-	if (plan->hw_type == RK_RGA_HW_RGA3) {
-		rk_rga3_emit_simple_bitblt(job, plan);
-		return;
-	}
-
-	if (plan->req.render_mode == RK_RGA_RENDER_BITBLT)
-		rk_rga2_emit_simple_bitblt(job, plan);
-	else if (plan->req.render_mode == RK_RGA_RENDER_COLOR_FILL)
-		rk_rga2_emit_color_fill(job, plan);
-	else if (plan->req.render_mode == RK_RGA_RENDER_COLOR_PALETTE)
-		rk_rga2_emit_color_palette(job, plan);
-	else
-		rk_rga2_emit_update_palette(job, plan);
-	rk_rga2_emit_mmu(job);
-}
-
-static int rk_rga_job_prepare_hw_mappings(struct rk_rga_hw *hw,
-					  struct rk_rga_job *job)
-{
-	struct rga_req *task;
-	struct rk_rga_task_imports *task_imports;
-	int ret;
-
-	if (!job->tasks || !job->task_imports ||
-	    job->current_task >= job->task_count)
-		return -EINVAL;
-
-	task = &job->tasks[job->current_task];
-	task_imports = &job->task_imports[job->current_task];
-
-	if (task->render_mode == RK_RGA_RENDER_BITBLT ||
-	    task->render_mode == RK_RGA_RENDER_COLOR_PALETTE) {
-		ret = rk_rga_job_rebase_img_to_hw(job, &task->src,
-						  &task_imports->src, hw,
-						  RK_RGA2_MMU_SRC0);
-		if (ret)
-			return ret;
-		ret = rk_rga_job_rebase_img_to_hw(job, &task->dst,
-						  &task_imports->dst, hw,
-						  RK_RGA2_MMU_DST);
-		if (ret)
-			return ret;
-		if (task_imports->pat.yrgb)
-			return rk_rga_job_rebase_img_to_hw(
-				job, &task->pat, &task_imports->pat, hw,
-				RK_RGA2_MMU_SRC1);
-		return 0;
-	}
-
-	if (task->render_mode == RK_RGA_RENDER_COLOR_FILL)
-		return rk_rga_job_rebase_img_to_hw(job, &task->dst,
-						   &task_imports->dst, hw,
-						   RK_RGA2_MMU_DST);
-	if (task->render_mode == RK_RGA_RENDER_UPDATE_PALETTE)
-		return rk_rga_job_rebase_img_to_hw(job, &task->pat,
-						   &task_imports->pat, hw,
-						   RK_RGA2_MMU_ELS);
-
-	return -EOPNOTSUPP;
-}
-
-static u32 rk_rga_hw_load(struct rk_rga_hw *hw)
-{
-	unsigned long flags;
-	u32 load;
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	load = hw->queued_jobs;
-	if (rk_rga_hw_active_job_locked(hw) && load < U32_MAX)
-		load++;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-
-	return load;
-}
-
-/*
- * Break a tie on load.  RGA3 wins over RGA2 whatever order the cores probed
- * in: it sits behind an IOMMU, while RGA2 bounces every page above 4 GiB.
- * Cores of one type take turns.
- */
-static bool rk_rga_hw_tie_better(const struct rk_rga_hw *best,
-				 const struct rk_rga_hw *hw, u32 rr_start)
-{
-	if (!best)
-		return true;
-	if (hw->type != best->type)
-		return hw->type == RK_RGA_HW_RGA3;
-
-	return rk_rga_core_distance(hw, rr_start) <
-	       rk_rga_core_distance(best, rr_start);
-}
-
-static struct rk_rga_hw *
-rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start)
-{
-	struct rk_rga_hw *best = NULL;
-	struct rk_rga_hw *hw;
-	u32 best_load = U32_MAX;
-
-	list_for_each_entry(hw, hw_list, node) {
-		u32 load;
-
-		if (!rk_rga_hw_accepting_jobs(hw) ||
-		    !(core_mask & hw->core_mask))
-			continue;
-
-		load = rk_rga_hw_load(hw);
-		if (best) {
-			if (load > best_load)
-				continue;
-			if (load == best_load &&
-			    !rk_rga_hw_tie_better(best, hw, rr_start))
-				continue;
-		}
-
-		best = hw;
-		best_load = load;
-	}
-
-	return best;
-}
-
-static u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
-				      enum rk_rga_hw_type type)
-{
-	struct rk_rga_hw *hw;
-	u32 free_mask;
-
-	if (type == RK_RGA_HW_RGA3)
-		free_mask = RK_RGA_CORE_RGA3_MASK;
-	else if (type == RK_RGA_HW_RGA2)
-		free_mask = RK_RGA_CORE_RGA2_MASK;
-	else
-		return 0;
-
-	list_for_each_entry(hw, hw_list, node) {
-		if (hw->type == type)
-			free_mask &= ~hw->core_mask;
-	}
-	if (!free_mask)
-		return 0;
-
-	return BIT(__ffs(free_mask));
-}
-
-static bool rk_rga_task_clip_is_default(const struct rga_req *task)
-{
-	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
-	u32 right;
-	u32 bottom;
-
-	/*
-	 * A LUT load writes no destination window for a clip to cut, and
-	 * librga's generate_update_lut_req() sends its clip uninitialized.
-	 */
-	if (task->render_mode == RK_RGA_RENDER_UPDATE_PALETTE)
-		return true;
-
-	if (!memchr_inv(&task->clip, 0, sizeof(task->clip)))
-		return true;
-	if (task->clip.xmin || task->clip.ymin)
-		return false;
-
-	/*
-	 * The vendor driver never reads clip, and its uapi documents the
-	 * default as the destination canvas. librga's RgaBlit sends exactly
-	 * that, [0, vir_w - 1] x [0, vir_h - 1], in canvas orientation even
-	 * for a 90/270 degree rotate whose dst act_w/act_h it pre-swaps, so
-	 * the window check below would refuse every librga rotate. A clip
-	 * covering the whole canvas cannot cut an in-bounds window.
-	 */
-	if (task->dst.vir_w && task->dst.vir_h &&
-	    task->clip.xmax >= task->dst.vir_w - 1 &&
-	    task->clip.ymax >= task->dst.vir_h - 1)
-		return true;
-
-	/*
-	 * librga's RgaCollorFill sends [0, act_w - 1] x [0, act_h - 1] with no
-	 * offset, so imfill/imrectangle at a non-zero offset never cover the
-	 * window. The vendor driver fills the window unclipped; do the same
-	 * for this exact librga form only.
-	 */
-	if (task->render_mode == RK_RGA_RENDER_COLOR_FILL &&
-	    task->dst.act_w && task->dst.act_h &&
-	    task->clip.xmax == task->dst.act_w - 1 &&
-	    task->clip.ymax == task->dst.act_h - 1)
-		return true;
-
-	/*
-	 * Compare the window in canvas orientation. The canvas test above
-	 * cannot accept a 10-bit raster dst: im2d keeps clip in pixels but
-	 * converts vir_w to a byte stride, so a 90/270 degree rotate, whose
-	 * act_w/act_h arrive pre-swapped, has to pass here.
-	 */
-	if (check_add_overflow((u32)dst.x_offset, (u32)dst.act_w, &right) ||
-	    check_add_overflow((u32)dst.y_offset, (u32)dst.act_h, &bottom) ||
-	    !right || !bottom)
-		return false;
-
-	/* Ignoring a clip that covers the emitted window is equivalent. */
-	return task->clip.xmax >= right - 1 &&
-	       task->clip.ymax >= bottom - 1;
-}
-
-static int rk_rga_task_validate_ignored_semantics(const struct rga_req *task)
-{
-	if (!rk_rga_task_clip_is_default(task) ||
-	    memchr_inv(&task->line_draw_info, 0,
-		       sizeof(task->line_draw_info)) ||
-	    task->alpha_global_value || task->uvhds_mode || task->uvvds_mode)
-		return -EOPNOTSUPP;
-
-	return 0;
-}
-
-static int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,
-				  u32 *core_mask)
-{
-	union rk_rga_task_profile profile;
-	struct rga_req validation_task;
-	const struct rga_req *task;
-	int rga3_ret = -EOPNOTSUPP;
-	int rga2_ret = -EOPNOTSUPP;
-	u32 allowed;
-	int ret;
-
-	task = rk_rga_job_validation_task(job, task_index, &validation_task);
-	ret = rk_rga_task_validate_ignored_semantics(task);
-	if (ret)
-		return ret;
-	if (task->core & ~RK_RGA_CORE_MASK)
-		return -EINVAL;
-
-	allowed = task->core ?: RK_RGA_CORE_MASK;
-	if (allowed & RK_RGA_CORE_RGA3_MASK)
-		rga3_ret = rk_rga_task_select_profile(task, RK_RGA_HW_RGA3,
-						      &profile);
-	if (allowed & RK_RGA_CORE_RGA2_MASK)
-		rga2_ret = rk_rga_task_select_profile(task, RK_RGA_HW_RGA2,
-						      &profile);
-	if (rga3_ret && rga2_ret) {
-		ret = rga3_ret != -EOPNOTSUPP ? rga3_ret : rga2_ret;
-		/*
-		 * Both backends refused, usually for two different reasons.
-		 * The caller keeps one errno and the ioctl wrapper then
-		 * flattens that to -EFAULT, so record both verdicts here while
-		 * they still exist -- "no core matched" is the single most
-		 * common thing an operator needs to explain and the hardest to
-		 * distinguish from every other -EFAULT.
-		 */
-		rk_rga_debug_record(job->rga, RK_RGA_DEBUG_REJECT_VALIDATE,
-				    job, task_index, ret, rga3_ret, rga2_ret);
-		return ret;
-	}
-	/*
-	 * RGA3 would refuse a USERPTR plane that is not 16-byte aligned when it
-	 * maps it, so leave such a task to RGA2 when RGA2 can run it: its
-	 * validator above accepted the task and its own per-format base
-	 * alignment will hold. Otherwise RGA3 keeps the task and refuses it at
-	 * map time.
-	 */
-	if (!rga3_ret && !rga2_ret &&
-	    rk_rga_task_rga3_misaligned(job, task_index) &&
-	    rk_rga2_task_bases_aligned(job, task, task_index))
-		rga3_ret = -EOPNOTSUPP;
-
-	if (rga3_ret)
-		allowed &= ~RK_RGA_CORE_RGA3_MASK;
-	if (rga2_ret)
-		allowed &= ~RK_RGA_CORE_RGA2_MASK;
-	*core_mask = allowed;
-
-	return 0;
-}
-
-static int rk_rga_job_validate_tasks(struct rk_rga_job *job)
-{
-	int ret;
-
-	for (u32 i = 0; i < job->task_count; i++) {
-		ret = rk_rga_task_find_cores(job, i,
-					     &job->task_imports[i].core_mask);
-		if (ret) {
-			/* With no core for its first task, the job never starts. */
-			job->task_imports[0].core_mask = 0;
-			return ret;
-		}
-	}
-
-	return 0;
-}
-
-static struct rk_rga_hw *rk_rga_hw_get_for_job(struct rk_rga_job *job)
-{
-	struct rk_rga_service *rga = job->rga;
-	struct rk_rga_hw *hw;
-
-	mutex_lock(&rga->hw_lock);
-	hw = rk_rga_find_best_hw(&rga->hw_list,
-				 job->task_imports[job->current_task].core_mask,
-				 rga->core_select_seq);
-	if (hw) {
-		refcount_inc(&hw->refs);
-		rga->core_select_seq = hw->index + 1;
-	}
-	mutex_unlock(&rga->hw_lock);
-
-	return hw;
-}
-
-static int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
-{
-	struct rk_rga_task_exec *exec = READ_ONCE(job->current_exec);
-	int ret;
-
-	lockdep_assert_held(&hw->run_lock);
-	if (WARN_ON_ONCE(!exec || exec->hw != hw))
-		return -EUCLEAN;
-
-	/*
-	 * Power the core before establishing its IOMMU mappings, and keep it
-	 * powered until they are released again. The RGA IOMMU shares this
-	 * core's power domain, and rk_iommu_zap_iova() skips the TLB shootdown
-	 * entirely when pm_runtime_get_if_in_use() finds the IOMMU suspended.
-	 * Mapping with the domain gated therefore installs page-table entries
-	 * whose stale TLB lines are never invalidated. The vendor driver states
-	 * the same rule: "Memory mapping needs to keep pd enabled."
-	 */
-	ret = rk_rga_hw_power_on(hw);
-	if (ret)
-		return ret;
-	exec->power_owned = true;
-
-	ret = rk_rga_job_prepare_hw_mappings(hw, job);
-	if (ret)
-		return ret;
-	ret = rk_rga_task_plan_build(job, hw->type);
-	if (ret)
-		return ret;
-
-	rk_rga_task_exec_sync_userptr_for_device(exec, hw->dev);
-	exec->userptr_device_owned = true;
-
-	ret = rk_rga_task_exec_alloc_cmd(exec, hw);
-	if (ret)
-		return ret;
-
-	rk_rga_job_emit_cmd(job);
-	if (hw->type == RK_RGA_HW_RGA3)
-		ret = rk_rga3_execution_publish_and_start(hw, exec);
-	else
-		ret = rk_rga2_execution_publish_and_start(hw, exec);
-	if (ret)
-		return ret;
-
-	return RK_RGA_BACKEND_QUEUED;
-}
-
-static irqreturn_t rk_rga_irq_handler(int irq, void *data)
-{
-	struct rk_rga_hw *hw = data;
-	struct rk_rga_task_exec *exec;
-	irqreturn_t ret = IRQ_NONE;
-	unsigned long flags;
-
-	/* Teardown may briefly balance a quarantined IRQ before freeing it. */
-	if (unlikely(READ_ONCE(hw->recovery_failed)))
-		return IRQ_HANDLED;
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	/*
-	 * A peer on the shared level line (the RGA3 IOMMU) can refire after
-	 * this core's clocks are gated, and probe registers the handler
-	 * before the first power-on.  An unpowered core cannot own the
-	 * interrupt, and reading its registers would stall the bus.
-	 */
-	if (!hw->regs_live_count) {
-		spin_unlock_irqrestore(&hw->job_lock, flags);
-		return IRQ_NONE;
-	}
-	exec = rk_rga_hw_active_exec_locked(hw);
-	if (exec)
-		ret = rk_rga_hw_irq_status(hw, exec);
-	else
-		ret = rk_rga_hw_clear_spurious_irq(hw);
-	if (ret == IRQ_WAKE_THREAD) {
-		if (rk_rga_task_exec_ref_empty(&hw->irq_ref)) {
-			if (WARN_ON_ONCE(!rk_rga_task_exec_ref_clone(
-						&hw->irq_ref, &hw->active_ref)))
-				ret = IRQ_HANDLED;
-		} else if (WARN_ON_ONCE(
-			   hw->irq_ref.exec != hw->active_ref.exec ||
-			   hw->irq_ref.generation !=
-				hw->active_ref.generation)) {
-			ret = IRQ_HANDLED;
-		}
-	}
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-
-	if (ret == IRQ_WAKE_THREAD)
-		atomic_inc(&hw->rga->irq_count);
-
-	return ret;
-}
-
-/*
- * Retire a job whose current task has just ended, and drop hw->run_lock.
- *
- * A multi-task request whose task succeeded goes back on the queue for its
- * next task; anything else completes. Both the completion IRQ and the watchdog
- * recovery path end this way. The recovery path used to complete
- * unconditionally, so a salvaged completion reported a request whose remaining
- * tasks never ran as a success.
- */
-static void rk_rga_hw_finish_job_locked(struct rk_rga_hw *hw,
-					struct rk_rga_job *job, int result,
-					int reset_ret)
-{
-	struct rk_rga_session *dispatch_session = NULL;
-	bool pending_tasks = job->current_task + 1 < job->task_count;
-	bool requeued = false;
-	int advance_ret;
-
-	/*
-	 * A failed recovery reset quarantines the core, so the remaining tasks
-	 * cannot run on it and the request cannot be called successful. This
-	 * is unreachable from the IRQ thread, which only resets when the task
-	 * already failed, but the watchdog path resets on a salvaged
-	 * completion too.
-	 */
-	if (reset_ret && pending_tasks && !result)
-		result = -EIO;
-
-	if (!reset_ret && !result && pending_tasks)
-		rk_rga_job_release_hw(job);
-	advance_ret = reset_ret ? 0 : rk_rga_job_advance_task(job, result);
-	if (advance_ret < 0)
-		result = advance_ret;
-	if (advance_ret > 0) {
-		dispatch_session = READ_ONCE(job->session);
-		if (dispatch_session &&
-		    rk_rga_session_begin_job_dispatch(dispatch_session)) {
-			requeued = true;
-		} else {
-			result = -EFAULT;
-		}
-	}
-
-	mutex_unlock(&hw->run_lock);
-
-	if (requeued) {
-		rk_rga_job_queue_ref(job, false);
-		rk_rga_session_end_job_dispatch(dispatch_session);
-	} else {
-		rk_rga_job_complete_queued(job, result);
-	}
-	rk_rga_hw_dispatch(hw);
-	/*
-	 * A reset that stopped DMA can still have quarantined the core, when
-	 * its MMU could not be put back into translation.  The dispatch above
-	 * then failed the queue; work blocked in acquire needs the same.
-	 */
-	if (reset_ret || READ_ONCE(hw->recovery_failed))
-		rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -EIO);
-}
-
-static irqreturn_t rk_rga_irq_thread(int irq, void *data)
-{
-	struct rk_rga_hw *hw = data;
-	struct rk_rga_retirement retirement = {};
-	struct rk_rga_task_exec_ref claim = {};
-	struct rk_rga_task_exec_ref trigger = {};
-	struct rk_rga_task_exec *exec;
-	unsigned long flags;
-	int reset_ret = 0;
-	int result;
-
-	atomic_inc(&hw->rga->irq_thread_count);
-	if (!rk_rga_hw_take_irq_ref(hw, &trigger))
-		return IRQ_HANDLED;
-	mutex_lock(&hw->run_lock);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	if (hw->active_ref.generation == trigger.generation &&
-	    trigger.exec->irq_seen)
-		exec = rk_rga_hw_take_active_if_locked(hw, trigger.exec,
-						    &claim);
-	else
-		exec = NULL;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	if (!exec) {
-		mutex_unlock(&hw->run_lock);
-		WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&trigger));
-		return IRQ_HANDLED;
-	}
-	WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&trigger));
-	rk_rga_hw_cancel_timeout(hw);
-	result = rk_rga_task_exec_terminal_result(exec, exec->irq_result);
-	if (hw->type == RK_RGA_HW_RGA2 &&
-	    (exec->intr_status & RK_RGA2_INT_CONFIG_ERR))
-		rk_rga2_log_parse_error(hw, exec);
-	if (result) {
-		reset_ret = rk_rga_hw_reset_for_recovery(hw);
-		/* Prevent a failed reset from retriggering on powered-off MMIO. */
-		if (reset_ret)
-			rk_rga_hw_quarantine_irq(hw);
-	}
-	if (reset_ret) {
-		WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-			      hw, &claim, result, false, &retirement));
-		mutex_unlock(&hw->run_lock);
-		rk_rga_hw_abort_queued_jobs(hw, -EIO);
-		rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -EIO);
-		return IRQ_HANDLED;
-	}
-	WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-			      hw, &claim, result, true, &retirement));
-	rk_rga_hw_finish_job_locked(hw, retirement.job, retirement.result,
-				    reset_ret);
-
-	return IRQ_HANDLED;
-}
-
-static bool rk_rga_hw_mark_iommu_fault(struct rk_rga_hw *hw)
-{
-	struct rk_rga_fault_event *event;
-	struct rk_rga_fault_event *pos;
-	struct rk_rga_task_exec *exec;
-	unsigned long flags;
-	bool marked = false;
-
-	event = kzalloc(sizeof(*event), GFP_ATOMIC);
-	if (event)
-		INIT_LIST_HEAD(&event->node);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	if (rk_rga_task_exec_ref_valid(&hw->active_ref)) {
-		exec = hw->active_ref.exec;
-		exec->iommu_fault_seen = true;
-		exec->iommu_fault_work_pending = true;
-		marked = true;
-		if (!event)
-			goto unlock;
-		list_for_each_entry(pos, &hw->iommu_fault_events, node) {
-			if (pos->ref.exec == hw->active_ref.exec &&
-			    pos->ref.generation == hw->active_ref.generation) {
-				goto unlock;
-			}
-		}
-		if (rk_rga_task_exec_ref_clone(&event->ref, &hw->active_ref)) {
-			list_add_tail(&event->node, &hw->iommu_fault_events);
-			event = NULL;
-		}
-	}
-unlock:
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	kfree(event);
-
-	return marked;
-}
-
-static bool
-rk_rga_hw_iommu_fault_matches_locked(
-	struct rk_rga_hw *hw, const struct rk_rga_task_exec_ref *fault)
-{
-	lockdep_assert_held(&hw->job_lock);
-
-	return rk_rga_task_exec_ref_valid(fault) &&
-	       hw->active_ref.exec == fault->exec &&
-	       hw->active_ref.generation == fault->generation;
-}
-
-static bool
-rk_rga_hw_take_iommu_fault_ref(struct rk_rga_hw *hw,
-			       struct rk_rga_task_exec_ref *fault)
-{
-	struct rk_rga_fault_event *event = NULL;
-	struct rk_rga_task_exec *exec;
-	unsigned long flags;
-	bool taken = false;
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	if (!list_empty(&hw->iommu_fault_events)) {
-		event = list_first_entry(&hw->iommu_fault_events,
-					 struct rk_rga_fault_event, node);
-		list_del_init(&event->node);
-		taken = rk_rga_task_exec_ref_move(fault, &event->ref);
-		if (taken)
-			fault->exec->iommu_fault_work_pending = false;
-	} else {
-		/* The provider's atomic fault path may have failed allocation. */
-		exec = rk_rga_hw_active_exec_locked(hw);
-		if (exec && exec->iommu_fault_work_pending) {
-			taken = rk_rga_task_exec_ref_get(fault, exec);
-			if (taken)
-				fault->exec->iommu_fault_work_pending = false;
-		}
-	}
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	kfree(event);
-
-	return taken;
-}
-
-static void
-rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
-			 const struct rk_rga_task_exec_ref *trigger)
-{
-	struct rk_rga_retirement retirement = {};
-	struct rk_rga_task_exec_ref claim = {};
-	struct rk_rga_task_exec *exec;
-	unsigned long flags;
-	bool irq_disabled;
-	bool recover;
-	int reset_ret;
-	int result;
-
-	irq_disabled = rk_rga_hw_disable_irq(hw);
-	mutex_lock(&hw->run_lock);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	exec = rk_rga_hw_active_exec_locked(hw);
-	if (exec && exec->iommu_fault_seen)
-		iommu_fault = true;
-	if (iommu_fault)
-		recover = rk_rga_hw_iommu_fault_matches_locked(hw, trigger);
-	else
-		/*
-		 * A multi-task job is re-dispatched under the same pointer, so
-		 * match the exact activation this watchdog was armed for.
-		 * Without the generation test a worker that lost the race with
-		 * the completion IRQ would reset the job's *next* task.
-		 */
-		recover = rk_rga_task_exec_ref_valid(trigger) &&
-			  exec == trigger->exec &&
-			  rk_rga_hw_active_generation_locked(hw) ==
-				trigger->generation &&
-			  !exec->irq_seen;
-	if (!recover) {
-		spin_unlock_irqrestore(&hw->job_lock, flags);
-		rk_rga_hw_enable_irq(hw, irq_disabled);
-		mutex_unlock(&hw->run_lock);
-		return;
-	}
-
-	if (hw->type == RK_RGA_HW_RGA3)
-		rk_rga3_read_irq_status(hw, exec);
-	else
-		rk_rga2_read_irq_status(hw, exec);
-
-	if (WARN_ON_ONCE(rk_rga_hw_take_active_locked(hw, &claim) != exec)) {
-		spin_unlock_irqrestore(&hw->job_lock, flags);
-		rk_rga_hw_enable_irq(hw, irq_disabled);
-		mutex_unlock(&hw->run_lock);
-		return;
-	}
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	if (iommu_fault)
-		rk_rga_hw_cancel_timeout(hw);
-
-	if (iommu_fault) {
-		result = -EIO;
-		dev_err(hw->dev, "job failed on IOMMU fault\n");
-	} else {
-		bool done = hw->type == RK_RGA_HW_RGA3 ?
-			    !!(exec->intr_status & RK_RGA3_INT_DONE_MASK) :
-			    !!(exec->intr_status & RK_RGA2_INT_DONE_MASK);
-
-		atomic_inc(&hw->rga->timeout_count);
-		if (done) {
-			/*
-			 * The blit finished while the watchdog held the IRQ
-			 * line masked, so the latched completion was never
-			 * delivered.  Report what the hardware actually did;
-			 * the recovery reset below still clears the latch.
-			 */
-			result = rk_rga_irq_completion_result(hw->type, exec);
-		} else {
-			result = -EBUSY;
-		}
-	}
-
-	reset_ret = rk_rga_hw_reset_for_recovery(hw);
-	if (reset_ret) {
-		WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-			      hw, &claim, result, false, &retirement));
-		rk_rga_hw_enable_irq(hw, irq_disabled);
-		mutex_unlock(&hw->run_lock);
-		rk_rga_hw_abort_queued_jobs(hw, -EIO);
-		rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -EIO);
-		return;
-	}
-	WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-			      hw, &claim, result, true, &retirement));
-	rk_rga_hw_enable_irq(hw, irq_disabled);
-	/*
-	 * Completion moves after the unlock, matching the IRQ thread. The
-	 * shared tail has to advance a multi-task request rather than complete
-	 * it, and it must do that before dropping run_lock so the requeued job
-	 * cannot be dispatched underneath this function.
-	 */
-	rk_rga_hw_finish_job_locked(hw, retirement.job, retirement.result,
-				    reset_ret);
-}
-
-static void rk_rga_hw_timeout_work(struct work_struct *work)
-{
-	struct delayed_work *delayed = to_delayed_work(work);
-	struct rk_rga_hw *hw = container_of(delayed, struct rk_rga_hw,
-					    timeout_work);
-	struct rk_rga_task_exec_ref timeout = {};
-
-	if (!rk_rga_hw_take_timeout_ref(hw, &timeout))
-		return;
-	rk_rga_hw_recover_active(hw, false, &timeout);
-	WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&timeout));
-}
-
-static void rk_rga_hw_iommu_fault_work(struct work_struct *work)
-{
-	struct rk_rga_hw *hw =
-		container_of(work, struct rk_rga_hw, iommu_fault_work);
-	struct rk_rga_task_exec_ref fault = {};
-
-	while (rk_rga_hw_take_iommu_fault_ref(hw, &fault)) {
-		rk_rga_hw_recover_active(hw, true, &fault);
-		WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&fault));
-	}
-}
-
-static struct rk_rga_hw *
-rk_rga_iommu_find_fault_hw(struct list_head *fault_hws,
-			   struct iommu_domain *domain,
-			   struct device *iommu_dev)
-{
-	struct rk_rga_hw *fallback = NULL;
-	struct rk_rga_hw *match = NULL;
-	struct rk_rga_hw *hw;
-
-	list_for_each_entry(hw, fault_hws, fault_node) {
-		if (hw->iommu_domain != domain)
-			continue;
-
-		if (!fallback)
-			fallback = hw;
-		if (iommu_dev &&
-		    (hw->dev == iommu_dev ||
-		     (iommu_dev->of_node &&
-		      hw->iommu_node == iommu_dev->of_node))) {
-			match = hw;
-			break;
-		}
-	}
-
-	/* A reported source must match exactly within a shared domain. */
-	return iommu_dev ? match : fallback;
-}
-
-static int rk_rga_iommu_fault_handler(struct iommu_domain *domain,
-				      struct device *iommu_dev,
-				      unsigned long iova, int status,
-				      void *arg)
-{
-	struct rk_rga_service *rga = arg;
-	struct rk_rga_hw *match = NULL;
-	unsigned long flags;
-
-	atomic_inc(&rga->iommu_fault_count);
-
-	spin_lock_irqsave(&rga->fault_lock, flags);
-	match = rk_rga_iommu_find_fault_hw(&rga->fault_hws, domain,
-					   iommu_dev);
-	if (match) {
-		if (rk_rga_hw_mark_iommu_fault(match))
-			schedule_work(&match->iommu_fault_work);
-		dev_err_ratelimited(match->dev,
-				    "IOMMU fault iova %#lx status %#x\n",
-				    iova, status);
-	}
-	spin_unlock_irqrestore(&rga->fault_lock, flags);
-
-	if (!match) {
-		pr_err_ratelimited("unmatched RGA IOMMU fault iova %#lx status %#x\n",
-				   iova, status);
-		return -ENODEV;
-	}
-
-	return 0;
-}
-
-static int rk_rga_iommu_register_fault_handler(struct rk_rga_hw *hw)
-{
-	unsigned long flags;
-	int ret;
-
-	hw->iommu_domain = iommu_get_domain_for_dev(hw->dev);
-	if (!hw->iommu_domain)
-		return 0;
-
-	/* Publish lookup state before the provider can deliver the first fault. */
-	spin_lock_irqsave(&hw->rga->fault_lock, flags);
-	list_add_tail(&hw->fault_node, &hw->rga->fault_hws);
-	spin_unlock_irqrestore(&hw->rga->fault_lock, flags);
-
-	ret = rockchip_iommu_set_fault_handler(hw->dev,
-					       rk_rga_iommu_fault_handler,
-					       hw->rga);
-	if (ret) {
-		spin_lock_irqsave(&hw->rga->fault_lock, flags);
-		list_del_init(&hw->fault_node);
-		spin_unlock_irqrestore(&hw->rga->fault_lock, flags);
-		return dev_err_probe(hw->dev, ret,
-				     "failed to register IOMMU fault handler\n");
-	}
-	hw->iommu_fault_handler_registered = true;
-
-	return 0;
-}
-
-static int rk_rga_iommu_unregister_fault_handler(struct rk_rga_hw *hw)
-{
-	unsigned long flags;
-	int ret;
-	int sync_ret;
-
-	if (!hw->iommu_fault_handler_registered)
-		return 0;
-
-	/* Provider callbacks are per IOMMU, even when the DMA domain is shared. */
-	/*
-	 * The clear fails only as -ENODEV, when the device has no Rockchip
-	 * IOMMU: there is then no provider IRQ to mask and no stored token to
-	 * invoke, so this path cannot leave a stale callback behind. MPP's
-	 * equivalent teardown reports the same failure and returns.
-	 */
-	ret = rockchip_iommu_set_fault_handler(hw->dev, NULL, NULL);
-	if (ret) {
-		dev_warn(hw->dev, "failed to clear IOMMU fault handler: %pe\n",
-			 ERR_PTR(ret));
-		return ret;
-	}
-	/* rga may be freed after unbind; wait out every in-flight callback. */
-	sync_ret = rockchip_iommu_sync_fault_handler(hw->dev);
-	if (sync_ret) {
-		dev_warn(hw->dev,
-			 "failed to synchronize IOMMU fault handler: %pe\n",
-			 ERR_PTR(sync_ret));
-		return sync_ret;
-	}
-
-	/*
-	 * Keep the lookup node reachable until callback execution is proven
-	 * finished: the provider token points at rga and resolves the core by
-	 * walking this list.
-	 */
-	spin_lock_irqsave(&hw->rga->fault_lock, flags);
-	if (!list_empty(&hw->fault_node))
-		list_del_init(&hw->fault_node);
-	spin_unlock_irqrestore(&hw->rga->fault_lock, flags);
-	hw->iommu_fault_handler_registered = false;
-
-	return 0;
-}
-
-static void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
-{
-	struct rk_rga_service *rga = hw->rga;
-
-	for (;;) {
-		struct rk_rga_retirement retirement = {};
-		struct rk_rga_task_exec_ref claim = {};
-		struct rk_rga_task_exec *exec;
-		struct rk_rga_job *job;
-		struct rk_rga_hw *fallback_hw;
-		struct rk_rga_session *dispatch_session;
-		unsigned long flags;
-		bool recovery_failed;
-		int ret;
-
-		mutex_lock(&hw->run_lock);
-		spin_lock_irqsave(&hw->job_lock, flags);
-		if (hw->removing || hw->suspended ||
-		    rk_rga_hw_active_job_locked(hw) ||
-		    list_empty(&hw->job_queue)) {
-			spin_unlock_irqrestore(&hw->job_lock, flags);
-			mutex_unlock(&hw->run_lock);
-			return;
-		}
-
-		job = list_first_entry(&hw->job_queue, struct rk_rga_job,
-				       node);
-		list_del_init(&job->node);
-		job->queued = false;
-		hw->queued_jobs--;
-		recovery_failed = hw->recovery_failed;
-		exec = READ_ONCE(job->current_exec);
-		if (!recovery_failed &&
-		    !rk_rga_hw_install_active_locked(hw, exec))
-			recovery_failed = true;
-		spin_unlock_irqrestore(&hw->job_lock, flags);
-		if (recovery_failed) {
-			rk_rga_job_complete_queued(job, -EIO);
-			mutex_unlock(&hw->run_lock);
-			continue;
-		}
-
-		atomic_inc(&rga->dispatched_job_count);
-		rk_rga_count_core(rga->dispatched_core_count, hw);
-		ret = rk_rga_backend_start(hw, job);
-		if (ret == RK_RGA_BACKEND_QUEUED) {
-			mutex_unlock(&hw->run_lock);
-			return;
-		}
-
-		spin_lock_irqsave(&hw->job_lock, flags);
-		exec = rk_rga_hw_take_active_if_locked(hw, exec, &claim);
-		spin_unlock_irqrestore(&hw->job_lock, flags);
-		if (WARN_ON_ONCE(!exec)) {
-			mutex_unlock(&hw->run_lock);
-			return;
-		}
-		if (WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-				      hw, &claim, ret, true, &retirement))) {
-			mutex_unlock(&hw->run_lock);
-			return;
-		}
-		job = retirement.job;
-		ret = retirement.result;
-
-		/* The failed mapping took RGA2 out of the task's core mask. */
-		if (ret == -EIO &&
-		    !(job->task_imports[job->current_task].core_mask &
-		      hw->core_mask)) {
-			dispatch_session = READ_ONCE(job->session);
-			if (dispatch_session &&
-			    rk_rga_session_begin_job_dispatch(dispatch_session)) {
-				fallback_hw = rk_rga_hw_get_for_job(job);
-				if (fallback_hw) {
-					int replace_ret;
-
-					rk_rga_debug_record(rga,
-							    RK_RGA_DEBUG_JOB_REROUTE,
-							    job, job->current_task,
-							    ret, 0, ret);
-					atomic_inc(&rga->dmabuf_rga2_reroute_count);
-					rk_rga_job_release_hw(job);
-					replace_ret = rk_rga_job_replace_exec(
-						job, job->current_task);
-					if (replace_ret) {
-						rk_rga_hw_put(fallback_hw);
-						rk_rga_session_end_job_dispatch(
-							dispatch_session);
-						rk_rga_job_complete_queued(
-							job, replace_ret);
-						mutex_unlock(&hw->run_lock);
-						continue;
-					}
-					mutex_unlock(&hw->run_lock);
-					rk_rga_job_queue_on_hw(job, fallback_hw, false);
-					rk_rga_session_end_job_dispatch(dispatch_session);
-					/*
-					 * Loop, never recurse: every queued job
-					 * can take this path, and the queue
-					 * length is set by userspace.
-					 */
-					continue;
-				}
-				rk_rga_session_end_job_dispatch(dispatch_session);
-			}
-		}
-
-		if (ret)
-			rk_rga_debug_record(rga, RK_RGA_DEBUG_JOB_FAIL, job,
-					    job->current_task, ret, 0, 0);
-
-		rk_rga_job_complete_queued(job, ret);
-		mutex_unlock(&hw->run_lock);
-	}
-}
-
-static void rk_rga_hw_age_jobs_after(struct rk_rga_hw *hw,
-				     struct rk_rga_job *job)
-{
-	struct list_head *entry;
-
-	for (entry = job->node.next; entry != &hw->job_queue;
-	     entry = entry->next) {
-		struct rk_rga_job *pos =
-			list_entry(entry, struct rk_rga_job, node);
-
-		if (pos->priority < RK_RGA_SCHED_PRIORITY_MAX)
-			pos->priority++;
-	}
-}
-
-static void rk_rga_hw_enqueue_job_locked(struct rk_rga_hw *hw,
-					 struct rk_rga_job *job)
-{
-	struct rk_rga_job *pos;
-
-	job->queued = true;
-	if (job->priority) {
-		list_for_each_entry(pos, &hw->job_queue, node) {
-			if (job->priority > pos->priority) {
-				list_add_tail(&job->node, &pos->node);
-				rk_rga_hw_age_jobs_after(hw, job);
-				goto queued;
-			}
-		}
-	}
-
-	list_add_tail(&job->node, &hw->job_queue);
-
-queued:
-	hw->queued_jobs++;
-}
-
-static int rk_rga_job_queue_ref(struct rk_rga_job *job, bool take_ref)
-{
-	struct rk_rga_hw *hw = rk_rga_hw_get_for_job(job);
-
-	if (!hw) {
-		rk_rga_job_complete(job, -ENODEV);
-		if (!take_ref)
-			rk_rga_job_put(job);
-		return -ENODEV;
-	}
-
-	return rk_rga_job_queue_on_hw(job, hw, take_ref);
-}
-
-static int rk_rga_job_queue_on_hw(struct rk_rga_job *job, struct rk_rga_hw *hw,
-				  bool take_ref)
-{
-	struct rk_rga_task_exec *exec = READ_ONCE(job->current_exec);
-	unsigned long flags;
-	int ret;
-
-	if (WARN_ON_ONCE(!exec)) {
-		rk_rga_hw_put(hw);
-		return -EINVAL;
-	}
-	exec->hw = hw;
-	if (!job->rga)
-		job->rga = hw->rga;
-	if (take_ref)
-		rk_rga_job_get(job);
-
-	/*
-	 * A suspended core is not refused here.  Userspace is frozen while it
-	 * sleeps, so this is already admitted work (the next task of a request,
-	 * or a job whose acquire fence just signalled) that must wait for
-	 * resume, not fail: rk_rga_hw_dispatch() leaves it queued.
-	 */
-	spin_lock_irqsave(&hw->job_lock, flags);
-	if (hw->removing || hw->resume_failed || hw->recovery_failed) {
-		ret = hw->removing ? -ENODEV : -EIO;
-		spin_unlock_irqrestore(&hw->job_lock, flags);
-		rk_rga_job_complete_queued(job, ret);
-		return ret;
-	}
-
-	/*
-	 * Once queued, the job owns the caller's hardware reference, and
-	 * another context can finish it and let an unbind free @hw before the
-	 * dispatch below touches it.  Hold a reference of our own across it.
-	 */
-	refcount_inc(&hw->refs);
-	rk_rga_hw_enqueue_job_locked(hw, job);
-	atomic_inc(&hw->rga->scheduled_job_count);
-	rk_rga_count_core(hw->rga->scheduled_core_count, hw);
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-
-	rk_rga_hw_dispatch(hw);
-	rk_rga_hw_put(hw);
-
-	return 0;
-}
-
-static int rk_rga_job_queue(struct rk_rga_job *job)
-{
-	return rk_rga_job_queue_ref(job, true);
-}
-
-static int rk_rga_job_wait(struct rk_rga_job *job)
-{
-	int ret;
-
-	/*
-	 * An acquire fence may never signal, and a core whose reset failed
-	 * keeps its job, so this wait may never end: let a fatal signal break
-	 * it.  The session still owns the job and retires it on close, exactly
-	 * as it does an asynchronous one.  Any other signal has to wait: the
-	 * request is consumed, so the call could not be restarted.  Stay
-	 * freezable, or a fence that is late would keep the system from
-	 * suspending.
-	 *
-	 * The acquire pairs with completion's release store before reading the
-	 * result.
-	 */
-	ret = wait_event_state(job->wait, smp_load_acquire(&job->done),
-			       (TASK_KILLABLE | TASK_FREEZABLE));
-	if (ret)
-		return ret;
-
-	return READ_ONCE(job->result);
-}
-
-static void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result)
-{
-	struct rk_rga_job *job, *tmp;
-	unsigned long flags;
-	LIST_HEAD(aborted);
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	list_splice_init(&hw->job_queue, &aborted);
-	list_for_each_entry(job, &aborted, node)
-		job->queued = false;
-	hw->queued_jobs = 0;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-
-	list_for_each_entry_safe(job, tmp, &aborted, node) {
-		list_del_init(&job->node);
-		rk_rga_job_complete_queued(job, result);
-	}
-}
-
-/*
- * A core that did not come back from system sleep keeps its dispatch gate
- * closed until a later resume succeeds.  Work parked on it while it slept
- * would wait behind that gate forever, so stop parking and fail what is
- * queued.
- */
-static void rk_rga_hw_fail_resume(struct rk_rga_hw *hw)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	hw->resume_failed = true;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	rk_rga_hw_abort_queued_jobs(hw, -EIO);
-}
-
-static int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
-{
-	struct rk_rga_retirement retirement = {};
-	struct rk_rga_task_exec_ref claim = {};
-	struct rk_rga_task_exec *active_exec = NULL;
-	struct rk_rga_job *job, *tmp;
-	struct rk_rga_job *active = NULL;
-	unsigned long flags;
-	bool irq_disabled;
-	int reset_ret = 0;
-	LIST_HEAD(aborted);
-
-	rk_rga_hw_cancel_timeout_sync(hw);
-	irq_disabled = rk_rga_hw_disable_irq(hw);
-
-	mutex_lock(&hw->run_lock);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	active_exec = rk_rga_hw_take_active_locked(hw, &claim);
-	if (active_exec)
-		active = active_exec->job;
-	list_for_each_entry_safe(job, tmp, &hw->job_queue, node) {
-		list_del_init(&job->node);
-		job->queued = false;
-		list_add_tail(&job->node, &aborted);
-	}
-	hw->queued_jobs = 0;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-
-	if (active) {
-		reset_ret = rk_rga_hw_reset_for_recovery(hw);
-		if (reset_ret) {
-			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-				      hw, &claim, result, false, &retirement));
-		} else {
-			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-				      hw, &claim, result, true, &retirement));
-		}
-	}
-	rk_rga_hw_enable_irq(hw, irq_disabled);
-	mutex_unlock(&hw->run_lock);
-	rk_rga_hw_cancel_timeout_sync(hw);
-
-	if (active && !reset_ret)
-		rk_rga_job_complete_queued(active, result);
-
-	list_for_each_entry_safe(job, tmp, &aborted, node) {
-		list_del_init(&job->node);
-		rk_rga_job_complete_queued(job, result);
-	}
-
-	return reset_ret;
-}
-
-static bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
-					 struct rk_rga_session *session,
-					 int result, int *stop_ret)
-{
-	struct rk_rga_retirement retirement = {};
-	struct rk_rga_task_exec_ref claim = {};
-	struct rk_rga_task_exec *active_exec = NULL;
-	struct rk_rga_job *job, *tmp;
-	struct rk_rga_job *active = NULL;
-	unsigned long flags;
-	bool dispatch = false;
-	bool irq_disabled;
-	int reset_ret = 0;
-	LIST_HEAD(aborted);
-
-	if (stop_ret)
-		*stop_ret = 0;
-
-	irq_disabled = rk_rga_hw_disable_irq(hw);
-	mutex_lock(&hw->run_lock);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	active = rk_rga_hw_active_job_locked(hw);
-	if (active && active->session == session) {
-		active_exec = rk_rga_hw_take_active_locked(hw, &claim);
-		active = active_exec ? active_exec->job : NULL;
-	} else {
-		active = NULL;
-	}
-
-	list_for_each_entry_safe(job, tmp, &hw->job_queue, node) {
-		if (job->session != session)
-			continue;
-
-		list_del_init(&job->node);
-		job->queued = false;
-		hw->queued_jobs--;
-		list_add_tail(&job->node, &aborted);
-	}
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-
-	if (active) {
-		rk_rga_hw_cancel_timeout(hw);
-		reset_ret = rk_rga_hw_reset_for_recovery(hw);
-		if (reset_ret) {
-			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-				      hw, &claim, result, false, &retirement));
-		} else {
-			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-				      hw, &claim, result, true, &retirement));
-		}
-	}
-	rk_rga_hw_enable_irq(hw, irq_disabled);
-	mutex_unlock(&hw->run_lock);
-
-	if (active && !reset_ret) {
-		rk_rga_job_complete_queued(active, result);
-		dispatch = true;
-	}
-	if (stop_ret)
-		*stop_ret = reset_ret;
-
-	list_for_each_entry_safe(job, tmp, &aborted, node) {
-		list_del_init(&job->node);
-		rk_rga_job_complete_queued(job, result);
-		dispatch = true;
-	}
-
-	return dispatch;
-}
-
-static void rk_rga_session_abort_hw_jobs(struct rk_rga_session *session,
-					 int result)
-{
-	struct rk_rga_hw *hws[RK_RGA_CORE_COUNTER_COUNT];
-	struct rk_rga_hw *hw;
-	u32 count = 0;
-
-	mutex_lock(&session->rga->hw_lock);
-	list_for_each_entry(hw, &session->rga->hw_list, node) {
-		if (count >= ARRAY_SIZE(hws))
-			break;
-
-		refcount_inc(&hw->refs);
-		hws[count++] = hw;
-	}
-	mutex_unlock(&session->rga->hw_lock);
-
-	for (u32 i = 0; i < count; i++) {
-		unsigned int stop_attempt = 0;
-		int stop_ret;
-
-		hw = hws[i];
-		do {
-			if (rk_rga_hw_abort_session_jobs(hw, session, result,
-						     &stop_ret))
-				rk_rga_hw_dispatch(hw);
-			if (stop_ret) {
-				rk_rga_hw_abort_queued_jobs(hw, -EIO);
-				rk_rga_abort_incompatible_pending_acquire_jobs(
-					session->rga, -EIO);
-				if (!(stop_attempt++ % 10))
-					dev_crit(hw->dev,
-						 "close retrying: active DMA is not yet stopped or isolated: %d\n",
-						 stop_ret);
-				msleep(1000);
-			}
-		} while (stop_ret);
-		if (READ_ONCE(hw->recovery_failed))
-			rk_rga_abort_incompatible_pending_acquire_jobs(
-				session->rga, -EIO);
-		rk_rga_hw_put(hw);
-	}
-}
-
-static void rk_rga_job_acquire_work(struct work_struct *work)
-{
-	struct rk_rga_acquire_set *set =
-		container_of(work, struct rk_rga_acquire_set, work);
-	struct rk_rga_job *job = READ_ONCE(set->job);
-	struct rk_rga_session *session = READ_ONCE(job->session);
-	bool dispatching = false;
-	int ret = READ_ONCE(set->result);
-
-	if (!ret && session)
-		dispatching =
-			rk_rga_session_begin_acquire_dispatch(session, job);
-	else
-		rk_rga_job_set_waiting_acquire(job, false);
-	if (!ret && !dispatching) {
-		rk_rga_job_set_waiting_acquire(job, false);
-		rk_rga_job_set_acquire_result(job, -EFAULT);
-		ret = READ_ONCE(set->result);
-	}
-
-	if (ret)
-		rk_rga_job_complete(job, ret);
-	else
-		rk_rga_job_queue(job);
-	if (dispatching)
-		rk_rga_session_end_job_dispatch(session);
-
-	rk_rga_job_put(job);
-}
-
-/* Like rk_rga_job_queue(), a failure completes the job. */
-static int rk_rga_job_queue_after_acquires(struct rk_rga_job *job)
-{
-	int ret;
-
-	rk_rga_job_get(job);
-	ret = rk_rga_job_arm_acquire_callbacks(job);
-	if (ret) {
-		rk_rga_job_put(job);
-		rk_rga_job_complete(job, ret);
-		return ret;
-	}
-	if (!rk_rga_job_can_finish_on(job, rk_rga_available_core_mask(job->rga)))
-		rk_rga_job_abort_pending_acquire(job, -ENODEV);
-
-	return 0;
-}
-
-/* An async job's fence fd goes to @release_fd, a field of the caller's request. */
-static int rk_rga_job_submit(struct rk_rga_session *session,
-			     struct rk_rga_job *job, __s32 __user *release_fd)
-{
-	struct sync_file *sync_file = NULL;
-	bool acquire_pending = false;
-	int fd = -1;
-	int ret;
-
-	atomic_inc(&job->rga->prepared_job_count);
-	ret = rk_rga_job_prepare_release_fence(job);
-	if (ret)
-		return ret;
-
-	ret = rk_rga_session_track_job(session, job);
-	if (ret)
-		return ret;
-
-	ret = rk_rga_job_acquire_status(job, &acquire_pending);
-	if (!ret) {
-		ret = rk_rga_job_validate_tasks(job);
-		if (ret == -EOPNOTSUPP)
-			atomic_inc(&job->rga->unsupported_count);
-		/* A blocked job is refused below, by way of its fence. */
-		if (acquire_pending)
-			ret = 0;
-	}
-	if (ret) {
-		rk_rga_job_complete(job, ret);
-		return ret;
-	}
-
-	if (job->release_fence) {
-		fd = rk_rga_fence_create_fd(job->release_fence, &sync_file);
-		if (fd < 0) {
-			rk_rga_job_complete(job, fd);
-			return fd;
-		}
-	}
-
-	if (acquire_pending)
-		ret = rk_rga_job_queue_after_acquires(job);
-	else
-		ret = rk_rga_job_queue(job);
-	if (!sync_file)
-		return ret ?: rk_rga_job_wait(job);
-
-	/* The job is already queued: a failed write only withholds its fence. */
-	if (!ret && put_user(fd, release_fd))
-		ret = -EFAULT;
-	if (ret)
-		rk_rga_fence_abort_fd(fd, sync_file);
-	else
-		rk_rga_fence_install_fd(fd, sync_file);
-
-	return ret;
-}
-
-static int rk_rga_import_buffer_size(const struct rga_external_buffer *buffer,
-				     size_t *size)
-{
-	struct rk_rga_img_layout layout;
-	struct rga_img_info_t img = {};
-	int ret;
-
-	if (buffer->memory_parm.size) {
-		*size = buffer->memory_parm.size;
-		return 0;
-	}
-
-	/*
-	 * The geometry fields are u32 in the import ABI but u16 everywhere the
-	 * image is described, so anything wider cannot be represented.  Reject
-	 * it: truncating instead would silently size the import from the low
-	 * 16 bits and pin a fraction of the buffer the caller asked for.
-	 */
-	if (buffer->memory_parm.width > U16_MAX ||
-	    buffer->memory_parm.height > U16_MAX)
-		return -EINVAL;
-
-	img.vir_w = buffer->memory_parm.width;
-	img.vir_h = buffer->memory_parm.height;
-	img.format = buffer->memory_parm.format;
-
-	ret = rk_rga_img_layout(&img, &layout);
-	if (ret)
-		return ret;
-
-	*size = layout.total_size;
-
-	return 0;
-}
-
-static int rk_rga_map_userptr_sgt_iommu(struct rk_rga_import *import,
-					struct device *dev,
-					enum dma_data_direction dma_dir,
-					struct sg_table *sgt,
-					dma_addr_t *iova_out,
-					struct iommu_domain **domain_out,
-					size_t *iova_size_out)
-{
-	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-	struct sg_table aligned_sgt;
-	size_t data_size;
-	size_t map_size;
-	dma_addr_t iova;
-	ssize_t mapped;
-	int prot;
-	int ret;
-
-	if (!domain || !(domain->type & __IOMMU_DOMAIN_PAGING))
-		return -EOPNOTSUPP;
-
-	memset(&aligned_sgt, 0, sizeof(aligned_sgt));
-	ret = rk_rga_alloc_aligned_sgt(sgt, &aligned_sgt, &data_size,
-				       &map_size);
-	if (ret)
-		return ret;
-
-	ret = rk_rga_alloc_iommu_iova(domain, dev, map_size, &iova);
-	if (ret)
-		goto err_free_aligned_sgt;
-
-	prot = rk_rga_iommu_prot(dev, dma_dir);
-	if (!prot) {
-		ret = -EINVAL;
-		goto err_free_iova;
-	}
-
-	mapped = iommu_map_sg(domain, iova, aligned_sgt.sgl,
-			      aligned_sgt.orig_nents, prot, GFP_KERNEL);
-	if (mapped < 0) {
-		ret = mapped;
-		goto err_free_iova;
-	}
-	if ((size_t)mapped < map_size) {
-		if (mapped)
-			iommu_unmap(domain, iova, mapped);
-		ret = -EIO;
-		goto err_free_iova;
-	}
-
-	*iova_out = iova + import->page_offset;
-	ret = rk_rga_check_iova_span(*iova_out, data_size,
-				     "driver-owned userptr IOMMU", true);
-	if (ret)
-		goto err_unmap_iova;
-
-	sg_free_table(&aligned_sgt);
-	*domain_out = domain;
-	*iova_size_out = map_size;
-
-	return 0;
-
-err_unmap_iova:
-	iommu_unmap(domain, iova, map_size);
-err_free_iova:
-	rk_rga_free_iommu_iova(domain, iova, map_size);
-err_free_aligned_sgt:
-	sg_free_table(&aligned_sgt);
-	return ret;
-}
-
-static int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
-				  struct device *dev,
-				  enum dma_data_direction dma_dir,
-				  struct sg_table **sgt_out,
-				  struct rk_rga_userptr_view **view_out,
-				  dma_addr_t *iova_out,
-				  struct iommu_domain **domain_out,
-				  size_t *iova_size_out,
-				  bool *iommu_mapped_out,
-				  bool allow_rga2_mmu,
-				  bool *rga2_mmu_out)
-{
-	struct rk_rga_userptr_view *view;
-	struct sg_table *sgt;
-	bool force_iommu;
-	int ret;
-
-	*sgt_out = NULL;
-	*view_out = NULL;
-	*domain_out = NULL;
-	*iova_size_out = 0;
-	*iommu_mapped_out = false;
-	*rga2_mmu_out = false;
-
-	ret = rk_rga_userptr_view_create(import, dev, dma_dir, &view);
-	if (ret)
-		return ret;
-
-	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
-	if (!sgt) {
-		ret = -ENOMEM;
-		goto err_release_view;
-	}
-
-	/*
-	 * RGA2 is limited to 32-bit DMA on a system with memory above 4 GiB, so
-	 * dma_map_sgtable() may bounce USERPTR pages through SWIOTLB.  SWIOTLB has
-	 * a strict per-mapping limit even when its pool is otherwise empty.  Do
-	 * not coalesce physically adjacent pages into an entry larger than the
-	 * selected DMA backend can map; RGA2's internal MMU already consumes the
-	 * resulting multi-entry view.
-	 */
-	ret = sg_alloc_table_from_pages_segment(sgt, view->pages,
-						import->page_count,
-						import->page_offset,
-						import->size,
-						rk_rga_dma_max_segment_size(dev),
-						GFP_KERNEL);
-	if (ret)
-		goto err_free_sgt;
-
-	ret = dma_map_sgtable(dev, sgt, dma_dir, 0);
-	if (ret)
-		goto err_free_table;
-
-	force_iommu = READ_ONCE(import->rga->route_b_force_remap);
-	ret = rk_rga_check_dma_sgt(sgt, "userptr", import->size, iova_out,
-				   false);
-	if (!ret && !force_iommu) {
-		dma_sync_sgtable_for_cpu(dev, sgt, dma_dir);
-		view->cpu_owned = true;
-		*sgt_out = sgt;
-		*view_out = view;
-		return 0;
-	}
-	if (!force_iommu && allow_rga2_mmu &&
-	    (ret == -EOPNOTSUPP || ret == -EOVERFLOW) &&
-	    !rk_rga_check_dma_sgt_coverage(sgt, import->size, iova_out)) {
-		/*
-		 * Keep the RGA2 DMA mapping alive. Its mapped DMA entries may
-		 * include SWIOTLB storage, and the internal RGA MMU page table
-		 * must point at exactly those device-visible addresses.
-		 */
-		dma_sync_sgtable_for_cpu(dev, sgt, dma_dir);
-		view->cpu_owned = true;
-		*iova_out = 0;
-		*sgt_out = sgt;
-		*view_out = view;
-		*rga2_mmu_out = true;
-		return 0;
-	}
-
-	/*
-	 * Route B maps the pinned pages under a driver-owned IOVA, so the
-	 * DMA-API mapping is abandoned here.  Release it and clear its
-	 * bookkeeping before remapping: leaving a SWIOTLB-bounced mapping
-	 * alive would point the later dma_sync_sgtable_*() calls at the bounce
-	 * buffer instead of the pages the device reads and writes, and the
-	 * copy-back in dma_unmap_sgtable() would overwrite the device's output
-	 * with a pre-job snapshot.
-	 */
-	dma_unmap_sgtable(dev, sgt, dma_dir, 0);
-	rk_rga_reset_sgt_dma_state(sgt);
-
-	if (ret && ret != -EOPNOTSUPP && ret != -EOVERFLOW)
-		goto err_free_table;
-
-	atomic_inc(&import->rga->route_b_attempt_count);
-	ret = rk_rga_map_userptr_sgt_iommu(import, dev, dma_dir, sgt, iova_out,
-					   domain_out, iova_size_out);
-	if (ret)
-		goto err_free_table;
-
-	atomic_inc(&import->rga->route_b_ok_count);
-	atomic_inc(&import->rga->route_b_active_count);
-
-	*sgt_out = sgt;
-	*view_out = view;
-	*iommu_mapped_out = true;
-	view->cpu_owned = true;
-
-	return 0;
-
-err_free_table:
-	sg_free_table(sgt);
-err_free_sgt:
-	kfree(sgt);
-err_release_view:
-	rk_rga_userptr_view_release(view);
-	return ret;
-}
-
-static int rk_rga_import_dmabuf(struct rk_rga_service *rga,
-				struct rga_external_buffer *buffer,
-				struct rk_rga_import **import_out)
-{
-	struct rk_rga_import *import;
-	struct dma_buf *dmabuf;
-
-	if (buffer->memory > INT_MAX)
-		return -EINVAL;
-	dmabuf = dma_buf_get((int)buffer->memory);
-	if (IS_ERR(dmabuf))
-		return PTR_ERR(dmabuf);
-
-	import = kzalloc(sizeof(*import), GFP_KERNEL);
-	if (!import) {
-		dma_buf_put(dmabuf);
-		return -ENOMEM;
-	}
-	rk_rga_import_init(import, rga, RK_RGA_IMPORT_DMABUF);
-	import->dmabuf = dmabuf;
-	import->size = dmabuf->size;
-	/*
-	 * A persistent DMA_TO_DEVICE attachment disagrees with later destination
-	 * CPU access, while a persistent bidirectional SWIOTLB mapping could copy
-	 * an unused stale snapshot over output written through the selected job's
-	 * attachment. So the import holds only the object until the job path knows
-	 * the selected core and data direction.
-	 */
-	*import_out = import;
-
-	return 0;
-}
-
-/*
- * Decide whether a pinned USERPTR range could share memory with a DMA-BUF.
- *
- * This asks the pages themselves, not the address range that produced them.
- * The pages are already pinned, so the answer cannot go stale, and it needs
- * no mmap_lock and no untagging of the user address -- a VMA scan would have
- * to re-derive both and would race the pin that follows it.
- *
- * The DMA-BUF exporters reachable on this platform allocate their own pages
- * (dma-heap, DRM/GEM) or wrap page-cache folios (udmabuf over memfd/shmem);
- * none of those is anonymous, so an all-anonymous pin cannot overlap one.
- * This is a platform property, not a Linux-wide guarantee: a driver that
- * pins the caller's anonymous pages and exports them as a DMA-BUF, such as
- * etnaviv's userptr GEM (amdgpu explicitly refuses that export), would
- * defeat it.  No such exporter probes on RK3588.  The residual is a
- * corrupted blit into the caller's own memory, not a kernel-safety problem,
- * and the vendor driver performs no aliasing check at all.
- */
-static bool rk_rga_userptr_pages_are_anon(struct page **pages,
-					  unsigned int page_count)
-{
-	unsigned int i;
-
-	if (!pages || !page_count)
-		return false;
-
-	for (i = 0; i < page_count; i++) {
-		if (!pages[i] || !PageAnon(pages[i]))
-			return false;
-	}
-
-	return true;
-}
-
-static int rk_rga_import_userptr(struct rk_rga_service *rga,
-				 struct rga_external_buffer *buffer,
-				 struct rk_rga_import **import_out)
-{
-	struct rk_rga_import *import;
-	struct page **pages;
-	unsigned long start;
-	unsigned long addr;
-	unsigned int page_count;
-	unsigned int page_offset;
-	size_t nr_pages;
-	size_t span;
-	size_t size;
-	int pinned;
-	bool anon_backed;
-	int ret;
-
-	if ((u64)(unsigned long)buffer->memory != buffer->memory)
-		return -EINVAL;
-
-	ret = rk_rga_import_buffer_size(buffer, &size);
-	if (ret)
-		return ret;
-	if (!size)
-		return -EINVAL;
-	if (!access_ok(u64_to_user_ptr(buffer->memory), size))
-		return -EFAULT;
-
-	addr = (unsigned long)buffer->memory;
-	start = addr & PAGE_MASK;
-	page_offset = offset_in_page(addr);
-	if (check_add_overflow(size, (size_t)page_offset, &span))
-		return -EOVERFLOW;
-	nr_pages = DIV_ROUND_UP(span, (size_t)PAGE_SIZE);
-	if (!nr_pages || nr_pages > INT_MAX)
-		return -EOVERFLOW;
-	page_count = nr_pages;
-	if (!rk_rga_charge_userptr_pages(rga, page_count))
-		return -ENOMEM;
-
-	/*
-	 * The page count comes from an unbounded u32 buffer size and is sized
-	 * before anything is pinned, so a bogus size costs the caller nothing
-	 * and must not turn into a huge contiguous kernel allocation: a 4 GiB
-	 * request alone asks for an 8 MiB array, past MAX_PAGE_ORDER, which
-	 * would warn rather than fail cleanly.  Let it fall back to vmalloc.
-	 */
-	pages = kvcalloc(page_count, sizeof(*pages), GFP_KERNEL);
-	if (!pages) {
-		rk_rga_uncharge_userptr_pages(rga, page_count);
-		return -ENOMEM;
-	}
-
-	pinned = pin_user_pages_fast(start, page_count,
-				     FOLL_WRITE | FOLL_LONGTERM, pages);
-	if (pinned != page_count) {
-		if (pinned > 0)
-			unpin_user_pages(pages, pinned);
-		kvfree(pages);
-		rk_rga_uncharge_userptr_pages(rga, page_count);
-		return pinned < 0 ? pinned : -EFAULT;
-	}
-	anon_backed = rk_rga_userptr_pages_are_anon(pages, page_count);
-
-	import = kzalloc(sizeof(*import), GFP_KERNEL);
-	if (!import) {
-		unpin_user_pages(pages, page_count);
-		kvfree(pages);
-		rk_rga_uncharge_userptr_pages(rga, page_count);
-		return -ENOMEM;
-	}
-
-	rk_rga_import_init(import, rga, RK_RGA_IMPORT_USERPTR);
-	import->pages = pages;
-	import->size = size;
-	import->page_count = page_count;
-	import->page_offset = page_offset;
-	import->userptr_anon_backed = anon_backed;
-
-	ret = rk_rga_userptr_build_extents(import);
-	if (ret) {
-		rk_rga_import_put(import);
-		return ret;
-	}
-
-	/*
-	 * Do not map against an arbitrary core here. Legacy requests synthesize
-	 * these imports before scheduling, while Rockchip IOMMU invalidation is
-	 * effective only with the selected core's power domain enabled. The job
-	 * path maps the pinned pages after rk_rga_hw_power_on() and releases that
-	 * mapping before the matching power-off.
-	 */
-	*import_out = import;
-
-	return 0;
-}
-
-static int rk_rga_import_one(struct rk_rga_session *session,
-			     struct rga_external_buffer *buffer,
-			     struct rk_rga_import **import_out)
-{
-	struct rk_rga_import *import;
-	int handle;
-	int ret;
-
-	switch (buffer->type) {
-	case RGA_DMA_BUFFER:
-		ret = rk_rga_import_dmabuf(session->rga, buffer, &import);
-		break;
-	case RGA_VIRTUAL_ADDRESS:
-		ret = rk_rga_import_userptr(session->rga, buffer, &import);
-		break;
-	default:
-		return -EOPNOTSUPP;
-	}
-	if (ret)
-		return ret;
-
-	mutex_lock(&session->lock);
-	handle = idr_alloc(&session->imports, import, 1, 0, GFP_KERNEL);
-	if (handle >= 0) {
-		/* Keep rollback identity stable even if another thread releases it. */
-		refcount_inc(&import->refs);
-	}
-	mutex_unlock(&session->lock);
-	if (handle < 0) {
-		rk_rga_import_put(import);
-		return handle;
-	}
-
-	buffer->handle = handle;
-	*import_out = import;
-
-	return handle;
-}
-
-static long rk_rga_ioctl_import_buffer(unsigned long arg,
-				       struct rk_rga_session *session)
-{
-	struct rk_rga_import *imported_obj[RGA_BUFFER_POOL_SIZE_MAX];
-	struct rga_buffer_pool pool;
-	struct rga_external_buffer *buffers;
-	int imported[RGA_BUFFER_POOL_SIZE_MAX];
-	u32 imported_count = 0;
-	size_t bytes;
-	int ret = 0;
-
-	if (copy_from_user(&pool, (void __user *)arg, sizeof(pool)))
-		return -EFAULT;
-	if (pool.size > RGA_BUFFER_POOL_SIZE_MAX)
-		return -EFBIG;
-	if (!pool.buffers_ptr)
-		return -EFAULT;
-
-	bytes = sizeof(*buffers) * pool.size;
-	buffers = memdup_user(u64_to_user_ptr(pool.buffers_ptr), bytes);
-	if (IS_ERR(buffers))
-		return PTR_ERR(buffers);
-
-	for (u32 i = 0; i < pool.size; i++) {
-		struct rk_rga_import *import = NULL;
-
-		ret = rk_rga_import_one(session, &buffers[i], &import);
-		if (ret < 0)
-			goto rollback;
-		imported_obj[imported_count] = import;
-		imported[imported_count++] = ret;
-	}
-
-	if (copy_to_user(u64_to_user_ptr(pool.buffers_ptr), buffers, bytes)) {
-		ret = -EFAULT;
-		goto rollback;
-	}
-	while (imported_count)
-		rk_rga_import_put(imported_obj[--imported_count]);
-
-out:
-	kfree(buffers);
-	return ret;
-
-rollback:
-	while (imported_count) {
-		void *ptr = NULL;
-		int handle;
-
-		imported_count--;
-		handle = imported[imported_count];
-		/*
-		 * Another thread sharing this fd may have released one of these
-		 * handles and imported its own buffer in the window since we
-		 * allocated it, and idr_alloc() hands out the lowest free id,
-		 * so the same id can already belong to somebody else.  Undo the
-		 * slot only while it still holds the import this call put
-		 * there, or the rollback frees an unrelated live buffer.
-		 */
-		mutex_lock(&session->lock);
-		if (idr_find(&session->imports, handle) ==
-		    imported_obj[imported_count])
-			ptr = idr_remove(&session->imports, handle);
-		mutex_unlock(&session->lock);
-		if (ptr)
-			rk_rga_import_put(ptr);
-		rk_rga_import_put(imported_obj[imported_count]);
-	}
-	goto out;
-}
-
-static long rk_rga_ioctl_release_buffer(unsigned long arg,
-					struct rk_rga_session *session)
-{
-	struct rga_buffer_pool pool;
-	struct rga_external_buffer *buffers;
-	size_t bytes;
-	int ret = 0;
-
-	if (copy_from_user(&pool, (void __user *)arg, sizeof(pool)))
-		return -EFAULT;
-	if (pool.size > RGA_BUFFER_POOL_SIZE_MAX)
-		return -EFBIG;
-	if (!pool.buffers_ptr)
-		return -EFAULT;
-
-	bytes = sizeof(*buffers) * pool.size;
-	buffers = memdup_user(u64_to_user_ptr(pool.buffers_ptr), bytes);
-	if (IS_ERR(buffers))
-		return PTR_ERR(buffers);
-
-	for (u32 i = 0; i < pool.size; i++) {
-		void *ptr;
-
-		mutex_lock(&session->lock);
-		ptr = idr_remove(&session->imports, buffers[i].handle);
-		mutex_unlock(&session->lock);
-		if (!ptr) {
-			ret = -EINVAL;
-			goto out;
-		}
-		rk_rga_import_put(ptr);
-	}
-
-out:
-	kfree(buffers);
-	return ret;
-}
-
-static long rk_rga_ioctl_request_create(unsigned long arg,
-					struct rk_rga_session *session)
-{
-	__u32 flags;
-	int id;
-
-	if (copy_from_user(&flags, (void __user *)arg, sizeof(flags)))
-		return -EFAULT;
-
-	/* The lock keeps the id from being cancelled before it is returned. */
-	mutex_lock(&session->lock);
-	id = idr_alloc(&session->requests, session, 1, 0, GFP_KERNEL);
-	if (id >= 0 && copy_to_user((void __user *)arg, &id, sizeof(id))) {
-		idr_remove(&session->requests, id);
-		id = -EFAULT;
-	}
-	mutex_unlock(&session->lock);
-
-	return id < 0 ? id : 0;
-}
-
-static int rk_rga_request_check(const struct rga_user_request *user)
-{
-	if (!user->id)
-		return -EINVAL;
-	if (!user->task_ptr)
-		return -EINVAL;
-	if (!user->task_num)
-		return -EINVAL;
-	if (user->task_num > RGA_TASK_NUM_MAX)
-		return -EFBIG;
-	if (user->sync_mode != RGA_BLIT_SYNC &&
-	    user->sync_mode != RGA_BLIT_ASYNC)
-		return -EINVAL;
-
-	return 0;
-}
-
-static int rk_rga_request_ioctl_ret(int ret)
-{
-	return ret ? -EFAULT : 0;
-}
-
-/* CONFIG builds the job only to report what a submit of these tasks would. */
-static long rk_rga_ioctl_request_submit(unsigned long arg,
-					struct rk_rga_session *session,
-					bool run)
-{
-	struct rga_user_request __user *uarg = (void __user *)arg;
-	struct rga_user_request user;
-	struct rk_rga_job *job;
-	struct rga_req *tasks;
-	int ret;
-
-	if (copy_from_user(&user, uarg, sizeof(user)))
-		return -EFAULT;
-
-	ret = rk_rga_request_check(&user);
-	if (ret)
-		return ret;
-
-	tasks = memdup_array_user(u64_to_user_ptr(user.task_ptr), user.task_num,
-				  sizeof(*tasks));
-	if (IS_ERR(tasks))
-		job = ERR_CAST(tasks);
-	else
-		job = rk_rga_job_create(session, &user, tasks, run);
-	if (IS_ERR(job)) {
-		/*
-		 * ABI.rst normalizes preparation failures to the BSP wrapper's
-		 * -EFAULT, which is deliberate and stays. Record the real
-		 * errno first: after the wrapper it is the only thing that
-		 * could have distinguished ~340 rejection causes, and it is
-		 * gone.
-		 */
-		rk_rga_debug_record(session->rga, RK_RGA_DEBUG_REJECT_CONFIG,
-				    NULL, 0, PTR_ERR(job), 0, 0);
-		return -EFAULT;
-	}
-
-	if (run) {
-		ret = rk_rga_job_submit(session, job,
-					(__s32 __user *)&uarg->release_fence_fd);
-		if (ret)
-			rk_rga_debug_record(session->rga,
-					    RK_RGA_DEBUG_REJECT_SUBMIT, NULL,
-					    0, ret, 0, 0);
-	}
-	rk_rga_job_put(job);
-
-	return rk_rga_request_ioctl_ret(ret);
-}
-
-static long rk_rga_ioctl_request_cancel(unsigned long arg,
-					struct rk_rga_session *session)
-{
-	void *found;
-	__u32 id;
-
-	if (copy_from_user(&id, (void __user *)arg, sizeof(id)))
-		return -EFAULT;
-
-	mutex_lock(&session->lock);
-	found = idr_remove(&session->requests, id);
-	mutex_unlock(&session->lock);
-
-	return found ? 0 : -EINVAL;
-}
-
-static long rk_rga_ioctl_get_version(struct rk_rga_service *rga,
-				      unsigned long arg)
-{
-	char version[RGA_VERSION_SIZE] = "0.00";
-	struct rk_rga_hw *hw;
-
-	mutex_lock(&rga->hw_lock);
-	hw = list_first_entry_or_null(&rga->hw_list, struct rk_rga_hw, node);
-	if (hw)
-		snprintf(version, sizeof(version), "%x.%02x",
-			 hw->version.major, hw->version.minor);
-	mutex_unlock(&rga->hw_lock);
-
-	if (copy_to_user((void __user *)arg, version, sizeof(version)))
-		return -EFAULT;
-
-	return 0;
-}
-
-static long rk_rga_ioctl_get_rga2_version(struct rk_rga_service *rga,
-					   unsigned long arg)
-{
-	struct rga_version_t version = {};
-	struct rk_rga_hw *hw;
-	bool found = false;
-
-	mutex_lock(&rga->hw_lock);
-	list_for_each_entry(hw, &rga->hw_list, node) {
-		if (hw->type == RK_RGA_HW_RGA2) {
-			version = hw->version;
-			found = true;
-			break;
-		}
-	}
-	mutex_unlock(&rga->hw_lock);
-
-	if (!found)
-		return -EFAULT;
-	if (copy_to_user((void __user *)arg, version.str, sizeof(version.str)))
-		return -EFAULT;
-
-	/* BSP/librga compatibility: success is reported as a positive result. */
-	return true;
-}
-
-static long rk_rga_ioctl_get_hw_versions(struct rk_rga_service *rga,
-					  unsigned long arg)
-{
-	struct rga_hw_versions_t versions = {};
-	struct rk_rga_hw *hw;
-
-	mutex_lock(&rga->hw_lock);
-	list_for_each_entry(hw, &rga->hw_list, node)
-		versions.version[versions.size++] = hw->version;
-	mutex_unlock(&rga->hw_lock);
-
-	if (copy_to_user((void __user *)arg, &versions, sizeof(versions)))
-		return -EFAULT;
-
-	return true;
-}
-
-static long rk_rga_ioctl_get_driver_version(unsigned long arg)
-{
-	struct rga_version_t version = {
-		.major = DRIVER_MAJOR_VERISON,
-		.minor = DRIVER_MINOR_VERSION,
-		.revision = DRIVER_REVISION_VERSION,
-	};
-
-	strscpy((char *)version.str, DRIVER_VERSION, sizeof(version.str));
-
-	if (copy_to_user((void __user *)arg, &version, sizeof(version)))
-		return -EFAULT;
-
-	return true;
-}
-
-static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
-			      __u32 sync_mode)
-{
-	const struct rga_user_request request = {
-		.task_num = 1,
-		.sync_mode = sync_mode,
-		.acquire_fence_fd = -1,
-	};
-	struct rga_req __user *uarg = (void __user *)arg;
-	struct rk_rga_job *job;
-	struct rga_req *task;
-	int ret;
-
-	task = memdup_user(uarg, sizeof(*task));
-	if (IS_ERR(task))
-		return PTR_ERR(task);
-
-	job = rk_rga_job_create(session, &request, task, false);
-	if (IS_ERR(job))
-		return PTR_ERR(job);
-
-	ret = rk_rga_job_submit(session, job, &uarg->out_fence_fd);
-	rk_rga_job_put(job);
-
-	return ret;
-}
-
-static long rk_rga_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
-{
-	struct rk_rga_session *session = file->private_data;
-
-	if (!session)
-		return -EINVAL;
-
-	atomic_inc(&session->rga->ioctl_count);
-
-	switch (cmd) {
-	case RGA_BLIT_SYNC:
-	case RGA_BLIT_ASYNC:
-		return rk_rga_ioctl_blit(arg, session, cmd);
-	case RGA_CACHE_FLUSH:
-	case RGA_FLUSH:
-	case RGA2_FLUSH:
-	case RGA_GET_RESULT:
-	case RGA2_GET_RESULT:
-		return 0;
-	case RGA_GET_VERSION:
-		return rk_rga_ioctl_get_version(session->rga, arg);
-	case RGA2_GET_VERSION:
-		return rk_rga_ioctl_get_rga2_version(session->rga, arg);
-	case RGA_IOC_GET_HW_VERSION:
-		return rk_rga_ioctl_get_hw_versions(session->rga, arg);
-	case RGA_IOC_GET_DRVIER_VERSION:
-		return rk_rga_ioctl_get_driver_version(arg);
-	case RGA_IOC_IMPORT_BUFFER:
-		return rk_rga_ioctl_import_buffer(arg, session);
-	case RGA_IOC_RELEASE_BUFFER:
-		return rk_rga_ioctl_release_buffer(arg, session);
-	case RGA_IOC_REQUEST_CREATE:
-		return rk_rga_ioctl_request_create(arg, session);
-	case RGA_IOC_REQUEST_SUBMIT:
-		return rk_rga_ioctl_request_submit(arg, session, true);
-	case RGA_IOC_REQUEST_CONFIG:
-		return rk_rga_ioctl_request_submit(arg, session, false);
-	case RGA_IOC_REQUEST_CANCEL:
-		return rk_rga_ioctl_request_cancel(arg, session);
-	case RGA_IMPORT_DMA:
-	case RGA_RELEASE_DMA:
-	default:
-		return -EINVAL;
-	}
-}
-
-static const struct rk_rga_hw_match rk_rga2_match = {
-	.type = RK_RGA_HW_RGA2,
-	.name = "rga2",
-	.version_major = 3,
-	.version_minor = 2,
-	.version_revision = 0x63318,
-	.min_reg_size = RK_RGA2_MIN_REG_SIZE,
-	.quirks = RK_RGA_QUIRK_RGA2_DISABLE_AUTO_RST,
-};
-
-static const struct rk_rga_hw_match rk_rga3_match = {
-	.type = RK_RGA_HW_RGA3,
-	.name = "rga3",
-	.version_major = 3,
-	.version_minor = 0,
-	.version_revision = 0x76831,
-	.min_reg_size = RK_RGA3_MIN_REG_SIZE,
-	.quirks = RK_RGA_QUIRK_RGA3_LOGIC_CLK_ON |
-		  RK_RGA_QUIRK_SHARED_IOMMU_IRQ,
-};
-
-static const struct of_device_id rk_rga_of_match[] = {
-	{ .compatible = "rockchip,rga2", .data = &rk_rga2_match },
-	{ .compatible = "rockchip,rga2_core0", .data = &rk_rga2_match },
-	{ .compatible = "rockchip,rk3588-rga", .data = &rk_rga2_match },
-	{ .compatible = "rockchip,rk3288-rga", .data = &rk_rga2_match },
-	{ .compatible = "rockchip,rga3", .data = &rk_rga3_match },
-	{ .compatible = "rockchip,rga3_core0", .data = &rk_rga3_match },
-	{ .compatible = "rockchip,rga3_core1", .data = &rk_rga3_match },
-	{ .compatible = "rockchip,rk3588-rga3", .data = &rk_rga3_match },
-	{ }
-};
-MODULE_DEVICE_TABLE(of, rk_rga_of_match);
-
-static int rk_rga_hw_detect_version(struct rk_rga_hw *hw, u32 *raw_version)
-{
-	int ret;
-
-	ret = rk_rga_hw_power_on_internal(hw, false);
-	if (ret)
-		return ret;
-
-	*raw_version = rk_rga_read(hw,
-				   hw->type == RK_RGA_HW_RGA3 ?
-				   RK_RGA3_VERSION_NUM : RK_RGA2_VERSION_NUM);
-	rk_rga_hw_power_off(hw);
-
-	return rk_rga_validate_hw_version(hw->match, *raw_version,
-					  &hw->version);
-}
-
-/* What a core needs before it can take jobs, whatever hardware it has. */
-static void rk_rga_hw_state_init(struct rk_rga_hw *hw)
-{
-	refcount_set(&hw->refs, 1);
-	atomic_set(&hw->irq_disable_depth, 0);
-	init_waitqueue_head(&hw->idle);
-	spin_lock_init(&hw->job_lock);
-	mutex_init(&hw->run_lock);
-	INIT_DELAYED_WORK(&hw->timeout_work, rk_rga_hw_timeout_work);
-	INIT_WORK(&hw->iommu_fault_work, rk_rga_hw_iommu_fault_work);
-	INIT_LIST_HEAD(&hw->iommu_fault_events);
-	INIT_LIST_HEAD(&hw->fault_node);
-	INIT_LIST_HEAD(&hw->job_queue);
-	INIT_LIST_HEAD(&hw->node);
-}
-
-static int rk_rga_hw_probe(struct platform_device *pdev)
-{
-	const struct rk_rga_hw_match *match;
-	struct device *dev = &pdev->dev;
-	struct resource *res;
-	struct rk_rga_hw *hw;
-	u32 raw_version = 0;
-	unsigned long irq_flags;
-	int irq;
-	int ret;
-
-	match = of_device_get_match_data(dev);
-	if (!match)
-		return -EINVAL;
-
-	hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
-	if (!hw)
-		return -ENOMEM;
-
-	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	ret = rk_rga_validate_mmio_size(match->min_reg_size,
-					res ? resource_size(res) : 0);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "%s register window is missing or too small\n",
-				     match->name);
-
-	hw->regs = devm_ioremap_resource(dev, res);
-	if (IS_ERR(hw->regs))
-		return PTR_ERR(hw->regs);
-
-	irq = platform_get_irq(pdev, 0);
-	if (irq < 0)
-		return irq;
-	hw->irq = irq;
-
-	ret = rk_rga_validate_clock_count(devm_clk_bulk_get_all(dev,
-								&hw->clks));
-	if (ret < 0)
-		return ret;
-	hw->num_clks = ret;
-
-	hw->resets = devm_reset_control_array_get_optional_exclusive(dev);
-	if (IS_ERR(hw->resets))
-		return PTR_ERR(hw->resets);
-
-	hw->dev = dev;
-	hw->rga = &rk_rga;
-	hw->type = match->type;
-	hw->match = match;
-	ret = rk_rga_hw_reset_controls(hw);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "failed to reset %s hardware\n",
-				     match->name);
-
-	ret = dma_set_mask(dev, hw->type == RK_RGA_HW_RGA3 ?
-			   DMA_BIT_MASK(40) : DMA_BIT_MASK(32));
-	if (ret)
-		return ret;
-
-	ret = dma_set_coherent_mask(dev, DMA_BIT_MASK(32));
-	if (ret)
-		return ret;
-
-	/*
-	 * RGA2's internal MMU consumes page-granular entries. Preserve a
-	 * USERPTR segment's page offset when SWIOTLB bounces it, so adjacent
-	 * source pages still end and begin on RGA2 page-table boundaries.
-	 */
-	if (hw->type == RK_RGA_HW_RGA2)
-		dma_set_min_align_mask(dev,
-				       rk_rga_hw_min_dma_align_mask(hw->type));
-
-	if (hw->type == RK_RGA_HW_RGA2) {
-		size_t sink_size = RK_RGA2_MMU_SINK_PAGES * PAGE_SIZE;
-
-		hw->rga2_mmu_sink = dmam_alloc_coherent(dev, sink_size,
-							&hw->rga2_mmu_sink_dma,
-							GFP_KERNEL);
-		if (!hw->rga2_mmu_sink)
-			return -ENOMEM;
-		if (upper_32_bits(hw->rga2_mmu_sink_dma + sink_size - 1))
-			return dev_err_probe(dev, -EOVERFLOW,
-					     "RGA2 MMU sink above 4 GiB\n");
-		memset(hw->rga2_mmu_sink, RK_RGA2_MMU_SINK_POISON, sink_size);
-	}
-
-	/*
-	 * Contiguous dma-buf imports routinely exceed the 64 KiB default
-	 * segment size; leaving it in place makes dma_map_sgtable() refuse to
-	 * merge a multi-entry table into the single IOVA span the import path
-	 * requires (and trips DMA-debug on any single span above 64 KiB).
-	 * Advertise a 4 GiB segment ceiling instead.
-	 */
-	dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
-
-	if (hw->type == RK_RGA_HW_RGA3)
-		rk_rga_set_iommu_dma_limit(dev);
-
-	rk_rga_hw_state_init(hw);
-	platform_set_drvdata(pdev, hw);
-
-	hw->iommu_node = of_parse_phandle(dev->of_node, "iommus", 0);
-	if (hw->iommu_node) {
-		ret = devm_add_action_or_reset(dev, rk_rga_of_node_put,
-					       hw->iommu_node);
-		if (ret)
-			return ret;
-	}
-	/*
-	 * RK3588 RGA3 shares its level IRQ with the external IOMMU. The hard
-	 * handler clears RGA status before waking the completion thread, so
-	 * masking the entire shared line until that thread exits is unnecessary
-	 * and conflicts with rockchip-iommu's non-oneshot IRQ registration.
-	 */
-	irq_flags = rk_rga_irq_flags(match->quirks);
-
-	ret = devm_request_threaded_irq(dev, hw->irq, rk_rga_irq_handler,
-					rk_rga_irq_thread, irq_flags,
-					dev_name(dev), hw);
-	if (ret)
-		return ret;
-	hw->irq_registered = true;
-
-	pm_runtime_enable(dev);
-	ret = rk_rga_hw_detect_version(hw, &raw_version);
-	if (ret) {
-		pm_runtime_disable(dev);
-		if (ret == -ENODEV)
-			return dev_err_probe(dev, ret,
-				"unsupported %s hardware version %#010x (%s)\n",
-				match->name, raw_version,
-				(char *)hw->version.str);
-		return dev_err_probe(dev, ret,
-				     "failed to read %s hardware version\n",
-				     match->name);
-	}
-
-	ret = rk_rga_iommu_register_fault_handler(hw);
-	if (ret) {
-		pm_runtime_disable(dev);
-		return ret;
-	}
-
-	mutex_lock(&hw->rga->hw_lock);
-	hw->core_mask =
-		rk_rga_find_free_core_mask(&hw->rga->hw_list, hw->type);
-	if (!hw->core_mask) {
-		mutex_unlock(&hw->rga->hw_lock);
-		ret = -ENOSPC;
-		goto err_unregister_fault_handler;
-	}
-	hw->index = __ffs(hw->core_mask);
-	list_add_tail(&hw->node, &hw->rga->hw_list);
-	hw->rga->hw_count++;
-	mutex_unlock(&hw->rga->hw_lock);
-
-	dev_info(dev,
-		 "registered %s %s core %d mask %#x irq %d clocks %d\n",
-		 match->name, (char *)hw->version.str, hw->index,
-		 hw->core_mask, hw->irq, hw->num_clks);
-
-	return 0;
-
-err_unregister_fault_handler:
-	while (rk_rga_iommu_unregister_fault_handler(hw))
-		msleep(1000);
-	cancel_work_sync(&hw->iommu_fault_work);
-	pm_runtime_disable(dev);
-
-	return dev_err_probe(dev, ret, "no free public core slot\n");
-}
-
-static void rk_rga_hw_remove(struct platform_device *pdev)
-{
-	struct rk_rga_hw *hw = platform_get_drvdata(pdev);
-	unsigned long flags;
-	unsigned int stop_attempt = 0;
-	int stop_ret;
-
-	mutex_lock(&hw->rga->hw_lock);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	hw->removing = true;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	list_del_init(&hw->node);
-	hw->rga->hw_count--;
-	mutex_unlock(&hw->rga->hw_lock);
-
-	rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -ENODEV);
-	do {
-		stop_ret = rk_rga_hw_abort_jobs(hw, -ENODEV);
-		if (stop_ret) {
-			if (!(stop_attempt++ % 10))
-				dev_crit(hw->dev,
-					 "unbind retrying: active DMA is not yet stopped or isolated: %d\n",
-					 stop_ret);
-			msleep(1000);
-		}
-	} while (stop_ret);
-	while ((stop_ret = rk_rga_iommu_unregister_fault_handler(hw))) {
-		if (!(stop_attempt++ % 10))
-			dev_crit(hw->dev,
-				 "unbind retrying until IOMMU callback ownership is released: %d\n",
-				 stop_ret);
-		msleep(1000);
-	}
-	cancel_work_sync(&hw->iommu_fault_work);
-	wait_event(hw->idle, rk_rga_hw_unreferenced(hw));
-	/* The fail-fast handler makes balancing safe before devres frees the IRQ. */
-	rk_rga_hw_restore_irq_depth(hw);
-	devm_free_irq(&pdev->dev, hw->irq, hw);
-	hw->irq_registered = false;
-	pm_runtime_disable(&pdev->dev);
-}
-
-static bool rk_rga_hw_suspend_busy(struct rk_rga_hw *hw)
-{
-	unsigned long flags;
-	bool busy;
-
-	mutex_lock(&hw->run_lock);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	busy = rk_rga_hw_active_job_locked(hw) || hw->queued_jobs ||
-	       hw->regs_live_count;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	mutex_unlock(&hw->run_lock);
-
-	return busy;
-}
-
-static int rk_rga_hw_suspend(struct device *dev)
-{
-	struct rk_rga_hw *hw = dev_get_drvdata(dev);
-	int ret;
-
-	if (!hw)
-		return 0;
-
-	/*
-	 * Close the dispatch gate before proving the core idle.  Work that
-	 * becomes runnable from here on parks on the queue: it either turns
-	 * a busy check below into -EBUSY or waits for resume.
-	 */
-	WRITE_ONCE(hw->suspended, true);
-	if (rk_rga_hw_suspend_busy(hw)) {
-		ret = -EBUSY;
-		goto restore_admission;
-	}
-
-	rk_rga_hw_cancel_timeout_sync(hw);
-	flush_work(&hw->iommu_fault_work);
-	if (hw->iommu_fault_handler_registered) {
-		ret = rockchip_iommu_sync_fault_handler(hw->dev);
-		if (ret)
-			goto restore_admission;
-		flush_work(&hw->iommu_fault_work);
-	}
-	/* A callback already in flight may have published work after snapshot 1. */
-	if (rk_rga_hw_suspend_busy(hw)) {
-		ret = -EBUSY;
-		goto restore_admission;
-	}
-
-	ret = rk_rga_iommu_unregister_fault_handler(hw);
-	if (ret) {
-		rk_rga_hw_mark_recovery_failed(hw, ret);
-		goto restore_admission;
-	}
-	hw->suspend_fault_handler_unregistered = true;
-	hw->suspend_irq_disabled = rk_rga_hw_disable_irq(hw);
-	ret = pm_runtime_force_suspend(dev);
-	if (ret) {
-		int register_ret;
-
-		rk_rga_hw_enable_irq(hw, hw->suspend_irq_disabled);
-		hw->suspend_irq_disabled = false;
-		register_ret = rk_rga_iommu_register_fault_handler(hw);
-		if (!register_ret)
-			hw->suspend_fault_handler_unregistered = false;
-		else
-			rk_rga_hw_mark_recovery_failed(hw, register_ret);
-		goto restore_admission;
-	}
-
-	return 0;
-
-restore_admission:
-	WRITE_ONCE(hw->suspended, false);
-	/* Starts parked work; a core quarantined above fails it instead. */
-	rk_rga_hw_dispatch(hw);
-	return ret;
-}
-
-static int rk_rga_hw_resume(struct device *dev)
-{
-	struct rk_rga_hw *hw = dev_get_drvdata(dev);
-	unsigned long flags;
-	int ret;
-
-	if (!hw)
-		return 0;
-
-	ret = pm_runtime_force_resume(dev);
-	if (ret) {
-		rk_rga_hw_fail_resume(hw);
-		return ret;
-	}
-	if (hw->suspend_fault_handler_unregistered) {
-		ret = rk_rga_iommu_register_fault_handler(hw);
-		if (ret) {
-			rk_rga_hw_mark_recovery_failed(hw, ret);
-			rk_rga_hw_fail_resume(hw);
-			return ret;
-		}
-		hw->suspend_fault_handler_unregistered = false;
-	}
-	rk_rga_hw_enable_irq(hw, hw->suspend_irq_disabled);
-	hw->suspend_irq_disabled = false;
-	spin_lock_irqsave(&hw->job_lock, flags);
-	hw->resume_failed = false;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	WRITE_ONCE(hw->suspended, false);
-	/* Starts the work that parked while the core slept. */
-	rk_rga_hw_dispatch(hw);
-
-	return 0;
-}
-
-static void rk_rga_hw_shutdown(struct platform_device *pdev)
-{
-	struct rk_rga_hw *hw = platform_get_drvdata(pdev);
-	unsigned long flags;
-	unsigned int stop_attempt = 0;
-	int ret;
-
-	if (!hw)
-		return;
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	hw->removing = true;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -ESHUTDOWN);
-
-	do {
-		ret = rk_rga_hw_abort_jobs(hw, -ESHUTDOWN);
-		if (ret) {
-			if (!(stop_attempt++ % 10))
-				dev_crit(hw->dev,
-					 "shutdown retrying until active DMA is stopped or isolated: %d\n",
-					 ret);
-			msleep(1000);
-		}
-	} while (ret);
-
-	rk_rga_hw_disable_irq(hw);
-	while ((ret = rk_rga_iommu_unregister_fault_handler(hw))) {
-		if (!(stop_attempt++ % 10))
-			dev_crit(hw->dev,
-				 "shutdown retrying until IOMMU callback ownership is released: %d\n",
-				 ret);
-		msleep(1000);
-	}
-	cancel_work_sync(&hw->iommu_fault_work);
-}
-
-static DEFINE_SIMPLE_DEV_PM_OPS(rk_rga_hw_pm_ops,
-				rk_rga_hw_suspend, rk_rga_hw_resume);
-
-static struct platform_driver rk_rga_platform_driver = {
-	.probe = rk_rga_hw_probe,
-	.remove = rk_rga_hw_remove,
-	.shutdown = rk_rga_hw_shutdown,
-	.driver = {
-		.name = "rockchip-rga-rewrite",
-		.of_match_table = rk_rga_of_match,
-		.pm = pm_ptr(&rk_rga_hw_pm_ops),
-	},
-};
-
-static int rk_rga_open(struct inode *inode, struct file *file)
-{
-	struct rk_rga_session *session;
-
-	session = kzalloc(sizeof(*session), GFP_KERNEL);
-	if (!session)
-		return -ENOMEM;
-
-	rk_rga_session_init(session, &rk_rga);
-	rk_rga_session_link(session);
-	file->private_data = session;
-
-	return nonseekable_open(inode, file);
-}
-
-static bool rk_rga_session_jobs_empty(struct rk_rga_session *session)
-{
-	unsigned long flags;
-	bool empty;
-
-	spin_lock_irqsave(&session->job_lock, flags);
-	empty = list_empty(&session->jobs);
-	spin_unlock_irqrestore(&session->job_lock, flags);
-
-	return empty;
-}
-
-static int rk_rga_release(struct inode *inode, struct file *file)
-{
-	struct rk_rga_session *session = file->private_data;
-	struct rk_rga_import *import;
-	int id;
-
-	if (!session)
-		return 0;
-
-	rk_rga_session_unlink(session);
-	rk_rga_session_mark_closing(session);
-	wait_event(session->job_wait,
-		   rk_rga_session_dispatches_idle(session));
-
-	rk_rga_session_abort_pending_acquire_jobs(session, 0, -EFAULT);
-	rk_rga_session_abort_hw_jobs(session, -EFAULT);
-	wait_event(session->job_wait, rk_rga_session_jobs_empty(session));
-
-	idr_for_each_entry(&session->imports, import, id)
-		rk_rga_import_put(import);
-	idr_destroy(&session->imports);
-	idr_destroy(&session->requests);
-	kfree(session);
-	file->private_data = NULL;
-
-	return 0;
-}
-
-static const struct file_operations rk_rga_fops = {
-	.owner		= THIS_MODULE,
-	.open		= rk_rga_open,
-	.release	= rk_rga_release,
-	.unlocked_ioctl	= rk_rga_ioctl,
-#ifdef CONFIG_COMPAT
-	.compat_ioctl	= rk_rga_ioctl,
-#endif
-	.llseek		= noop_llseek,
-};
-
-static void
-rk_rga_debugfs_create_core_counts(const char *prefix,
-				  atomic_t counters[RK_RGA_CORE_COUNTER_COUNT])
-{
-	static const char * const core_names[RK_RGA_CORE_COUNTER_COUNT] = {
-		"rga3_core0",
-		"rga3_core1",
-		"rga2_core0",
-		"rga2_core1",
-	};
-	char name[48];
-
-	for (u32 i = 0; i < ARRAY_SIZE(core_names); i++) {
-		snprintf(name, sizeof(name), "%s_%s_count", prefix,
-			 core_names[i]);
-		debugfs_create_atomic_t(name, 0444, rk_rga.debugfs_root,
-					&counters[i]);
-	}
-}
-
-static void
-rk_rga_debugfs_create_core_times(const char *prefix,
-				 atomic64_t counters[RK_RGA_CORE_COUNTER_COUNT])
-{
-	static const char * const core_names[RK_RGA_CORE_COUNTER_COUNT] = {
-		"rga3_core0",
-		"rga3_core1",
-		"rga2_core0",
-		"rga2_core1",
-	};
-	char name[48];
-
-	for (u32 i = 0; i < ARRAY_SIZE(core_names); i++) {
-		snprintf(name, sizeof(name), "%s_%s", prefix,
-			 core_names[i]);
-		rk_rga_debugfs_create_atomic64(name, &counters[i]);
-	}
-}
-
-static int rk_rga_debug_events_show(struct seq_file *sf, void *unused)
-{
-	struct rk_rga_service *rga = sf->private;
-	struct rk_rga_debug_event *snapshot;
-	unsigned long flags;
-	u32 count;
-	u32 head;
-	u32 i;
-
-	if (!rga->debug_events)
-		return 0;
-
-	/*
-	 * Copy under the lock and format outside it: the ring is written from
-	 * hard-IRQ context, and seq_printf() into a userspace-sized buffer is
-	 * not something to do with a raw spinlock held.
-	 */
-	snapshot = kcalloc(RK_RGA_DEBUG_EVENT_COUNT, sizeof(*snapshot),
-			   GFP_KERNEL);
-	if (!snapshot)
-		return -ENOMEM;
-
-	raw_spin_lock_irqsave(&rga->debug_lock, flags);
-	count = rga->debug_event_count;
-	head = rga->debug_event_head;
-	memcpy(snapshot, rga->debug_events,
-	       RK_RGA_DEBUG_EVENT_COUNT * sizeof(*snapshot));
-	raw_spin_unlock_irqrestore(&rga->debug_lock, flags);
-
-	seq_puts(sf,
-		 "seq\ttime_ns\tevent\tresult\trga3\trga2\ttask\trender\tjob\tsession\thw\n");
-	for (i = 0; i < count; i++) {
-		u32 idx = (head + RK_RGA_DEBUG_EVENT_COUNT - count + i) %
-			  RK_RGA_DEBUG_EVENT_COUNT;
-		struct rk_rga_debug_event *e = &snapshot[idx];
-
-		seq_printf(sf,
-			   "%llu\t%llu\t%s\t%d\t%d\t%d\t%u\t%u\t%p\t%p\t%s\n",
-			   e->seq, e->timestamp_ns,
-			   rk_rga_debug_event_name(e->type), e->result,
-			   e->rga3_result, e->rga2_result, e->task_index,
-			   e->render_mode, e->job, e->session,
-			   e->hw_name[0] ? e->hw_name : "-");
-	}
-	kfree(snapshot);
-
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(rk_rga_debug_events);
-
-static void rk_rga_debugfs_create_route_b(void)
-{
-	struct dentry *dir;
-
-	dir = debugfs_create_dir("route_b", rk_rga.debugfs_root);
-	debugfs_create_atomic_t("attempt", 0444, dir,
-				&rk_rga.route_b_attempt_count);
-	debugfs_create_atomic_t("ok", 0444, dir, &rk_rga.route_b_ok_count);
-	debugfs_create_atomic_t("active", 0444, dir,
-				&rk_rga.route_b_active_count);
-	debugfs_create_bool("force_remap", 0600, dir, &rk_rga.route_b_force_remap);
-}
-
-static int rk_rga_runtime_register(void)
-{
-	int ret;
-
-	rk_rga_service_state_init(&rk_rga);
-
-	/*
-	 * Allocated before the platform driver so a core probing immediately
-	 * can already record. A failure here is not fatal: rk_rga_debug_record()
-	 * tolerates a NULL ring and the driver simply runs without rejection
-	 * diagnostics.
-	 */
-	rk_rga.debug_events = kcalloc(RK_RGA_DEBUG_EVENT_COUNT,
-				      sizeof(*rk_rga.debug_events), GFP_KERNEL);
-
-	ret = platform_driver_register(&rk_rga_platform_driver);
-	if (ret) {
-		kfree(rk_rga.debug_events);
-		rk_rga.debug_events = NULL;
-		return ret;
-	}
-
-	rk_rga.miscdev.minor = MISC_DYNAMIC_MINOR;
-	rk_rga.miscdev.name = "rga";
-	rk_rga.miscdev.fops = &rk_rga_fops;
-
-	ret = misc_register(&rk_rga.miscdev);
-	if (ret)
-		goto err_unregister_platform;
-
-	rk_rga.debugfs_root = debugfs_create_dir("rk_rga_rewrite", NULL);
-	debugfs_create_file("events", 0444, rk_rga.debugfs_root, &rk_rga,
-			    &rk_rga_debug_events_fops);
-	debugfs_create_u32("trace_mask", 0644, rk_rga.debugfs_root,
-			   &rk_rga.debug_trace_mask);
-	debugfs_create_u32("hw_count", 0444, rk_rga.debugfs_root,
-			   &rk_rga.hw_count);
-	debugfs_create_atomic_t("ioctl_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.ioctl_count);
-	debugfs_create_atomic_t("import_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.import_count);
-	debugfs_create_atomic_t("prepared_job_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.prepared_job_count);
-	debugfs_create_atomic_t("release_fence_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.release_fence_count);
-	debugfs_create_atomic_t("completed_job_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.completed_job_count);
-	debugfs_create_atomic_t("scheduled_job_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.scheduled_job_count);
-	rk_rga_debugfs_create_core_counts("scheduled",
-					  rk_rga.scheduled_core_count);
-	debugfs_create_atomic_t("dispatched_job_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.dispatched_job_count);
-	rk_rga_debugfs_create_core_counts("dispatched",
-					  rk_rga.dispatched_core_count);
-	debugfs_create_atomic_t("started_job_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.started_job_count);
-	rk_rga_debugfs_create_core_counts("started",
-					  rk_rga.started_core_count);
-	rk_rga_debugfs_create_atomic64("hw_total_ns", &rk_rga.hw_total_ns);
-	rk_rga_debugfs_create_atomic64("hw_max_ns", &rk_rga.hw_max_ns);
-	rk_rga_debugfs_create_core_times("hw_total_ns",
-					 rk_rga.hw_total_core_ns);
-	rk_rga_debugfs_create_core_times("hw_max_ns",
-					 rk_rga.hw_max_core_ns);
-	debugfs_create_atomic_t("cmd_alloc_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.cmd_alloc_count);
-	debugfs_create_atomic_t("power_cycle_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.power_cycle_count);
-	debugfs_create_atomic_t("irq_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.irq_count);
-	debugfs_create_atomic_t("irq_thread_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.irq_thread_count);
-	debugfs_create_atomic_t("irq_error_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.irq_error_count);
-	debugfs_create_atomic_t("irq_spurious_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.irq_spurious_count);
-	debugfs_create_atomic_t("misaligned_base_reject_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.misaligned_base_reject_count);
-	debugfs_create_atomic_t("rga2_mmu_sink_hit_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.rga2_mmu_sink_hit_count);
-	debugfs_create_atomic_t("rga2_config_error_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.rga2_config_error_count);
-	debugfs_create_atomic_t("rga2_last_config_intr", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.rga2_last_config_intr);
-	debugfs_create_atomic_t("rga2_last_parse_status", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.rga2_last_parse_status);
-	debugfs_create_atomic_t("timeout_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.timeout_count);
-	debugfs_create_atomic_t("iommu_fault_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.iommu_fault_count);
-	debugfs_create_atomic_t("iommu_refresh_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.iommu_refresh_count);
-	debugfs_create_atomic_t("recovery_failure_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.recovery_failure_count);
-	rk_rga_debugfs_create_route_b();
-	debugfs_create_atomic_t("dmabuf_rga2_map_failure_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.dmabuf_rga2_map_failure_count);
-	debugfs_create_atomic_t("dmabuf_rga2_reroute_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.dmabuf_rga2_reroute_count);
-	debugfs_create_atomic_t("userptr_rga2_map_attempt_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.userptr_rga2_map_attempt_count);
-	debugfs_create_atomic_t("userptr_rga2_map_failure_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.userptr_rga2_map_failure_count);
-	debugfs_create_atomic_t("userptr_rga2_mmu_mapping_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.userptr_rga2_mmu_mapping_count);
-	debugfs_create_atomic_t("userptr_rga2_mmu_prepare_failure_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.userptr_rga2_mmu_prepare_failure_count);
-	debugfs_create_atomic_t("shadow_head_active_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.shadow_head_active_count);
-	debugfs_create_atomic_t("shadow_tail_active_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.shadow_tail_active_count);
-	debugfs_create_atomic_t("shadow_setup_failure_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.shadow_setup_failure_count);
-	rk_rga_debugfs_create_atomic64("shadow_copy_to_bytes",
-				       &rk_rga.shadow_copy_to_bytes);
-	rk_rga_debugfs_create_atomic64("shadow_copy_from_bytes",
-				       &rk_rga.shadow_copy_from_bytes);
-	debugfs_create_atomic_t("unsupported_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.unsupported_count);
-
-	pr_info("registered /dev/rga (%s), hw_count=%u\n",
-		RK_RGA_REWRITE_VERSION, rk_rga.hw_count);
-
-	rk_rga_runtime_registered = true;
-	return 0;
-
-err_unregister_platform:
-	platform_driver_unregister(&rk_rga_platform_driver);
-	kfree(rk_rga.debug_events);
-	rk_rga.debug_events = NULL;
-	return ret;
-}
-
-static void rk_rga_runtime_unregister(void)
-{
-	if (!rk_rga_runtime_registered)
-		return;
-
-	rk_rga_runtime_registered = false;
-	debugfs_remove_recursive(rk_rga.debugfs_root);
-	misc_deregister(&rk_rga.miscdev);
-	platform_driver_unregister(&rk_rga_platform_driver);
-	/* After the driver is gone nothing can reach the ring. */
-	kfree(rk_rga.debug_events);
-	rk_rga.debug_events = NULL;
-}
-
-static int __init rk_rga_init(void)
-{
-	return rk_rga_runtime_register();
-}
-
-static void __exit rk_rga_exit(void)
-{
-	rk_rga_runtime_unregister();
-}
-
-module_init(rk_rga_init);
-module_exit(rk_rga_exit);
-
-MODULE_IMPORT_NS("DMA_BUF");
-MODULE_DESCRIPTION("Minimal Rockchip RGA compatibility rewrite");
-MODULE_AUTHOR("Yi Ding <yi.s.ding@gmail.com>");
-MODULE_LICENSE("GPL");
-MODULE_VERSION(RK_RGA_REWRITE_VERSION);
