@@ -905,6 +905,17 @@ static void rockchip_get_recalced_mux(struct rockchip_pin_bank *bank, int pin,
 	const struct rockchip_mux_recalced_data *data;
 	int i;
 
+	if (ctrl->type == RK3308 && bank->bank_num == 2 && pin == RK_PC0) {
+		u32 val = 0;
+
+		if (!regmap_read(info->regmap_base, 0x610, &val) && (val & BIT(11))) {
+			*reg = 0x610;
+			*bit = 8;
+			*mask = 0x7;
+			return;
+		}
+	}
+
 	for (i = 0; i < ctrl->niomux_recalced; i++) {
 		data = &ctrl->iomux_recalced[i];
 		if (data->num == bank->bank_num &&
