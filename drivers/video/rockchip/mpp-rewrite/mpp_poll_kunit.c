@@ -148,6 +148,122 @@ static void rk_mpp_session_poll_irq_nonblock_last_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 }
 
+/* Poll with a buffer for @count_max records while a signal is pending. */
+static int rk_mpp_kunit_poll_interrupted(struct kunit *test,
+					 struct rk_mpp_session *session,
+					 struct rk_mpp_request *req,
+					 s32 count_max)
+{
+	struct rk_mpp_rkvenc_poll_slice_cfg cfg = { .count_max = count_max };
+	int ret;
+
+	req->size = count_max ? sizeof(cfg) + count_max * sizeof(u32) : 0;
+	KUNIT_ASSERT_EQ(test, copy_to_user(req->data, &cfg, sizeof(cfg)), 0UL);
+	set_thread_flag(TIF_SIGPENDING);
+	ret = rk_mpp_session_poll_irq(session, req, 0);
+	clear_thread_flag(TIF_SIGPENDING);
+
+	return ret;
+}
+
+/*
+ * A signal restarts a poll only as long as that loses nothing: a record that
+ * was handed over, or thrown away, does not come a second time.
+ */
+static void rk_mpp_session_poll_irq_interrupted_kunit(struct kunit *test)
+{
+	struct rk_mpp_session session = {
+		.active_job_count = 1,
+	};
+	struct rk_mpp_request req = {
+		.cmd = MPP_CMD_POLL_HW_IRQ,
+	};
+	struct rk_mpp_kunit_poll_slice_buf buf = {};
+	struct rk_mpp_job *job;
+
+	rk_mpp_session_init(&session, NULL);
+	req.data = rk_mpp_kunit_user_payload(test, &buf, sizeof(buf));
+	KUNIT_ASSERT_NOT_NULL(test, req.data);
+	job = rk_mpp_kunit_alloc_job(test, &session, NULL);
+	job->state = RK_MPP_JOB_ACTIVE;
+	job->rkvenc2.slice_mode = true;
+	list_add_tail(&job->session_link, &session.active_jobs);
+
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_poll_interrupted(test, &session, &req, 4),
+			-ERESTARTSYS);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_poll_interrupted(test, &session, &req, 0),
+			-ERESTARTSYS);
+
+	rk_mpp_job_push_rkvenc_slice(job, 0x100);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_poll_interrupted(test, &session, &req, 4),
+			-EINTR);
+	KUNIT_ASSERT_EQ(test, copy_from_user(&buf, req.data, sizeof(buf)), 0UL);
+	KUNIT_EXPECT_EQ(test, buf.cfg.count_ret, 1);
+	KUNIT_EXPECT_EQ(test, buf.slice_info[0], 0x100U);
+
+	rk_mpp_job_push_rkvenc_slice(job, 0x200);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_poll_interrupted(test, &session, &req, 0),
+			-EINTR);
+
+	/* The last record is out, and the wait is for the completion. */
+	rk_mpp_job_push_rkvenc_slice(job, RK_MPP_RKVENC_SLICE_LAST | 0x300);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_poll_interrupted(test, &session, &req, 4),
+			-EINTR);
+
+	list_del_init(&job->session_link);
+}
+
+/* The buffer ends the poll, or else the end of the frame does. */
+static void rk_mpp_session_poll_irq_ends_kunit(struct kunit *test)
+{
+	struct rk_mpp_session session = {
+		.active_job_count = 1,
+	};
+	struct rk_mpp_kunit_poll_slice_buf buf = { .cfg.count_max = 2 };
+	struct rk_mpp_request req = {
+		.cmd = MPP_CMD_POLL_HW_IRQ,
+		.size = sizeof(buf),
+	};
+	struct rk_mpp_job *job;
+
+	rk_mpp_session_init(&session, NULL);
+	req.data = rk_mpp_kunit_user_payload(test, &buf, sizeof(buf));
+	KUNIT_ASSERT_NOT_NULL(test, req.data);
+	job = rk_mpp_kunit_alloc_job(test, &session, NULL);
+	job->state = RK_MPP_JOB_ACTIVE;
+	job->rkvenc2.slice_mode = true;
+	refcount_set(&job->refs, 2);
+	list_add_tail(&job->session_link, &session.active_jobs);
+	rk_mpp_job_push_rkvenc_slice(job, 0x100);
+	rk_mpp_job_push_rkvenc_slice(job, 0x200);
+	rk_mpp_job_push_rkvenc_slice(job, 0x300);
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_session_poll_irq(&session, &req, 0), 0);
+	KUNIT_ASSERT_EQ(test, copy_from_user(&buf, req.data, sizeof(buf)), 0UL);
+	KUNIT_EXPECT_EQ(test, buf.cfg.count_ret, 2);
+	KUNIT_EXPECT_EQ(test, buf.slice_info[1], 0x200U);
+	KUNIT_EXPECT_EQ(test, buf.slice_info[2], 0U);
+	KUNIT_EXPECT_FALSE(test, list_empty(&session.active_jobs));
+
+	/* The core was stopped before the last record. */
+	job->state = RK_MPP_JOB_DONE;
+	job->result = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_session_poll_irq(&session, &req,
+						MPP_FLAGS_POLL_NON_BLOCK),
+			-ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, copy_from_user(&buf, req.data, sizeof(buf)), 0UL);
+	KUNIT_EXPECT_EQ(test, buf.cfg.count_ret, 1);
+	KUNIT_EXPECT_EQ(test, buf.slice_info[0], 0x300U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&session.active_jobs));
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+}
+
 static void rk_mpp_session_poll_irq_nonslice_kunit(struct kunit *test)
 {
 	struct rk_mpp_session session = {
@@ -184,6 +300,8 @@ static struct kunit_case rk_mpp_poll_test_cases[] = {
 	KUNIT_CASE(rk_mpp_poll_irq_check_size_kunit),
 	KUNIT_CASE(rk_mpp_session_poll_nonblock_pending_kunit),
 	KUNIT_CASE(rk_mpp_session_poll_irq_nonblock_last_kunit),
+	KUNIT_CASE(rk_mpp_session_poll_irq_interrupted_kunit),
+	KUNIT_CASE(rk_mpp_session_poll_irq_ends_kunit),
 	KUNIT_CASE(rk_mpp_session_poll_irq_nonslice_kunit),
 	{}
 };
