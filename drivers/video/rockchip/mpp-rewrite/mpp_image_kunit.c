@@ -338,14 +338,19 @@ static void rk_mpp_reg_offsets_kunit(struct kunit *test)
 	struct rk_mpp_job *job;
 	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_SET_REG_ADDR_OFFSET,
-		.size = sizeof(offsets),
+		.size = 2 * sizeof(offsets[0]),
 	};
 
 	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job);
 
+	/* The offsets of a second message come on top. */
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_job_materialize_request(job, &req, offsets), 0);
+	req.size = sizeof(offsets[0]);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_job_materialize_request(job, &req, &offsets[2]),
+			0);
 	KUNIT_EXPECT_EQ(test, job->reg_image.offset_count,
 			(u32)ARRAY_SIZE(offsets));
 	KUNIT_EXPECT_EQ(test, job->reg_image.offsets[0].index, 1U);
@@ -801,6 +806,56 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 		kfree(offset_jobs[i]->reg_image.bindings);
 }
 
+/* The row buffers of a job are those of the session's later jobs as well. */
+static void rk_mpp_rcb_info_kunit(struct kunit *test)
+{
+	static const struct {
+		u32 client_type;
+		u32 limit;
+	} types[] = {
+		{ RK_MPP_DEVICE_AV1DEC, RK_MPP_MAX_RCB_ELEMS },
+		{ RK_MPP_DEVICE_RKVDEC, RK_MPP_MAX_RCB_ELEMS },
+		{ RK_MPP_DEVICE_RKVENC, 4 },
+		{ RK_MPP_DEVICE_BUTT, RK_MPP_MAX_RCB_ELEMS },
+	};
+	struct rk_mpp_rcb_desc descs[RK_MPP_MAX_RCB_ELEMS + 1];
+	struct rk_mpp_request req = { .cmd = MPP_CMD_SET_RCB_INFO };
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, NULL);
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(descs); i++)
+		descs[i] = (struct rk_mpp_rcb_desc) { .index = i, .size = 64 };
+
+	for (i = 0; i < ARRAY_SIZE(types); i++) {
+		struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session,
+								NULL);
+		u32 limit = types[i].limit;
+
+		job->client_type = types[i].client_type;
+		session->rcb_count = 0;
+		req.size = (limit + 1) * sizeof(descs[0]);
+		KUNIT_EXPECT_EQ(test,
+				rk_mpp_job_materialize_request(job, &req, descs),
+				-EINVAL);
+		req.size = sizeof(descs[0]) + 1;
+		KUNIT_EXPECT_EQ(test,
+				rk_mpp_job_materialize_request(job, &req, descs),
+				-EINVAL);
+		KUNIT_EXPECT_EQ(test, job->reg_image.rcb_count, 0U);
+		KUNIT_EXPECT_EQ(test, session->rcb_count, 0U);
+
+		req.size = limit * sizeof(descs[0]);
+		KUNIT_EXPECT_EQ(test,
+				rk_mpp_job_materialize_request(job, &req, descs),
+				0);
+		KUNIT_EXPECT_EQ(test, job->reg_image.rcb_count, limit);
+		KUNIT_EXPECT_MEMEQ(test, job->reg_image.rcb_descs, descs,
+				   req.size);
+		KUNIT_EXPECT_EQ(test, session->rcb_count, limit);
+		KUNIT_EXPECT_MEMEQ(test, session->rcb_descs, descs, req.size);
+	}
+}
+
 static void rk_mpp_rcb_invalid_index_kunit(struct kunit *test)
 {
 	struct rk_mpp_session session = {};
@@ -1003,6 +1058,7 @@ static struct kunit_case rk_mpp_image_test_cases[] = {
 	KUNIT_CASE(rk_mpp_request_check_rkvdec_perf_span_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_vp9_translate_validate_kunit),
 	KUNIT_CASE(rk_mpp_explicit_iova_validation_kunit),
+	KUNIT_CASE(rk_mpp_rcb_info_kunit),
 	KUNIT_CASE(rk_mpp_rcb_invalid_index_kunit),
 	KUNIT_CASE(rk_mpp_rcb_trusted_extent_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec_rcb_width_gate_kunit),
