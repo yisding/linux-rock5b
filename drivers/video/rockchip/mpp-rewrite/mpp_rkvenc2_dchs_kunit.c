@@ -257,22 +257,15 @@ static void rk_mpp_rkvenc2_start_failure_kunit(struct kunit *test)
 	struct rk_mpp_hw *ccu = rk_mpp_kunit_alloc_hw(test, true);
 	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
 	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session, hw);
-	struct device_node *node;
 	void *regs;
 	u32 i;
 
-	node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, node);
-	/* Unregistering the device prints its node, so make it a complete one. */
-	of_node_init(node);
-	node->full_name = "ccu";
 	ccu->dev = rk_mpp_kunit_device(test, "mpp-enc-ccu");
-	ccu->dev->of_node = node;
 	ccu->admit.online = true;
 	list_add_tail(&ccu->admit.link, &srv->hw_list);
 
 	hw->srv = srv;
-	hw->ccu_node = node;
+	hw->ccu_node = rk_mpp_kunit_add_ccu_node(test, ccu);
 	hw->admit.online = true;
 	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvenc2_core);
 	rk_mpp_kunit_add_power(test, hw, "mpp-enc-core");

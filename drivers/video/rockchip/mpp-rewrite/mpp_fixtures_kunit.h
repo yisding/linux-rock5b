@@ -5,6 +5,7 @@
 #ifndef __MPP_FIXTURES_KUNIT_H__
 #define __MPP_FIXTURES_KUNIT_H__
 
+#include <linux/clk-provider.h>
 #include <linux/fdtable.h>
 #include <linux/kthread.h>
 #include <linux/mm.h>
@@ -78,6 +79,9 @@ struct device *rk_mpp_kunit_device(struct kunit *test, const char *name);
 /* Give @hw a device, so that rk_mpp_hw_power_on() works.  It is off now. */
 void rk_mpp_kunit_add_power(struct kunit *test, struct rk_mpp_hw *hw,
 			    const char *name);
+/* Give @ccu, which has a device, a node that its cores can name. */
+struct device_node *rk_mpp_kunit_add_ccu_node(struct kunit *test,
+					      struct rk_mpp_hw *ccu);
 void rk_mpp_kunit_cancel_service_work(void *data);
 struct rk_mpp_service *
 rk_mpp_kunit_alloc_service(struct kunit *test);

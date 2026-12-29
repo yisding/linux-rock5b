@@ -3,10 +3,14 @@
 
 #include "mpp.h"
 #include "mpp_av1.h"
+#include "mpp_av1_regs.h"
 #include "mpp_fixtures_kunit.h"
+#include "mpp_irq.h"
 #include "mpp_power.h"
 #include "mpp_rkvdec2.h"
+#include "mpp_rkvdec2_regs.h"
 #include "mpp_rkvenc2.h"
+#include "mpp_rkvenc2_regs.h"
 #include "mpp_run.h"
 #include "mpp_slot.h"
 
@@ -621,6 +625,271 @@ static void rk_mpp_hw_end_job_kunit(struct kunit *test)
 	}
 }
 
+/**
+ * struct rk_mpp_kunit_kind - a kind of core, for the table of all endings
+ * @name: for the log
+ * @core: what it is
+ * @ccu: its coordinator, if it has one.  Then there is a second core, too.
+ * @status: offset of its interrupt status
+ * @done: the status of a frame that is done
+ * @error: the status of one that failed, after which the core needs a reset
+ * @error_result: what the job gets for that
+ *
+ * The cores of a hard CCU have a table of their own.
+ */
+struct rk_mpp_kunit_kind {
+	const char *name;
+	const struct rk_mpp_hw_match *core;
+	const struct rk_mpp_hw_match *ccu;
+	u32 status;
+	u32 done;
+	u32 error;
+	int error_result;
+};
+
+static const struct rk_mpp_kunit_kind rk_mpp_kunit_kinds[] = {
+	{ .name = "decoder", .core = &rk_mpp_rkvdec2_core,
+	  .status = RK_MPP_RKVDEC_INT_STA_BASE, .done = RK_MPP_RKVDEC_IRQ_RAW,
+	  .error = RK_MPP_RKVDEC_IRQ_RAW | BIT(4) },
+	{ .name = "decoder under a soft CCU", .core = &rk_mpp_rkvdec2_core,
+	  .ccu = &rk_mpp_rkvdec2_ccu, .status = RK_MPP_RKVDEC_INT_STA_BASE,
+	  .done = RK_MPP_RKVDEC_IRQ_RAW,
+	  .error = RK_MPP_RKVDEC_IRQ_RAW | BIT(4) },
+	{ .name = "encoder of a pair", .core = &rk_mpp_rkvenc2_core,
+	  .ccu = &rk_mpp_rkvenc2_ccu, .status = RK_MPP_RKVENC_INT_STA_BASE,
+	  .done = RK_MPP_RKVENC_INT_DONE, .error = RK_MPP_RKVENC_INT_WATCHDOG },
+	{ .name = "AV1", .core = &rk_mpp_av1_core, .status = RK_MPP_AV1_IRQ_BASE,
+	  .done = BIT(12), .error = BIT(13), .error_result = -EIO },
+};
+
+KUNIT_ARRAY_PARAM_DESC(rk_mpp_kunit_kind, rk_mpp_kunit_kinds, name);
+
+KUNIT_DEFINE_ACTION_WRAPPER(rk_mpp_kunit_unregister_clk,
+			    clk_unregister_fixed_rate, struct clk *);
+
+/* The core clock that the encoder times its watchdog with. */
+static void rk_mpp_kunit_add_clk(struct kunit *test, struct rk_mpp_hw *hw,
+				 struct clk_bulk_data *clk)
+{
+	clk->id = "clk_core";
+	clk->clk = clk_register_fixed_rate(NULL, dev_name(hw->dev), NULL, 0,
+					   600000000);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, clk->clk);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  rk_mpp_kunit_unregister_clk,
+						  clk->clk), 0);
+	hw->power.clks = clk;
+	hw->power.num_clks = 1;
+}
+
+/* A device whose registers are memory, with the driver's own backend. */
+static struct rk_mpp_hw *
+rk_mpp_kunit_alloc_real(struct kunit *test, struct rk_mpp_service *srv,
+			const struct rk_mpp_hw_match *match, const char *name)
+{
+	struct rk_mpp_hw *hw;
+	void *regs;
+	u32 i;
+
+	hw = rk_mpp_kunit_alloc_hw(test, match->type == RK_MPP_DEVICE_BUTT);
+	hw->srv = srv;
+	hw->admit.online = true;
+	rk_mpp_kunit_set_match(hw, match);
+	rk_mpp_kunit_add_power(test, hw, name);
+	for (i = 0; i < 3; i++) {
+		regs = kunit_kzalloc(test, SZ_32K, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, regs);
+		hw->regs[i] = (void __iomem *)regs;
+		hw->reg_size[i] = SZ_32K;
+	}
+	list_add_tail(&hw->admit.link, &srv->hw_list);
+
+	return hw;
+}
+
+/* A job for @hw that sets no register, so there is nothing to refuse. */
+static struct rk_mpp_job *
+rk_mpp_kunit_real_job(struct kunit *test, struct rk_mpp_session *session,
+		      struct rk_mpp_hw *hw, const struct rk_mpp_reg_region *region)
+{
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session, hw);
+
+	job->client_type = hw->match->type;
+	job->reg_image.regions[0] = *region;
+	job->reg_result.regions[0] = *region;
+	rk_mpp_hw_get(hw);
+
+	return job;
+}
+
+/* Let @end happen to the job on @hw.  Return: 0 if the job is gone */
+static int rk_mpp_kunit_let_end(struct kunit *test, struct rk_mpp_hw *hw,
+				const struct rk_mpp_kunit_kind *kind,
+				const struct rk_mpp_end *end)
+{
+	if (end->reason != RK_MPP_END_IRQ) {
+		scoped_guard(spinlock_irq, &hw->slot->lock)
+			hw->slot->deadline = jiffies;
+		if (end->reason == RK_MPP_END_IOMMU_FAULT)
+			KUNIT_EXPECT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
+
+		return rk_mpp_hw_end_job(hw, end);
+	}
+
+	writel(end->result ? kind->error : kind->done,
+	       hw->regs[0] + kind->status);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_irq(0, hw), IRQ_WAKE_THREAD);
+	writel(0, hw->regs[0] + kind->status);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_irq_thread(0, hw), IRQ_HANDLED);
+
+	return rk_mpp_hw_is_idle(hw) ? 0 : -EIO;
+}
+
+/*
+ * Every way for a job to end, on every kind of core, with a reset that works and
+ * with one that does not.  What the other core does is not disturbed.
+ */
+static void rk_mpp_hw_end_matrix_kunit(struct kunit *test)
+{
+	static const struct rk_mpp_end irqs[] = {
+		{ .reason = RK_MPP_END_IRQ },
+		{ .reason = RK_MPP_END_IRQ, .result = -EIO },
+	};
+	const u32 num_ends = ARRAY_SIZE(irqs) + ARRAY_SIZE(rk_mpp_kunit_ends);
+	const struct rk_mpp_end *remove = &rk_mpp_kunit_ends[4];
+	const struct rk_mpp_kunit_kind *kind = test->param_value;
+	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	/* As if switching the group to its empty domain had just worked. */
+	struct rk_mpp_dma_group cut_off = { .isolated = true };
+	struct rk_mpp_reg_region region = {
+		.reg_words = kind->core->min_reg_size / sizeof(u32),
+		.reg_bytes = kind->core->min_reg_size,
+	};
+	struct clk_bulk_data clks[2];
+	struct rk_mpp_job *other = NULL;
+	struct rk_mpp_job *job;
+	struct rk_mpp_hw *hws[3];
+	struct rk_mpp_hw *hw;
+	u32 power[3];
+	u32 refs[3];
+	u32 count = 1;
+	int result;
+	u32 i, j;
+
+	region.regs = kunit_kzalloc(test, region.reg_bytes, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, region.regs);
+	hws[0] = rk_mpp_kunit_alloc_real(test, srv, kind->core, "mpp-end-core");
+	if (kind->ccu) {
+		hws[1] = rk_mpp_kunit_alloc_real(test, srv, kind->core,
+						 "mpp-end-other");
+		hws[2] = rk_mpp_kunit_alloc_real(test, srv, kind->ccu,
+						 "mpp-end-ccu");
+		hws[0]->ccu_node = rk_mpp_kunit_add_ccu_node(test, hws[2]);
+		hws[1]->ccu_node = hws[0]->ccu_node;
+		count = 3;
+	}
+	for (i = 0; i < min(count, 2U); i++) {
+		hws[i]->core_id = i;
+		hws[i]->core_mask = 0x00010001 << i;
+		rk_mpp_kunit_add_clk(test, hws[i], &clks[i]);
+		if (hws[i]->ops->init)
+			KUNIT_ASSERT_EQ(test, hws[i]->ops->init(hws[i]), 0);
+		/* The decoder waits for this after a frame that is done. */
+		if (kind->core == &rk_mpp_rkvdec2_core)
+			writel(RK_MPP_RKVDEC_DEBUG_BUS_IDLE,
+			       hws[i]->regs[0] + RK_MPP_RKVDEC_DEBUG_INT_BASE);
+	}
+	hw = hws[0];
+	rk_mpp_kunit_add_reset(trace, hw);
+	if (kind->ccu) {
+		other = rk_mpp_kunit_real_job(test, session, hws[1], &region);
+		KUNIT_ASSERT_EQ(test, rk_mpp_hw_start_job(hws[1], other), 0);
+	}
+	for (j = 0; j < count; j++) {
+		power[j] = hws[j]->io.count;
+		refs[j] = refcount_read(&hws[j]->admit.refs);
+	}
+
+	for (i = 0; i < 2 * num_ends; i++) {
+		const struct rk_mpp_end *end = i / 2 < ARRAY_SIZE(irqs) ?
+			&irqs[i / 2] : &rk_mpp_kunit_ends[i / 2 - ARRAY_SIZE(irqs)];
+		bool stop = end->reason != RK_MPP_END_IRQ || end->result;
+		bool fail = i % 2;
+		bool usable = !stop || !(fail ||
+				kind->core->reset_requires_terminal_isolation);
+		int ret;
+
+		kunit_info(test, "reason %d, result %d, reset %s\n", end->reason,
+			   end->result, fail ? "fails" : "works");
+		job = rk_mpp_kunit_real_job(test, session, hw, &region);
+		rk_mpp_kunit_restart_trace(trace, U32_MAX);
+		KUNIT_ASSERT_EQ(test, rk_mpp_hw_start_job(hw, job), 0);
+		KUNIT_ASSERT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
+		hw->iommu.group = fail ? NULL : &cut_off;
+		rk_mpp_kunit_restart_trace(trace, fail ? 0 : U32_MAX);
+		ret = rk_mpp_kunit_let_end(test, hw, kind, end);
+		KUNIT_EXPECT_EQ(test, !!trace->count, stop);
+		result = end->reason == RK_MPP_END_IRQ && end->result ?
+			 kind->error_result : end->result;
+		KUNIT_EXPECT_EQ(test, ret, stop && fail ? -EIO : 0);
+		if (ret) {
+			/* It may still be at work, so the job stays with it. */
+			KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
+			KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
+			KUNIT_EXPECT_EQ(test,
+					atomic_read(&srv->counters.completed_job_count),
+					i);
+			hw->iommu.group = &cut_off;
+			KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, remove), 0);
+			result = remove->result;
+			/* The fault is still there, for a worker to look at. */
+			if (end->reason == RK_MPP_END_IOMMU_FAULT)
+				KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, end),
+						-ENOENT);
+		}
+
+		KUNIT_EXPECT_EQ(test, job->state,
+				(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
+		KUNIT_EXPECT_EQ(test, job->result, result);
+		KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+		KUNIT_EXPECT_EQ(test,
+				atomic_read(&srv->counters.completed_job_count),
+				i + 1);
+		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_usable(hw), usable);
+		/* Cutting a core off drops its power for good, whoever holds it. */
+		if (hw->power.terminally_drained)
+			power[0] = 0;
+		for (j = 0; j < count; j++) {
+			KUNIT_EXPECT_EQ(test, hws[j]->io.count, power[j]);
+			KUNIT_EXPECT_EQ(test, refcount_read(&hws[j]->admit.refs),
+					refs[j]);
+		}
+		if (other)
+			KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hws[1], other));
+		if (!usable) {
+			hw->admit.failed = false;
+			hw->power.terminally_stopped = false;
+			hw->power.terminally_drained = false;
+		}
+	}
+
+	if (other) {
+		rk_mpp_kunit_add_reset(trace, hws[1]);
+		rk_mpp_kunit_restart_trace(trace, U32_MAX);
+		rk_mpp_hw_close_window(hw);
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hws[1], remove), 0);
+	}
+	for (j = 0; j < count; j++) {
+		KUNIT_EXPECT_EQ(test, hws[j]->io.count, 0U);
+		KUNIT_EXPECT_EQ(test, refcount_read(&hws[j]->admit.refs), 1);
+	}
+	hw->iommu.group = NULL;
+}
+
 /* The core may work on the job until the pulse, so the job must still have it all. */
 static void rk_mpp_kunit_at_the_pulse(struct kunit *test, struct rk_mpp_hw *hw)
 {
@@ -958,6 +1227,7 @@ static struct kunit_case rk_mpp_run_test_cases[] = {
 	KUNIT_CASE(rk_mpp_old_timer_new_job_kunit),
 	KUNIT_CASE(rk_mpp_hw_start_undo_kunit),
 	KUNIT_CASE(rk_mpp_hw_end_job_kunit),
+	KUNIT_CASE_PARAM(rk_mpp_hw_end_matrix_kunit, rk_mpp_kunit_kind_gen_params),
 	KUNIT_CASE(rk_mpp_hw_end_at_the_pulse_kunit),
 	KUNIT_CASE(rk_mpp_hw_failed_core_isolated_kunit),
 	KUNIT_CASE(rk_mpp_hw_abort_defers_to_frame_kunit),

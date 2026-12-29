@@ -195,6 +195,20 @@ void rk_mpp_kunit_add_power(struct kunit *test, struct rk_mpp_hw *hw,
 						  hw->dev), 0);
 }
 
+struct device_node *rk_mpp_kunit_add_ccu_node(struct kunit *test,
+					      struct rk_mpp_hw *ccu)
+{
+	struct device_node *node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	/* Unregistering the device prints its node, so make it a complete one. */
+	of_node_init(node);
+	node->full_name = "ccu";
+	ccu->dev->of_node = node;
+
+	return node;
+}
+
 struct rk_mpp_kunit_service {
 	struct rk_mpp_service service;
 	struct rk_mpp_debug_event events[RK_MPP_DEBUG_EVENT_COUNT];

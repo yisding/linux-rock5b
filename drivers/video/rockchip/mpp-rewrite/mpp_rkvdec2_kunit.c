@@ -237,11 +237,6 @@ static void rk_mpp_rkvdec2_soft_ccu_start_failure_kunit(struct kunit *test)
 	u32 *link;
 	u32 i, j;
 
-	node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, node);
-	/* Unregistering the device prints its node, so make it a complete one. */
-	of_node_init(node);
-	node->full_name = "ccu";
 	for (i = 0; i < ARRAY_SIZE(hws); i++) {
 		hws[i] = rk_mpp_kunit_alloc_hw(test, i == 2);
 		hws[i]->srv = srv;
@@ -250,7 +245,7 @@ static void rk_mpp_rkvdec2_soft_ccu_start_failure_kunit(struct kunit *test)
 	core_idle = rk_mpp_kunit_add_regs(test, ccu, "mpp-dec-ccu",
 					  RK_MPP_RKVDEC2_CCU_MIN_REG_SIZE);
 	core_idle += RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE / sizeof(u32);
-	ccu->dev->of_node = node;
+	node = rk_mpp_kunit_add_ccu_node(test, ccu);
 	for (i = 0; i < 2; i++) {
 		rk_mpp_kunit_set_match(hws[i], &rk_mpp_rkvdec2_core);
 		hws[i]->ccu_node = node;

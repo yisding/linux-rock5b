@@ -260,32 +260,28 @@ static void rk_mpp_hw_coordinator_going_away_kunit(struct kunit *test)
 	struct rk_mpp_hw *ccu = rk_mpp_kunit_alloc_hw(test, true);
 	struct rk_mpp_hw *hws[ARRAY_SIZE(names)];
 	struct rk_mpp_job *jobs[ARRAY_SIZE(names)];
+	struct device_node other_node = {};
 	struct platform_device *pdev;
-	struct device_node *nodes;
+	struct device_node *node;
 	struct rk_mpp_job *queued;
 	int result;
 	u32 pass;
 	u32 i;
 
-	nodes = kunit_kcalloc(test, 2, sizeof(*nodes), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, nodes);
 	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
 	platform_set_drvdata(pdev, ccu);
-	/* Unregistering the device prints its node, so make it a complete one. */
-	of_node_init(&nodes[0]);
-	nodes[0].full_name = "ccu";
 	ccu->srv = srv;
 	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvenc2_ccu);
 	ccu->dev = rk_mpp_kunit_device(test, "mpp-coordinator");
-	ccu->dev->of_node = &nodes[0];
+	node = rk_mpp_kunit_add_ccu_node(test, ccu);
 	list_add_tail(&ccu->admit.link, &srv->hw_list);
 	for (i = 0; i < ARRAY_SIZE(hws); i++) {
 		hws[i] = rk_mpp_kunit_alloc_hw(test, false);
 		hws[i]->srv = srv;
 		hws[i]->match = &rk_mpp_rkvenc2_core;
 		hws[i]->ops = &ops;
-		hws[i]->ccu_node = &nodes[i == 3];
+		hws[i]->ccu_node = i == 3 ? &other_node : node;
 		hws[i]->admit.online = i != 2;
 		rk_mpp_kunit_add_power(test, hws[i], names[i]);
 		list_add_tail(&hws[i]->admit.link, &srv->hw_list);
