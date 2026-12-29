@@ -27,8 +27,11 @@ rk_mpp_session_get_explicit_map_dev(struct rk_mpp_session *session)
 	return dev;
 }
 
+/* Undoes as much of rk_mpp_import_map() as was done. */
 static void rk_mpp_import_release(struct rk_mpp_import *import)
 {
+	if (!import)
+		return;
 	if (import->sgt)
 		dma_buf_unmap_attachment_unlocked(import->attach, import->sgt,
 						  DMA_BIDIRECTIONAL);
@@ -42,6 +45,8 @@ static void rk_mpp_import_release(struct rk_mpp_import *import)
 		atomic_dec(&import->srv->counters.import_count);
 	kfree(import);
 }
+
+DEFINE_FREE(rk_mpp_import, struct rk_mpp_import *, rk_mpp_import_release(_T))
 
 void rk_mpp_import_put(struct rk_mpp_import *import)
 {
@@ -236,123 +241,114 @@ rk_mpp_find_iova_import_locked(struct rk_mpp_session *session,
 	return NULL;
 }
 
+/* Map @dmabuf for @hw.  Takes over the reference to @dmabuf, also on failure. */
+static struct rk_mpp_import *rk_mpp_import_map(struct dma_buf *dmabuf, int fd,
+					       const struct rk_mpp_hw *hw)
+{
+	struct rk_mpp_import *import __free(rk_mpp_import) =
+		kzalloc(sizeof(*import), GFP_KERNEL);
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	int ret;
+
+	if (!import) {
+		dma_buf_put(dmabuf);
+		return ERR_PTR(-ENOMEM);
+	}
+	import->fd = fd;
+	import->dmabuf = dmabuf;
+	import->dev = get_device(hw->dev);
+	import->dma_group_id = hw->iommu.group ? hw->iommu.group->id : 0;
+	INIT_LIST_HEAD(&import->link);
+
+	attach = dma_buf_attach(dmabuf, import->dev);
+	if (IS_ERR(attach))
+		return ERR_CAST(attach);
+	import->attach = attach;
+
+	sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR(sgt))
+		return ERR_CAST(sgt);
+	import->sgt = sgt;
+
+	ret = rk_mpp_dma_contiguous_span(sgt, dmabuf->size, &import->iova);
+	if (ret) {
+		dev_err_ratelimited(import->dev,
+				    "reject dma-buf fd %d DMA span: %d (nents %u size %zu)\n",
+				    fd, ret, sgt->nents, dmabuf->size);
+		return ERR_PTR(ret);
+	}
+
+	return no_free_ptr(import);
+}
+
+/*
+ * Get the session's import of @dmabuf for @hw.  If there is none, add @new,
+ * or return NULL without one.  Userspace has closed @fd and used the number
+ * again if another buffer goes by it, so that import is dropped.
+ */
+static struct rk_mpp_import *
+rk_mpp_session_get_import(struct rk_mpp_session *session, int fd,
+			  const struct rk_mpp_hw *hw, struct dma_buf *dmabuf,
+			  u64 state_seq, struct rk_mpp_import *new)
+{
+	struct rk_mpp_import *import;
+	LIST_HEAD(stale_imports);
+
+	mutex_lock(&session->lock);
+	if (session->state_seq != state_seq) {
+		mutex_unlock(&session->lock);
+		return ERR_PTR(-ECANCELED);
+	}
+	import = rk_mpp_find_import_locked(session, fd, hw, dmabuf);
+	if (import) {
+		refcount_inc(&import->refs);
+	} else if (new) {
+		import = new;
+		import->srv = session->srv;
+		atomic_inc(&import->srv->counters.import_count);
+		/* One for the session and one for the caller. */
+		refcount_set(&import->refs, 2);
+		list_add_tail(&import->link, &session->imports);
+	}
+	rk_mpp_collect_stale_imports_locked(session, fd, dmabuf,
+					    &stale_imports);
+	mutex_unlock(&session->lock);
+	rk_mpp_import_list_put(&stale_imports);
+
+	return import;
+}
+
 /* Map @fd for @map_hw, or reuse a mapping made for a core in its IOMMU group. */
 struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 				       int fd, struct rk_mpp_hw *map_hw,
 				       u64 state_seq)
 {
 	struct rk_mpp_import *import;
-	struct rk_mpp_import *existing = NULL;
+	struct rk_mpp_import *new;
 	struct dma_buf *dmabuf;
-	struct dma_buf_attachment *attach;
-	struct sg_table *sgt;
-	struct device *dev;
-	dma_addr_t iova;
-	bool stale_state;
-	int ret;
-	LIST_HEAD(stale_imports);
-
-	dev = get_device(map_hw->dev);
-	if (!dev)
-		return ERR_PTR(-ENODEV);
 
 	dmabuf = dma_buf_get(fd);
-	if (IS_ERR(dmabuf)) {
-		put_device(dev);
+	if (IS_ERR(dmabuf))
 		return ERR_CAST(dmabuf);
+
+	import = rk_mpp_session_get_import(session, fd, map_hw, dmabuf,
+					   state_seq, NULL);
+	if (import) {
+		dma_buf_put(dmabuf);
+		return import;
 	}
 
-	mutex_lock(&session->lock);
-	if (session->state_seq != state_seq) {
-		mutex_unlock(&session->lock);
-		dma_buf_put(dmabuf);
-		put_device(dev);
-		return ERR_PTR(-ECANCELED);
-	}
-	existing = rk_mpp_find_import_locked(session, fd, map_hw, dmabuf);
-	if (existing)
-		refcount_inc(&existing->refs);
-	rk_mpp_collect_stale_imports_locked(session, fd, dmabuf,
-					    &stale_imports);
-	mutex_unlock(&session->lock);
-	rk_mpp_import_list_put(&stale_imports);
-	if (existing) {
-		dma_buf_put(dmabuf);
-		put_device(dev);
-		return existing;
-	}
+	new = rk_mpp_import_map(dmabuf, fd, map_hw);
+	if (IS_ERR(new))
+		return new;
 
-	attach = dma_buf_attach(dmabuf, dev);
-	if (IS_ERR(attach)) {
-		dma_buf_put(dmabuf);
-		put_device(dev);
-		return ERR_CAST(attach);
-	}
+	/* Mapping took a while: look again before adding it. */
+	import = rk_mpp_session_get_import(session, fd, map_hw, dmabuf,
+					   state_seq, new);
+	if (import != new)
+		rk_mpp_import_release(new);
 
-	sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
-	if (IS_ERR(sgt)) {
-		dma_buf_detach(dmabuf, attach);
-		dma_buf_put(dmabuf);
-		put_device(dev);
-		return ERR_CAST(sgt);
-	}
-	ret = rk_mpp_dma_contiguous_span(sgt, dmabuf->size, &iova);
-	if (ret) {
-		dev_err_ratelimited(dev,
-				    "reject dma-buf fd %d DMA span: %d (nents %u size %zu)\n",
-				    fd, ret, sgt->nents, dmabuf->size);
-		dma_buf_unmap_attachment_unlocked(attach, sgt,
-						  DMA_BIDIRECTIONAL);
-		dma_buf_detach(dmabuf, attach);
-		dma_buf_put(dmabuf);
-		put_device(dev);
-		return ERR_PTR(ret);
-	}
-
-	import = kzalloc(sizeof(*import), GFP_KERNEL);
-	if (!import) {
-		dma_buf_unmap_attachment_unlocked(attach, sgt,
-						  DMA_BIDIRECTIONAL);
-		dma_buf_detach(dmabuf, attach);
-		dma_buf_put(dmabuf);
-		put_device(dev);
-		return ERR_PTR(-ENOMEM);
-	}
-
-	import->fd = fd;
-	import->dev = dev;
-	import->dma_group_id = map_hw->iommu.group ? map_hw->iommu.group->id : 0;
-	import->dmabuf = dmabuf;
-	import->attach = attach;
-	import->sgt = sgt;
-	import->iova = iova;
-	refcount_set(&import->refs, 2);
-	INIT_LIST_HEAD(&import->link);
-
-	mutex_lock(&session->lock);
-	stale_state = session->state_seq != state_seq;
-	if (!stale_state) {
-		existing = rk_mpp_find_import_locked(session, fd, map_hw, dmabuf);
-		if (existing)
-			refcount_inc(&existing->refs);
-		rk_mpp_collect_stale_imports_locked(session, fd, dmabuf,
-						    &stale_imports);
-		if (!existing) {
-			import->srv = session->srv;
-			atomic_inc(&session->srv->counters.import_count);
-			list_add_tail(&import->link, &session->imports);
-		}
-	}
-	mutex_unlock(&session->lock);
-	rk_mpp_import_list_put(&stale_imports);
-	if (stale_state) {
-		rk_mpp_import_release(import);
-		return ERR_PTR(-ECANCELED);
-	}
-	if (existing) {
-		rk_mpp_import_release(import);
-		return existing;
-	}
 	return import;
 }
 

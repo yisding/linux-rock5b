@@ -201,6 +201,162 @@ static void rk_mpp_rkvdec2_reference_iova_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.import_count), 0);
 }
 
+/* What the exporter of a test buffer does while the driver maps it. */
+enum rk_mpp_kunit_map_step {
+	RK_MPP_KUNIT_MAP_OK,
+	RK_MPP_KUNIT_ATTACH_FAILS,
+	RK_MPP_KUNIT_MAP_FAILS,
+	RK_MPP_KUNIT_MAP_HAS_GAP,
+	RK_MPP_KUNIT_SESSION_RESET,
+	RK_MPP_KUNIT_MAPPED_BY_OTHER,
+};
+
+struct rk_mpp_kunit_exporter {
+	enum rk_mpp_kunit_map_step step;
+	struct rk_mpp_session *session;
+	struct rk_mpp_import *other;
+	struct sg_table sgt;
+	int mapped;
+};
+
+static int rk_mpp_kunit_exporter_attach(struct dma_buf *dmabuf,
+					struct dma_buf_attachment *attach)
+{
+	struct rk_mpp_kunit_exporter *exporter = dmabuf->priv;
+
+	return exporter->step == RK_MPP_KUNIT_ATTACH_FAILS ? -EBUSY : 0;
+}
+
+static struct sg_table *
+rk_mpp_kunit_exporter_map(struct dma_buf_attachment *attach,
+			  enum dma_data_direction dir)
+{
+	struct rk_mpp_kunit_exporter *exporter = attach->dmabuf->priv;
+	struct sg_table *sgt = &exporter->sgt;
+
+	if (exporter->step == RK_MPP_KUNIT_MAP_FAILS)
+		return ERR_PTR(-EIO);
+	if (sg_alloc_table(sgt, 2, GFP_KERNEL))
+		return ERR_PTR(-ENOMEM);
+	sg_dma_address(sgt->sgl) = 0x10000;
+	sg_dma_len(sgt->sgl) = PAGE_SIZE;
+	sg_dma_address(sg_next(sgt->sgl)) = 0x10000 + PAGE_SIZE;
+	sg_dma_len(sg_next(sgt->sgl)) = PAGE_SIZE;
+	if (exporter->step == RK_MPP_KUNIT_MAP_HAS_GAP)
+		sg_dma_address(sg_next(sgt->sgl)) += PAGE_SIZE;
+	exporter->mapped++;
+
+	mutex_lock(&exporter->session->lock);
+	if (exporter->step == RK_MPP_KUNIT_SESSION_RESET)
+		exporter->session->state_seq++;
+	if (exporter->step == RK_MPP_KUNIT_MAPPED_BY_OTHER)
+		list_add_tail(&exporter->other->link,
+			      &exporter->session->imports);
+	mutex_unlock(&exporter->session->lock);
+
+	return sgt;
+}
+
+static void rk_mpp_kunit_exporter_unmap(struct dma_buf_attachment *attach,
+					struct sg_table *sgt,
+					enum dma_data_direction dir)
+{
+	struct rk_mpp_kunit_exporter *exporter = attach->dmabuf->priv;
+
+	exporter->mapped--;
+	sg_free_table(&exporter->sgt);
+}
+
+static void rk_mpp_kunit_exporter_release(struct dma_buf *dmabuf)
+{
+}
+
+static const struct dma_buf_ops rk_mpp_kunit_exporter_ops = {
+	.attach = rk_mpp_kunit_exporter_attach,
+	.map_dma_buf = rk_mpp_kunit_exporter_map,
+	.unmap_dma_buf = rk_mpp_kunit_exporter_unmap,
+	.release = rk_mpp_kunit_exporter_release,
+};
+
+/* Whatever goes wrong on the way, the buffer is left as it was found. */
+static void rk_mpp_import_fd_unwind_kunit(struct kunit *test)
+{
+	static const struct {
+		enum rk_mpp_kunit_map_step step;
+		int err;
+	} steps[] = {
+		{ RK_MPP_KUNIT_ATTACH_FAILS, -EBUSY },
+		{ RK_MPP_KUNIT_MAP_FAILS, -EIO },
+		{ RK_MPP_KUNIT_MAP_HAS_GAP, -ERANGE },
+		{ RK_MPP_KUNIT_SESSION_RESET, -ECANCELED },
+	};
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_kunit_exporter *exporter;
+	struct dma_buf *dmabuf = NULL;
+	struct rk_mpp_import *import;
+	struct rk_mpp_import *other;
+	long users;
+	int fd;
+	u32 i;
+
+	hw->dev = rk_mpp_kunit_device(test, "kunit-importer");
+	fd = rk_mpp_kunit_dmabuf_fd(test, 2 * PAGE_SIZE, &dmabuf);
+	KUNIT_ASSERT_GT(test, fd, 0);
+	exporter = kunit_kzalloc(test, sizeof(*exporter), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, exporter);
+	exporter->session = session;
+	kfree(dmabuf->priv);
+	dmabuf->priv = exporter;
+	dmabuf->ops = &rk_mpp_kunit_exporter_ops;
+	users = file_count(dmabuf->file);
+
+	for (i = 0; i < ARRAY_SIZE(steps); i++) {
+		exporter->step = steps[i].step;
+		import = rk_mpp_import_fd(session, fd, hw, session->state_seq);
+		KUNIT_ASSERT_TRUE(test, IS_ERR(import));
+		KUNIT_EXPECT_EQ(test, PTR_ERR(import), steps[i].err);
+		KUNIT_EXPECT_EQ(test, exporter->mapped, 0);
+		KUNIT_EXPECT_TRUE(test, list_empty(&dmabuf->attachments));
+		KUNIT_EXPECT_TRUE(test, list_empty(&session->imports));
+		KUNIT_EXPECT_EQ(test, file_count(dmabuf->file), users);
+	}
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.import_count), 0);
+
+	/* A thread that maps the same buffer meanwhile has the only mapping. */
+	other = kzalloc(sizeof(*other), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	other->fd = fd;
+	other->dev = get_device(hw->dev);
+	other->dmabuf = dmabuf;
+	get_dma_buf(dmabuf);
+	refcount_set(&other->refs, 1);
+	exporter->other = other;
+	exporter->step = RK_MPP_KUNIT_MAPPED_BY_OTHER;
+	import = rk_mpp_import_fd(session, fd, hw, session->state_seq);
+	KUNIT_ASSERT_PTR_EQ(test, import, other);
+	KUNIT_EXPECT_EQ(test, refcount_read(&other->refs), 2);
+	KUNIT_EXPECT_EQ(test, exporter->mapped, 0);
+	rk_mpp_import_put(import);
+	rk_mpp_session_release_imports(session);
+	KUNIT_EXPECT_EQ(test, file_count(dmabuf->file), users);
+
+	/* The session and the caller hold a good one, and it is counted. */
+	exporter->step = RK_MPP_KUNIT_MAP_OK;
+	import = rk_mpp_import_fd(session, fd, hw, session->state_seq);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(import));
+	KUNIT_EXPECT_EQ(test, import->iova, (dma_addr_t)0x10000);
+	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.import_count), 1);
+	KUNIT_EXPECT_EQ(test, exporter->mapped, 1);
+	rk_mpp_import_put(import);
+	rk_mpp_session_release_imports(session);
+	KUNIT_EXPECT_EQ(test, exporter->mapped, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.import_count), 0);
+	KUNIT_EXPECT_EQ(test, file_count(dmabuf->file), users);
+}
+
 static void rk_mpp_import_cache_identity_kunit(struct kunit *test)
 {
 	struct rk_mpp_import_cache_fixture {
@@ -379,13 +535,13 @@ static void rk_mpp_release_fd_all_devices_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&fd1_dev0->link));
 	KUNIT_EXPECT_EQ(test, refcount_read(&fd1_dev0->refs), 1);
 	KUNIT_EXPECT_PTR_EQ(test, session.explicit_map_dev, NULL);
-
 }
 
 static struct kunit_case rk_mpp_import_test_cases[] = {
 	KUNIT_CASE(rk_mpp_fd_array_count_kunit),
 	KUNIT_CASE(rk_mpp_dma_contiguous_span_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_reference_iova_kunit),
+	KUNIT_CASE(rk_mpp_import_fd_unwind_kunit),
 	KUNIT_CASE(rk_mpp_import_cache_identity_kunit),
 	KUNIT_CASE(rk_mpp_release_fd_all_devices_kunit),
 	{}
