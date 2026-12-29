@@ -638,16 +638,19 @@ static void rk_rga_mixed_task_core_handoff_kunit(struct kunit *test)
 					  RK_RGA_FORMAT_BGRA_8888),
 		rk_rga_fill_task(0),
 	};
-	struct rk_rga_job job = {
-		.tasks = tasks,
-		.task_count = ARRAY_SIZE(tasks),
-		.import_count = 2,
-	};
+	struct rk_rga_job *job;
 	struct rk_rga_hw *rga3;
 	struct rk_rga_hw *rga2;
 	struct rk_rga_hw *selected;
 	struct rk_rga_run *old_run;
 	LIST_HEAD(hw_list);
+
+	/* With the two requests it is too big for the stack. */
+	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	job->tasks = tasks;
+	job->task_count = ARRAY_SIZE(tasks);
+	job->import_count = 2;
 
 	rga3 = rk_rga_kunit_alloc_hw(test);
 	rga2 = rk_rga_kunit_alloc_hw(test);
@@ -659,33 +662,33 @@ static void rk_rga_mixed_task_core_handoff_kunit(struct kunit *test)
 	list_add_tail(&rga3->node, &hw_list);
 	list_add_tail(&rga2->node, &hw_list);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(&job, &engines), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_MASK);
 	selected = rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_MASK, 0);
 	KUNIT_ASSERT_PTR_EQ(test, selected, rga3);
 
-	rk_rga_job_init_first_run(&job);
-	old_run = job.run;
-	job.run->hw = selected;
-	job.run->state = RK_RGA_RUN_RETIRED;
-	rk_rga_job_release_hw(&job);
-	KUNIT_EXPECT_TRUE(test, rk_rga_kunit_advance_task(&job, 0));
-	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(&job), NULL);
+	rk_rga_job_init_first_run(job);
+	old_run = job->run;
+	job->run->hw = selected;
+	job->run->state = RK_RGA_RUN_RETIRED;
+	rk_rga_job_release_hw(job);
+	KUNIT_EXPECT_TRUE(test, rk_rga_kunit_advance_task(job, 0));
+	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(job), NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&rga3->refs), 1);
-	KUNIT_EXPECT_EQ(test, job.current_task, 1U);
-	KUNIT_EXPECT_PTR_NE(test, job.run, old_run);
+	KUNIT_EXPECT_EQ(test, job->current_task, 1U);
+	KUNIT_EXPECT_PTR_NE(test, job->run, old_run);
 	KUNIT_EXPECT_EQ(test, old_run->state, RK_RGA_RUN_RETIRED);
 	KUNIT_EXPECT_EQ(test, refcount_read(&old_run->refs), 1);
 	KUNIT_EXPECT_FALSE(test, list_empty(&old_run->job_link));
 
 	tasks[1].core = BIT(2);
 	engines = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(&job, &engines), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA2_MASK);
 	selected = rk_rga_find_best_hw(&hw_list, BIT(2), 0);
 	KUNIT_EXPECT_PTR_EQ(test, selected, rga2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&rga2->refs), 1);
-	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_runs(&job));
+	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_runs(job));
 }
 
 static void rk_rga_bitblt_engines_kunit(struct kunit *test)
