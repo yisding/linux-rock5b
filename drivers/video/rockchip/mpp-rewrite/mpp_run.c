@@ -228,7 +228,7 @@ void rk_mpp_hw_arm_watchdog(struct rk_mpp_hw *hw)
 	lockdep_assert_held(&hw->run_lock);
 	scoped_guard(spinlock_irqsave, &hw->slot->lock)
 		hw->slot->deadline = jiffies + timeout;
-	mod_delayed_work(system_wq, &hw->slot->timeout_work, timeout);
+	mod_delayed_work(system_percpu_wq, &hw->slot->timeout_work, timeout);
 }
 
 /* Does not wait: a watchdog that is running already finds no overdue job. */

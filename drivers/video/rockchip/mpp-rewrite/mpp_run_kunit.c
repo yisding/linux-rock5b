@@ -340,7 +340,7 @@ static void rk_mpp_old_timer_new_job_kunit(struct kunit *test)
 	/* Its own watchdog still works. */
 	scoped_guard(spinlock_irq, &hw->slot->lock)
 		hw->slot->deadline = jiffies;
-	mod_delayed_work(system_wq, timer, 0);
+	mod_delayed_work(system_percpu_wq, timer, 0);
 	flush_delayed_work(timer);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
 	KUNIT_EXPECT_EQ(test, job->result, -ETIMEDOUT);
