@@ -1679,8 +1679,8 @@ static bool rk_mpp_rkvdec2_current_descriptor(struct rk_mpp_hw *hw,
 
 	/*
 	 * The IOMMU callback races completion and timeout power-off.  Reading a
-	 * gated RK3588 register file can stall the interconnect, so hold the same
-	 * live-MMIO gate as the normal hard-IRQ dispatcher.
+	 * gated RK3588 register file can stall the interconnect, and the clocks
+	 * cannot stop while io.lock is held.
 	 */
 	raw_spin_lock_irqsave(&hw->io.lock, flags);
 	if (hw->io.count) {

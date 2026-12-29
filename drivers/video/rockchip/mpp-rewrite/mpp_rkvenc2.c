@@ -214,8 +214,8 @@ static int rk_mpp_rkvenc2_validate(struct rk_mpp_job *job)
  * write therefore survives, and holds the level line asserted. With
  * IRQF_ONESHOT the redelivery lands after this thread has returned -- i.e.
  * after rk_mpp_hw_power_off() -- so the line is asserted against a core whose
- * clocks are gated. The regs-live gate in rk_mpp_hw_irq() keeps that from
- * becoming MMIO, but an asserted level line nobody handles still ends in
+ * clocks are gated. The register window is closed by then, so that does not
+ * become MMIO, but an asserted level line nobody handles still ends in
  * "irq NN: nobody cared" and a dead encoder IRQ for the rest of the boot.
  *
  * Clearing what is actually latched, here, is the only place both facts hold:

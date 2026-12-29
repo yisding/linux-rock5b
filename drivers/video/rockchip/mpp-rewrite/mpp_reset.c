@@ -2,7 +2,9 @@
 /*
  * Reset lines, and proving that a core has stopped.
  *
- * Locking: reset_lock covers each pulse.  Under it only register windows are closed.
+ * Locking: reset_lock covers each pulse, and each deassert before the clocks
+ * start.  Of the driver's locks only io.lock is taken under it, to close
+ * register windows.
  * Does not: decide what happens to the job.
  */
 

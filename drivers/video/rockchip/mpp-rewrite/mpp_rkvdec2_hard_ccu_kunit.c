@@ -174,7 +174,6 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(2, used));
 }
 
-
 static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
