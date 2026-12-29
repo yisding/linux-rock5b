@@ -767,12 +767,12 @@ VISIBLE_IF_KUNIT bool rk_mpp_job_rkvdec_rcb_enabled(struct rk_mpp_job *job)
 	u64 width;
 
 	if (job->client_type != RK_MPP_DEVICE_RKVDEC ||
-	    !job->current_activation->selected_hw->rcb_min_width)
+	    !job->current_activation->selected_hw->rcb.min_width)
 		return true;
 
 	width = job->codec_info[RK_MPP_DEC_INFO_WIDTH];
 
-	return width >= job->current_activation->selected_hw->rcb_min_width;
+	return width >= job->current_activation->selected_hw->rcb.min_width;
 }
 
 static const struct rk_mpp_rcb_desc *
@@ -780,9 +780,9 @@ rk_mpp_hw_find_rcb_desc(const struct rk_mpp_hw *hw, u32 index)
 {
 	u32 i;
 
-	for (i = 0; i < hw->rcb_count; i++) {
-		if (hw->rcb_descs[i].index == index)
-			return &hw->rcb_descs[i];
+	for (i = 0; i < hw->rcb.count; i++) {
+		if (hw->rcb.descs[i].index == index)
+			return &hw->rcb.descs[i];
 	}
 
 	return NULL;
@@ -798,7 +798,7 @@ VISIBLE_IF_KUNIT int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 	u32 i;
 	int ret;
 
-	if (!hw || !hw->rcb_size)
+	if (!hw || !hw->rcb.size)
 		return 0;
 
 	if (!image->rcb_count)
@@ -826,7 +826,7 @@ VISIBLE_IF_KUNIT int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 		if (desc->index >= max_words || !trusted || !desc->size ||
 		    desc->size > trusted->size)
 			continue;
-		trusted_index = trusted - hw->rcb_descs;
+		trusted_index = trusted - hw->rcb.descs;
 		if (test_bit(trusted_index, used))
 			continue;
 		/*
@@ -836,10 +836,11 @@ VISIBLE_IF_KUNIT int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 		 * leave the engine free to run beyond it. Duplicate register entries
 		 * are ignored rather than consuming another trusted extent.
 		 */
-		if (check_add_overflow(rcb_offset, trusted->size, &next_offset) ||
-		    next_offset > hw->rcb_size)
+		if (check_add_overflow(rcb_offset, trusted->size,
+				       &next_offset) ||
+		    next_offset > hw->rcb.size)
 			continue;
-		if (check_add_overflow(hw->rcb_iova,
+		if (check_add_overflow(hw->rcb.iova,
 				       (dma_addr_t)rcb_offset, &rcb_iova))
 			return -EOVERFLOW;
 

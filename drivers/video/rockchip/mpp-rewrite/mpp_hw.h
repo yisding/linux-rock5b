@@ -2,7 +2,40 @@
 #ifndef __MPP_HW_H__
 #define __MPP_HW_H__
 
-#include "mpp.h"
+/*
+ * Part of mpp.h: struct rk_mpp_hw and struct rk_mpp_service contain structures
+ * from here by value.
+ */
+#ifndef __MPP_H__
+#error "include mpp.h instead"
+#endif
+
+/**
+ * struct rk_mpp_hw_rcb - row buffers of a decoder that the driver provides
+ * @vaddr: kernel address, or NULL if the core has none
+ * @iova: what the core sees
+ * @size: bytes at @iova
+ * @min_width: smallest picture width that uses them
+ * @descs: which address register gets how many bytes
+ * @count: how many entries of @descs are valid
+ *
+ * Constant after probe.
+ */
+struct rk_mpp_hw_rcb {
+	void *vaddr;
+	dma_addr_t iova;
+	size_t size;
+	u32 min_width;
+	struct rk_mpp_rcb_desc descs[RK_MPP_MAX_RCB_ELEMS];
+	u32 count;
+};
+
+/* What suspend took away, so that resume gives back exactly that. */
+struct rk_mpp_hw_sleep {
+	bool was_online;
+	bool irq_disabled;
+	bool handler_unregistered;
+};
 
 extern const struct of_device_id rk_mpp_hw_of_match[];
 extern struct platform_driver rk_mpp_hw_driver;

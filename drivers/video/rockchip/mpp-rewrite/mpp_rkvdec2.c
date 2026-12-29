@@ -203,6 +203,7 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 	struct rk_mpp_cluster_power_lease *lease;
 	struct rk_mpp_hw *cores[RK_MPP_RKVDEC_MAX_CCU_CORES];
 	struct rk_mpp_service *srv = job->session->srv;
+	struct rk_mpp_hw *core = job->current_activation->selected_hw;
 	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
 	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *hw;
@@ -215,22 +216,22 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 	if (READ_ONCE(rk_mpp_job_resources(job)->rkvdec_ccu_power_lease))
 		return 0;
 
-	cluster = READ_ONCE(ccu->cluster);
-	if (!cluster || READ_ONCE(job->current_activation->selected_hw->cluster) != cluster)
+	cluster = READ_ONCE(ccu->admit.cluster);
+	if (!cluster || READ_ONCE(core->admit.cluster) != cluster)
 		return -EXDEV;
 
 	mutex_lock(&srv->hw_lock);
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (!rk_mpp_hw_usable(hw) ||
 		    hw->ccu_node != ccu->dev->of_node ||
-		    hw->iommu_domain != job->current_activation->selected_hw->iommu_domain ||
+		    hw->iommu.domain != core->iommu.domain ||
 		    (hw->core_mask & core_mask) != hw->core_mask)
 			continue;
 		if (count >= ARRAY_SIZE(cores)) {
 			ret = -EOPNOTSUPP;
 			goto err_put_locked;
 		}
-		if (READ_ONCE(hw->cluster) != cluster) {
+		if (READ_ONCE(hw->admit.cluster) != cluster) {
 			ret = -EXDEV;
 			goto err_put_locked;
 		}
@@ -332,7 +333,7 @@ VISIBLE_IF_KUNIT int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job)
 
 	if (!hw || !ccu || !rk_mpp_rkvdec2_link_regs_ready(hw, link_info))
 		return -EOPNOTSUPP;
-	cluster = READ_ONCE(ccu->cluster);
+	cluster = READ_ONCE(ccu->admit.cluster);
 	if (rk_mpp_cluster_validate_job(cluster, job))
 		return -EXDEV;
 	if (!hw->core_mask)
@@ -381,7 +382,7 @@ static int rk_mpp_rkvdec2_soft_ccu_announce(struct rk_mpp_job *job)
 
 	lockdep_assert_held(&hw->run_lock);
 	lockdep_assert_held(&ccu->run_lock);
-	if (rk_mpp_cluster_validate_job(READ_ONCE(ccu->cluster), job))
+	if (rk_mpp_cluster_validate_job(READ_ONCE(ccu->admit.cluster), job))
 		return -EXDEV;
 	if (READ_ONCE(job->canceled))
 		return -ECANCELED;
@@ -481,7 +482,7 @@ int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_service *srv,
 		ret = -EXDEV;
 		goto unlock;
 	}
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (rk_mpp_hw_usable(hw) &&
 		    hw->ccu_node == ccu->dev->of_node)
 			core_mask |= hw->core_mask;
@@ -521,7 +522,7 @@ rk_mpp_rkvdec2_reset_soft_ccu_job(struct rk_mpp_job *job,
 	 * Reconnect every core whose reset worked, also one an unbind has taken
 	 * offline: nothing else does, and a rebind would start it disconnected.
 	 */
-	if (!ret && !READ_ONCE(hw->recovery_failed) &&
+	if (!ret && !READ_ONCE(hw->admit.failed) &&
 	    result->reset_effect != RK_MPP_RESET_TERMINALLY_ISOLATED) {
 		writel(core_mask,
 		       ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_ERR_BASE);
@@ -551,7 +552,7 @@ int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw, bool *checked)
 
 	if (checked)
 		*checked = false;
-	if (atomic_read(&hw->power_count) <= 0)
+	if (atomic_read(&hw->power.count) <= 0)
 		return -EOPNOTSUPP;
 	if (checked)
 		*checked = true;

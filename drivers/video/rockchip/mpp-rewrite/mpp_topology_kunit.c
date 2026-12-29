@@ -37,8 +37,8 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 	dec0->ccu_node = &ccu0;
 	dec0->core_id = 0;
 	dec0->core_mask = 0x00010001;
-	list_add_tail(&enc0->link, &srv->hw_list);
-	list_add_tail(&enc2->link, &srv->hw_list);
+	list_add_tail(&enc0->admit.link, &srv->hw_list);
+	list_add_tail(&enc2->admit.link, &srv->hw_list);
 
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_alloc_core_id_locked(srv, &enc_match, -ENODEV),
@@ -51,7 +51,7 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 						    RK_MPP_CORE_COUNTER_COUNT),
 			-ERANGE);
 
-	list_add_tail(&dec0->link, &srv->hw_list);
+	list_add_tail(&dec0->admit.link, &srv->hw_list);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_alloc_core_id_locked(srv, &enc_match, 1), 1);
 	KUNIT_EXPECT_EQ(test,
@@ -91,27 +91,27 @@ static void rk_mpp_job_hw_available_kunit(struct kunit *test)
 
 	ccu_dev->of_node = ccu_node;
 	core->dev = core_dev;
-	core->online = true;
+	core->admit.online = true;
 	ccu->dev = ccu_dev;
-	ccu->online = true;
-	list_add_tail(&core->link, &srv->hw_list);
+	ccu->admit.online = true;
+	list_add_tail(&core->admit.link, &srv->hw_list);
 
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_hw_available_locked(srv, job));
-	core->recovery_failed = true;
+	core->admit.failed = true;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
-	core->recovery_failed = false;
-	core->online = false;
+	core->admit.failed = false;
+	core->admit.online = false;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
-	core->online = true;
+	core->admit.online = true;
 	core->ccu_node = ccu_node;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
 
-	list_add_tail(&ccu->link, &srv->hw_list);
+	list_add_tail(&ccu->admit.link, &srv->hw_list);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_hw_available_locked(srv, job));
-	ccu->recovery_failed = true;
+	ccu->admit.failed = true;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
-	ccu->recovery_failed = false;
-	ccu->online = false;
+	ccu->admit.failed = false;
+	ccu->admit.online = false;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
 }
 
@@ -134,16 +134,16 @@ static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
 
 	hw0->match = &rk_mpp_rkvenc2_core;
 	hw0->core_id = 0;
-	hw0->online = true;
+	hw0->admit.online = true;
 	hw1->match = &rk_mpp_rkvenc2_core;
 	hw1->core_id = 1;
-	hw1->online = true;
+	hw1->admit.online = true;
 	hw2->match = &rk_mpp_rkvenc2_core;
 	hw2->core_id = 2;
-	hw2->online = true;
-	list_add_tail(&hw0->link, &srv->hw_list);
-	list_add_tail(&hw1->link, &srv->hw_list);
-	list_add_tail(&hw2->link, &srv->hw_list);
+	hw2->admit.online = true;
+	list_add_tail(&hw0->admit.link, &srv->hw_list);
+	list_add_tail(&hw1->admit.link, &srv->hw_list);
+	list_add_tail(&hw2->admit.link, &srv->hw_list);
 
 	selected = rk_mpp_hw_get_idlest(srv, session.client_type);
 	KUNIT_EXPECT_PTR_EQ(test, selected, hw0);
@@ -161,12 +161,12 @@ static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
 	rk_mpp_hw_put(selected);
 
 	srv->core_select_seq = 2;
-	atomic_set(&hw2->queued_job_count, 1);
+	atomic_set(&hw2->admit.queued, 1);
 	selected = rk_mpp_hw_get_idlest(srv, session.client_type);
 	KUNIT_EXPECT_PTR_EQ(test, selected, hw0);
 	KUNIT_EXPECT_EQ(test, srv->core_select_seq, 1U);
 	rk_mpp_hw_put(selected);
-	atomic_set(&hw2->queued_job_count, 0);
+	atomic_set(&hw2->admit.queued, 0);
 
 	srv->core_select_seq = 2;
 	selected = rk_mpp_hw_get_first(srv, session.client_type, NULL);
@@ -175,7 +175,7 @@ static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
 	rk_mpp_hw_put(selected);
 
 	srv->core_select_seq = 0;
-	hw0->recovery_failed = true;
+	hw0->admit.failed = true;
 	selected = rk_mpp_hw_get_idlest(srv, session.client_type);
 	KUNIT_EXPECT_PTR_EQ(test, selected, hw1);
 	KUNIT_EXPECT_EQ(test, srv->core_select_seq, 2U);
@@ -281,31 +281,31 @@ static void rk_mpp_cluster_membership_kunit(struct kunit *test)
 	core0->srv = srv;
 	core0->match = &rk_mpp_rkvdec2_core;
 	core0->ccu_node = identity;
-	core0->reset_domain = domain;
-	core0->dma_group = dma0;
+	core0->power.reset_domain = domain;
+	core0->iommu.group = dma0;
 	core1->srv = srv;
 	core1->match = &rk_mpp_rkvdec2_core;
 	core1->ccu_node = identity;
-	core1->reset_domain = domain;
-	core1->dma_group = dma1;
+	core1->power.reset_domain = domain;
+	core1->iommu.group = dma1;
 	ccu->srv = srv;
 	ccu->dev = ccu_dev;
 	ccu->match = &rk_mpp_rkvdec2_ccu;
-	ccu->reset_domain = domain;
-	ccu->online = true;
-	INIT_LIST_HEAD(&ccu->link);
+	ccu->power.reset_domain = domain;
+	ccu->admit.online = true;
+	INIT_LIST_HEAD(&ccu->admit.link);
 	duplicate->srv = srv;
 	duplicate->dev = duplicate_dev;
 	duplicate->match = &rk_mpp_rkvdec2_ccu;
-	duplicate->reset_domain = domain;
+	duplicate->power.reset_domain = domain;
 	wrong_type->srv = srv;
 	wrong_type->match = &rk_mpp_rkvenc2_core;
 	wrong_type->ccu_node = identity;
-	wrong_type->reset_domain = domain;
+	wrong_type->power.reset_domain = domain;
 	wrong_domain->srv = srv;
 	wrong_domain->match = &rk_mpp_rkvdec2_core;
 	wrong_domain->ccu_node = identity;
-	wrong_domain->reset_domain = other_domain;
+	wrong_domain->power.reset_domain = other_domain;
 
 	/* Core-first and coordinator-first probe orders share the same view. */
 	mutex_lock(&srv->hw_lock);
@@ -346,7 +346,7 @@ static void rk_mpp_cluster_membership_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -EXDEV);
 
 	/* A draining, unpublished coordinator may overlap its replacement. */
-	WRITE_ONCE(ccu->online, false);
+	WRITE_ONCE(ccu->admit.online, false);
 	mutex_lock(&srv->hw_lock);
 	ret = rk_mpp_cluster_register_member_locked(cluster, duplicate);
 	mutex_unlock(&srv->hw_lock);

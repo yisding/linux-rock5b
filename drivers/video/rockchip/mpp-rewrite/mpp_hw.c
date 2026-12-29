@@ -43,22 +43,22 @@ static struct lock_class_key rk_mpp_ccu_hw_lock_key;
  */
 VISIBLE_IF_KUNIT void rk_mpp_hw_state_init(struct rk_mpp_hw *hw, bool coordinator)
 {
-	refcount_set(&hw->refs, 1);
-	init_completion(&hw->released);
+	refcount_set(&hw->admit.refs, 1);
+	init_completion(&hw->admit.released);
 	mutex_init(&hw->run_lock);
 	mutex_init(&hw->ccu_recovery_lock);
 	spin_lock_init(&hw->lock);
-	raw_spin_lock_init(&hw->aux_lock);
-	raw_spin_lock_init(&hw->regs_lock);
+	raw_spin_lock_init(&hw->irq.aux_lock);
+	raw_spin_lock_init(&hw->io.lock);
 	if (coordinator) {
 		lockdep_set_class(&hw->run_lock, &rk_mpp_ccu_run_lock_key);
 		lockdep_set_class(&hw->lock, &rk_mpp_ccu_hw_lock_key);
 	}
-	atomic_set(&hw->irq_disable_depth, 0);
-	atomic_set(&hw->power_count, 0);
-	INIT_LIST_HEAD(&hw->fault_link);
-	INIT_LIST_HEAD(&hw->reset_domain_link);
-	INIT_LIST_HEAD(&hw->cluster_link);
+	atomic_set(&hw->irq.disable_depth, 0);
+	atomic_set(&hw->power.count, 0);
+	INIT_LIST_HEAD(&hw->iommu.fault_link);
+	INIT_LIST_HEAD(&hw->power.reset_domain_link);
+	INIT_LIST_HEAD(&hw->admit.cluster_link);
 	INIT_LIST_HEAD(&hw->rkvdec_ccu_jobs);
 	INIT_DELAYED_WORK(&hw->timeout_work, rk_mpp_hw_timeout_work);
 	INIT_WORK(&hw->iommu_fault_work, rk_mpp_hw_iommu_fault_work);
@@ -184,10 +184,10 @@ static int rk_mpp_hw_read_rcb_info(struct rk_mpp_hw *hw)
 	if (ret)
 		return ret;
 
-	hw->rcb_count = count / 2;
-	for (i = 0; i < hw->rcb_count; i++) {
-		hw->rcb_descs[i].index = vals[i * 2];
-		hw->rcb_descs[i].size = vals[i * 2 + 1];
+	hw->rcb.count = count / 2;
+	for (i = 0; i < hw->rcb.count; i++) {
+		hw->rcb.descs[i].index = vals[i * 2];
+		hw->rcb.descs[i].size = vals[i * 2 + 1];
 	}
 
 	return 0;
@@ -212,27 +212,26 @@ static int rk_mpp_hw_alloc_rcb(struct rk_mpp_hw *hw)
 	if (!size)
 		return 0;
 
-	hw->rcb_vaddr = dmam_alloc_coherent(dev, size, &hw->rcb_iova,
+	hw->rcb.vaddr = dmam_alloc_coherent(dev, size, &hw->rcb.iova,
 					    GFP_KERNEL);
-	if (!hw->rcb_vaddr)
+	if (!hw->rcb.vaddr)
 		return -ENOMEM;
-	ret = rk_mpp_dma_u32_span(hw->rcb_iova, size);
+	ret = rk_mpp_dma_u32_span(hw->rcb.iova, size);
 	if (ret) {
 		dev_err(dev, "reject RCB DMA span %pad size %zu: %d\n",
-			&hw->rcb_iova, size, ret);
+			&hw->rcb.iova, size, ret);
 		return ret;
 	}
-	hw->rcb_size = size;
+	hw->rcb.size = size;
 
 	of_property_read_u32(dev->of_node, "rockchip,rcb-min-width",
-			     &hw->rcb_min_width);
+			     &hw->rcb.min_width);
 	ret = rk_mpp_hw_read_rcb_info(hw);
 	if (ret)
 		return ret;
 
 	dev_info(dev, "rcb scratch dma %pad size %zu min_width %u descs %u\n",
-		 &hw->rcb_iova, hw->rcb_size, hw->rcb_min_width,
-		 hw->rcb_count);
+		 &hw->rcb.iova, hw->rcb.size, hw->rcb.min_width, hw->rcb.count);
 
 	return 0;
 }
@@ -282,10 +281,10 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	hw->dev = dev;
 	hw->srv = srv;
 	hw->match = match;
-	hw->genpd_attached = !IS_ERR_OR_NULL(dev->pm_domain) &&
+	hw->power.genpd_attached = !IS_ERR_OR_NULL(dev->pm_domain) &&
 			     of_property_present(dev->of_node,
 						 "power-domains");
-	hw->irq = -1;
+	hw->irq.line = -1;
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
@@ -321,10 +320,10 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 				     "%s references a disabled CCU\n",
 				     match->name);
 	rk_mpp_hw_read_rkvdec_ccu_mode(hw);
-	hw->iommu_node = of_parse_phandle(dev->of_node, "iommus", 0);
-	if (hw->iommu_node) {
+	hw->iommu.node = of_parse_phandle(dev->of_node, "iommus", 0);
+	if (hw->iommu.node) {
 		ret = devm_add_action_or_reset(dev, rk_mpp_of_node_put,
-					       hw->iommu_node);
+					       hw->iommu.node);
 		if (ret)
 			return ret;
 	}
@@ -360,21 +359,21 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	if (ret < 0 && ret != -ENXIO)
 		return ret;
 	if (ret >= 0)
-		hw->irq = ret;
+		hw->irq.line = ret;
 
 	ret = rk_mpp_validate_clock_count(match->requires_clocks,
-					  devm_clk_bulk_get_all(dev, &hw->clks));
+					  devm_clk_bulk_get_all(dev, &hw->power.clks));
 	if (ret < 0)
 		return ret;
-	hw->num_clks = ret;
+	hw->power.num_clks = ret;
 
 	ret = rk_mpp_hw_read_clk_rates(hw);
 	if (ret)
 		return ret;
 
-	hw->resets = devm_reset_control_array_get_optional_exclusive(dev);
-	if (IS_ERR(hw->resets))
-		return PTR_ERR(hw->resets);
+	hw->power.resets = devm_reset_control_array_get_optional_exclusive(dev);
+	if (IS_ERR(hw->power.resets))
+		return PTR_ERR(hw->power.resets);
 
 	/*
 	 * Reset controls and the immutable topology identity are now complete.
@@ -405,21 +404,23 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 		return ret;
 
 	if (match->ops && match->ops->irq) {
-		if (hw->irq < 0)
+		if (hw->irq.line < 0)
 			return -ENODEV;
-		ret = devm_request_threaded_irq(dev, hw->irq, rk_mpp_hw_irq,
+		ret = devm_request_threaded_irq(dev, hw->irq.line,
+						rk_mpp_hw_irq,
 						rk_mpp_hw_irq_thread,
-						IRQF_ONESHOT, dev_name(dev), hw);
+						IRQF_ONESHOT, dev_name(dev),
+						hw);
 		if (ret)
 			return ret;
-		hw->irq_registered = true;
+		hw->irq.registered = true;
 	}
 
 	if (match->aux_irq_count > RK_MPP_MAX_AUX_IRQS)
 		return -E2BIG;
-	hw->aux_irq_count = match->aux_irq_count;
-	for (i = 0; i < hw->aux_irq_count; i++) {
-		struct rk_mpp_aux_irq *aux = &hw->aux_irqs[i];
+	hw->irq.aux_count = match->aux_irq_count;
+	for (i = 0; i < hw->irq.aux_count; i++) {
+		struct rk_mpp_aux_irq *aux = &hw->irq.aux[i];
 		const struct rk_mpp_aux_irq_desc *desc = &match->aux_irqs[i];
 
 		if (!desc->name || !desc->handler)
@@ -461,11 +462,11 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	ret = rk_mpp_hw_init_cluster_locked(hw);
 	if (ret)
 		goto err_unlock_identity;
-	hw->online = true;
-	list_add_tail(&hw->link, &srv->hw_list);
-	WARN_ON_ONCE(hw->cluster &&
+	hw->admit.online = true;
+	list_add_tail(&hw->admit.link, &srv->hw_list);
+	WARN_ON_ONCE(hw->admit.cluster &&
 		     !rk_mpp_cluster_contains_published_view_locked(srv,
-								    hw->cluster));
+								    hw->admit.cluster));
 	hard_ccu_dma_ready = rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, hw);
 	rk_mpp_refresh_hw_support_locked(srv);
 	mutex_unlock(&srv->hw_lock);
@@ -476,8 +477,8 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, hw);
 
 	dev_info(dev, "bound %s core %d hw_id %#x irq %d regs %d clocks %d%s%s\n",
-		 match->name, hw->core_id, hw->hw_id, hw->irq,
-		 hw->num_regs, hw->num_clks,
+		 match->name, hw->core_id, hw->hw_id, hw->irq.line,
+		 hw->num_regs, hw->power.num_clks,
 		 hw->ccu_node ? " ccu-gated" : "",
 		 rk_mpp_rkvdec2_soft_ccu_enabled(hw) ? " soft-ccu" :
 		 rk_mpp_rkvdec2_hard_ccu_enabled(hw) ? " hard-ccu" : "");
@@ -510,8 +511,8 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 	int stop_ret = 0;
 
 	mutex_lock(&srv->hw_lock);
-	WRITE_ONCE(hw->online, false);
-	list_del_init(&hw->link);
+	WRITE_ONCE(hw->admit.online, false);
+	list_del_init(&hw->admit.link);
 	rk_mpp_refresh_hw_support_locked(srv);
 	mutex_unlock(&srv->hw_lock);
 
@@ -531,8 +532,8 @@ retry_stop:
 	stop_ret = 0;
 	if (ccu) {
 		mutex_lock(&srv->hw_lock);
-		if (ccu->online && !list_empty(&ccu->link)) {
-			WRITE_ONCE(ccu->online, false);
+		if (ccu->admit.online && !list_empty(&ccu->admit.link)) {
+			WRITE_ONCE(ccu->admit.online, false);
 			ccu_was_online = true;
 			rk_mpp_refresh_hw_support_locked(srv);
 		}
@@ -611,23 +612,23 @@ retry_stop:
 	if (ccu) {
 		if (ccu_was_online && !dma_unquiesced) {
 			mutex_lock(&srv->hw_lock);
-			if (!list_empty(&ccu->link))
-				WRITE_ONCE(ccu->online, true);
+			if (!list_empty(&ccu->admit.link))
+				WRITE_ONCE(ccu->admit.online, true);
 			rk_mpp_refresh_hw_support_locked(srv);
 			mutex_unlock(&srv->hw_lock);
 		}
 		rk_mpp_hw_put(ccu);
 	}
 	rk_mpp_hw_put(hw);
-	wait_for_completion(&hw->released);
-	if (hw->irq_registered) {
+	wait_for_completion(&hw->admit.released);
+	if (hw->irq.registered) {
 		/* The fail-fast handler makes balancing safe before IRQ teardown. */
 		rk_mpp_hw_restore_irq_depth(hw);
-		devm_free_irq(&pdev->dev, hw->irq, hw);
-		hw->irq_registered = false;
+		devm_free_irq(&pdev->dev, hw->irq.line, hw);
+		hw->irq.registered = false;
 	}
-	for (u32 i = 0; i < hw->aux_irq_count; i++) {
-		struct rk_mpp_aux_irq *aux = &hw->aux_irqs[i];
+	for (u32 i = 0; i < hw->irq.aux_count; i++) {
+		struct rk_mpp_aux_irq *aux = &hw->irq.aux[i];
 
 		if (!aux->registered)
 			continue;
@@ -645,8 +646,8 @@ static void rk_mpp_hw_set_suspend_online(struct rk_mpp_hw *hw, bool online)
 	struct rk_mpp_service *srv = hw->srv;
 
 	mutex_lock(&srv->hw_lock);
-	if (!list_empty(&hw->link))
-		WRITE_ONCE(hw->online, online);
+	if (!list_empty(&hw->admit.link))
+		WRITE_ONCE(hw->admit.online, online);
 	rk_mpp_refresh_hw_support_locked(srv);
 	mutex_unlock(&srv->hw_lock);
 }
@@ -661,7 +662,7 @@ static int rk_mpp_hw_suspend(struct device *dev)
 	if (!hw)
 		return 0;
 
-	hw->suspend_was_online = READ_ONCE(hw->online);
+	hw->sleep.was_online = READ_ONCE(hw->admit.online);
 	rk_mpp_hw_set_suspend_online(hw, false);
 
 	mutex_lock(&hw->run_lock);
@@ -669,8 +670,8 @@ static int rk_mpp_hw_suspend(struct device *dev)
 	busy = rk_mpp_hw_active_job_locked(hw) ||
 	       hw->iommu_fault_pending;
 	spin_unlock_irqrestore(&hw->lock, flags);
-	busy |= atomic_read(&hw->queued_job_count) > 0;
-	busy |= atomic_read(&hw->power_count) > 0;
+	busy |= atomic_read(&hw->admit.queued) > 0;
+	busy |= atomic_read(&hw->power.count) > 0;
 	mutex_unlock(&hw->run_lock);
 	if (busy) {
 		ret = -EBUSY;
@@ -679,7 +680,7 @@ static int rk_mpp_hw_suspend(struct device *dev)
 
 	rk_mpp_hw_disarm_watchdog_sync(hw);
 	flush_work(&hw->iommu_fault_work);
-	if (hw->iommu_provider == RK_MPP_IOMMU_VSI) {
+	if (hw->iommu.provider == RK_MPP_IOMMU_VSI) {
 		ret = vsi_iommu_prepare_dma(hw->dev);
 		if (ret == -EBUSY) {
 			flush_work(&hw->iommu_fault_work);
@@ -703,8 +704,8 @@ static int rk_mpp_hw_suspend(struct device *dev)
 	busy = rk_mpp_hw_active_job_locked(hw) ||
 	       hw->iommu_fault_pending;
 	spin_unlock_irqrestore(&hw->lock, flags);
-	busy |= atomic_read(&hw->queued_job_count) > 0;
-	busy |= atomic_read(&hw->power_count) > 0;
+	busy |= atomic_read(&hw->admit.queued) > 0;
+	busy |= atomic_read(&hw->power.count) > 0;
 	mutex_unlock(&hw->run_lock);
 	if (busy) {
 		ret = -EBUSY;
@@ -716,17 +717,17 @@ static int rk_mpp_hw_suspend(struct device *dev)
 		rk_mpp_hw_fail(hw, ret);
 		goto restore_online;
 	}
-	hw->suspend_fault_handler_unregistered = true;
-	hw->suspend_irq_disabled = rk_mpp_hw_disable_irq(hw);
+	hw->sleep.handler_unregistered = true;
+	hw->sleep.irq_disabled = rk_mpp_hw_disable_irq(hw);
 	ret = pm_runtime_force_suspend(dev);
 	if (ret) {
 		int register_ret;
 
-		rk_mpp_hw_enable_irq(hw, hw->suspend_irq_disabled);
-		hw->suspend_irq_disabled = false;
+		rk_mpp_hw_enable_irq(hw, hw->sleep.irq_disabled);
+		hw->sleep.irq_disabled = false;
 		register_ret = rk_mpp_iommu_register_fault_handler(hw);
 		if (!register_ret)
-			hw->suspend_fault_handler_unregistered = false;
+			hw->sleep.handler_unregistered = false;
 		else
 			rk_mpp_hw_fail(hw, register_ret);
 		goto restore_online;
@@ -735,8 +736,8 @@ static int rk_mpp_hw_suspend(struct device *dev)
 	return 0;
 
 restore_online:
-	if (hw->suspend_was_online && !READ_ONCE(hw->recovery_failed) &&
-	    !READ_ONCE(hw->terminally_stopped)) {
+	if (hw->sleep.was_online && !READ_ONCE(hw->admit.failed) &&
+	    !READ_ONCE(hw->power.terminally_stopped)) {
 		rk_mpp_hw_set_suspend_online(hw, true);
 		schedule_work(&hw->srv->sched_work);
 	}
@@ -754,19 +755,19 @@ static int rk_mpp_hw_resume(struct device *dev)
 	ret = pm_runtime_force_resume(dev);
 	if (ret)
 		return ret;
-	if (hw->suspend_fault_handler_unregistered) {
+	if (hw->sleep.handler_unregistered) {
 		ret = rk_mpp_iommu_register_fault_handler(hw);
 		if (ret) {
 			rk_mpp_hw_fail(hw, ret);
 			return ret;
 		}
-		hw->suspend_fault_handler_unregistered = false;
+		hw->sleep.handler_unregistered = false;
 	}
-	rk_mpp_hw_enable_irq(hw, hw->suspend_irq_disabled);
-	hw->suspend_irq_disabled = false;
+	rk_mpp_hw_enable_irq(hw, hw->sleep.irq_disabled);
+	hw->sleep.irq_disabled = false;
 
-	if (hw->suspend_was_online && !READ_ONCE(hw->recovery_failed) &&
-	    !READ_ONCE(hw->terminally_stopped)) {
+	if (hw->sleep.was_online && !READ_ONCE(hw->admit.failed) &&
+	    !READ_ONCE(hw->power.terminally_stopped)) {
 		rk_mpp_hw_set_suspend_online(hw, true);
 		schedule_work(&hw->srv->sched_work);
 	}

@@ -47,7 +47,7 @@ int rk_mpp_cluster_validate_ccu(const struct rk_mpp_cluster *cluster,
 {
 	if (!cluster || !ccu)
 		return -EINVAL;
-	if (READ_ONCE(ccu->cluster) != cluster ||
+	if (READ_ONCE(ccu->admit.cluster) != cluster ||
 	    READ_ONCE(cluster->coordinator) != ccu)
 		return -EXDEV;
 
@@ -64,7 +64,7 @@ int rk_mpp_cluster_validate_job(const struct rk_mpp_cluster *cluster,
 	ret = rk_mpp_cluster_validate_ccu(cluster, rk_mpp_job_resources(job)->rkvdec_ccu);
 	if (ret)
 		return ret;
-	if (READ_ONCE(job->current_activation->selected_hw->cluster) != cluster)
+	if (READ_ONCE(job->current_activation->selected_hw->admit.cluster) != cluster)
 		return -EXDEV;
 
 	return 0;
@@ -105,7 +105,7 @@ static void rk_mpp_cluster_rebuild_locked(struct rk_mpp_cluster *cluster)
 	cluster->member_count = 0;
 	cluster->core_count = 0;
 
-	list_for_each_entry(member, &cluster->members, cluster_link) {
+	list_for_each_entry(member, &cluster->members, admit.cluster_link) {
 		cluster->member_count++;
 		if (rk_mpp_hw_is_coordinator(member)) {
 			/*
@@ -115,10 +115,10 @@ static void rk_mpp_cluster_rebuild_locked(struct rk_mpp_cluster *cluster)
 			 * an invariant violation.
 			 */
 			WARN_ON_ONCE(coordinator &&
-				     (READ_ONCE(coordinator->online) ||
-				      !list_empty(&coordinator->link)) &&
-				     (READ_ONCE(member->online) ||
-				      !list_empty(&member->link)));
+				     (READ_ONCE(coordinator->admit.online) ||
+				      !list_empty(&coordinator->admit.link)) &&
+				     (READ_ONCE(member->admit.online) ||
+				      !list_empty(&member->admit.link)));
 			coordinator = member;
 		} else {
 			if (cluster->core_count)
@@ -130,9 +130,9 @@ static void rk_mpp_cluster_rebuild_locked(struct rk_mpp_cluster *cluster)
 		}
 
 		if (reset_domain)
-			WARN_ON_ONCE(reset_domain != member->reset_domain);
+			WARN_ON_ONCE(reset_domain != member->power.reset_domain);
 		else
-			reset_domain = member->reset_domain;
+			reset_domain = member->power.reset_domain;
 	}
 
 	/* A sibling core may be starting a job: it must never see these empty. */
@@ -148,23 +148,23 @@ rk_mpp_cluster_register_member_locked(struct rk_mpp_cluster *cluster,
 	bool coordinator = rk_mpp_hw_is_coordinator(hw);
 
 	lockdep_assert_held(&hw->srv->hw_lock);
-	if (!identity || identity != cluster->node || !hw->reset_domain)
+	if (!identity || identity != cluster->node || !hw->power.reset_domain)
 		return -EINVAL;
-	if (hw->cluster || !list_empty(&hw->cluster_link))
+	if (hw->admit.cluster || !list_empty(&hw->admit.cluster_link))
 		return -EEXIST;
 	if (coordinator && cluster->coordinator &&
-	    (READ_ONCE(cluster->coordinator->online) ||
-	     !list_empty(&cluster->coordinator->link)))
+	    (READ_ONCE(cluster->coordinator->admit.online) ||
+	     !list_empty(&cluster->coordinator->admit.link)))
 		return -EEXIST;
 	if (!coordinator && cluster->core_count &&
 	    cluster->member_type != hw->match->type)
 		return -EXDEV;
 	if (cluster->reset_domain &&
-	    cluster->reset_domain != hw->reset_domain)
+	    cluster->reset_domain != hw->power.reset_domain)
 		return -EXDEV;
 
-	list_add_tail(&hw->cluster_link, &cluster->members);
-	WRITE_ONCE(hw->cluster, cluster);
+	list_add_tail(&hw->admit.cluster_link, &cluster->members);
+	WRITE_ONCE(hw->admit.cluster, cluster);
 	rk_mpp_cluster_rebuild_locked(cluster);
 
 	return 0;
@@ -172,16 +172,16 @@ rk_mpp_cluster_register_member_locked(struct rk_mpp_cluster *cluster,
 
 int rk_mpp_cluster_unregister_member_locked(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_cluster *cluster = hw->cluster;
+	struct rk_mpp_cluster *cluster = hw->admit.cluster;
 
 	lockdep_assert_held(&hw->srv->hw_lock);
 	if (!cluster)
 		return 0;
-	if (WARN_ON_ONCE(list_empty(&hw->cluster_link)))
+	if (WARN_ON_ONCE(list_empty(&hw->admit.cluster_link)))
 		return -ENOENT;
 
-	list_del_init(&hw->cluster_link);
-	WRITE_ONCE(hw->cluster, NULL);
+	list_del_init(&hw->admit.cluster_link);
+	WRITE_ONCE(hw->admit.cluster, NULL);
 	rk_mpp_cluster_rebuild_locked(cluster);
 
 	return 0;
@@ -204,7 +204,7 @@ int rk_mpp_hw_init_cluster_locked(struct rk_mpp_hw *hw)
 	lockdep_assert_held(&srv->hw_lock);
 	if (!identity)
 		return 0;
-	if (WARN_ON_ONCE(hw->cluster || !list_empty(&hw->cluster_link)))
+	if (WARN_ON_ONCE(hw->admit.cluster || !list_empty(&hw->admit.cluster_link)))
 		return -EEXIST;
 
 	identity_ref = of_node_get(identity);
@@ -235,9 +235,9 @@ rk_mpp_cluster_contains_published_view_locked(struct rk_mpp_service *srv,
 	struct rk_mpp_hw *hw;
 
 	lockdep_assert_held(&srv->hw_lock);
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (rk_mpp_hw_cluster_identity(hw) == cluster->node &&
-		    hw->cluster != cluster)
+		    hw->admit.cluster != cluster)
 			return false;
 	}
 
@@ -251,15 +251,15 @@ rk_mpp_cluster_dma_group_count_locked(const struct rk_mpp_cluster *cluster)
 	struct rk_mpp_hw *member;
 	u32 count = 0;
 
-	list_for_each_entry(member, &cluster->members, cluster_link) {
+	list_for_each_entry(member, &cluster->members, admit.cluster_link) {
 		bool seen = false;
 
-		if (!member->dma_group)
+		if (!member->iommu.group)
 			continue;
-		list_for_each_entry(previous, &cluster->members, cluster_link) {
+		list_for_each_entry(previous, &cluster->members, admit.cluster_link) {
 			if (previous == member)
 				break;
-			if (previous->dma_group == member->dma_group) {
+			if (previous->iommu.group == member->iommu.group) {
 				seen = true;
 				break;
 			}
@@ -294,7 +294,7 @@ static bool rk_mpp_hw_ccu_online_locked(struct rk_mpp_service *srv,
 	if (!core->ccu_node)
 		return true;
 
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (hw->dev->of_node == core->ccu_node &&
 		    rk_mpp_hw_usable(hw))
 			return true;
@@ -343,10 +343,10 @@ struct rk_mpp_hw *rk_mpp_hw_get_ccu_for_core(struct rk_mpp_service *srv,
 		return NULL;
 
 	mutex_lock(&srv->hw_lock);
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (hw->dev->of_node == core->ccu_node &&
 		    rk_mpp_hw_usable(hw)) {
-			refcount_inc(&hw->refs);
+			refcount_inc(&hw->admit.refs);
 			ccu = hw;
 			break;
 		}
@@ -362,7 +362,7 @@ void rk_mpp_refresh_hw_support_locked(struct rk_mpp_service *srv)
 	u32 support = 0;
 	u32 count = 0;
 
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (rk_mpp_hw_serving_locked(srv, hw)) {
 			support |= BIT(hw->match->type);
 			count++;
@@ -387,19 +387,19 @@ u32 rk_mpp_get_hw_support(struct rk_mpp_service *srv)
 void rk_mpp_hw_get(struct rk_mpp_hw *hw)
 {
 	if (hw)
-		refcount_inc(&hw->refs);
+		refcount_inc(&hw->admit.refs);
 }
 
 void rk_mpp_hw_put(struct rk_mpp_hw *hw)
 {
-	if (hw && refcount_dec_and_test(&hw->refs))
-		complete(&hw->released);
+	if (hw && refcount_dec_and_test(&hw->admit.refs))
+		complete(&hw->admit.released);
 }
 
 static u32 rk_mpp_hw_load(struct rk_mpp_hw *hw)
 {
 	return (rk_mpp_hw_is_idle(hw) ? 0 : 1) +
-	       atomic_read(&hw->queued_job_count);
+	       atomic_read(&hw->admit.queued);
 }
 
 static u32 rk_mpp_hw_core_distance(const struct rk_mpp_hw *hw, u32 start)
@@ -434,7 +434,7 @@ rk_mpp_hw_get_idlest(struct rk_mpp_service *srv, u32 client_type)
 	u32 selected_load = U32_MAX;
 
 	mutex_lock(&srv->hw_lock);
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		u32 load;
 
 		if (hw->match->type != client_type ||
@@ -450,7 +450,7 @@ rk_mpp_hw_get_idlest(struct rk_mpp_service *srv, u32 client_type)
 		}
 	}
 	if (selected) {
-		refcount_inc(&selected->refs);
+		refcount_inc(&selected->admit.refs);
 		if (selected->core_id >= 0 &&
 		    selected->core_id < RK_MPP_CORE_COUNTER_COUNT)
 			srv->core_select_seq = selected->core_id + 1;
@@ -469,12 +469,12 @@ rk_mpp_hw_get_first(struct rk_mpp_service *srv, u32 client_type,
 	struct rk_mpp_hw *selected = NULL;
 
 	mutex_lock(&srv->hw_lock);
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (hw->match->type != client_type || (dev && hw->dev != dev) ||
 		    !rk_mpp_hw_serving_locked(srv, hw))
 			continue;
 
-		refcount_inc(&hw->refs);
+		refcount_inc(&hw->admit.refs);
 		selected = hw;
 		break;
 	}
@@ -501,7 +501,7 @@ int rk_mpp_alloc_core_id_locked(struct rk_mpp_service *srv,
 	bool used[RK_MPP_CORE_COUNTER_COUNT] = {};
 	int id;
 
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (hw->match->type == match->type && hw->core_id >= 0 &&
 		    hw->core_id < RK_MPP_CORE_COUNTER_COUNT)
 			used[hw->core_id] = true;
@@ -533,7 +533,7 @@ rk_mpp_validate_core_mask_locked(struct rk_mpp_service *srv,
 	if (!match->requires_core_mask)
 		return 0;
 
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (hw->match->type == match->type &&
 		    hw->ccu_node == ccu_node && hw->core_mask & core_mask)
 			return -EEXIST;
@@ -557,18 +557,18 @@ void rk_mpp_hw_fail(struct rk_mpp_hw *hw, int error)
 	 * for a coordinator, every remaining dependent), so list membership
 	 * cannot gate the failed state.
 	 */
-	if (!READ_ONCE(hw->recovery_failed)) {
-		WRITE_ONCE(hw->recovery_failed, true);
+	if (!READ_ONCE(hw->admit.failed)) {
+		WRITE_ONCE(hw->admit.failed, true);
 		rk_mpp_hw_quarantine_irq(hw);
 		newly_failed = true;
 
 		if (ccu_failure) {
-			list_for_each_entry(dependent, &srv->hw_list, link) {
+			list_for_each_entry(dependent, &srv->hw_list, admit.link) {
 				if (dependent->ccu_node != hw->dev->of_node ||
-				    READ_ONCE(dependent->recovery_failed))
+				    READ_ONCE(dependent->admit.failed))
 					continue;
 
-				WRITE_ONCE(dependent->recovery_failed, true);
+				WRITE_ONCE(dependent->admit.failed, true);
 				rk_mpp_hw_quarantine_irq(dependent);
 			}
 		}

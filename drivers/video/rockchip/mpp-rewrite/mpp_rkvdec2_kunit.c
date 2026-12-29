@@ -78,8 +78,8 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	hw->core_mask = 0x00030000;
 	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
 	cluster->coordinator = ccu;
-	hw->cluster = cluster;
-	ccu->cluster = cluster;
+	hw->admit.cluster = cluster;
+	ccu->admit.cluster = cluster;
 
 	link = kunit_kcalloc(test, 0x60 / sizeof(*link), sizeof(*link),
 			     GFP_KERNEL);
@@ -94,12 +94,12 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	hw->reg_size[RK_MPP_RKVDEC_LINK_REGION] = 0x60;
 	ccu->regs[0] = (void __iomem *)ccu_regs;
 	ccu->reg_size[0] = RK_MPP_RKVDEC_CCU_CORE_ERR_BASE + sizeof(*ccu_regs);
-	hw->terminally_stopped = true;
+	hw->power.terminally_stopped = true;
 	/* Simulate a powered core+coordinator so the MMIO power assertions
 	 * (rk_mpp_hw_assert_powered) are satisfied on the arm/start/reset path.
 	 */
-	atomic_set(&hw->power_count, 1);
-	atomic_set(&ccu->power_count, 1);
+	atomic_set(&hw->power.count, 1);
+	atomic_set(&ccu->power.count, 1);
 
 	/* The submit path holds both run locks across arm -> start. */
 	mutex_lock(&hw->run_lock);
@@ -130,9 +130,9 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, core_regs);
 	hw->regs[0] = (void __iomem *)core_regs;
 	hw->reg_size[0] = 0x60;
-	hw->online = true;
-	ccu->online = true;
-	hw->regs_live_count = 1;
+	hw->admit.online = true;
+	ccu->admit.online = true;
+	hw->io.count = 1;
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_rkvdec2_publish_and_start_core(job, 1, 0x100), 0);
 	KUNIT_EXPECT_EQ(test,
@@ -180,7 +180,7 @@ static void rk_mpp_rkvdec2_cache_config_kunit(struct kunit *test)
 	hw->regs[0] = (void __iomem *)regs;
 	hw->reg_size[0] = RK_MPP_RKVDEC2_MIN_REG_SIZE;
 	/* The success path issues MMIO; simulate powered clocks for the assert. */
-	atomic_set(&hw->power_count, 1);
+	atomic_set(&hw->power.count, 1);
 	rk_mpp_rkvdec2_configure_cache(hw);
 	KUNIT_EXPECT_EQ(test,
 			regs[RK_MPP_RKVDEC_CACHE0_SIZE_BASE / sizeof(*regs)],
@@ -226,7 +226,7 @@ static void rk_mpp_rkvdec2_wait_bus_idle_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, checked);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.rkvdec_bus_not_idle_count), 0);
 
-	atomic_set(&hw->power_count, 1);
+	atomic_set(&hw->power.count, 1);
 	regs[RK_MPP_RKVDEC_DEBUG_INT_BASE / sizeof(u32)] =
 		RK_MPP_RKVDEC_DEBUG_BUS_IDLE;
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_wait_bus_idle(hw, &checked), 0);

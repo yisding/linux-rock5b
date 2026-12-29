@@ -31,9 +31,9 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	domain->backend_data = trace;
 	hw->srv = srv;
 	hw->match = &rk_mpp_rkvdec2_core;
-	hw->resets = (struct reset_control *)&hw->reset_pulse_active;
-	hw->online = true;
-	/* The recovery pulse revokes the register lease under regs_lock. */
+	hw->power.resets = (struct reset_control *)&hw->power.reset_pulse_active;
+	hw->admit.online = true;
+	/* The recovery pulse revokes the register lease under io.lock. */
 	trace->fail_at = U32_MAX;
 	ret = rk_mpp_reset_domain_register_member(domain, hw);
 	KUNIT_ASSERT_EQ(test, ret, 0);
@@ -55,7 +55,7 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, result.quiesced);
 	KUNIT_EXPECT_TRUE(test, result.reusable);
 	KUNIT_EXPECT_EQ(test, trace->count, 2U);
-	KUNIT_EXPECT_EQ(test, hw->register_reset_epoch, 1ULL);
+	KUNIT_EXPECT_EQ(test, hw->io.reset_epoch, 1ULL);
 
 	/* An unbind resets the core offline; the coordinator still gets it back. */
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
@@ -64,11 +64,11 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, ccu_regs);
 	ccu->regs[0] = (void __iomem *)ccu_regs;
 	ccu->reg_size[0] = RK_MPP_RKVDEC_CCU_CORE_ERR_BASE + sizeof(*ccu_regs);
-	atomic_set(&ccu->power_count, 1);
+	atomic_set(&ccu->power.count, 1);
 	job = rk_mpp_kunit_alloc_job(test, NULL, hw);
 	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
 	hw->core_mask = 0x00030000;
-	hw->online = false;
+	hw->admit.online = false;
 	mutex_lock(&hw->run_lock);
 	ret = rk_mpp_rkvdec2_reset_soft_ccu_job(job, &result);
 	mutex_unlock(&hw->run_lock);
@@ -81,9 +81,9 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test,
 			ccu_regs[RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE / sizeof(*ccu_regs)],
 			hw->core_mask & RK_MPP_RKVDEC_CCU_CORE_RW_MASK);
-	hw->online = true;
+	hw->admit.online = true;
 
-	WRITE_ONCE(hw->terminally_stopped, true);
+	WRITE_ONCE(hw->power.terminally_stopped, true);
 	mutex_lock(&hw->run_lock);
 	ret = rk_mpp_hw_stop_and_recover(hw, NULL, &result);
 	mutex_unlock(&hw->run_lock);
@@ -144,7 +144,7 @@ static void rk_mpp_reset_domain_registry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, PTR_ERR(domain), -ENOSPC);
 	KUNIT_EXPECT_EQ(test, srv->reset_domain_count,
 			(u32)RK_MPP_MAX_RESET_DOMAINS);
-	KUNIT_EXPECT_PTR_EQ(test, hw->reset_domain, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, hw->power.reset_domain, NULL);
 
 	ret = rk_mpp_reset_domain_register_member(domains[0], hw);
 	KUNIT_ASSERT_EQ(test, ret, 0);
@@ -152,7 +152,7 @@ static void rk_mpp_reset_domain_registry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_reset_domain_unregister_member(hw), 0);
 	ret = rk_mpp_reset_domain_register_member(domains[1], hw);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_PTR_EQ(test, hw->reset_domain, domains[1]);
+	KUNIT_EXPECT_PTR_EQ(test, hw->power.reset_domain, domains[1]);
 	KUNIT_EXPECT_EQ(test, domains[0]->reset_domain_member_count, 0U);
 	KUNIT_EXPECT_EQ(test, domains[1]->reset_domain_member_count, 1U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_reset_domain_unregister_member(hw), 0);
@@ -174,16 +174,16 @@ static void rk_mpp_reset_domain_state_kunit(struct kunit *test)
 	rk_mpp_reset_domain_init(domain, NULL);
 	owner->core_id = 2;
 	peer->core_id = 3;
-	owner->online = true;
-	peer->online = true;
+	owner->admit.online = true;
+	peer->admit.online = true;
 
 	ret = rk_mpp_reset_domain_register_member(domain, owner);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	ret = rk_mpp_reset_domain_register_member(domain, peer);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, domain->reset_domain_member_count, 2U);
-	KUNIT_EXPECT_PTR_EQ(test, owner->reset_domain, domain);
-	KUNIT_EXPECT_PTR_EQ(test, peer->reset_domain, domain);
+	KUNIT_EXPECT_PTR_EQ(test, owner->power.reset_domain, domain);
+	KUNIT_EXPECT_PTR_EQ(test, peer->power.reset_domain, domain);
 	ret = rk_mpp_reset_domain_register_member(domain, owner);
 	KUNIT_EXPECT_EQ(test, ret, -EEXIST);
 
@@ -222,7 +222,7 @@ static void rk_mpp_reset_domain_state_kunit(struct kunit *test)
 	rk_mpp_reset_domain_finish(peer, 0);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_reset_domain_unregister_member(peer), 0);
-	KUNIT_EXPECT_PTR_EQ(test, peer->reset_domain, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, peer->power.reset_domain, NULL);
 	KUNIT_EXPECT_EQ(test, domain->reset_domain_member_count, 1U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_reset_domain_unregister_member(owner), 0);
 	KUNIT_EXPECT_TRUE(test, list_empty(&domain->members));

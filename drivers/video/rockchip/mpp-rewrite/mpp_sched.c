@@ -112,7 +112,7 @@ VISIBLE_IF_KUNIT int rk_mpp_job_queue_current_locked(struct rk_mpp_job *job)
 	job->queued_ns = ktime_get_mono_fast_ns();
 	mutex_lock(&srv->sched_lock);
 	list_add_tail(&job->sched_link, &srv->queued_jobs);
-	atomic_inc(&job->current_activation->selected_hw->queued_job_count);
+	atomic_inc(&job->current_activation->selected_hw->admit.queued);
 	atomic_inc(&srv->counters.queued_job_count);
 	rk_mpp_count_scheduled_core(job);
 	mutex_unlock(&srv->sched_lock);
@@ -181,7 +181,7 @@ unlock_hw:
 static void rk_mpp_job_unqueue_locked(struct rk_mpp_job *job)
 {
 	list_del_init(&job->sched_link);
-	atomic_dec(&job->current_activation->selected_hw->queued_job_count);
+	atomic_dec(&job->current_activation->selected_hw->admit.queued);
 	atomic_dec(&job->session->srv->counters.queued_job_count);
 }
 

@@ -63,15 +63,15 @@ rk_mpp_reset_domain_register_member(struct rk_mpp_reset_domain *domain,
 	int ret = 0;
 
 	mutex_lock(&domain->lock);
-	if (READ_ONCE(hw->reset_domain) ||
-	    !list_empty(&hw->reset_domain_link)) {
+	if (READ_ONCE(hw->power.reset_domain) ||
+	    !list_empty(&hw->power.reset_domain_link)) {
 		ret = -EEXIST;
 		goto out_unlock;
 	}
 
-	list_add_tail(&hw->reset_domain_link, &domain->members);
+	list_add_tail(&hw->power.reset_domain_link, &domain->members);
 	domain->reset_domain_member_count++;
-	WRITE_ONCE(hw->reset_domain, domain);
+	WRITE_ONCE(hw->power.reset_domain, domain);
 out_unlock:
 	mutex_unlock(&domain->lock);
 
@@ -80,7 +80,7 @@ out_unlock:
 
 VISIBLE_IF_KUNIT int rk_mpp_reset_domain_unregister_member(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_reset_domain *domain = READ_ONCE(hw->reset_domain);
+	struct rk_mpp_reset_domain *domain = READ_ONCE(hw->power.reset_domain);
 	int ret = 0;
 
 	if (!domain)
@@ -92,15 +92,15 @@ VISIBLE_IF_KUNIT int rk_mpp_reset_domain_unregister_member(struct rk_mpp_hw *hw)
 		WRITE_ONCE(domain->reset_domain_state,
 			   RK_MPP_RESET_DOMAIN_FAILED);
 	}
-	if (WARN_ON_ONCE(list_empty(&hw->reset_domain_link) ||
+	if (WARN_ON_ONCE(list_empty(&hw->power.reset_domain_link) ||
 			 !domain->reset_domain_member_count)) {
 		ret = -ENOENT;
 		goto out_unlock;
 	}
 
-	list_del_init(&hw->reset_domain_link);
+	list_del_init(&hw->power.reset_domain_link);
 	domain->reset_domain_member_count--;
-	WRITE_ONCE(hw->reset_domain, NULL);
+	WRITE_ONCE(hw->power.reset_domain, NULL);
 out_unlock:
 	mutex_unlock(&domain->lock);
 
@@ -124,7 +124,7 @@ rk_mpp_reset_domain_begin(struct rk_mpp_hw *hw,
 			  enum rk_mpp_reset_domain_state operation,
 			  const struct rk_mpp_cluster_reset_request *request)
 {
-	struct rk_mpp_reset_domain *domain = READ_ONCE(hw->reset_domain);
+	struct rk_mpp_reset_domain *domain = READ_ONCE(hw->power.reset_domain);
 	int ret = 0;
 
 	if (WARN_ON_ONCE(!domain))
@@ -134,8 +134,8 @@ rk_mpp_reset_domain_begin(struct rk_mpp_hw *hw,
 		return -EINVAL;
 
 	mutex_lock(&domain->lock);
-	if (READ_ONCE(hw->reset_domain) != domain ||
-	    list_empty(&hw->reset_domain_link)) {
+	if (READ_ONCE(hw->power.reset_domain) != domain ||
+	    list_empty(&hw->power.reset_domain_link)) {
 		ret = -ENODEV;
 		goto out_unlock;
 	}
@@ -169,7 +169,7 @@ out_unlock:
 
 void rk_mpp_reset_domain_finish(struct rk_mpp_hw *hw, int error)
 {
-	struct rk_mpp_reset_domain *domain = READ_ONCE(hw->reset_domain);
+	struct rk_mpp_reset_domain *domain = READ_ONCE(hw->power.reset_domain);
 
 	lockdep_assert_held(&domain->lock);
 	WARN_ON_ONCE(domain->reset_domain_responsible != hw);
@@ -187,7 +187,7 @@ rk_mpp_reset_control_backend_assert(struct rk_mpp_reset_domain *domain,
 				    struct rk_mpp_hw *hw)
 {
 	lockdep_assert_held(&domain->lock);
-	return reset_control_assert(hw->resets);
+	return reset_control_assert(hw->power.resets);
 }
 
 static int
@@ -195,7 +195,7 @@ rk_mpp_reset_control_backend_deassert(struct rk_mpp_reset_domain *domain,
 				      struct rk_mpp_hw *hw)
 {
 	lockdep_assert_held(&domain->lock);
-	return reset_control_deassert(hw->resets);
+	return reset_control_deassert(hw->power.resets);
 }
 
 static const struct rk_mpp_reset_backend_ops
@@ -206,7 +206,7 @@ rk_mpp_reset_control_backend_ops = {
 
 int rk_mpp_reset_domain_assert(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_reset_domain *domain = READ_ONCE(hw->reset_domain);
+	struct rk_mpp_reset_domain *domain = READ_ONCE(hw->power.reset_domain);
 
 	lockdep_assert_held(&domain->lock);
 	return domain->backend_ops->assert(domain, hw);
@@ -214,7 +214,7 @@ int rk_mpp_reset_domain_assert(struct rk_mpp_hw *hw)
 
 int rk_mpp_reset_domain_deassert(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_reset_domain *domain = READ_ONCE(hw->reset_domain);
+	struct rk_mpp_reset_domain *domain = READ_ONCE(hw->power.reset_domain);
 
 	lockdep_assert_held(&domain->lock);
 	return domain->backend_ops->deassert(domain, hw);
@@ -234,7 +234,7 @@ int rk_mpp_reset_domain_power_deassert(struct rk_mpp_hw *hw)
 	if (ret)
 		return ret;
 
-	if (atomic_read(&hw->reset_pulse_active))
+	if (atomic_read(&hw->power.reset_pulse_active))
 		atomic_inc(&hw->srv->counters.reset_deassert_contended_count);
 	ret = rk_mpp_reset_domain_deassert(hw);
 	rk_mpp_reset_domain_finish(hw, ret);
@@ -253,11 +253,11 @@ rk_mpp_reset_domain_recovery_pulse(struct rk_mpp_hw *hw, u64 *epoch)
 	if (ret)
 		return ret;
 
-	domain = hw->reset_domain;
+	domain = hw->power.reset_domain;
 	if (epoch)
 		*epoch = domain->reset_domain_epoch;
 	rk_mpp_hw_close_window(hw, domain->reset_domain_epoch);
-	atomic_inc(&hw->reset_pulse_active);
+	atomic_inc(&hw->power.reset_pulse_active);
 	ret = rk_mpp_reset_domain_assert(hw);
 	if (ret)
 		goto out_finish;
@@ -265,7 +265,7 @@ rk_mpp_reset_domain_recovery_pulse(struct rk_mpp_hw *hw, u64 *epoch)
 	fsleep(10);
 	ret = rk_mpp_reset_domain_deassert(hw);
 out_finish:
-	atomic_dec(&hw->reset_pulse_active);
+	atomic_dec(&hw->power.reset_pulse_active);
 	rk_mpp_reset_domain_finish(hw, ret);
 
 	return ret;
@@ -345,7 +345,7 @@ rk_mpp_hw_reset_active(struct rk_mpp_hw *hw,
 {
 	int ret;
 
-	if (!hw->resets)
+	if (!hw->power.resets)
 		return 0;
 
 	atomic_inc(&hw->srv->counters.reset_count);
@@ -372,11 +372,11 @@ rk_mpp_hw_stop_active(struct rk_mpp_hw *hw,
 
 	lockdep_assert_held(&hw->run_lock);
 	rk_mpp_recovery_result_init(result);
-	if (READ_ONCE(hw->terminally_stopped)) {
+	if (READ_ONCE(hw->power.terminally_stopped)) {
 		rk_mpp_recovery_result_terminal(result);
 		return 0;
 	}
-	if (READ_ONCE(hw->terminal_power_drained)) {
+	if (READ_ONCE(hw->power.terminally_drained)) {
 		isolate_ret = rk_mpp_hw_terminal_isolate(hw);
 		result->isolation_error = isolate_ret;
 		if (!isolate_ret)
@@ -385,7 +385,7 @@ rk_mpp_hw_stop_active(struct rk_mpp_hw *hw,
 	}
 
 	rk_mpp_hw_deactivate_aux_irqs(hw);
-	if (!hw->resets) {
+	if (!hw->power.resets) {
 		ret = -EOPNOTSUPP;
 		result->reset_error = ret;
 		rk_mpp_hw_fail(hw, ret);

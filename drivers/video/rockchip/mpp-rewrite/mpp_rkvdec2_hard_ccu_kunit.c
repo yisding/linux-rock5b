@@ -53,24 +53,24 @@ static void rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit(struct kunit *test)
 
 	core0->ccu_node = ccu_node;
 	core0->rkvdec_ccu_mode = RK_MPP_RKVDEC_CCU_MODE_HARD;
-	core0->iommu_domain = domain0;
-	core0->online = true;
+	core0->iommu.domain = domain0;
+	core0->admit.online = true;
 	core1->ccu_node = ccu_node;
 	core1->rkvdec_ccu_mode = RK_MPP_RKVDEC_CCU_MODE_HARD;
-	core1->iommu_domain = domain0;
-	core1->online = true;
-	list_add_tail(&core0->link, &srv->hw_list);
-	list_add_tail(&core1->link, &srv->hw_list);
+	core1->iommu.domain = domain0;
+	core1->admit.online = true;
+	list_add_tail(&core0->admit.link, &srv->hw_list);
+	list_add_tail(&core1->admit.link, &srv->hw_list);
 
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, core0));
-	core1->iommu_domain = domain1;
+	core1->iommu.domain = domain1;
 	KUNIT_EXPECT_FALSE(test,
 			   rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, core0));
-	core1->online = false;
+	core1->admit.online = false;
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, core0));
-	core1->online = true;
+	core1->admit.online = true;
 	core0->rkvdec_ccu_mode = RK_MPP_RKVDEC_CCU_MODE_SOFT;
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, core0));
@@ -193,7 +193,7 @@ static void rk_mpp_rkvdec2_link_table_ccu_ref_kunit(struct kunit *test)
 	rk_mpp_rkvdec2_release_link_table(job);
 
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_resources(job)->rkvdec_ccu, NULL);
-	KUNIT_EXPECT_TRUE(test, completion_done(&ccu->released));
+	KUNIT_EXPECT_TRUE(test, completion_done(&ccu->admit.released));
 }
 
 static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
@@ -223,8 +223,8 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, table1);
 
 	cluster->coordinator = ccu;
-	ccu->cluster = cluster;
-	core->cluster = cluster;
+	ccu->admit.cluster = cluster;
+	core->admit.cluster = cluster;
 	rk_mpp_job_resources(job0)->rkvdec_ccu = ccu;
 	rk_mpp_job_resources(job0)->rkvdec_link_vaddr = table0;
 	rk_mpp_job_resources(job0)->rkvdec_link_iova = 0x1000;
@@ -232,11 +232,11 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 	rk_mpp_job_resources(job1)->rkvdec_link_vaddr = table1;
 	rk_mpp_job_resources(job1)->rkvdec_link_iova = 0x2000;
 
-	core->cluster = NULL;
+	core->admit.cluster = NULL;
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_add_ccu_job(cluster, job0),
 			-EXDEV);
 	KUNIT_EXPECT_TRUE(test, list_empty(&ccu->rkvdec_ccu_jobs));
-	core->cluster = cluster;
+	core->admit.cluster = cluster;
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_add_ccu_job(cluster, job0), 0);
 	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_add_ccu_job(cluster, job1), 0);
@@ -337,12 +337,12 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 	core2 = rk_mpp_kunit_alloc_hw(test, false);
 	from = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	to = rk_mpp_kunit_alloc_job(test, NULL, NULL);
-	refcount_set(&core0->refs, 2);
-	refcount_set(&core1->refs, 3);
-	refcount_set(&core2->refs, 4);
-	atomic_set(&core0->power_count, 1);
-	atomic_set(&core1->power_count, 2);
-	atomic_set(&core2->power_count, 3);
+	refcount_set(&core0->admit.refs, 2);
+	refcount_set(&core1->admit.refs, 3);
+	refcount_set(&core2->admit.refs, 4);
+	atomic_set(&core0->power.count, 1);
+	atomic_set(&core1->power.count, 2);
+	atomic_set(&core2->power.count, 3);
 
 	rk_mpp_job_resources(from)->rkvdec_ccu_powered = true;
 	KUNIT_EXPECT_EQ(test,
@@ -357,7 +357,7 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_resources(from)->rkvdec_ccu_powered);
 
 	cluster->coordinator = ccu;
-	ccu->cluster = cluster;
+	ccu->admit.cluster = cluster;
 	list_add_tail(&to->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
 	cores[0] = core0;
 	cores[1] = core1;
@@ -375,10 +375,10 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_power_lease_core_count(to), 2U);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 0), core0);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 1), core1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&core0->refs), 2U);
-	KUNIT_EXPECT_EQ(test, refcount_read(&core1->refs), 3U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core0->power_count), 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core1->power_count), 2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&core0->admit.refs), 2U);
+	KUNIT_EXPECT_EQ(test, refcount_read(&core1->admit.refs), 3U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&core0->power.count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&core1->power.count), 2);
 
 	cores[0] = core2;
 	lease1 = rk_mpp_cluster_power_lease_kunit(test, cluster, cores, 1);
@@ -392,8 +392,8 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_power_lease_core_count(to), 2U);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 0), core0);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 1), core1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&core2->refs), 4U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core2->power_count), 3);
+	KUNIT_EXPECT_EQ(test, refcount_read(&core2->admit.refs), 4U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&core2->power.count), 3);
 }
 
 static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)
@@ -416,9 +416,9 @@ static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)
 	to = rk_mpp_kunit_alloc_job(test, NULL, core1);
 
 	cluster->coordinator = ccu;
-	ccu->cluster = cluster;
-	core0->cluster = cluster;
-	core1->cluster = cluster;
+	ccu->admit.cluster = cluster;
+	core0->admit.cluster = cluster;
+	core1->admit.cluster = cluster;
 	list_add_tail(&from->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
 	list_add_tail(&to->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
 	rk_mpp_job_resources(from)->rkvdec_ccu = ccu;
@@ -443,7 +443,7 @@ static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 0),
 			    from->current_activation->selected_hw);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 1), core1);
-	KUNIT_EXPECT_TRUE(test, completion_done(&ccu->released));
+	KUNIT_EXPECT_TRUE(test, completion_done(&ccu->admit.released));
 }
 
 static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
@@ -477,7 +477,7 @@ static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, table2);
 
 	cluster->coordinator = ccu;
-	ccu->cluster = cluster;
+	ccu->admit.cluster = cluster;
 	rk_mpp_job_resources(job0)->rkvdec_link_vaddr = table0;
 	rk_mpp_job_resources(job0)->rkvdec_link_iova = 0x1000;
 	rk_mpp_job_resources(job1)->rkvdec_link_vaddr = table1;
@@ -539,7 +539,7 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, table2);
 
 	cluster->coordinator = ccu;
-	ccu->cluster = cluster;
+	ccu->admit.cluster = cluster;
 	rk_mpp_job_resources(job0)->rkvdec_link_vaddr = table0;
 	rk_mpp_job_resources(job1)->rkvdec_link_vaddr = table1;
 	rk_mpp_job_resources(job2)->rkvdec_link_vaddr = table2;
@@ -644,13 +644,13 @@ static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
 	ccu->reg_size[0] = RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE + sizeof(u32);
 	core0->ccu_node = ccu_node;
 	core0->core_mask = 0x00010001;
-	core0->online = true;
+	core0->admit.online = true;
 	core1->ccu_node = ccu_node;
 	core1->core_mask = 0x00020002;
-	core1->online = true;
-	INIT_LIST_HEAD(&ccu->link);
-	list_add_tail(&core0->link, &srv->hw_list);
-	list_add_tail(&core1->link, &srv->hw_list);
+	core1->admit.online = true;
+	INIT_LIST_HEAD(&ccu->admit.link);
+	list_add_tail(&core0->admit.link, &srv->hw_list);
+	list_add_tail(&core1->admit.link, &srv->hw_list);
 
 	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
 	rk_mpp_job_resources(job)->rkvdec_link_iova = 0x12345000;
@@ -659,15 +659,15 @@ static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_prepare_ccu_descriptor(job), 0);
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_resources(job)->rkvdec_ccu_core_work, 0x00030003U);
 
-	core1->online = false;
+	core1->admit.online = false;
 	rk_mpp_job_resources(job)->rkvdec_ccu_desc_valid = false;
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_prepare_ccu_descriptor(job), 0);
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_resources(job)->rkvdec_ccu_core_work, 0x00010001U);
 
-	core1->online = true;
+	core1->admit.online = true;
 	core1->rkvdec_ccu_mode = RK_MPP_RKVDEC_CCU_MODE_HARD;
-	core1->iommu_domain = kunit_kzalloc(test, 1, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, core1->iommu_domain);
+	core1->iommu.domain = kunit_kzalloc(test, 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, core1->iommu.domain);
 	core0->rkvdec_ccu_mode = RK_MPP_RKVDEC_CCU_MODE_HARD;
 	rk_mpp_job_resources(job)->rkvdec_ccu_desc_valid = false;
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_prepare_ccu_descriptor(job),
@@ -696,9 +696,9 @@ static void rk_mpp_rkvdec2_fixed_rcb_link_kunit(struct kunit *test)
 	u32 *link;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	hw->rcb_iova = 0x80000000;
-	hw->rcb_size = 0x400;
-	hw->rcb_count = 2;
+	hw->rcb.iova = 0x80000000;
+	hw->rcb.size = 0x400;
+	hw->rcb.count = 2;
 	regs = kunit_kcalloc(test, 160, sizeof(*regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 	link = kunit_kcalloc(test, 0x60 / sizeof(*link), sizeof(*link),
@@ -709,10 +709,10 @@ static void rk_mpp_rkvdec2_fixed_rcb_link_kunit(struct kunit *test)
 	hw->reg_size[0] = 160 * sizeof(*regs);
 	hw->regs[RK_MPP_RKVDEC_LINK_REGION] = (void __iomem *)link;
 	hw->reg_size[RK_MPP_RKVDEC_LINK_REGION] = 0x60;
-	hw->rcb_descs[0].index = 10;
-	hw->rcb_descs[0].size = 0x100;
-	hw->rcb_descs[1].index = 12;
-	hw->rcb_descs[1].size = 0x80;
+	hw->rcb.descs[0].index = 10;
+	hw->rcb.descs[0].size = 0x100;
+	hw->rcb.descs[1].index = 12;
+	hw->rcb.descs[1].size = 0x80;
 
 	rk_mpp_rkvdec2_prepare_core_for_ccu(hw);
 	KUNIT_EXPECT_EQ(test, regs[10], 0x80000000U);
@@ -731,7 +731,7 @@ static void rk_mpp_rkvdec2_fixed_rcb_link_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, regs[10], 0U);
 
 	link[info->irq_base / sizeof(*link)] = 0;
-	hw->rcb_size = 0x100;
+	hw->rcb.size = 0x100;
 	rk_mpp_rkvdec2_prepare_core_for_ccu(hw);
 	KUNIT_EXPECT_EQ(test,
 			link[info->irq_base / sizeof(*link)] &
@@ -814,7 +814,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	hw->srv = srv;
 	ccu->srv = srv;
 	rk_mpp_session_init(&session, srv);
-	hw->iommu_domain = &domain;
+	hw->iommu.domain = &domain;
 	hw->activation_generation_seq = 7;
 	initial = job0->current_activation;
 	successor = rk_mpp_activation_alloc_successor(job0);
@@ -835,7 +835,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	initial->watchdog_deadline_valid = true;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&hw->active_ref, initial));
-	hw->irq_status = 0x1234;
+	hw->io.irq_status = 0x1234;
 	hw->iommu_fault_pending = true;
 	hw->iommu_fault_generation = 7;
 	job1->current_activation->closure.state =
@@ -870,7 +870,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 			(enum rk_mpp_end_reason) RK_MPP_END_NONE);
 	KUNIT_EXPECT_PTR_EQ(test, initial->selected_hw, hw);
 	KUNIT_EXPECT_TRUE(test, initial->watchdog_deadline_valid);
-	KUNIT_EXPECT_EQ(test, hw->irq_status, 0x1234U);
+	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0x1234U);
 	KUNIT_EXPECT_TRUE(test, hw->iommu_fault_pending);
 	KUNIT_EXPECT_EQ(test, hw->iommu_fault_generation, 7ULL);
 	KUNIT_EXPECT_PTR_EQ(test, job0->current_activation, initial);
@@ -940,7 +940,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hw->activation_generation_seq, 8ULL);
 	KUNIT_EXPECT_EQ(test, successor->watchdog_deadline, 0UL);
 	KUNIT_EXPECT_FALSE(test, successor->watchdog_deadline_valid);
-	KUNIT_EXPECT_EQ(test, hw->irq_status, 0U);
+	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0U);
 	KUNIT_EXPECT_FALSE(test, hw->iommu_fault_pending);
 	KUNIT_EXPECT_EQ(test, hw->iommu_fault_generation, 0ULL);
 	taken = rk_mpp_hw_take_active_if_generation(hw, &token.ref, &timeout_claim);
@@ -990,7 +990,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&job0->refs), 3);
 	KUNIT_EXPECT_PTR_EQ(test, initial->selected_hw, NULL);
 	KUNIT_EXPECT_PTR_EQ(test, successor->selected_hw, hw);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 2);
 	released = rk_mpp_activation_storage_released(initial);
 	KUNIT_EXPECT_FALSE(test, released);
 	finished = rk_mpp_activation_finish_retry(hw, &token, -EIO, core2);
@@ -1057,7 +1057,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, successor2->generation, 9ULL);
 	KUNIT_EXPECT_FALSE(test, hw->iommu_fault_pending);
 	KUNIT_EXPECT_EQ(test, hw->iommu_fault_generation, 0ULL);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 2);
 	KUNIT_EXPECT_PTR_NE(test, successor2, initial);
 	KUNIT_EXPECT_PTR_NE(test, successor2, successor);
 	KUNIT_ASSERT_TRUE(test,
@@ -1075,17 +1075,17 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	 * as the counted flush.
 	 */
 	hw->srv = srv;
-	hw->iommu_provider = RK_MPP_IOMMU_ROCKCHIP;
+	hw->iommu.provider = RK_MPP_IOMMU_ROCKCHIP;
 	mutex_lock(&hw->run_lock);
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_refresh_iommu(hw, job0, true), -ENODEV);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 1);
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_refresh_iommu(hw, job0, false), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 2);
 	mutex_unlock(&hw->run_lock);
-	hw->iommu_provider = RK_MPP_IOMMU_NONE;
+	hw->iommu.provider = RK_MPP_IOMMU_NONE;
 	hw->srv = NULL;
 
-	hw->iommu_domain = NULL;
+	hw->iommu.domain = NULL;
 	mutex_lock(&hw->run_lock);
 	rk_mpp_hw_refresh_iommu(hw, job0, true);
 	mutex_unlock(&hw->run_lock);
@@ -1097,7 +1097,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 			  rk_mpp_activation_release_selected_hw(successor2));
 	released = rk_mpp_activation_release_selected_hw(job1->current_activation);
 	KUNIT_ASSERT_TRUE(test, released);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 0);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 0);
 	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&successor2->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job0->refs), 1);
@@ -1160,20 +1160,20 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	core0->srv = srv;
 	core0->ccu_node = ccu_node;
 	core0->match = &rk_mpp_rkvdec2_core;
-	core0->online = true;
-	core0->terminally_stopped = true;
-	refcount_set(&core0->refs, 2);
+	core0->admit.online = true;
+	core0->power.terminally_stopped = true;
+	refcount_set(&core0->admit.refs, 2);
 
 	core1->dev = core1_dev;
 	core1->srv = srv;
 	core1->ccu_node = ccu_node;
 	core1->match = &rk_mpp_rkvdec2_core;
-	core1->online = true;
-	core1->terminally_stopped = true;
-	refcount_set(&core1->refs, 2);
+	core1->admit.online = true;
+	core1->power.terminally_stopped = true;
+	refcount_set(&core1->admit.refs, 2);
 
-	list_add_tail(&core0->link, &srv->hw_list);
-	list_add_tail(&core1->link, &srv->hw_list);
+	list_add_tail(&core0->admit.link, &srv->hw_list);
+	list_add_tail(&core1->admit.link, &srv->hw_list);
 
 	queued->current_activation->selected_hw = core0;
 	queued->state = RK_MPP_JOB_ACTIVE;
@@ -1181,7 +1181,7 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	refcount_set(&queued->refs, 2);
 	list_add_tail(&queued->session_link, &session->active_jobs);
 	list_add_tail(&queued->sched_link, &srv->queued_jobs);
-	atomic_set(&core0->queued_job_count, 1);
+	atomic_set(&core0->admit.queued, 1);
 
 	active->current_activation->selected_hw = core1;
 	active->state = RK_MPP_JOB_ACTIVE;
@@ -1193,20 +1193,20 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 			  rk_mpp_activation_ref_get(&core1->active_ref,
 						    active->current_activation));
 
-	core0->recovery_failed = true;
+	core0->admit.failed = true;
 	mutex_lock(&ccu->ccu_recovery_lock);
 	rk_mpp_hw_abort_ccu_active_dependents(ccu, core0, -EIO, NULL);
 	cancel_work_sync(&srv->sched_work);
-	core0->recovery_failed = false;
+	core0->admit.failed = false;
 
 	KUNIT_EXPECT_FALSE(test, list_empty(&queued->sched_link));
 	KUNIT_EXPECT_EQ(test, queued->result, -EINPROGRESS);
-	KUNIT_EXPECT_EQ(test, refcount_read(&core0->refs), 2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&core0->admit.refs), 2);
 	KUNIT_EXPECT_PTR_EQ(test, core1->active_ref.activation, NULL);
 	KUNIT_EXPECT_EQ(test, active->result, -EIO);
 	KUNIT_EXPECT_PTR_EQ(test, active->current_activation->selected_hw, NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&core1->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&core1->admit.refs), 1);
 	mutex_unlock(&ccu->ccu_recovery_lock);
 
 	/*
@@ -1216,10 +1216,10 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	 */
 	cluster->coordinator = ccu;
 	cluster->member_type = RK_MPP_DEVICE_RKVDEC;
-	WRITE_ONCE(ccu->cluster, cluster);
+	WRITE_ONCE(ccu->admit.cluster, cluster);
 	mutex_lock(&srv->hw_lock);
-	ccu->online = true;
-	list_add_tail(&ccu->link, &srv->hw_list);
+	ccu->admit.online = true;
+	list_add_tail(&ccu->admit.link, &srv->hw_list);
 	mutex_unlock(&srv->hw_lock);
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_shutdown_hard_ccu(core1), 0);
 	core1->rkvdec_ccu_mode = RK_MPP_RKVDEC_CCU_MODE_HARD;
@@ -1227,12 +1227,12 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	core1->rkvdec_ccu_mode = 0;
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_shutdown_hard_ccu(ccu), 0);
 	mutex_lock(&srv->hw_lock);
-	list_del_init(&ccu->link);
-	ccu->online = false;
+	list_del_init(&ccu->admit.link);
+	ccu->admit.online = false;
 	mutex_unlock(&srv->hw_lock);
-	WRITE_ONCE(ccu->cluster, NULL);
+	WRITE_ONCE(ccu->admit.cluster, NULL);
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&ccu->ccu_recovery_lock));
-	KUNIT_EXPECT_EQ(test, refcount_read(&ccu->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&ccu->admit.refs), 1);
 	KUNIT_EXPECT_FALSE(test, list_empty(&queued->sched_link));
 	KUNIT_EXPECT_EQ(test, queued->result, -EINPROGRESS);
 
@@ -1252,8 +1252,8 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, queued->result, -ENODEV);
 	KUNIT_EXPECT_PTR_EQ(test, queued->current_activation->selected_hw, NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&queued->refs), 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core0->queued_job_count), 0);
-	KUNIT_EXPECT_EQ(test, refcount_read(&core0->refs), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&core0->admit.queued), 0);
+	KUNIT_EXPECT_EQ(test, refcount_read(&core0->admit.refs), 1);
 
 	KUNIT_EXPECT_PTR_EQ(test, core1->active_ref.activation, NULL);
 	KUNIT_EXPECT_TRUE(test, list_empty(&active->sched_link));
@@ -1263,13 +1263,13 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active->result, -EIO);
 	KUNIT_EXPECT_PTR_EQ(test, active->current_activation->selected_hw, NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&core1->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&core1->admit.refs), 1);
 	KUNIT_EXPECT_EQ(test, session->active_job_count, 2U);
 
 	list_del_init(&queued->session_link);
 	list_del_init(&active->session_link);
-	list_del_init(&core0->link);
-	list_del_init(&core1->link);
+	list_del_init(&core0->admit.link);
+	list_del_init(&core1->admit.link);
 	kunit_release_action(test, rk_mpp_kunit_pm_runtime_disable,
 			     core1_dev);
 }
@@ -1306,16 +1306,16 @@ static void rk_mpp_iommu_hard_ccu_fault_target_kunit(struct kunit *test)
 	peer = &fixture->peer;
 	other = &fixture->other;
 
-	source->iommu_domain = &fixture->domain0;
+	source->iommu.domain = &fixture->domain0;
 	source->ccu_node = &fixture->ccu0;
 	source->rkvdec_ccu_mode = RK_MPP_RKVDEC_CCU_MODE_HARD;
-	owner->iommu_domain = &fixture->domain0;
+	owner->iommu.domain = &fixture->domain0;
 	owner->ccu_node = &fixture->ccu0;
 	owner->rkvdec_ccu_mode = RK_MPP_RKVDEC_CCU_MODE_HARD;
-	peer->iommu_domain = &fixture->domain0;
+	peer->iommu.domain = &fixture->domain0;
 	peer->ccu_node = &fixture->ccu0;
 	peer->rkvdec_ccu_mode = RK_MPP_RKVDEC_CCU_MODE_HARD;
-	other->iommu_domain = &fixture->domain1;
+	other->iommu.domain = &fixture->domain1;
 	other->ccu_node = &fixture->ccu1;
 	other->rkvdec_ccu_mode = RK_MPP_RKVDEC_CCU_MODE_HARD;
 
@@ -1323,10 +1323,10 @@ static void rk_mpp_iommu_hard_ccu_fault_target_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, rk_mpp_kunit_hw_init(test, owner, false), 0);
 	KUNIT_ASSERT_EQ(test, rk_mpp_kunit_hw_init(test, peer, false), 0);
 	KUNIT_ASSERT_EQ(test, rk_mpp_kunit_hw_init(test, other, false), 0);
-	list_add_tail(&source->fault_link, &fault_hws);
-	list_add_tail(&owner->fault_link, &fault_hws);
-	list_add_tail(&peer->fault_link, &fault_hws);
-	list_add_tail(&other->fault_link, &fault_hws);
+	list_add_tail(&source->iommu.fault_link, &fault_hws);
+	list_add_tail(&owner->iommu.fault_link, &fault_hws);
+	list_add_tail(&peer->iommu.fault_link, &fault_hws);
+	list_add_tail(&other->iommu.fault_link, &fault_hws);
 
 	link = kunit_kcalloc(test, 2, sizeof(*link), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, link);
@@ -1338,7 +1338,7 @@ static void rk_mpp_iommu_hard_ccu_fault_target_kunit(struct kunit *test)
 			   rk_mpp_hard_fault_descriptor_iova(source,
 							     &descriptor_iova));
 	KUNIT_EXPECT_EQ(test, descriptor_iova, 0xa5a5a5a5U);
-	source->regs_live_count = 1;
+	source->io.count = 1;
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_hard_fault_descriptor_iova(source,
 							    &descriptor_iova));
@@ -1457,17 +1457,17 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	group0->dma_domain = domain0;
 	group1->dma_domain = domain1;
 	core0->srv = srv;
-	core0->dma_group = group0;
-	core0->iommu_domain = domain0;
-	core0->iommu_provider = RK_MPP_IOMMU_NONE;
+	core0->iommu.group = group0;
+	core0->iommu.domain = domain0;
+	core0->iommu.provider = RK_MPP_IOMMU_NONE;
 	core1->srv = srv;
-	core1->dma_group = group0;
-	core1->iommu_domain = domain0;
-	core1->iommu_provider = RK_MPP_IOMMU_NONE;
+	core1->iommu.group = group0;
+	core1->iommu.domain = domain0;
+	core1->iommu.provider = RK_MPP_IOMMU_NONE;
 	core2->srv = srv;
-	core2->dma_group = group1;
-	core2->iommu_domain = domain1;
-	core2->iommu_provider = RK_MPP_IOMMU_NONE;
+	core2->iommu.group = group1;
+	core2->iommu.domain = domain1;
+	core2->iommu.provider = RK_MPP_IOMMU_NONE;
 	ccu->srv = srv;
 	cores[0].hw = core0;
 	cores[1].hw = core1;
@@ -1525,7 +1525,7 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	mutex_lock(&ccu->run_lock);
 	ret = rk_mpp_cluster_collect_dma(&request, &set);
 	result.dma_group_count = set.count;
-	core1->iommu_provider = RK_MPP_IOMMU_ROCKCHIP;
+	core1->iommu.provider = RK_MPP_IOMMU_ROCKCHIP;
 	if (!ret)
 		ret = rk_mpp_cluster_refresh_dma(&request, &set, &result,
 						 &failed_hw);
@@ -1579,19 +1579,19 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	core0->srv = srv;
 	core0->match = &rk_mpp_rkvdec2_core;
 	core0->ccu_node = identity;
-	core0->resets = (struct reset_control *)&core0->reset_pulse_active;
-	INIT_LIST_HEAD(&core0->link);
+	core0->power.resets = (struct reset_control *)&core0->power.reset_pulse_active;
+	INIT_LIST_HEAD(&core0->admit.link);
 	core1->srv = srv;
 	core1->match = &rk_mpp_rkvdec2_core;
 	core1->ccu_node = identity;
-	core1->resets = (struct reset_control *)&core1->reset_pulse_active;
-	INIT_LIST_HEAD(&core1->link);
+	core1->power.resets = (struct reset_control *)&core1->power.reset_pulse_active;
+	INIT_LIST_HEAD(&core1->admit.link);
 	ccu->srv = srv;
 	ccu->dev = ccu_dev;
 	ccu->match = &rk_mpp_rkvdec2_ccu;
-	ccu->resets = (struct reset_control *)&ccu->reset_pulse_active;
-	INIT_LIST_HEAD(&ccu->link);
-	/* The group reset revokes every member's lease under its regs_lock. */
+	ccu->power.resets = (struct reset_control *)&ccu->power.reset_pulse_active;
+	INIT_LIST_HEAD(&ccu->admit.link);
+	/* The group reset revokes every member's lease under its io.lock. */
 
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_reset_domain_register_member(domain, core0), 0);
@@ -1636,12 +1636,12 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, trace->deassert[3]);
 	KUNIT_EXPECT_TRUE(test, trace->deassert[4]);
 	KUNIT_EXPECT_TRUE(test, trace->deassert[5]);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core0->reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core1->reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&ccu->reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, core0->register_reset_epoch, 1ULL);
-	KUNIT_EXPECT_EQ(test, core1->register_reset_epoch, 1ULL);
-	KUNIT_EXPECT_EQ(test, ccu->register_reset_epoch, 1ULL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&core0->power.reset_pulse_active), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&core1->power.reset_pulse_active), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ccu->power.reset_pulse_active), 0);
+	KUNIT_EXPECT_EQ(test, core0->io.reset_epoch, 1ULL);
+	KUNIT_EXPECT_EQ(test, core1->io.reset_epoch, 1ULL);
+	KUNIT_EXPECT_EQ(test, ccu->io.reset_epoch, 1ULL);
 
 	memset(cores, 0, sizeof(cores));
 	cores[0].hw = core0;
@@ -1665,14 +1665,14 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, trace->targets[2], ccu);
 	KUNIT_EXPECT_PTR_EQ(test, trace->targets[3], core0);
 	KUNIT_EXPECT_PTR_EQ(test, trace->targets[4], ccu);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core0->reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core1->reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&ccu->reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, core0->register_reset_epoch, 2ULL);
-	KUNIT_EXPECT_EQ(test, core1->register_reset_epoch, 2ULL);
-	KUNIT_EXPECT_EQ(test, ccu->register_reset_epoch, 2ULL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&core0->power.reset_pulse_active), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&core1->power.reset_pulse_active), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ccu->power.reset_pulse_active), 0);
+	KUNIT_EXPECT_EQ(test, core0->io.reset_epoch, 2ULL);
+	KUNIT_EXPECT_EQ(test, core1->io.reset_epoch, 2ULL);
+	KUNIT_EXPECT_EQ(test, ccu->io.reset_epoch, 2ULL);
 
-	WRITE_ONCE(core1->cluster, NULL);
+	WRITE_ONCE(core1->admit.cluster, NULL);
 	memset(trace, 0, sizeof(*trace));
 	trace->fail_at = U32_MAX;
 	mutex_lock(&ccu->ccu_recovery_lock);
@@ -1683,7 +1683,7 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -EXDEV);
 	KUNIT_EXPECT_EQ(test, domain->reset_domain_epoch, 2ULL);
 	KUNIT_EXPECT_EQ(test, trace->count, 0U);
-	WRITE_ONCE(core1->cluster, cluster);
+	WRITE_ONCE(core1->admit.cluster, cluster);
 }
 
 static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {

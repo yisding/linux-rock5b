@@ -160,9 +160,9 @@ static void rk_mpp_rkvdec2_reference_iova_kunit(struct kunit *test)
 	int fd;
 
 	writer->dev = rk_mpp_kunit_device(test, "kunit-writer");
-	writer->dma_group = &group;
+	writer->iommu.group = &group;
 	reader->dev = rk_mpp_kunit_device(test, "kunit-reader");
-	reader->dma_group = &group;
+	reader->iommu.group = &group;
 	fd = rk_mpp_kunit_dmabuf_fd(test, PAGE_SIZE, &dmabuf);
 	KUNIT_ASSERT_GT(test, fd, 0);
 	KUNIT_ASSERT_NOT_NULL(test, dmabuf);
@@ -187,13 +187,13 @@ static void rk_mpp_rkvdec2_reference_iova_kunit(struct kunit *test)
 		rk_mpp_import_put(read);
 
 	/* A core in another group, or in none, cannot use that address. */
-	reader->dma_group = NULL;
+	reader->iommu.group = NULL;
 	read = rk_mpp_import_fd(session, fd, reader, session->state_seq);
 	KUNIT_EXPECT_TRUE(test, IS_ERR(read));
 
 	/* The group went away and a new one was allocated in its place. */
 	group.id = 2;
-	reader->dma_group = &group;
+	reader->iommu.group = &group;
 	read = rk_mpp_import_fd(session, fd, reader, session->state_seq);
 	KUNIT_EXPECT_TRUE(test, IS_ERR(read));
 
@@ -276,11 +276,11 @@ static void rk_mpp_import_cache_identity_kunit(struct kunit *test)
 	fixture->group.id = 1;
 	fixture->other_group.id = 2;
 	fixture->import0.dma_group_id = 1;
-	hw1->dma_group = &fixture->group;
+	hw1->iommu.group = &fixture->group;
 	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
 					  &fixture->dmabuf0);
 	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import0);
-	hw1->dma_group = &fixture->other_group;
+	hw1->iommu.group = &fixture->other_group;
 	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
 					  &fixture->dmabuf0);
 	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import4);

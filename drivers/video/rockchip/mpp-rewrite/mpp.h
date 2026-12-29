@@ -68,7 +68,6 @@ struct rk_mpp_request {
 #define RK_MPP_MAX_REG_TRANS_NUM	80
 #define RK_MPP_MAX_HW_REGS		4
 #define RK_MPP_MAX_REGIONS		RK_MPP_MAX_HW_REGS
-#define RK_MPP_MAX_AUX_IRQS		3
 #define RK_MPP_MAX_REG_REQS		(RK_MPP_MAX_MSG_NUM * \
 					 RK_MPP_MAX_REGIONS)
 
@@ -76,12 +75,8 @@ struct rk_mpp_request {
 #define RK_MPP_MAX_RCB_ELEMS		16
 #define RK_MPP_RKVENC_MAX_SLICE_FIFO	256
 #define RK_MPP_RKVENC_MAX_DCHS_CORES	4
-#define RK_MPP_CORE_COUNTER_COUNT	4
 #define RK_MPP_RKVDEC_MAX_CCU_CORES	4
-#define RK_MPP_MAX_RESET_DOMAINS	4
-#define RK_MPP_MAX_CLUSTERS		4
 #define RK_MPP_RKVDEC_PERF_SEL_NUM	64
-#define RK_MPP_DEBUG_EVENT_COUNT	64
 #define RK_MPP_CODEC_INFO_MAX		11
 #define RK_MPP_DEC_INFO_WIDTH		1
 #define RK_MPP_DEC_INFO_HEIGHT		2
@@ -92,19 +87,6 @@ enum rk_mpp_device_type {
 	RK_MPP_DEVICE_RKVDEC	= 9,
 	RK_MPP_DEVICE_RKVENC	= 16,
 	RK_MPP_DEVICE_BUTT	= 30,
-};
-
-enum rk_mpp_reset_domain_state {
-	RK_MPP_RESET_DOMAIN_IDLE,
-	RK_MPP_RESET_DOMAIN_POWER_DEASSERT,
-	RK_MPP_RESET_DOMAIN_RESETTING,
-	RK_MPP_RESET_DOMAIN_FAILED,
-};
-
-enum rk_mpp_reset_effect {
-	RK_MPP_RESET_NONE,
-	RK_MPP_RESET_TRANSLATIONS_LOST,
-	RK_MPP_RESET_TERMINALLY_ISOLATED,
 };
 
 struct rk_mpp_import {
@@ -120,10 +102,27 @@ struct rk_mpp_import {
 	refcount_t refs;
 };
 
+/* A row buffer: the address register it belongs to, and its size. */
 struct rk_mpp_rcb_desc {
 	u32 index;
 	u32 size;
 };
+
+struct rk_mpp_activation;
+struct rk_mpp_backend_ops;
+struct rk_mpp_hw;
+struct rk_mpp_hw_match;
+struct rk_mpp_job;
+struct rk_mpp_reg_layout;
+struct rk_mpp_service;
+
+#include "mpp_debug.h"
+#include "mpp_hw.h"
+#include "mpp_iommu.h"
+#include "mpp_irq.h"
+#include "mpp_power.h"
+#include "mpp_reset.h"
+#include "mpp_topology.h"
 
 enum rk_mpp_job_state {
 	RK_MPP_JOB_STAGED,
@@ -185,143 +184,6 @@ enum rk_mpp_end_reason {
 	RK_MPP_END_COUNT,
 };
 
-enum rk_mpp_iommu_provider {
-	RK_MPP_IOMMU_NONE,
-	RK_MPP_IOMMU_ROCKCHIP,
-	RK_MPP_IOMMU_VSI,
-};
-
-enum rk_mpp_debug_event_type {
-	RK_MPP_DEBUG_REQUEST_FAIL,
-	RK_MPP_DEBUG_SELECT_FAIL,
-	RK_MPP_DEBUG_TRANSLATE_FAIL,
-	RK_MPP_DEBUG_RCB_FAIL,
-	RK_MPP_DEBUG_SUBMIT_FAIL,
-	RK_MPP_DEBUG_POLL_FAIL,
-	RK_MPP_DEBUG_QUEUED,
-	RK_MPP_DEBUG_DISPATCH,
-	RK_MPP_DEBUG_STARTED,
-	RK_MPP_DEBUG_IRQ,
-	RK_MPP_DEBUG_DONE,
-	RK_MPP_DEBUG_TIMEOUT,
-	RK_MPP_DEBUG_IOMMU_FAULT,
-	RK_MPP_DEBUG_ABORT,
-	RK_MPP_DEBUG_SPURIOUS_IRQ,
-};
-
-enum rk_mpp_debug_client {
-	RK_MPP_DEBUG_CLIENT_AV1,
-	RK_MPP_DEBUG_CLIENT_RKVDEC,
-	RK_MPP_DEBUG_CLIENT_RKVENC,
-	RK_MPP_DEBUG_CLIENT_COUNT,
-};
-
-/*
- * Everything the driver counts.  A field and its debugfs file have the same
- * name; the per-core arrays make one file for each codec and core.
- */
-struct rk_mpp_counters {
-	/* Requests from userspace. */
-	atomic_t ioctl_count;
-	atomic_t unsupported_count;
-	atomic_t rejected_job_count;
-	atomic_t import_count;
-	/* Jobs. */
-	atomic_t submitted_job_count;
-	atomic_t scheduled_job_count;
-	atomic_t dispatched_job_count;
-	atomic_t started_job_count;
-	atomic_t completed_job_count;
-	atomic_t failed_job_count;
-	atomic_t aborted_job_count;
-	atomic_t queued_job_count;
-	atomic_t timeout_count;
-	/* Interrupts, resets and recovery. */
-	atomic_t irq_count;
-	atomic_t spurious_irq_count;
-	atomic_t rkvdec_bus_not_idle_count;
-	atomic_t reset_count;
-	atomic_t reset_deassert_count;
-	atomic_t reset_deassert_contended_count;
-	atomic_t recovery_failure_count;
-	atomic_t quarantine_count;
-	atomic_t iommu_fault_count;
-	atomic_t iommu_idle_fault_count;
-	atomic_t iommu_refresh_count;
-	/* The compressor behind the AV1 decoder. */
-	atomic_t av1_afbc_irq_count;
-	atomic_t av1_afbc_prestart_status_count;
-	atomic_t av1_afbc_stale_status_timeout_count;
-	atomic_t av1_afbc_before_vcd_count;
-	atomic_t av1_afbc_after_vcd_count;
-	atomic_t av1_afbc_observed_at_vcd_count;
-	atomic_t av1_afbc_not_observed_at_vcd_count;
-	atomic_t av1_afbc_observed_at_quiesce_count;
-	atomic_t av1_afbc_not_observed_at_quiesce_count;
-	atomic_t av1_reset_idle_unproven_count;
-	atomic64_t av1_vcd_to_afbc_observed_max_ns;
-	/* Time the hardware spent on jobs. */
-	atomic64_t hw_total_ns;
-	atomic64_t hw_max_ns;
-	/* The same, for each core. */
-	atomic_t scheduled_core_count[RK_MPP_DEBUG_CLIENT_COUNT]
-				     [RK_MPP_CORE_COUNTER_COUNT];
-	atomic_t dispatched_core_count[RK_MPP_DEBUG_CLIENT_COUNT]
-				      [RK_MPP_CORE_COUNTER_COUNT];
-	atomic_t started_core_count[RK_MPP_DEBUG_CLIENT_COUNT]
-				   [RK_MPP_CORE_COUNTER_COUNT];
-	atomic_t reset_core_count[RK_MPP_DEBUG_CLIENT_COUNT]
-				 [RK_MPP_CORE_COUNTER_COUNT];
-	atomic_t reset_deassert_core_count[RK_MPP_DEBUG_CLIENT_COUNT]
-					  [RK_MPP_CORE_COUNTER_COUNT];
-	atomic64_t hw_total_core_ns[RK_MPP_DEBUG_CLIENT_COUNT]
-				   [RK_MPP_CORE_COUNTER_COUNT];
-	atomic64_t hw_max_core_ns[RK_MPP_DEBUG_CLIENT_COUNT]
-				 [RK_MPP_CORE_COUNTER_COUNT];
-};
-
-struct rk_mpp_debug_event {
-	u64 seq;
-	u64 timestamp_ns;
-	u64 data;
-	u32 session_id;
-	u32 job_id;
-	u32 client_type;
-	u32 irq_status;
-	s32 core_id;
-	s32 result;
-	u8 type;
-	char hw_name[20];
-	char dev_name[32];
-};
-
-struct rk_mpp_activation;
-struct rk_mpp_backend_ops;
-struct rk_mpp_cluster;
-struct rk_mpp_hw;
-struct rk_mpp_job;
-struct rk_mpp_reset_domain;
-struct rk_mpp_service;
-
-/* Bounded hard-IRQ view; all fields are owned by hw->regs_lock. */
-struct rk_mpp_irq_register_lease {
-	u64 register_epoch;
-	u64 register_generation;
-};
-
-struct rk_mpp_aux_irq_desc {
-	const char *name;
-	u8 index;
-	irqreturn_t (*handler)(struct rk_mpp_hw *hw);
-};
-
-struct rk_mpp_aux_irq {
-	struct rk_mpp_hw *hw;
-	const struct rk_mpp_aux_irq_desc *desc;
-	int irq;
-	bool registered;
-};
-
 struct rk_mpp_rkvenc_dchs_entry {
 	struct rk_mpp_job *job;
 	u64 val;
@@ -352,43 +214,6 @@ struct rk_mpp_hw_match {
 	u8 aux_irq_count;
 	u32 expected_hw_id;
 	const struct rk_mpp_backend_ops *ops;
-};
-
-struct rk_mpp_dma_group {
-	struct list_head link;
-	struct list_head members;
-	struct iommu_group *group;
-	struct iommu_domain *dma_domain;
-	struct iommu_domain *isolate_domain;
-	u64 id;			/* never reused, unlike this object's address */
-	u32 member_count;
-	bool isolated;
-};
-
-struct rk_mpp_reset_backend_ops {
-	int (*assert)(struct rk_mpp_reset_domain *domain,
-		      struct rk_mpp_hw *hw);
-	int (*deassert)(struct rk_mpp_reset_domain *domain,
-			struct rk_mpp_hw *hw);
-};
-
-/*
- * One reset/translation outcome. A zero function return means hardware is
- * quiesced enough for the caller to retire its current job; only reusable
- * permits another activation. Terminal isolation is therefore a successful
- * retirement proof, never a reusable recovery.
- */
-struct rk_mpp_cluster_recovery_result {
-	enum rk_mpp_reset_effect reset_effect;
-	u64 reset_epoch;
-	int reset_error;
-	int refresh_error;
-	int isolation_error;
-	u32 dma_group_count;
-	u32 dma_group_refresh_count;
-	u32 dma_group_isolation_count;
-	bool quiesced;
-	bool reusable;
 };
 
 struct rk_mpp_activation_recovery_record {
@@ -447,28 +272,6 @@ struct rk_mpp_activation_ref {
 struct rk_mpp_activation_claim_token {
 	struct rk_mpp_activation_ref ref;
 	enum rk_mpp_end_reason reason;
-};
-
-/*
- * Stable construction-time view of one explicit CCU topology. The service
- * owns these slots and their OF-node references; hardware members only borrow
- * the cluster pointer. Topology publication remains under service hw_lock.
- * The existing coordinator ccu_recovery_lock remains the provisional
- * transition lock until all admission and recovery callers migrate together.
- *
- * Reset domains and DMA groups deliberately remain separate owners. The
- * explicit CCU identity currently gives every member one construction-time
- * reset authority; DMA-group and IOMMU-domain relationships remain on the
- * member records, so the cluster does not claim those groupings are identical.
- */
-struct rk_mpp_cluster {
-	struct device_node *node;
-	struct list_head members;
-	struct rk_mpp_hw *coordinator;
-	struct rk_mpp_reset_domain *reset_domain;
-	enum rk_mpp_device_type member_type;
-	u32 member_count;
-	u32 core_count;
 };
 
 /*
@@ -554,142 +357,75 @@ struct rk_mpp_activation {
 	struct rk_mpp_activation_resources resources;
 };
 
+/**
+ * struct rk_mpp_hw - one core, or the coordinator (CCU) of several
+ * @dev: the device; constant like everything down to @hw_id
+ * @srv: the service
+ * @match: what the driver knows about this kind of device
+ * @ccu_node: the coordinator's device tree node, if the core has one
+ * @regs: the register blocks
+ * @reg_size: their sizes
+ * @num_regs: how many there are
+ * @core_id: number of the core among those of its kind
+ * @core_mask: the bit that means this core in the coordinator's registers
+ * @hw_id: value of the version register
+ * @run_lock: held to start or to end this core's job
+ * @io: when an interrupt handler may touch registers
+ * @power: clocks, resets, power domain
+ * @irq: interrupt lines
+ * @iommu: how the core reaches memory
+ * @admit: may it get work, and who still uses it
+ * @rcb: row buffers
+ * @sleep: what suspend has to give back
+ */
 struct rk_mpp_hw {
-	struct list_head link;
-	struct list_head fault_link;
-	struct list_head dma_group_link;
-	struct list_head reset_domain_link;
-	struct list_head cluster_link;
 	struct device *dev;
 	struct rk_mpp_service *srv;
 	const struct rk_mpp_hw_match *match;
-	struct rk_mpp_dma_group *dma_group;
-	struct rk_mpp_cluster *cluster;
-	struct device_node *iommu_node;
-	struct iommu_domain *iommu_domain;
+	struct device_node *ccu_node;
 	void __iomem *regs[RK_MPP_MAX_HW_REGS];
 	resource_size_t reg_size[RK_MPP_MAX_HW_REGS];
-	struct clk_bulk_data *clks;
-	u32 *normal_rates;
-	struct reset_control *resets;
-	/*
-	 * Nonzero while this core's reset line is being pulsed.  Set and
-	 * cleared inside the reset-domain transaction, and read by
-	 * rk_mpp_hw_power_on() under that same lock, so with the lock doing its
-	 * job it can never be
-	 * observed set: reset_deassert_contended_count staying at zero is the
-	 * regression signal that the serialization still holds.
-	 */
-	atomic_t reset_pulse_active;
-	/*
-	 * Stable reset-domain construction owner for this device. CCU members and their
-	 * coordinator share the domain keyed by the coordinator node; standalone
-	 * devices use their own node. Published before runtime PM/read-ID and
-	 * cleared only after remove has drained every operation.
-	 * Single-target power deassert and recovery pulse use its transaction
-	 * state; hard-CCU force-stop validates its pinned participants through
-	 * the cluster and records the whole physical pulse as one epoch.
-	 */
-	struct rk_mpp_reset_domain *reset_domain;
-	struct delayed_work timeout_work;
-	struct work_struct iommu_fault_work;
-	struct mutex run_lock; /* serializes start, abort, timeout, and completion */
-	struct mutex ccu_recovery_lock; /* serializes shared-CCU recovery/admission */
+	int num_regs;
+	int core_id;
+	u32 core_mask;
+	u32 hw_id;
+
+	struct mutex run_lock;
+	struct rk_mpp_hw_io io;
+	struct rk_mpp_hw_power power;
+	struct rk_mpp_hw_irq irq;
+	struct rk_mpp_hw_iommu iommu;
+	struct rk_mpp_hw_admit admit;
+	struct rk_mpp_hw_rcb rcb;
+	struct rk_mpp_hw_sleep sleep;
+
+	/* The job on the core. */
 	spinlock_t lock;
-	raw_spinlock_t aux_lock; /* hard/thread IRQ auxiliary MMIO and state */
 	struct rk_mpp_activation_ref active_ref;
 	struct rk_mpp_activation_ref timeout_ref;
-	/*
-	 * Nonzero exactly while this core's clocks are running. The hard IRQ
-	 * dispatcher holds regs_lock across the whole backend handler, and
-	 * rk_mpp_hw_power_off() takes it before gating the clocks, so a
-	 * handler can never be mid-MMIO when they go down.
-	 *
-	 * This needs its own lock rather than hw->lock, which the backend
-	 * handlers take themselves, and it cannot be atomic power_count: that
-	 * answers whether the core is powered but gives the handler no way to
-	 * hold the answer still for the duration of a register read.
-	 */
-	raw_spinlock_t regs_lock; /* regs_live_count vs. hard-IRQ MMIO */
-	unsigned int regs_live_count;
-	bool register_lease_live;
-	u64 register_reset_epoch;
-	u64 register_lease_epoch;
-	u64 register_lease_generation;
 	u64 activation_generation_seq;
-	bool irq_lease_recorded;
-	u64 irq_reset_epoch;
-	u64 irq_generation;
+	struct delayed_work timeout_work;
+	struct work_struct iommu_fault_work;
+	bool iommu_fault_pending;
 	u64 iommu_fault_generation;
+
+	/* AV1 with compressed output; under irq.aux_lock. */
 	u64 av1_afbc_armed_generation;
 	u64 av1_afbc_status_generation;
 	u64 av1_start_ns;
 	u64 av1_afbc_status_ns;
 	u64 av1_vcd_irq_ns;
-	atomic_t irq_disable_depth;
-	atomic_t power_count;
-	struct device_node *ccu_node;
-	struct list_head rkvdec_ccu_jobs;
-	u32 task_capacity;
-	u32 core_mask;
+
+	/* The decoder's coordinator. */
+	struct mutex ccu_recovery_lock; /* serializes shared-CCU recovery/admission */
 	u32 rkvdec_ccu_mode;
-	u32 irq_status;
-	u32 hw_id;
-	void *rcb_vaddr;
-	dma_addr_t rcb_iova;
-	size_t rcb_size;
-	struct rk_mpp_rcb_desc rcb_descs[RK_MPP_MAX_RCB_ELEMS];
-	u32 rcb_count;
+	u32 task_capacity;
+	struct list_head rkvdec_ccu_jobs;
 	void *rkvdec_link_vaddr;
 	dma_addr_t rkvdec_link_iova;
 	unsigned long *rkvdec_link_used;
 	u32 rkvdec_link_node_size;
 	u32 rkvdec_link_capacity;
-	u32 rcb_min_width;
-	refcount_t refs;
-	atomic_t queued_job_count;
-	struct completion released;
-	int num_regs;
-	int num_clks;
-	int irq;
-	int core_id;
-	struct rk_mpp_aux_irq aux_irqs[RK_MPP_MAX_AUX_IRQS];
-	u8 aux_irq_count;
-	enum rk_mpp_iommu_provider iommu_provider;
-	bool iommu_fault_handler_registered;
-	bool iommu_fault_pending;
-	bool irq_registered;
-	bool aux_irqs_active;
-	bool online;
-	bool suspend_was_online;
-	bool suspend_irq_disabled;
-	bool suspend_fault_handler_unregistered;
-	bool recovery_failed;
-	bool terminally_stopped;
-	bool terminal_power_drained;
-	bool genpd_attached;
-};
-
-/*
- * One stable construction object per immutable reset topology identity. The
- * service owns the table and its OF-node references; members join and leave
- * under the domain lock, while slots are never compacted. Single-target reset
- * operations and cluster-validated hard-CCU group pulses own state/epoch here.
- * The reset mutex is the innermost sleepable leaf: no callback, allocation,
- * PM operation, or logging may move under it. The sole nested lock is the
- * hard-IRQ-safe register lease lock, held briefly to revoke register access
- * before the first reset write; no path acquires a reset mutex under it.
- */
-struct rk_mpp_reset_domain {
-	struct device_node *node;
-	const struct rk_mpp_reset_backend_ops *backend_ops;
-	void *backend_data;
-	struct mutex lock;
-	struct list_head members;
-	struct rk_mpp_hw *reset_domain_responsible;
-	enum rk_mpp_reset_domain_state reset_domain_state;
-	u64 reset_domain_epoch;
-	u32 reset_domain_member_count;
 };
 
 struct rk_mpp_service {
@@ -918,7 +654,7 @@ rk_mpp_job_resources(const struct rk_mpp_job *job)
 
 static inline bool rk_mpp_hw_usable(const struct rk_mpp_hw *hw)
 {
-	return READ_ONCE(hw->online) && !READ_ONCE(hw->recovery_failed);
+	return READ_ONCE(hw->admit.online) && !READ_ONCE(hw->admit.failed);
 }
 
 #endif /* __MPP_H__ */

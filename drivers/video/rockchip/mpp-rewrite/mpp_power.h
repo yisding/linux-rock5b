@@ -2,7 +2,83 @@
 #ifndef __MPP_POWER_H__
 #define __MPP_POWER_H__
 
-#include "mpp.h"
+/*
+ * Part of mpp.h: struct rk_mpp_hw and struct rk_mpp_service contain structures
+ * from here by value.
+ */
+#ifndef __MPP_H__
+#error "include mpp.h instead"
+#endif
+
+/* The register window that an interrupt found open; hw->io.lock. */
+struct rk_mpp_irq_register_lease {
+	u64 register_epoch;
+	u64 register_generation;
+};
+
+/**
+ * struct rk_mpp_hw_io - when an interrupt handler may touch registers
+ * @lock: held by the hard interrupt around the whole backend handler
+ * @count: how many holders keep the clocks on
+ * @window_open: a job is started, so an interrupt can be its own
+ * @reset_epoch: number of the last reset
+ * @window_epoch: @reset_epoch when the window was opened
+ * @window_generation: the job it was opened for, 0 for a chain
+ * @irq_recorded: @irq_status holds something, for the two numbers below
+ * @irq_epoch: @window_epoch of the interrupt
+ * @irq_generation: @window_generation of the interrupt
+ * @irq_status: what the hard interrupt read, for the interrupt thread
+ *
+ * power_off() takes @lock before it gates the clocks, so a handler can never be
+ * in the middle of a register access when they stop.  hw->power.count could not
+ * do that: it says whether the core is powered, but not for how long.
+ *
+ * Writing the four @irq members takes hw->lock as well.
+ */
+struct rk_mpp_hw_io {
+	raw_spinlock_t lock;
+	unsigned int count;
+	bool window_open;
+	u64 reset_epoch;
+	u64 window_epoch;
+	u64 window_generation;
+	bool irq_recorded;
+	u64 irq_epoch;
+	u64 irq_generation;
+	u32 irq_status;
+};
+
+/**
+ * struct rk_mpp_hw_power - clocks, reset lines and power domain of one core
+ * @count: how many holders keep the core powered
+ * @clks: all clocks of the device
+ * @num_clks: how many there are
+ * @normal_rates: the rate for each clock, 0 to leave it alone; or NULL
+ * @resets: all reset lines of the device, or NULL
+ * @reset_pulse_active: this core's reset is being pulsed.  Set and cleared
+ *	under the lock of @reset_domain, and read by power_on() under the same
+ *	lock, which must therefore never find it set.  If
+ *	reset_deassert_contended_count does not stay zero, that rule broke
+ * @reset_domain: orders the resets of all devices with one coordinator.  Set
+ *	before the first power-on, cleared after remove has drained everything
+ * @reset_domain_link: in @reset_domain->members
+ * @genpd_attached: the device has a real power domain, so "off" can be proved
+ * @terminally_stopped: the core lost its memory access for good
+ * @terminally_drained: every power reference was dropped for good
+ */
+struct rk_mpp_hw_power {
+	atomic_t count;
+	struct clk_bulk_data *clks;
+	int num_clks;
+	u32 *normal_rates;
+	struct reset_control *resets;
+	atomic_t reset_pulse_active;
+	struct rk_mpp_reset_domain *reset_domain;
+	struct list_head reset_domain_link;
+	bool genpd_attached;
+	bool terminally_stopped;
+	bool terminally_drained;
+};
 
 void rk_mpp_hw_close_window(struct rk_mpp_hw *hw, u64 epoch);
 int

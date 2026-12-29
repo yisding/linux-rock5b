@@ -93,7 +93,7 @@ static bool rk_mpp_import_visible_to(const struct rk_mpp_import *import,
 	if (import->dev == hw->dev)
 		return true;
 
-	return hw->dma_group && import->dma_group_id == hw->dma_group->id;
+	return hw->iommu.group && import->dma_group_id == hw->iommu.group->id;
 }
 
 VISIBLE_IF_KUNIT struct rk_mpp_import *
@@ -319,7 +319,7 @@ struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 
 	import->fd = fd;
 	import->dev = dev;
-	import->dma_group_id = map_hw->dma_group ? map_hw->dma_group->id : 0;
+	import->dma_group_id = map_hw->iommu.group ? map_hw->iommu.group->id : 0;
 	import->dmabuf = dmabuf;
 	import->attach = attach;
 	import->sgt = sgt;
@@ -385,8 +385,7 @@ VISIBLE_IF_KUNIT int rk_mpp_release_fd_locked(struct rk_mpp_session *session, in
 
 VISIBLE_IF_KUNIT int rk_mpp_fd_array_count(const struct rk_mpp_request *req, u32 *count)
 {
-	if (!req->size || req->size >
-			RK_MPP_MAX_REG_TRANS_NUM * sizeof(u32) ||
+	if (!req->size || req->size > RK_MPP_MAX_REG_TRANS_NUM * sizeof(u32) ||
 	    req->size % sizeof(u32))
 		return -EINVAL;
 

@@ -35,22 +35,22 @@ static void rk_mpp_iommu_fault_match_kunit(struct kunit *test)
 
 	hw0 = &fixture->hw0;
 	hw0->dev = &fixture->master_dev0;
-	hw0->iommu_domain = &fixture->domain0;
-	hw0->iommu_node = &fixture->node0;
+	hw0->iommu.domain = &fixture->domain0;
+	hw0->iommu.node = &fixture->node0;
 	hw1 = &fixture->hw1;
 	hw1->dev = &fixture->master_dev1;
-	hw1->iommu_domain = &fixture->domain0;
-	hw1->iommu_node = &fixture->node1;
+	hw1->iommu.domain = &fixture->domain0;
+	hw1->iommu.node = &fixture->node1;
 	hw2 = &fixture->hw2;
-	hw2->iommu_domain = &fixture->domain1;
-	hw2->iommu_node = &fixture->node1;
+	hw2->iommu.domain = &fixture->domain1;
+	hw2->iommu.node = &fixture->node1;
 
-	INIT_LIST_HEAD(&hw0->fault_link);
-	INIT_LIST_HEAD(&hw1->fault_link);
-	INIT_LIST_HEAD(&hw2->fault_link);
-	list_add_tail(&hw0->fault_link, &fault_hws);
-	list_add_tail(&hw1->fault_link, &fault_hws);
-	list_add_tail(&hw2->fault_link, &fault_hws);
+	INIT_LIST_HEAD(&hw0->iommu.fault_link);
+	INIT_LIST_HEAD(&hw1->iommu.fault_link);
+	INIT_LIST_HEAD(&hw2->iommu.fault_link);
+	list_add_tail(&hw0->iommu.fault_link, &fault_hws);
+	list_add_tail(&hw1->iommu.fault_link, &fault_hws);
+	list_add_tail(&hw2->iommu.fault_link, &fault_hws);
 
 	KUNIT_EXPECT_PTR_EQ(test,
 			    rk_mpp_iommu_find_fault_hw(&fault_hws,

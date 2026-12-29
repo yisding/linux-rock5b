@@ -183,7 +183,7 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 	seq_puts(s, "\n# hardware: device hw core online recovery_failed pm_active refs queued irq active_session active_job active_client active_ms ccu_mode\n");
 	if (!mutex_trylock(&srv->hw_lock))
 		return -EBUSY;
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		u32 active_session = 0;
 		u32 active_job = 0;
 		u32 active_client = RK_MPP_DEVICE_BUTT;
@@ -200,7 +200,7 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 			active_client = job->client_type;
 			active_start_ns = rk_mpp_job_resources(job)->hw_start_ns;
 		}
-		irq_status = hw->irq_status;
+		irq_status = hw->io.irq_status;
 		spin_unlock_irqrestore(&hw->lock, flags);
 		active_ms = active_start_ns && snapshot_ns >= active_start_ns ?
 			(snapshot_ns - active_start_ns) / NSEC_PER_MSEC : 0;
@@ -212,11 +212,11 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 
 		seq_printf(s, "%s %s %d %u %u %u %d %d %#x %u %u %u %llu %s\n",
 			   dev_name(hw->dev), hw->match->name, hw->core_id,
-			   READ_ONCE(hw->online),
-			   READ_ONCE(hw->recovery_failed),
+			   READ_ONCE(hw->admit.online),
+			   READ_ONCE(hw->admit.failed),
 			   pm_runtime_active(hw->dev),
-			   refcount_read(&hw->refs),
-			   atomic_read(&hw->queued_job_count), irq_status,
+			   refcount_read(&hw->admit.refs),
+			   atomic_read(&hw->admit.queued), irq_status,
 			   active_session, active_job, active_client, active_ms,
 			   ccu_mode);
 	}

@@ -542,7 +542,7 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	job->client_type = RK_MPP_DEVICE_RKVDEC;
 	job->req_cnt = 1;
 	hw->dev = dev;
-	hw->irq = 42;
+	hw->irq.line = 42;
 	hw->regs[0] = (void __iomem *)0x1;
 	hw->reg_size[0] = RK_MPP_RKVDEC_INT_STA_BASE + sizeof(u32);
 
@@ -758,16 +758,16 @@ static void rk_mpp_rcb_invalid_index_kunit(struct kunit *test)
 	session.client_type = RK_MPP_DEVICE_RKVENC;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	hw->rcb_iova = 0x80000000;
-	hw->rcb_size = 0x300;
-	hw->rcb_count = 2;
+	hw->rcb.iova = 0x80000000;
+	hw->rcb.size = 0x300;
+	hw->rcb.count = 2;
 	job = rk_mpp_kunit_alloc_job(test, &session, hw);
 
 	job->client_type = RK_MPP_DEVICE_RKVENC;
-	hw->rcb_descs[0].index = 2;
-	hw->rcb_descs[0].size = 0x100;
-	hw->rcb_descs[1].index = 4;
-	hw->rcb_descs[1].size = 0x100;
+	hw->rcb.descs[0].index = 2;
+	hw->rcb.descs[0].size = 0x100;
+	hw->rcb.descs[1].index = 4;
+	hw->rcb.descs[1].size = 0x100;
 	job->reg_image.rcb_count = 3;
 	job->reg_image.rcb_descs[0].index = 2;
 	job->reg_image.rcb_descs[0].size = 0x100;
@@ -787,7 +787,7 @@ static void rk_mpp_rcb_invalid_index_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_hold_explicit_iova(job, 4, NULL), -ERANGE);
 	job->reg_image.regs[4] = 0x80000100U;
 
-	hw->rcb_iova = 0;
+	hw->rcb.iova = 0;
 	job->reg_image.rcb_count = 1;
 	job->reg_image.rcb_descs[0].index = 4;
 	job->reg_image.rcb_descs[0].size = 0x100;
@@ -802,7 +802,7 @@ static void rk_mpp_rcb_invalid_index_kunit(struct kunit *test)
 	 * rcb_descs are sticky, so returning an error here killed every later
 	 * job on the session rather than just ignoring one bad entry.
 	 */
-	hw->rcb_iova = 0x80000000;
+	hw->rcb.iova = 0x80000000;
 	job->reg_image.rcb_count = 2;
 	job->reg_image.rcb_descs[0].index =
 		RK_MPP_RKVENC2_MIN_REG_SIZE / sizeof(u32);
@@ -848,20 +848,20 @@ static void rk_mpp_rcb_trusted_extent_kunit(struct kunit *test)
 	regs = kunit_kcalloc(test, 8, sizeof(*regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 
-	hw->rcb_iova = 0x80000000;
-	hw->rcb_size = 0x200;
-	hw->rcb_count = 2;
+	hw->rcb.iova = 0x80000000;
+	hw->rcb.size = 0x200;
+	hw->rcb.count = 2;
 	job->client_type = RK_MPP_DEVICE_RKVENC;
 	job->reg_image.regs = regs;
 	job->reg_image.reg_words = 8;
 	job->reg_image.reg_bytes = 8 * sizeof(*regs);
 	job->reg_image.rcb_count = 3;
 
-	hw->rcb_descs[0] = (struct rk_mpp_rcb_desc) {
+	hw->rcb.descs[0] = (struct rk_mpp_rcb_desc) {
 		.index = 2,
 		.size = 0x180,
 	};
-	hw->rcb_descs[1] = (struct rk_mpp_rcb_desc) {
+	hw->rcb.descs[1] = (struct rk_mpp_rcb_desc) {
 		.index = 4,
 		.size = 0x100,
 	};
@@ -883,7 +883,7 @@ static void rk_mpp_rcb_trusted_extent_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job->reg_image.binding_count, 1U);
 
 	/* With enough room, the duplicate is ignored and consumes no extent. */
-	hw->rcb_size = 0x300;
+	hw->rcb.size = 0x300;
 	job->reg_image.binding_count = 0;
 	regs[2] = 0;
 	regs[4] = 0;
@@ -918,7 +918,7 @@ static void rk_mpp_rkvdec_rcb_width_gate_kunit(struct kunit *test)
 	rk_mpp_session_init(&session, NULL);
 	session.client_type = RK_MPP_DEVICE_RKVDEC;
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	hw->rcb_min_width = 1920;
+	hw->rcb.min_width = 1920;
 	job = rk_mpp_kunit_alloc_job(test, &session, hw);
 	job->client_type = RK_MPP_DEVICE_RKVDEC;
 
@@ -929,10 +929,10 @@ static void rk_mpp_rkvdec_rcb_width_gate_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_rkvdec_rcb_enabled(job));
 
 	job->codec_info[RK_MPP_DEC_INFO_WIDTH] = 0;
-	hw->rcb_min_width = 0;
+	hw->rcb.min_width = 0;
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_rkvdec_rcb_enabled(job));
 
-	hw->rcb_min_width = 1920;
+	hw->rcb.min_width = 1920;
 	job->client_type = RK_MPP_DEVICE_RKVENC;
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_rkvdec_rcb_enabled(job));
 }

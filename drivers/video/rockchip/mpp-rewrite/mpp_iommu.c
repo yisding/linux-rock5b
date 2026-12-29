@@ -55,7 +55,7 @@ int rk_mpp_dma_group_register(struct rk_mpp_hw *hw)
 	struct iommu_group *group;
 	int ret;
 
-	INIT_LIST_HEAD(&hw->dma_group_link);
+	INIT_LIST_HEAD(&hw->iommu.group_link);
 	group = iommu_group_get(hw->dev);
 	if (!group)
 		return 0;
@@ -79,8 +79,8 @@ int rk_mpp_dma_group_register(struct rk_mpp_hw *hw)
 			goto err_unlock;
 		}
 
-		hw->dma_group = dma_group;
-		list_add_tail(&hw->dma_group_link, &dma_group->members);
+		hw->iommu.group = dma_group;
+		list_add_tail(&hw->iommu.group_link, &dma_group->members);
 		dma_group->member_count++;
 		mutex_unlock(&srv->dma_group_lock);
 		iommu_group_put(group);
@@ -109,8 +109,8 @@ int rk_mpp_dma_group_register(struct rk_mpp_hw *hw)
 	dma_group->dma_domain = attached_domain;
 	dma_group->id = ++srv->dma_group_seq;
 	dma_group->member_count = 1;
-	hw->dma_group = dma_group;
-	list_add_tail(&hw->dma_group_link, &dma_group->members);
+	hw->iommu.group = dma_group;
+	list_add_tail(&hw->iommu.group_link, &dma_group->members);
 	list_add_tail(&dma_group->link, &srv->dma_groups);
 	mutex_unlock(&srv->dma_group_lock);
 
@@ -126,7 +126,7 @@ err_put_group:
 
 void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_dma_group *dma_group = hw->dma_group;
+	struct rk_mpp_dma_group *dma_group = hw->iommu.group;
 	struct rk_mpp_service *srv = hw->srv;
 	bool release = false;
 
@@ -134,11 +134,11 @@ void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw)
 		return;
 
 	mutex_lock(&srv->dma_group_lock);
-	if (!list_empty(&hw->dma_group_link)) {
-		list_del_init(&hw->dma_group_link);
+	if (!list_empty(&hw->iommu.group_link)) {
+		list_del_init(&hw->iommu.group_link);
 		dma_group->member_count--;
 	}
-	hw->dma_group = NULL;
+	hw->iommu.group = NULL;
 	if (!dma_group->member_count && !dma_group->isolated) {
 		list_del_init(&dma_group->link);
 		release = true;
@@ -162,7 +162,7 @@ void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw)
  */
 static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
 {
-	struct rk_mpp_dma_group *dma_group = hw->dma_group;
+	struct rk_mpp_dma_group *dma_group = hw->iommu.group;
 	struct rk_mpp_service *srv = hw->srv;
 	struct rk_mpp_hw *member;
 	int ret;
@@ -190,7 +190,7 @@ static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
 	 * translation. Existing jobs retain their resources until the empty
 	 * domain is attached; their timeout/removal paths can then finish them.
 	 */
-	list_for_each_entry(member, &dma_group->members, dma_group_link)
+	list_for_each_entry(member, &dma_group->members, iommu.group_link)
 		rk_mpp_hw_fail(member, error);
 
 	ret = iommu_attach_group(dma_group->isolate_domain,
@@ -204,8 +204,8 @@ static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
 	}
 
 	dma_group->isolated = true;
-	list_for_each_entry(member, &dma_group->members, dma_group_link)
-		WRITE_ONCE(member->terminally_stopped, true);
+	list_for_each_entry(member, &dma_group->members, iommu.group_link)
+		WRITE_ONCE(member->power.terminally_stopped, true);
 	mutex_unlock(&srv->dma_group_lock);
 
 	dev_crit(hw->dev,
@@ -256,8 +256,8 @@ int rk_mpp_hw_terminal_isolate(struct rk_mpp_hw *hw)
 	 * while a physical power-off has already destroyed coordinator state.
 	 * Do not invalidate that proof if a shared genpd is repowered later.
 	 */
-	if (READ_ONCE(hw->terminally_stopped) &&
-	    READ_ONCE(hw->terminal_power_drained))
+	if (READ_ONCE(hw->power.terminally_stopped) &&
+	    READ_ONCE(hw->power.terminally_drained))
 		return 0;
 
 	dma_ret = rk_mpp_dma_group_isolate(hw, -EIO);
@@ -268,9 +268,8 @@ int rk_mpp_hw_terminal_isolate(struct rk_mpp_hw *hw)
 	 * repower that domain later. Physical power-off is a terminal proof
 	 * only for coordinator devices which have no DMA group of their own.
 	 */
-	if ((!hw->dma_group && power_off) ||
-	    (hw->dma_group && !dma_ret)) {
-		WRITE_ONCE(hw->terminally_stopped, true);
+	if ((!hw->iommu.group && power_off) || (hw->iommu.group && !dma_ret)) {
+		WRITE_ONCE(hw->power.terminally_stopped, true);
 		return 0;
 	}
 
@@ -286,8 +285,8 @@ int rk_mpp_hw_terminal_isolate(struct rk_mpp_hw *hw)
  */
 void rk_mpp_iommu_flush(struct rk_mpp_hw *hw)
 {
-	if (hw->iommu_domain && hw->iommu_domain->ops)
-		iommu_flush_iotlb_all(hw->iommu_domain);
+	if (hw->iommu.domain && hw->iommu.domain->ops)
+		iommu_flush_iotlb_all(hw->iommu.domain);
 }
 
 /*
@@ -318,10 +317,10 @@ __rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw, struct rk_mpp_service *srv,
 {
 	int ret = 0;
 
-	if (!hw->iommu_domain)
+	if (!hw->iommu.domain)
 		return 0;
 
-	switch (hw->iommu_provider) {
+	switch (hw->iommu.provider) {
 	case RK_MPP_IOMMU_VSI:
 		ret = vsi_iommu_refresh(hw->dev);
 		break;
@@ -351,10 +350,10 @@ int rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw,
 	int ret = 0;
 
 	lockdep_assert_held(&hw->run_lock);
-	if (READ_ONCE(hw->terminally_stopped) ||
-	    READ_ONCE(hw->terminal_power_drained))
+	if (READ_ONCE(hw->power.terminally_stopped) ||
+	    READ_ONCE(hw->power.terminally_drained))
 		return 0;
-	if (!core_reset || hw->iommu_provider != RK_MPP_IOMMU_ROCKCHIP)
+	if (!core_reset || hw->iommu.provider != RK_MPP_IOMMU_ROCKCHIP)
 		return __rk_mpp_hw_refresh_iommu(hw, srv, core_reset);
 
 	/*
@@ -364,7 +363,7 @@ int rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw,
 	 * that attach; once it has run there is nothing left to restore.
 	 */
 	mutex_lock(&hw->srv->dma_group_lock);
-	if (!READ_ONCE(hw->terminally_stopped))
+	if (!READ_ONCE(hw->power.terminally_stopped))
 		ret = __rk_mpp_hw_refresh_iommu(hw, srv, true);
 	mutex_unlock(&hw->srv->dma_group_lock);
 
@@ -379,16 +378,15 @@ rk_mpp_iommu_find_fault_hw(struct list_head *fault_hws,
 	struct rk_mpp_hw *fallback = NULL;
 	struct rk_mpp_hw *hw;
 
-	list_for_each_entry(hw, fault_hws, fault_link) {
-		if (hw->iommu_domain != domain)
+	list_for_each_entry(hw, fault_hws, iommu.fault_link) {
+		if (hw->iommu.domain != domain)
 			continue;
 
 		if (!fallback)
 			fallback = hw;
-		if (iommu_dev &&
-		    (hw->dev == iommu_dev ||
-		     (iommu_dev->of_node &&
-		      hw->iommu_node == iommu_dev->of_node)))
+		if (iommu_dev && (hw->dev == iommu_dev || (iommu_dev->of_node &&
+							   hw->iommu.node ==
+							   iommu_dev->of_node)))
 			return hw;
 	}
 
@@ -453,8 +451,8 @@ int rk_mpp_iommu_register_fault_handler(struct rk_mpp_hw *hw)
 	unsigned long flags;
 	int ret;
 
-	hw->iommu_domain = iommu_get_domain_for_dev(hw->dev);
-	if (!hw->iommu_domain)
+	hw->iommu.domain = iommu_get_domain_for_dev(hw->dev);
+	if (!hw->iommu.domain)
 		return 0;
 
 	/*
@@ -463,27 +461,27 @@ int rk_mpp_iommu_register_fault_handler(struct rk_mpp_hw *hw)
 	 * callable, including a pending-fault replay performed by the setter.
 	 */
 	spin_lock_irqsave(&srv->fault_lock, flags);
-	list_add_tail(&hw->fault_link, &srv->fault_hws);
+	list_add_tail(&hw->iommu.fault_link, &srv->fault_hws);
 	spin_unlock_irqrestore(&srv->fault_lock, flags);
 
-	WRITE_ONCE(hw->iommu_provider, RK_MPP_IOMMU_ROCKCHIP);
+	WRITE_ONCE(hw->iommu.provider, RK_MPP_IOMMU_ROCKCHIP);
 	ret = rockchip_iommu_set_fault_handler(hw->dev,
 					       rk_mpp_iommu_fault_handler, srv);
 	if (ret == -ENODEV) {
-		WRITE_ONCE(hw->iommu_provider, RK_MPP_IOMMU_VSI);
+		WRITE_ONCE(hw->iommu.provider, RK_MPP_IOMMU_VSI);
 		ret = vsi_iommu_set_fault_handler(hw->dev,
 						  rk_mpp_iommu_fault_handler,
 						  srv);
 	}
 	if (ret) {
-		WRITE_ONCE(hw->iommu_provider, RK_MPP_IOMMU_NONE);
+		WRITE_ONCE(hw->iommu.provider, RK_MPP_IOMMU_NONE);
 		spin_lock_irqsave(&srv->fault_lock, flags);
-		list_del_init(&hw->fault_link);
+		list_del_init(&hw->iommu.fault_link);
 		spin_unlock_irqrestore(&srv->fault_lock, flags);
 		return dev_err_probe(hw->dev, ret,
 				     "no supported unregisterable IOMMU fault handler\n");
 	}
-	hw->iommu_fault_handler_registered = true;
+	hw->iommu.handler_registered = true;
 
 	return 0;
 }
@@ -493,11 +491,11 @@ rk_mpp_iommu_unregister_fault_handler(struct rk_mpp_hw *hw,
 				      bool dma_quiesced)
 {
 	struct rk_mpp_service *srv = hw->srv;
-	enum rk_mpp_iommu_provider provider = hw->iommu_provider;
+	enum rk_mpp_iommu_provider provider = hw->iommu.provider;
 	unsigned long flags;
 	int ret;
 
-	if (!hw->iommu_fault_handler_registered)
+	if (!hw->iommu.handler_registered)
 		return 0;
 
 	/*
@@ -533,25 +531,25 @@ rk_mpp_iommu_unregister_fault_handler(struct rk_mpp_hw *hw,
 	}
 
 	spin_lock_irqsave(&srv->fault_lock, flags);
-	if (!list_empty(&hw->fault_link))
-		list_del_init(&hw->fault_link);
+	if (!list_empty(&hw->iommu.fault_link))
+		list_del_init(&hw->iommu.fault_link);
 	spin_unlock_irqrestore(&srv->fault_lock, flags);
 
 	flush_work(&hw->iommu_fault_work);
 	if (provider == RK_MPP_IOMMU_VSI && dma_quiesced)
 		vsi_iommu_clear_fault(hw->dev);
-	WRITE_ONCE(hw->iommu_provider, RK_MPP_IOMMU_NONE);
-	hw->iommu_fault_handler_registered = false;
+	WRITE_ONCE(hw->iommu.provider, RK_MPP_IOMMU_NONE);
+	hw->iommu.handler_registered = false;
 
 	return 0;
 }
 
 int rk_mpp_iommu_sync_registered_handler(struct rk_mpp_hw *hw)
 {
-	if (!hw->iommu_fault_handler_registered)
+	if (!hw->iommu.handler_registered)
 		return 0;
 
-	switch (READ_ONCE(hw->iommu_provider)) {
+	switch (READ_ONCE(hw->iommu.provider)) {
 	case RK_MPP_IOMMU_ROCKCHIP:
 		return rockchip_iommu_sync_fault_handler(hw->dev);
 	case RK_MPP_IOMMU_VSI:

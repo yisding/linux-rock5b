@@ -2,7 +2,61 @@
 #ifndef __MPP_TOPOLOGY_H__
 #define __MPP_TOPOLOGY_H__
 
-#include "mpp.h"
+/*
+ * Part of mpp.h: struct rk_mpp_hw and struct rk_mpp_service contain structures
+ * from here by value.
+ */
+#ifndef __MPP_H__
+#error "include mpp.h instead"
+#endif
+
+#define RK_MPP_MAX_CLUSTERS		4
+
+/*
+ * Stable construction-time view of one explicit CCU topology. The service
+ * owns these slots and their OF-node references; hardware members only borrow
+ * the cluster pointer. Topology publication remains under service hw_lock.
+ * The existing coordinator ccu_recovery_lock remains the provisional
+ * transition lock until all admission and recovery callers migrate together.
+ *
+ * Reset domains and DMA groups deliberately remain separate owners. The
+ * explicit CCU identity currently gives every member one construction-time
+ * reset authority; DMA-group and IOMMU-domain relationships remain on the
+ * member records, so the cluster does not claim those groupings are identical.
+ */
+struct rk_mpp_cluster {
+	struct device_node *node;
+	struct list_head members;
+	struct rk_mpp_hw *coordinator;
+	struct rk_mpp_reset_domain *reset_domain;
+	enum rk_mpp_device_type member_type;
+	u32 member_count;
+	u32 core_count;
+};
+
+/**
+ * struct rk_mpp_hw_admit - may this core get work, and who still uses it
+ * @link: in srv->hw_list; srv->hw_lock
+ * @refs: probe holds one, and every job that selected the core
+ * @released: @refs reached zero, remove may go on
+ * @online: bound and not going away; written under srv->hw_lock
+ * @failed: a reset or an IOMMU restore failed; never cleared
+ * @queued: jobs that wait for this core
+ * @cluster: the cores with the same coordinator, or NULL
+ * @cluster_link: in @cluster->members
+ *
+ * @online and @failed are read without a lock, by rk_mpp_hw_usable().
+ */
+struct rk_mpp_hw_admit {
+	struct list_head link;
+	refcount_t refs;
+	struct completion released;
+	bool online;
+	bool failed;
+	atomic_t queued;
+	struct rk_mpp_cluster *cluster;
+	struct list_head cluster_link;
+};
 
 bool rk_mpp_hw_is_coordinator(const struct rk_mpp_hw *hw);
 int rk_mpp_cluster_validate_ccu(const struct rk_mpp_cluster *cluster,

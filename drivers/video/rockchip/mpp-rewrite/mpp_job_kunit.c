@@ -89,10 +89,10 @@ rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, uninstalled_hw);
 	terminal_hw = kunit_kzalloc(test, sizeof(*terminal_hw), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, terminal_hw);
-	refcount_set(&uninstalled_hw->refs, 1);
-	refcount_set(&terminal_hw->refs, 1);
-	init_completion(&uninstalled_hw->released);
-	init_completion(&terminal_hw->released);
+	refcount_set(&uninstalled_hw->admit.refs, 1);
+	refcount_set(&terminal_hw->admit.refs, 1);
+	init_completion(&uninstalled_hw->admit.released);
+	init_completion(&terminal_hw->admit.released);
 
 	uninstalled_job = rk_mpp_kunit_alloc_job(test, &session, NULL);
 	uninstalled = uninstalled_job->current_activation;
@@ -102,7 +102,7 @@ rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test,
 			    uninstalled->selected_hw,
 			    NULL);
-	KUNIT_EXPECT_TRUE(test, completion_done(&uninstalled_hw->released));
+	KUNIT_EXPECT_TRUE(test, completion_done(&uninstalled_hw->admit.released));
 	/* A second exact cleanup is a count-neutral completion/abort race. */
 	released = rk_mpp_activation_release_selected_hw(uninstalled);
 	KUNIT_EXPECT_TRUE(test, released);
@@ -134,7 +134,7 @@ rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 		RK_MPP_ACTIVATION_CLOSURE_RETIRED;
 	released = rk_mpp_activation_release_selected_hw(terminal);
 	KUNIT_ASSERT_TRUE(test, released);
-	KUNIT_EXPECT_TRUE(test, completion_done(&terminal_hw->released));
+	KUNIT_EXPECT_TRUE(test, completion_done(&terminal_hw->admit.released));
 }
 
 static void rk_mpp_job_hw_pin_kunit(struct kunit *test)
@@ -151,17 +151,17 @@ static void rk_mpp_job_hw_pin_kunit(struct kunit *test)
 
 	pinned = rk_mpp_job_get_hw(job);
 	KUNIT_ASSERT_PTR_EQ(test, pinned, hw);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 2);
 
 	released = rk_mpp_activation_release_selected_hw(job->current_activation);
 	KUNIT_ASSERT_TRUE(test, released);
 	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, NULL);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
-	KUNIT_EXPECT_FALSE(test, completion_done(&hw->released));
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 1);
+	KUNIT_EXPECT_FALSE(test, completion_done(&hw->admit.released));
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_get_hw(job), NULL);
 
 	rk_mpp_hw_put(pinned);
-	KUNIT_EXPECT_TRUE(test, completion_done(&hw->released));
+	KUNIT_EXPECT_TRUE(test, completion_done(&hw->admit.released));
 }
 
 static struct kunit_case rk_mpp_job_test_cases[] = {

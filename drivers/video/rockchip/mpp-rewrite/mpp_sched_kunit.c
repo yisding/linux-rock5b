@@ -19,19 +19,19 @@ static void rk_mpp_scheduler_skips_recovery_failed_kunit(struct kunit *test)
 	hw = rk_mpp_kunit_alloc_hw(test, false);
 	job = rk_mpp_kunit_alloc_job(test, session, hw);
 
-	hw->online = true;
-	hw->recovery_failed = true;
+	hw->admit.online = true;
+	hw->admit.failed = true;
 	list_add_tail(&job->sched_link, &srv->queued_jobs);
-	atomic_set(&hw->queued_job_count, 1);
+	atomic_set(&hw->admit.queued, 1);
 	atomic_set(&srv->counters.queued_job_count, 1);
 
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), NULL);
 	KUNIT_EXPECT_FALSE(test, list_empty(&srv->queued_jobs));
 
-	hw->recovery_failed = false;
+	hw->admit.failed = false;
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), job);
 	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
-	KUNIT_EXPECT_EQ(test, atomic_read(&hw->queued_job_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&hw->admit.queued), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);
 }
 
@@ -63,13 +63,13 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 
 	session_a->client_type = RK_MPP_DEVICE_RKVDEC;
 	session_b->client_type = RK_MPP_DEVICE_RKVDEC;
-	busy_hw->online = true;
+	busy_hw->admit.online = true;
 	active->current_activation->generation = 1;
 	active->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&busy_hw->active_ref,
 						    active->current_activation));
-	idle_hw->online = true;
+	idle_hw->admit.online = true;
 
 	job1->client_type = RK_MPP_DEVICE_RKVDEC;
 	job2->client_type = RK_MPP_DEVICE_RKVDEC;
@@ -77,8 +77,8 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	list_add_tail(&job1->sched_link, &srv->queued_jobs);
 	list_add_tail(&job2->sched_link, &srv->queued_jobs);
 	list_add_tail(&other->sched_link, &srv->queued_jobs);
-	atomic_set(&busy_hw->queued_job_count, 1);
-	atomic_set(&idle_hw->queued_job_count, 2);
+	atomic_set(&busy_hw->admit.queued, 1);
+	atomic_set(&idle_hw->admit.queued, 2);
 	atomic_set(&srv->counters.queued_job_count, 3);
 
 	/*
@@ -149,14 +149,14 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	other->dev = other_dev;
 	other->match = &rk_mpp_rkvenc2_core;
 	other->core_id = 1;
-	other->online = true;
-	list_add_tail(&other->link, &srv->hw_list);
+	other->admit.online = true;
+	list_add_tail(&other->admit.link, &srv->hw_list);
 
 	original->dev = map_dev;
 	original->match = &rk_mpp_rkvenc2_core;
 	original->core_id = 0;
-	original->online = true;
-	list_add_tail(&original->link, &srv->hw_list);
+	original->admit.online = true;
+	list_add_tail(&original->admit.link, &srv->hw_list);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), -ENODEV);
 	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, NULL);
@@ -168,15 +168,15 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, released);
 	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, NULL);
 
-	original->online = false;
+	original->admit.online = false;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), -ENODEV);
 	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, NULL);
 
 	rebound->dev = map_dev;
 	rebound->match = &rk_mpp_rkvenc2_core;
 	rebound->core_id = 2;
-	rebound->online = true;
-	list_add_tail(&rebound->link, &srv->hw_list);
+	rebound->admit.online = true;
+	list_add_tail(&rebound->admit.link, &srv->hw_list);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), 0);
 	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, rebound);
@@ -222,7 +222,7 @@ static void rk_mpp_job_queue_current_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, list_empty(&srv->queued_jobs));
 	KUNIT_EXPECT_EQ(test, session->active_job_count, 1U);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&hw->queued_job_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&hw->admit.queued), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 3);
 
 	list_del_init(&job->session_link);

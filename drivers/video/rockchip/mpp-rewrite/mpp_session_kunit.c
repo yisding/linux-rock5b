@@ -40,7 +40,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	rk_mpp_session_init(&session, srv);
 	hw->srv = srv;
 	/* One selected-core reference per job. */
-	refcount_set(&hw->refs, 2);
+	refcount_set(&hw->admit.refs, 2);
 
 	queued = rk_mpp_kunit_alloc_job(test, &session, hw);
 	active = rk_mpp_kunit_alloc_job(test, &session, hw);
@@ -50,7 +50,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	refcount_set(&queued->refs, 3);
 	list_add_tail(&queued->session_link, &session.active_jobs);
 	list_add_tail(&queued->sched_link, &srv->queued_jobs);
-	atomic_set(&hw->queued_job_count, 1);
+	atomic_set(&hw->admit.queued, 1);
 	atomic_set(&srv->counters.queued_job_count, 1);
 
 	/*
@@ -79,7 +79,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&queued->refs), 1);
 	KUNIT_EXPECT_PTR_EQ(test, queued->current_activation->selected_hw,
 			    NULL);
-	KUNIT_EXPECT_EQ(test, atomic_read(&hw->queued_job_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&hw->admit.queued), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.aborted_job_count), 2);
 
@@ -94,8 +94,8 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 			(enum rk_mpp_job_state)RK_MPP_JOB_ACTIVE);
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
 	KUNIT_EXPECT_PTR_EQ(test, active->current_activation->selected_hw, hw);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
-	KUNIT_EXPECT_FALSE(test, completion_done(&hw->released));
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 1);
+	KUNIT_EXPECT_FALSE(test, completion_done(&hw->admit.released));
 
 	/*
 	 * Give the core an identity and the service an event ring, so the
@@ -127,8 +127,8 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
 	KUNIT_EXPECT_PTR_EQ(test, active->current_activation->selected_hw,
 			    NULL);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 0);
-	KUNIT_EXPECT_TRUE(test, completion_done(&hw->released));
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&hw->admit.released));
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_session_poll_job(&session,
 						MPP_FLAGS_POLL_NON_BLOCK),
@@ -189,7 +189,7 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 	INIT_LIST_HEAD(&queued->rkvdec_ccu_node);
 	list_add_tail(&queued->session_link, &session.active_jobs);
 	list_add_tail(&queued->sched_link, &srv->queued_jobs);
-	atomic_set(&hw->queued_job_count, 1);
+	atomic_set(&hw->admit.queued, 1);
 	atomic_set(&srv->counters.queued_job_count, 1);
 
 	/*
@@ -220,7 +220,7 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, queued->result, -ECANCELED);
 	KUNIT_EXPECT_EQ(test, refcount_read(&queued->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&hw->queued_job_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&hw->admit.queued), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.aborted_job_count), 2);
 
@@ -276,7 +276,7 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 
 	hw->dev = dev;
 	hw->srv = srv;
-	hw->terminally_stopped = true;
+	hw->power.terminally_stopped = true;
 
 	import->fd = 9;
 	refcount_set(&import->refs, 3);
@@ -316,7 +316,7 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&session->active_jobs));
 	KUNIT_EXPECT_EQ(test, session->active_job_count, 0U);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.activation, NULL);
-	KUNIT_EXPECT_TRUE(test, completion_done(&hw->released));
+	KUNIT_EXPECT_TRUE(test, completion_done(&hw->admit.released));
 	KUNIT_EXPECT_EQ(test, refcount_read(&session->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 1);
 

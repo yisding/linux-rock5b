@@ -35,12 +35,12 @@ rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(struct rk_mpp_service *srv,
 	if (!rk_mpp_rkvdec2_hard_ccu_enabled(core))
 		return true;
 
-	list_for_each_entry(hw, &srv->hw_list, link) {
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (!rk_mpp_hw_usable(hw) || hw == core ||
 		    hw->ccu_node != core->ccu_node)
 			continue;
 		if (!rk_mpp_rkvdec2_hard_ccu_enabled(hw) ||
-		    hw->iommu_domain != core->iommu_domain)
+		    hw->iommu.domain != core->iommu.domain)
 			return false;
 	}
 
@@ -66,8 +66,8 @@ rk_mpp_activation_free_unpublished(struct rk_mpp_activation *activation)
 	if (!activation)
 		return;
 	if (WARN_ON_ONCE(!list_empty(&activation->job_link) ||
-			 activation->selected_hw || activation->slot_state !=
-			 RK_MPP_ACTIVATION_UNINSTALLED ||
+			 activation->selected_hw ||
+			 activation->slot_state != RK_MPP_ACTIVATION_UNINSTALLED ||
 			 activation->transition_reason != RK_MPP_END_NONE ||
 			 !rk_mpp_activation_closure_pristine(activation) ||
 			 !rk_mpp_activation_refs_released(activation)))
@@ -136,7 +136,7 @@ static void rk_mpp_rkvdec2_fix_core_rcb_regs(struct rk_mpp_hw *hw)
 	u32 irq_val;
 	u32 i;
 
-	if (!hw || !hw->rcb_size || !hw->rcb_count ||
+	if (!hw || !hw->rcb.size || !hw->rcb.count ||
 	    !rk_mpp_rkvdec2_link_regs_ready(hw, info))
 		return;
 
@@ -145,21 +145,20 @@ static void rk_mpp_rkvdec2_fix_core_rcb_regs(struct rk_mpp_hw *hw)
 	if (irq_val & RK_MPP_RKVDEC_LINK_FIX_RCB)
 		return;
 
-	for (i = 0; i < hw->rcb_count; i++) {
-		const struct rk_mpp_rcb_desc *desc = &hw->rcb_descs[i];
+	for (i = 0; i < hw->rcb.count; i++) {
+		const struct rk_mpp_rcb_desc *desc = &hw->rcb.descs[i];
 		u32 reg_offset;
 		u32 next_offset;
 
-		if (check_add_overflow(rcb_offset, desc->size,
-				       &next_offset) ||
-		    next_offset > hw->rcb_size)
+		if (check_add_overflow(rcb_offset, desc->size, &next_offset) ||
+		    next_offset > hw->rcb.size)
 			return;
 		if (check_mul_overflow(desc->index, (u32)sizeof(u32),
 				       &reg_offset) ||
 		    !rk_mpp_hw_reg_range_valid(hw, 0, reg_offset,
 					       sizeof(u32)))
 			return;
-		if (check_add_overflow(hw->rcb_iova,
+		if (check_add_overflow(hw->rcb.iova,
 				       (dma_addr_t)rcb_offset, &rcb_iova))
 			return;
 
@@ -419,7 +418,7 @@ rk_mpp_cluster_remove_ccu_job(struct rk_mpp_cluster *cluster,
 		return true;
 	WARN_ON_ONCE(rk_mpp_cluster_validate_ccu(cluster, ccu));
 	WARN_ON_ONCE(!job->current_activation->selected_hw ||
-		     READ_ONCE(job->current_activation->selected_hw->cluster) != cluster);
+		     READ_ONCE(job->current_activation->selected_hw->admit.cluster) != cluster);
 
 	spin_lock_irqsave(&ccu->lock, flags);
 	list_del_init(&job->rkvdec_ccu_node);
@@ -494,7 +493,7 @@ void rk_mpp_rkvdec2_release_link_table(struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
-	struct rk_mpp_cluster *cluster = ccu ? READ_ONCE(ccu->cluster) : NULL;
+	struct rk_mpp_cluster *cluster = ccu ? READ_ONCE(ccu->admit.cluster) : NULL;
 	unsigned long flags;
 	bool ccu_empty = true;
 
@@ -511,13 +510,13 @@ void rk_mpp_rkvdec2_release_link_table(struct rk_mpp_job *job)
 		 * window is no longer accessible -- and it is already stopped,
 		 * which is exactly what this write would assert.  Mirror the
 		 * guard rk_mpp_rkvdec2_force_stop_ccu() applies before its own
-		 * MMIO.  power_count is defence in depth: every job that sets
+		 * MMIO.  power.count is defence in depth: every job that sets
 		 * rkvdec_ccu_started holds a coordinator power reference until
 		 * after this point.
 		 */
-		if (ccu_empty && !READ_ONCE(ccu->terminally_stopped) &&
-		    !READ_ONCE(ccu->terminal_power_drained) &&
-		    atomic_read(&ccu->power_count) > 0 &&
+		if (ccu_empty && !READ_ONCE(ccu->power.terminally_stopped) &&
+		    !READ_ONCE(ccu->power.terminally_drained) &&
+		    atomic_read(&ccu->power.count) > 0 &&
 		    rk_mpp_rkvdec2_ccu_regs_ready(ccu))
 			writel_relaxed(0,
 				       ccu->regs[0] +
@@ -587,9 +586,8 @@ static int rk_mpp_rkvdec2_reserve_link_table(struct rk_mpp_job *job)
 	index = find_first_zero_bit(hw->rkvdec_link_used,
 				    hw->rkvdec_link_capacity);
 	if (index < hw->rkvdec_link_capacity &&
-	    find_next_zero_bit(hw->rkvdec_link_used,
-			       hw->rkvdec_link_capacity, index + 1) <
-			       hw->rkvdec_link_capacity)
+	    find_next_zero_bit(hw->rkvdec_link_used, hw->rkvdec_link_capacity,
+			       index + 1) < hw->rkvdec_link_capacity)
 		set_bit(index, hw->rkvdec_link_used);
 	else
 		index = hw->rkvdec_link_capacity;
@@ -819,10 +817,10 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 	    !successor || successor->job != job || !group || !token ||
 	    !rk_mpp_activation_ref_empty(&token->ref) || !group->quiesced ||
 	    !group->reusable || successor->selected_hw ||
-	    !list_empty(&successor->job_link) || successor->slot_state !=
-	    RK_MPP_ACTIVATION_UNINSTALLED || old->resource_state !=
-	    RK_MPP_ACTIVATION_RESOURCES_OWNED || successor->resource_state !=
-	    RK_MPP_ACTIVATION_RESOURCES_PRISTINE ||
+	    !list_empty(&successor->job_link) ||
+	    successor->slot_state != RK_MPP_ACTIVATION_UNINSTALLED ||
+	    old->resource_state != RK_MPP_ACTIVATION_RESOURCES_OWNED ||
+	    successor->resource_state != RK_MPP_ACTIVATION_RESOURCES_PRISTINE ||
 	    memchr_inv(&successor->resources, 0,
 		       sizeof(successor->resources)) ||
 	    successor->transition_reason != RK_MPP_END_NONE ||
@@ -901,14 +899,15 @@ rk_mpp_activation_finish_retry_locked(struct rk_mpp_hw *hw,
 
 	lockdep_assert_held(&hw->lock);
 	if (!job || !core || !rk_mpp_activation_ref_valid(&token->ref) ||
-	    old->generation != token->ref.generation || old->selected_hw !=
-	    hw || list_empty(&old->job_link) || old ==
-	    READ_ONCE(job->current_activation) || old ==
-	    rk_mpp_hw_active_activation_locked(hw) || old->slot_state !=
-	    RK_MPP_ACTIVATION_SUPERSEDED || old->transition_reason !=
-	    RK_MPP_END_RETRY_REPLACED || old->closure.state !=
-	    RK_MPP_ACTIVATION_CLOSURE_PENDING || !old->closure.group.valid ||
-	    old->closure.group.status || !old->closure.group.result.quiesced ||
+	    old->generation != token->ref.generation ||
+	    old->selected_hw != hw || list_empty(&old->job_link) ||
+	    old == READ_ONCE(job->current_activation) ||
+	    old == rk_mpp_hw_active_activation_locked(hw) ||
+	    old->slot_state != RK_MPP_ACTIVATION_SUPERSEDED ||
+	    old->transition_reason != RK_MPP_END_RETRY_REPLACED ||
+	    old->closure.state != RK_MPP_ACTIVATION_CLOSURE_PENDING ||
+	    !old->closure.group.valid || old->closure.group.status ||
+	    !old->closure.group.result.quiesced ||
 	    !old->closure.group.result.reusable || old->closure.core.valid)
 		return false;
 
@@ -1002,8 +1001,8 @@ static int
 rk_mpp_cluster_dma_set_add(struct rk_mpp_cluster_dma_set *set,
 			   struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_dma_group *group = READ_ONCE(hw->dma_group);
-	struct iommu_domain *domain = READ_ONCE(hw->iommu_domain);
+	struct rk_mpp_dma_group *group = READ_ONCE(hw->iommu.group);
+	struct iommu_domain *domain = READ_ONCE(hw->iommu.domain);
 	u32 i;
 
 	if (!domain)
@@ -1014,7 +1013,7 @@ rk_mpp_cluster_dma_set_add(struct rk_mpp_cluster_dma_set *set,
 	for (i = 0; i < set->count; i++) {
 		if (set->groups[i] != group)
 			continue;
-		if (set->owners[i]->iommu_provider != hw->iommu_provider)
+		if (set->owners[i]->iommu.provider != hw->iommu.provider)
 			return -EXDEV;
 		return 0;
 	}
@@ -1075,7 +1074,7 @@ rk_mpp_cluster_refresh_dma_group(const struct rk_mpp_cluster_reset_request *requ
 	for (i = 0; i < request->count; i++) {
 		struct rk_mpp_hw *hw = request->cores[i].hw;
 
-		if (hw == owner || READ_ONCE(hw->dma_group) != group)
+		if (hw == owner || READ_ONCE(hw->iommu.group) != group)
 			continue;
 		ret = __rk_mpp_hw_refresh_iommu(hw, NULL, true);
 		if (ret) {
@@ -1105,12 +1104,12 @@ rk_mpp_cluster_refresh_dma(const struct rk_mpp_cluster_reset_request *request,
 		int ret;
 
 		mutex_lock(&owner->srv->dma_group_lock);
-		if (READ_ONCE(owner->dma_group) != group ||
-		    READ_ONCE(owner->iommu_domain) !=
+		if (READ_ONCE(owner->iommu.group) != group ||
+		    READ_ONCE(owner->iommu.domain) !=
 			    READ_ONCE(group->dma_domain) ||
 		    READ_ONCE(group->isolated) ||
-		    READ_ONCE(owner->terminally_stopped) ||
-		    READ_ONCE(owner->terminal_power_drained)) {
+		    READ_ONCE(owner->power.terminally_stopped) ||
+		    READ_ONCE(owner->power.terminally_drained)) {
 			mutex_unlock(&owner->srv->dma_group_lock);
 			*failed_hw = owner;
 			return -EIO;
@@ -1168,7 +1167,7 @@ int rk_mpp_cluster_start_ccu_job(struct rk_mpp_job *job)
 		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
-	struct rk_mpp_cluster *cluster = ccu ? READ_ONCE(ccu->cluster) : NULL;
+	struct rk_mpp_cluster *cluster = ccu ? READ_ONCE(ccu->admit.cluster) : NULL;
 	void __iomem *ccu_regs;
 	u32 ccu_en;
 	u32 i;
@@ -1381,7 +1380,7 @@ int
 rk_mpp_rkvdec2_restart_ccu_unfinished_jobs(struct rk_mpp_hw *ccu,
 					   const struct rk_mpp_cluster_recovery_result *group)
 {
-	struct rk_mpp_cluster *cluster = READ_ONCE(ccu->cluster);
+	struct rk_mpp_cluster *cluster = READ_ONCE(ccu->admit.cluster);
 	struct rk_mpp_activation **successors;
 	struct rk_mpp_job **jobs;
 	u32 count;
@@ -1440,7 +1439,7 @@ u32 rk_mpp_rkvdec2_drain_ccu_done_jobs(struct rk_mpp_hw *ccu)
 	const struct rk_mpp_rkvdec2_link_info *link_info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_job *job;
-	struct rk_mpp_cluster *cluster = READ_ONCE(ccu->cluster);
+	struct rk_mpp_cluster *cluster = READ_ONCE(ccu->admit.cluster);
 	u32 completed = 0;
 
 	while ((job = rk_mpp_cluster_first_done_job(cluster, ccu))) {
@@ -1629,7 +1628,7 @@ static int rk_mpp_rkvdec2_poll_reset_bus_idle(struct rk_mpp_hw *hw)
 	void __iomem *debug;
 	u32 value;
 
-	if (atomic_read(&hw->power_count) <= 0 ||
+	if (atomic_read(&hw->power.count) <= 0 ||
 	    !rk_mpp_hw_reg_range_valid(hw, 0,
 				       RK_MPP_RKVDEC_DEBUG_INT_BASE,
 				       sizeof(u32)))
@@ -1656,20 +1655,20 @@ rk_mpp_cluster_reset_valid_locked(struct rk_mpp_reset_domain *domain,
 
 	lockdep_assert_held(&request->ccu->ccu_recovery_lock);
 	lockdep_assert_held(&request->ccu->run_lock);
-	cluster = READ_ONCE(request->ccu->cluster);
+	cluster = READ_ONCE(request->ccu->admit.cluster);
 	if (cluster != request->cluster ||
 	    READ_ONCE(cluster->coordinator) != request->ccu ||
 	    READ_ONCE(cluster->reset_domain) != domain ||
-	    READ_ONCE(request->ccu->reset_domain) != domain ||
-	    list_empty(&request->ccu->reset_domain_link))
+	    READ_ONCE(request->ccu->power.reset_domain) != domain ||
+	    list_empty(&request->ccu->power.reset_domain_link))
 		return -EXDEV;
 
 	for (i = 0; i < request->count; i++) {
 		struct rk_mpp_hw *hw = request->cores[i].hw;
 
-		if (!hw || READ_ONCE(hw->cluster) != cluster ||
-		    READ_ONCE(hw->reset_domain) != domain ||
-		    list_empty(&hw->reset_domain_link))
+		if (!hw || READ_ONCE(hw->admit.cluster) != cluster ||
+		    READ_ONCE(hw->power.reset_domain) != domain ||
+		    list_empty(&hw->power.reset_domain_link))
 			return -EXDEV;
 	}
 
@@ -1703,7 +1702,7 @@ rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
 	if (ret)
 		return ret;
 
-	domain = READ_ONCE(ccu->reset_domain);
+	domain = READ_ONCE(ccu->power.reset_domain);
 	result->epoch = domain->reset_domain_epoch;
 	for (i = 0; i < request->count; i++) {
 		struct rk_mpp_hw *hw = request->cores[i].hw;
@@ -1716,12 +1715,12 @@ rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
 		struct rk_mpp_hw *hw = core->hw;
 
 		core->reset_assert_ret = -ENODEV;
-		core->reset_attempted = !READ_ONCE(hw->terminally_stopped);
+		core->reset_attempted = !READ_ONCE(hw->power.terminally_stopped);
 		if (!core->reset_attempted)
 			continue;
-		if (hw->resets) {
+		if (hw->power.resets) {
 			atomic_inc(&hw->srv->counters.reset_count);
-			atomic_inc(&hw->reset_pulse_active);
+			atomic_inc(&hw->power.reset_pulse_active);
 			core->reset_pulse_active = true;
 			core->reset_assert_ret = rk_mpp_reset_domain_assert(hw);
 			core->reset_asserted = !core->reset_assert_ret;
@@ -1730,9 +1729,9 @@ rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
 			transaction_error = core->reset_assert_ret;
 	}
 
-	if (ccu->resets) {
+	if (ccu->power.resets) {
 		atomic_inc(&ccu->srv->counters.reset_count);
-		atomic_inc(&ccu->reset_pulse_active);
+		atomic_inc(&ccu->power.reset_pulse_active);
 		ccu_pulse_active = true;
 		result->ccu_assert_ret = rk_mpp_reset_domain_assert(ccu);
 		result->ccu_reset_asserted = !result->ccu_assert_ret;
@@ -1746,14 +1745,14 @@ rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
 		struct rk_mpp_hw *hw = core->hw;
 
 		if (!core->reset_asserted ||
-		    READ_ONCE(hw->terminally_stopped))
+		    READ_ONCE(hw->power.terminally_stopped))
 			continue;
 		core->reset_deassert_ret = rk_mpp_reset_domain_deassert(hw);
 		if (core->reset_deassert_ret && !transaction_error)
 			transaction_error = core->reset_deassert_ret;
 	}
 	if (result->ccu_reset_asserted &&
-	    !READ_ONCE(ccu->terminally_stopped)) {
+	    !READ_ONCE(ccu->power.terminally_stopped)) {
 		result->ccu_deassert_ret = rk_mpp_reset_domain_deassert(ccu);
 		if (result->ccu_deassert_ret && !transaction_error)
 			transaction_error = result->ccu_deassert_ret;
@@ -1763,12 +1762,12 @@ rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
 		struct rk_mpp_rkvdec2_stop_core *core = &request->cores[i];
 
 		if (core->reset_pulse_active) {
-			atomic_dec(&core->hw->reset_pulse_active);
+			atomic_dec(&core->hw->power.reset_pulse_active);
 			core->reset_pulse_active = false;
 		}
 	}
 	if (ccu_pulse_active)
-		atomic_dec(&ccu->reset_pulse_active);
+		atomic_dec(&ccu->power.reset_pulse_active);
 	rk_mpp_reset_domain_finish(ccu, transaction_error);
 
 	return 0;
@@ -1825,7 +1824,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 	}
 	lockdep_assert_held(&ccu->ccu_recovery_lock);
 
-	cluster = READ_ONCE(ccu->cluster);
+	cluster = READ_ONCE(ccu->admit.cluster);
 	if (rk_mpp_cluster_validate_ccu(cluster, ccu)) {
 		result->reset_error = -EXDEV;
 		return -EXDEV;
@@ -1861,8 +1860,8 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 	 * coordinator power proof without touching registers. CCU-local state
 	 * alone is never an aggregate proof for the shared chain.
 	 */
-	if (READ_ONCE(ccu->terminal_power_drained) ||
-	    READ_ONCE(ccu->terminally_stopped)) {
+	if (READ_ONCE(ccu->power.terminally_drained) ||
+	    READ_ONCE(ccu->power.terminally_stopped)) {
 		int ret;
 
 		mutex_lock(&ccu->run_lock);
@@ -1883,8 +1882,8 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 			terminal_ret = ret;
 		result->dma_group_isolation_count =
 			rk_mpp_cluster_isolated_dma_count(&dma_set);
-		if (!terminal_ret && result->dma_group_isolation_count !=
-					     result->dma_group_count)
+		if (!terminal_ret &&
+		    result->dma_group_isolation_count != result->dma_group_count)
 			terminal_ret = -EIO;
 		result->isolation_error = terminal_ret;
 		if (!terminal_ret)
@@ -1935,7 +1934,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 	for (i = 0; i < count; i++) {
 		struct rk_mpp_hw *hw = cores[i].hw;
 
-		if (READ_ONCE(hw->terminally_stopped))
+		if (READ_ONCE(hw->power.terminally_stopped))
 			continue;
 		cores[i].bus_ret = rk_mpp_rkvdec2_poll_reset_bus_idle(hw);
 	}
@@ -1958,7 +1957,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 		for (i = 0; i < count; i++) {
 			struct rk_mpp_hw *hw = cores[i].hw;
 
-			if (!READ_ONCE(hw->terminally_stopped))
+			if (!READ_ONCE(hw->power.terminally_stopped))
 				rk_mpp_hw_fail(hw, group_reset_ret);
 		}
 		rk_mpp_hw_fail(ccu, group_reset_ret);
@@ -2050,7 +2049,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 		 * can be released. Drain core power references first so the CCU's
 		 * shared genpd can turn off when it has no IOMMU of its own.
 		 */
-		if (!READ_ONCE(ccu->recovery_failed))
+		if (!READ_ONCE(ccu->admit.failed))
 			rk_mpp_hw_fail(ccu, error);
 		for (i = 0; i < count; i++) {
 			ret = rk_mpp_hw_terminal_isolate(cores[i].hw);
@@ -2064,8 +2063,8 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 			rk_mpp_cluster_isolated_dma_count(&dma_set);
 		if (uncovered_work && !register_quiesced && !terminal_ret)
 			terminal_ret = -ENODEV;
-		if (!terminal_ret && result->dma_group_isolation_count !=
-					     result->dma_group_count)
+		if (!terminal_ret &&
+		    result->dma_group_isolation_count != result->dma_group_count)
 			terminal_ret = -EIO;
 		result->isolation_error = terminal_ret;
 		if (!terminal_ret)
@@ -2115,8 +2114,8 @@ rk_mpp_hw_collect_ccu_dependents(struct rk_mpp_hw *ccu,
 	 * pressure.  Abort/completion work must run after dropping hw_lock.
 	 */
 	mutex_lock(&srv->hw_lock);
-	list_for_each_entry(hw, &srv->hw_list, link) {
-		if (!hw->online || hw->ccu_node != ccu->dev->of_node)
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
+		if (!hw->admit.online || hw->ccu_node != ccu->dev->of_node)
 			continue;
 		if (WARN_ON_ONCE(count >= capacity))
 			break;
@@ -2194,13 +2193,13 @@ rk_mpp_hard_fault_owner(struct list_head *fault_hws,
 	if (!source || !rk_mpp_rkvdec2_hard_ccu_enabled(source))
 		return source;
 
-	list_for_each_entry(hw, fault_hws, fault_link) {
+	list_for_each_entry(hw, fault_hws, iommu.fault_link) {
 		struct rk_mpp_job *job;
 		unsigned long flags;
 		bool active;
 		bool exact;
 
-		if (hw->iommu_domain != source->iommu_domain ||
+		if (hw->iommu.domain != source->iommu.domain ||
 		    hw->ccu_node != source->ccu_node ||
 		    !rk_mpp_rkvdec2_hard_ccu_enabled(hw))
 			continue;
@@ -2242,14 +2241,14 @@ bool rk_mpp_hard_fault_descriptor_iova(struct rk_mpp_hw *hw,
 	 * gated RK3588 register file can stall the interconnect, so hold the same
 	 * live-MMIO gate as the normal hard-IRQ dispatcher.
 	 */
-	raw_spin_lock_irqsave(&hw->regs_lock, flags);
-	if (hw->regs_live_count) {
+	raw_spin_lock_irqsave(&hw->io.lock, flags);
+	if (hw->io.count) {
 		*descriptor_iova = readl_relaxed(
 			hw->regs[RK_MPP_RKVDEC_LINK_REGION] +
 			RK_MPP_RKVDEC_LINK_CFG_ADDR_BASE);
 		valid = true;
 	}
-	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 
 	return valid;
 }
@@ -2358,7 +2357,7 @@ int rk_mpp_hw_alloc_rkvdec_link(struct rk_mpp_hw *hw)
  */
 bool rk_mpp_hw_has_ccu_chain(struct rk_mpp_hw *ccu)
 {
-	struct rk_mpp_cluster *cluster = READ_ONCE(ccu->cluster);
+	struct rk_mpp_cluster *cluster = READ_ONCE(ccu->admit.cluster);
 
 	lockdep_assert_held(&ccu->ccu_recovery_lock);
 

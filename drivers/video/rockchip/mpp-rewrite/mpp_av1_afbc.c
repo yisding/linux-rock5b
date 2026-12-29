@@ -2,7 +2,7 @@
 /*
  * AV1's AFBC output block: deriving its setup, programming and acknowledging it.
  *
- * Locking: aux_lock (raw) covers its status register and observation state.
+ * Locking: irq.aux_lock (raw) covers its status register and observation state.
  * Does not: start the decoder.
  */
 
@@ -239,7 +239,7 @@ rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw)
 	u64 status_delta;
 	u64 status_ns;
 
-	lockdep_assert_held(&hw->aux_lock);
+	lockdep_assert_held(&hw->irq.aux_lock);
 	status = readl(afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
 	if (!(status & BIT(0)))
 		return false;
@@ -280,9 +280,9 @@ bool rk_mpp_av1_afbc_ack(struct rk_mpp_hw *hw)
 	unsigned long flags;
 	bool observed;
 
-	raw_spin_lock_irqsave(&hw->aux_lock, flags);
+	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
 	observed = rk_mpp_av1_afbc_ack_locked(hw);
-	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 
 	return observed;
 }
@@ -294,11 +294,11 @@ void rk_mpp_av1_quiesce_aux_irqs(struct rk_mpp_hw *hw)
 	unsigned long flags;
 	bool observed;
 
-	raw_spin_lock_irqsave(&hw->aux_lock, flags);
+	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
 	/*
 	 * Stop the level source while clocks are still available.  The read
 	 * flushes the mask before the acknowledge and before the generic path
-	 * publishes aux_irqs_active=false.
+	 * publishes irq.aux_active=false.
 	 */
 	writel(0, afbc + RK_MPP_AV1_AFBC_INT_ENABLE);
 	readl(afbc + RK_MPP_AV1_AFBC_INT_ENABLE);
@@ -313,14 +313,14 @@ void rk_mpp_av1_quiesce_aux_irqs(struct rk_mpp_hw *hw)
 			atomic_inc(&srv->counters.av1_afbc_not_observed_at_quiesce_count);
 	}
 	hw->av1_afbc_armed_generation = 0;
-	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 }
 
 irqreturn_t rk_mpp_av1_afbc_irq(struct rk_mpp_hw *hw)
 {
 	bool handled;
 
-	handled = READ_ONCE(hw->aux_irqs_active) &&
+	handled = READ_ONCE(hw->irq.aux_active) &&
 		  rk_mpp_av1_afbc_ack(hw);
 	if (handled) {
 		atomic_inc(&hw->srv->counters.irq_count);
@@ -347,10 +347,10 @@ rk_mpp_av1_program_afbc(struct rk_mpp_hw *hw,
 	if (!config->enabled)
 		return;
 
-	raw_spin_lock_irqsave(&hw->aux_lock, flags);
+	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
 	writel_relaxed(RK_MPP_AV1_AFBC_CONTROL_STREAMS,
 		       afbc + RK_MPP_AV1_AFBC_CONTROL);
-	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 	for (i = 0; i < 2; i++) {
 		u32 offset = i * sizeof(u32);
 
@@ -372,26 +372,26 @@ rk_mpp_av1_program_afbc(struct rk_mpp_hw *hw,
 
 	/* Publish every AFBC parameter before pulsing the update latch. */
 	wmb();
-	raw_spin_lock_irqsave(&hw->aux_lock, flags);
+	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
 	writel(RK_MPP_AV1_AFBC_CONTROL_STREAMS |
 	       RK_MPP_AV1_AFBC_CONTROL_UPDATE,
 	       afbc + RK_MPP_AV1_AFBC_CONTROL);
 	writel(RK_MPP_AV1_AFBC_CONTROL_STREAMS,
 	       afbc + RK_MPP_AV1_AFBC_CONTROL);
-	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 }
 
 void rk_mpp_av1_disarm_afbc(struct rk_mpp_hw *hw)
 {
 	unsigned long flags;
 
-	raw_spin_lock_irqsave(&hw->aux_lock, flags);
+	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
 	hw->av1_afbc_armed_generation = 0;
 	hw->av1_afbc_status_generation = 0;
 	hw->av1_start_ns = 0;
 	hw->av1_afbc_status_ns = 0;
 	hw->av1_vcd_irq_ns = 0;
-	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 }
 
 void rk_mpp_av1_observe_afbc_at_vcd(struct rk_mpp_hw *hw,
@@ -406,9 +406,9 @@ void rk_mpp_av1_observe_afbc_at_vcd(struct rk_mpp_hw *hw,
 	 * BSP does not use it as one.  Record ordering evidence without
 	 * promoting an ambiguous UPDATE/frame status into a completion proof.
 	 */
-	raw_spin_lock_irqsave(&hw->aux_lock, flags);
+	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
 	done = hw->av1_afbc_status_generation == generation;
-	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 	if (!done) {
 		atomic_inc(&srv->counters.av1_afbc_not_observed_at_vcd_count);
 		return;

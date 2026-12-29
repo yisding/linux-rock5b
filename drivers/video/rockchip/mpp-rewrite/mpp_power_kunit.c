@@ -19,7 +19,7 @@ static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
 	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
-	hw->regs_live_count = 1;
+	hw->io.count = 1;
 	job->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	job->current_activation->generation = 7;
 	KUNIT_ASSERT_TRUE(test,
@@ -27,42 +27,42 @@ static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
 						    job->current_activation));
 
 	KUNIT_ASSERT_EQ(test, rk_mpp_hw_open_window(hw, 7), 0);
-	raw_spin_lock_irqsave(&hw->regs_lock, flags);
+	raw_spin_lock_irqsave(&hw->io.lock, flags);
 	lease_current =
 		rk_mpp_hw_irq_register_lease_snapshot_locked(hw, &lease);
 	KUNIT_EXPECT_TRUE(test, lease_current);
 	KUNIT_EXPECT_EQ(test, lease.register_epoch, 0ULL);
 	KUNIT_EXPECT_EQ(test, lease.register_generation, 7ULL);
 	rk_mpp_hw_record_irq_status(hw, &lease, 0x1234);
-	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_take_irq_status(hw, &irq_status));
 	KUNIT_EXPECT_EQ(test, irq_status, 0x1234U);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_take_irq_status(hw, &irq_status));
 
-	raw_spin_lock_irqsave(&hw->regs_lock, flags);
+	raw_spin_lock_irqsave(&hw->io.lock, flags);
 	rk_mpp_hw_record_irq_status(hw, &lease, 0x5678);
-	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 	rk_mpp_hw_close_window(hw, 3);
 	irq_status = U32_MAX;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_take_irq_status(hw, &irq_status));
 	KUNIT_EXPECT_EQ(test, irq_status, 0U);
-	KUNIT_EXPECT_EQ(test, hw->register_reset_epoch, 3ULL);
+	KUNIT_EXPECT_EQ(test, hw->io.reset_epoch, 3ULL);
 
 	KUNIT_ASSERT_EQ(test, rk_mpp_hw_open_window(hw, 8), 0);
-	raw_spin_lock_irqsave(&hw->regs_lock, flags);
+	raw_spin_lock_irqsave(&hw->io.lock, flags);
 	lease_current =
 		rk_mpp_hw_irq_register_lease_snapshot_locked(hw, &lease);
 	KUNIT_EXPECT_FALSE(test, lease_current);
-	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 
 	KUNIT_ASSERT_EQ(test, rk_mpp_hw_open_window(hw, 0), 0);
-	raw_spin_lock_irqsave(&hw->regs_lock, flags);
+	raw_spin_lock_irqsave(&hw->io.lock, flags);
 	lease_current =
 		rk_mpp_hw_irq_register_lease_snapshot_locked(hw, &lease);
 	KUNIT_EXPECT_TRUE(test, lease_current);
 	KUNIT_EXPECT_EQ(test, lease.register_epoch, 3ULL);
 	KUNIT_EXPECT_EQ(test, lease.register_generation, 0ULL);
-	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 	spin_lock_irqsave(&hw->lock, flags);
 	moved = rk_mpp_activation_ref_move(&active_ref, &hw->active_ref);
 	spin_unlock_irqrestore(&hw->lock, flags);

@@ -168,14 +168,14 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	hw->regs[RK_MPP_AV1_AFBC_REGION] = afbc;
 	hw->reg_size[RK_MPP_AV1_AFBC_REGION] =
 		RK_MPP_AV1_AFBC_MIN_REG_SIZE;
-	hw->regs_live_count = 1;
+	hw->io.count = 1;
 
 	writel(RK_MPP_AV1_AFBC_CONTROL_STREAMS,
 	       afbc + RK_MPP_AV1_AFBC_CONTROL);
 	writel(BIT(0), afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
-	raw_spin_lock_irqsave(&hw->aux_lock, flags);
+	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
 	observed = rk_mpp_av1_afbc_ack_locked(hw);
-	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 	KUNIT_EXPECT_TRUE(test, observed);
 	KUNIT_EXPECT_EQ(test,
 			atomic_read(&srv->counters.av1_afbc_prestart_status_count), 1);
@@ -185,17 +185,17 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	hw->av1_afbc_armed_generation = 5;
 	hw->av1_start_ns = 1;
 	writel(BIT(0), afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
-	raw_spin_lock_irqsave(&hw->aux_lock, flags);
+	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
 	observed = rk_mpp_av1_afbc_ack_locked(hw);
-	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 	KUNIT_EXPECT_TRUE(test, observed);
 	KUNIT_EXPECT_EQ(test, hw->av1_afbc_status_generation, 5ULL);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.av1_afbc_before_vcd_count), 1);
 
 	writel(0, afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
-	raw_spin_lock_irqsave(&hw->aux_lock, flags);
+	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
 	observed = rk_mpp_av1_afbc_ack_locked(hw);
-	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 	KUNIT_EXPECT_FALSE(test, observed);
 	KUNIT_EXPECT_EQ(test, hw->av1_afbc_status_generation, 5ULL);
 

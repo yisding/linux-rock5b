@@ -2,7 +2,7 @@
 /*
  * Clocks, runtime PM and the register window: when registers may be touched.
  *
- * Locking: regs_lock (raw) keeps the window open while an interrupt handler reads.
+ * Locking: io.lock (raw) keeps the window open while an interrupt handler reads.
  * Does not: pulse resets (mpp_reset.c).
  */
 
@@ -25,35 +25,35 @@
 static void
 rk_mpp_hw_close_window_locked(struct rk_mpp_hw *hw, u64 epoch)
 {
-	lockdep_assert_held(&hw->regs_lock);
+	lockdep_assert_held(&hw->io.lock);
 
 	if (epoch)
-		hw->register_reset_epoch = epoch;
-	hw->register_lease_live = false;
-	hw->register_lease_epoch = hw->register_reset_epoch;
-	hw->register_lease_generation = 0;
+		hw->io.reset_epoch = epoch;
+	hw->io.window_open = false;
+	hw->io.window_epoch = hw->io.reset_epoch;
+	hw->io.window_generation = 0;
 }
 
 void rk_mpp_hw_close_window(struct rk_mpp_hw *hw, u64 epoch)
 {
 	unsigned long flags;
 
-	raw_spin_lock_irqsave(&hw->regs_lock, flags);
+	raw_spin_lock_irqsave(&hw->io.lock, flags);
 	rk_mpp_hw_close_window_locked(hw, epoch);
-	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 }
 
 int
 rk_mpp_hw_open_window_locked(struct rk_mpp_hw *hw, u64 generation)
 {
-	lockdep_assert_held(&hw->regs_lock);
+	lockdep_assert_held(&hw->io.lock);
 
-	if (!hw->regs_live_count)
+	if (!hw->io.count)
 		return -ENODEV;
 
-	hw->register_lease_epoch = hw->register_reset_epoch;
-	hw->register_lease_generation = generation;
-	hw->register_lease_live = true;
+	hw->io.window_epoch = hw->io.reset_epoch;
+	hw->io.window_generation = generation;
+	hw->io.window_open = true;
 
 	return 0;
 }
@@ -64,9 +64,9 @@ rk_mpp_hw_open_window(struct rk_mpp_hw *hw, u64 generation)
 	unsigned long flags;
 	int ret;
 
-	raw_spin_lock_irqsave(&hw->regs_lock, flags);
+	raw_spin_lock_irqsave(&hw->io.lock, flags);
 	ret = rk_mpp_hw_open_window_locked(hw, generation);
-	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 
 	return ret;
 }
@@ -78,12 +78,12 @@ rk_mpp_hw_irq_register_lease_snapshot_locked(struct rk_mpp_hw *hw,
 	unsigned long flags;
 	bool lease_current = true;
 
-	lockdep_assert_held(&hw->regs_lock);
-	if (!hw->regs_live_count || !hw->register_lease_live)
+	lockdep_assert_held(&hw->io.lock);
+	if (!hw->io.count || !hw->io.window_open)
 		return false;
 
-	lease->register_epoch = hw->register_lease_epoch;
-	lease->register_generation = hw->register_lease_generation;
+	lease->register_epoch = hw->io.window_epoch;
+	lease->register_generation = hw->io.window_generation;
 	if (!lease->register_generation)
 		return true;
 
@@ -101,27 +101,27 @@ void rk_mpp_hw_clear_irq_record_locked(struct rk_mpp_hw *hw)
 {
 	lockdep_assert_held(&hw->lock);
 
-	hw->irq_status = 0;
-	hw->irq_lease_recorded = false;
-	hw->irq_reset_epoch = 0;
-	hw->irq_generation = 0;
+	hw->io.irq_status = 0;
+	hw->io.irq_recorded = false;
+	hw->io.irq_epoch = 0;
+	hw->io.irq_generation = 0;
 }
 
 bool
 rk_mpp_hw_irq_record_current_locked(const struct rk_mpp_hw *hw)
 {
-	lockdep_assert_held(&hw->regs_lock);
+	lockdep_assert_held(&hw->io.lock);
 	lockdep_assert_held(&hw->lock);
 
-	if (!hw->irq_lease_recorded)
+	if (!hw->io.irq_recorded)
 		return false;
-	if (!hw->regs_live_count || !hw->register_lease_live ||
-	    hw->irq_reset_epoch != hw->register_lease_epoch ||
-	    hw->irq_generation != hw->register_lease_generation)
+	if (!hw->io.count || !hw->io.window_open ||
+	    hw->io.irq_epoch != hw->io.window_epoch ||
+	    hw->io.irq_generation != hw->io.window_generation)
 		return false;
-	if (hw->irq_generation &&
+	if (hw->io.irq_generation &&
 	    (!rk_mpp_hw_active_job_locked(hw) ||
-	     rk_mpp_hw_active_generation_locked(hw) != hw->irq_generation))
+	     rk_mpp_hw_active_generation_locked(hw) != hw->io.irq_generation))
 		return false;
 
 	return true;
@@ -134,19 +134,19 @@ rk_mpp_hw_record_irq_status(struct rk_mpp_hw *hw,
 {
 	unsigned long flags;
 
-	lockdep_assert_held(&hw->regs_lock);
+	lockdep_assert_held(&hw->io.lock);
 	if (!status)
 		return;
 
 	spin_lock_irqsave(&hw->lock, flags);
-	if (hw->irq_status && hw->irq_lease_recorded &&
-	    (hw->irq_reset_epoch != lease->register_epoch ||
-	     hw->irq_generation != lease->register_generation))
+	if (hw->io.irq_status && hw->io.irq_recorded &&
+	    (hw->io.irq_epoch != lease->register_epoch ||
+	     hw->io.irq_generation != lease->register_generation))
 		rk_mpp_hw_clear_irq_record_locked(hw);
-	hw->irq_status |= status;
-	hw->irq_lease_recorded = true;
-	hw->irq_reset_epoch = lease->register_epoch;
-	hw->irq_generation = lease->register_generation;
+	hw->io.irq_status |= status;
+	hw->io.irq_recorded = true;
+	hw->io.irq_epoch = lease->register_epoch;
+	hw->io.irq_generation = lease->register_generation;
 	spin_unlock_irqrestore(&hw->lock, flags);
 }
 
@@ -156,14 +156,14 @@ bool rk_mpp_hw_take_irq_status(struct rk_mpp_hw *hw, u32 *irq_status)
 	unsigned long flags;
 	bool lease_current;
 
-	raw_spin_lock_irqsave(&hw->regs_lock, regs_flags);
+	raw_spin_lock_irqsave(&hw->io.lock, regs_flags);
 	spin_lock_irqsave(&hw->lock, flags);
 	lease_current = rk_mpp_hw_irq_record_current_locked(hw);
 	if (irq_status)
-		*irq_status = lease_current ? hw->irq_status : 0;
+		*irq_status = lease_current ? hw->io.irq_status : 0;
 	rk_mpp_hw_clear_irq_record_locked(hw);
 	spin_unlock_irqrestore(&hw->lock, flags);
-	raw_spin_unlock_irqrestore(&hw->regs_lock, regs_flags);
+	raw_spin_unlock_irqrestore(&hw->io.lock, regs_flags);
 
 	return lease_current;
 }
@@ -173,8 +173,8 @@ bool rk_mpp_hw_take_irq_status(struct rk_mpp_hw *hw, u32 *irq_status)
  * clock-gated register file stalls the AXI/AHB interconnect and the CPU hangs
  * mid-write — the 2026-07-29 soft-CCU arm/start split and the 2026-07-30
  * group-power/autosuspend races both ended this way, silently, with no panic
- * or trace. power_count is nonzero exactly while a block's clocks are enabled
- * (rk_mpp_hw_power_on/off bracket it), so MMIO with power_count <= 0 is the
+ * or trace. power.count is nonzero exactly while a block's clocks are enabled
+ * (rk_mpp_hw_power_on/off bracket it), so MMIO with power.count <= 0 is the
  * precondition of that stall. Assert it loudly at the point of the write
  * instead of hanging one store later. One atomic read; WARN_ONCE keeps a
  * regressed hot path from flooding. Compiled only where the rewrite KUnit or
@@ -187,10 +187,10 @@ void rk_mpp_hw_assert_powered(const struct rk_mpp_hw *hw)
 	if (!hw)
 		return;
 	/* WARN bypasses pr_fmt, so spell the module prefix out to match. */
-	WARN_ONCE(atomic_read(&hw->power_count) <= 0,
+	WARN_ONCE(atomic_read(&hw->power.count) <= 0,
 		  KBUILD_MODNAME ": MMIO to %s with clocks gated (power_count=%d)\n",
 		  hw->dev ? dev_name(hw->dev) : "<unbound>",
-		  atomic_read(&hw->power_count));
+		  atomic_read(&hw->power.count));
 #endif
 }
 
@@ -200,7 +200,7 @@ int rk_mpp_hw_read_clk_rates(struct rk_mpp_hw *hw)
 	int count;
 	int ret;
 
-	if (!hw->num_clks)
+	if (!hw->power.num_clks)
 		return 0;
 
 	count = device_property_count_u32(dev, "rockchip,normal-rates");
@@ -211,19 +211,20 @@ int rk_mpp_hw_read_clk_rates(struct rk_mpp_hw *hw)
 	if (!count)
 		return 0;
 
-	if (count != hw->num_clks) {
+	if (count != hw->power.num_clks) {
 		dev_warn(dev, "ignoring %d normal clock rates for %d clocks\n",
-			 count, hw->num_clks);
+			 count, hw->power.num_clks);
 		return 0;
 	}
 
-	hw->normal_rates = devm_kcalloc(dev, count, sizeof(*hw->normal_rates),
-					GFP_KERNEL);
-	if (!hw->normal_rates)
+	hw->power.normal_rates = devm_kcalloc(dev, count,
+					      sizeof(*hw->power.normal_rates),
+					      GFP_KERNEL);
+	if (!hw->power.normal_rates)
 		return -ENOMEM;
 
 	ret = device_property_read_u32_array(dev, "rockchip,normal-rates",
-					     hw->normal_rates, count);
+					     hw->power.normal_rates, count);
 	if (ret)
 		return ret;
 
@@ -234,18 +235,19 @@ static void rk_mpp_hw_apply_clk_rates(struct rk_mpp_hw *hw)
 {
 	int i;
 
-	for (i = 0; hw->normal_rates && i < hw->num_clks; i++) {
-		u32 rate = hw->normal_rates[i];
+	for (i = 0; hw->power.normal_rates && i < hw->power.num_clks; i++) {
+		u32 rate = hw->power.normal_rates[i];
 		int ret;
 
 		if (!rate)
 			continue;
 
-		ret = clk_set_rate(hw->clks[i].clk, rate);
+		ret = clk_set_rate(hw->power.clks[i].clk, rate);
 		if (ret)
 			dev_warn_ratelimited(hw->dev,
 					     "failed to set %s to %u Hz: %d\n",
-					     hw->clks[i].id ?: "clock", rate, ret);
+					     hw->power.clks[i].id ?: "clock",
+					     rate, ret);
 	}
 }
 
@@ -253,9 +255,9 @@ struct clk *rk_mpp_hw_find_clk(struct rk_mpp_hw *hw, const char *id)
 {
 	int i;
 
-	for (i = 0; i < hw->num_clks; i++) {
-		if (hw->clks[i].id && !strcmp(hw->clks[i].id, id))
-			return hw->clks[i].clk;
+	for (i = 0; i < hw->power.num_clks; i++) {
+		if (hw->power.clks[i].id && !strcmp(hw->power.clks[i].id, id))
+			return hw->power.clks[i].clk;
 	}
 
 	return NULL;
@@ -266,15 +268,15 @@ int rk_mpp_hw_power_on(struct rk_mpp_hw *hw)
 	unsigned long flags;
 	int ret;
 
-	if (READ_ONCE(hw->terminally_stopped) ||
-	    READ_ONCE(hw->terminal_power_drained))
+	if (READ_ONCE(hw->power.terminally_stopped) ||
+	    READ_ONCE(hw->power.terminally_drained))
 		return -EIO;
 
 	ret = pm_runtime_resume_and_get(hw->dev);
 	if (ret < 0)
 		return ret;
-	if (READ_ONCE(hw->terminally_stopped) ||
-	    READ_ONCE(hw->terminal_power_drained)) {
+	if (READ_ONCE(hw->power.terminally_stopped) ||
+	    READ_ONCE(hw->power.terminally_drained)) {
 		ret = -EIO;
 		goto err_pm_put;
 	}
@@ -315,13 +317,13 @@ int rk_mpp_hw_power_on(struct rk_mpp_hw *hw)
 		goto err_pm_put;
 	}
 
-	ret = clk_bulk_prepare_enable(hw->num_clks, hw->clks);
+	ret = clk_bulk_prepare_enable(hw->power.num_clks, hw->power.clks);
 	if (ret)
 		goto err_pm_put;
-	raw_spin_lock_irqsave(&hw->regs_lock, flags);
-	hw->regs_live_count++;
-	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
-	atomic_inc(&hw->power_count);
+	raw_spin_lock_irqsave(&hw->io.lock, flags);
+	hw->io.count++;
+	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
+	atomic_inc(&hw->power.count);
 
 	return 0;
 
@@ -334,28 +336,28 @@ void rk_mpp_hw_power_off(struct rk_mpp_hw *hw)
 {
 	unsigned long flags;
 
-	if (atomic_read(&hw->power_count) <= 0)
+	if (atomic_read(&hw->power.count) <= 0)
 		return;
 
 	rk_mpp_hw_deactivate_aux_irqs(hw);
-	if (atomic_dec_if_positive(&hw->power_count) < 0)
+	if (atomic_dec_if_positive(&hw->power.count) < 0)
 		return;
 
 	/*
 	 * Retract the regs-live publication before gating the clocks. The hard
-	 * IRQ dispatcher runs the backend handler entirely under regs_lock, so
+	 * IRQ dispatcher runs the backend handler entirely under io.lock, so
 	 * acquiring it here means no handler is mid-MMIO when they go down.
 	 */
-	raw_spin_lock_irqsave(&hw->regs_lock, flags);
-	if (WARN_ON_ONCE(!hw->regs_live_count))
-		hw->regs_live_count = 0;
+	raw_spin_lock_irqsave(&hw->io.lock, flags);
+	if (WARN_ON_ONCE(!hw->io.count))
+		hw->io.count = 0;
 	else
-		hw->regs_live_count--;
-	if (!hw->regs_live_count)
-		rk_mpp_hw_close_window_locked(hw, hw->register_reset_epoch);
-	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
+		hw->io.count--;
+	if (!hw->io.count)
+		rk_mpp_hw_close_window_locked(hw, hw->io.reset_epoch);
+	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 
-	clk_bulk_disable_unprepare(hw->num_clks, hw->clks);
+	clk_bulk_disable_unprepare(hw->power.num_clks, hw->power.clks);
 	pm_runtime_mark_last_busy(hw->dev);
 	pm_runtime_put_autosuspend(hw->dev);
 }
@@ -369,7 +371,7 @@ static bool rk_mpp_hw_genpd_is_off(struct rk_mpp_hw *hw)
 	 * custom dev_pm_domain for which dev_pm_genpd_is_on() also returns
 	 * false.
 	 */
-	if (!hw->genpd_attached)
+	if (!hw->power.genpd_attached)
 		return false;
 
 	return !dev_pm_genpd_is_on(hw->dev);
@@ -386,24 +388,24 @@ bool rk_mpp_hw_terminal_drain_power(struct rk_mpp_hw *hw)
 	int ret = 0;
 
 	rk_mpp_hw_deactivate_aux_irqs(hw);
-	while (atomic_dec_if_positive(&hw->power_count) >= 0) {
+	while (atomic_dec_if_positive(&hw->power.count) >= 0) {
 		/* Match normal power-off: retract MMIO before gating clocks. */
-		raw_spin_lock_irqsave(&hw->regs_lock, flags);
-		if (WARN_ON_ONCE(!hw->regs_live_count))
-			hw->regs_live_count = 0;
+		raw_spin_lock_irqsave(&hw->io.lock, flags);
+		if (WARN_ON_ONCE(!hw->io.count))
+			hw->io.count = 0;
 		else
-			hw->regs_live_count--;
-		if (!hw->regs_live_count)
-			rk_mpp_hw_close_window_locked(hw, hw->register_reset_epoch);
-		raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
-		clk_bulk_disable_unprepare(hw->num_clks, hw->clks);
+			hw->io.count--;
+		if (!hw->io.count)
+			rk_mpp_hw_close_window_locked(hw, hw->io.reset_epoch);
+		raw_spin_unlock_irqrestore(&hw->io.lock, flags);
+		clk_bulk_disable_unprepare(hw->power.num_clks, hw->power.clks);
 		ret = pm_runtime_put_sync_suspend(hw->dev);
 		if (ret < 0)
 			dev_warn_ratelimited(hw->dev,
 					     "terminal runtime suspend failed: %d\n",
 					     ret);
 	}
-	WRITE_ONCE(hw->terminal_power_drained, true);
+	WRITE_ONCE(hw->power.terminally_drained, true);
 
 	return rk_mpp_hw_genpd_is_off(hw);
 }

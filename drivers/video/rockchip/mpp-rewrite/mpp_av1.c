@@ -2,7 +2,7 @@
 /*
  * The AV1 decoder: registers, start, interrupt status.
  *
- * Locking: aux_lock (raw) covers the AFBC block, which has its own interrupt.
+ * Locking: irq.aux_lock (raw) covers the AFBC block, which has its own interrupt.
  * Does not: compute the AFBC setup (mpp_av1_afbc.c).
  */
 
@@ -65,14 +65,14 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u64 generation,
 	lockdep_assert_held(&hw->run_lock);
 	rk_mpp_hw_arm_watchdog(hw);
 
-	raw_spin_lock_irqsave(&hw->regs_lock, flags);
-	raw_spin_lock(&hw->aux_lock);
+	raw_spin_lock_irqsave(&hw->io.lock, flags);
+	raw_spin_lock(&hw->irq.aux_lock);
 	rk_mpp_av1_afbc_ack_locked(hw);
 	ret = readl_poll_timeout_atomic(afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE,
 					status, !(status & BIT(0)), 1, 100);
 	if (ret) {
-		raw_spin_unlock(&hw->aux_lock);
-		raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
+		raw_spin_unlock(&hw->irq.aux_lock);
+		raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 		atomic_inc(&hw->srv->counters.av1_afbc_stale_status_timeout_count);
 		dev_err_ratelimited(hw->dev,
 				    "AFBC status did not deassert before START: %d (status %#x)\n",
@@ -82,13 +82,13 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u64 generation,
 	hw->av1_afbc_armed_generation = generation;
 	hw->av1_afbc_status_generation = 0;
 	hw->av1_start_ns = ktime_get_mono_fast_ns();
-	WRITE_ONCE(hw->aux_irqs_active, true);
+	WRITE_ONCE(hw->irq.aux_active, true);
 	ret = rk_mpp_hw_open_window_locked(hw, generation);
 	if (ret) {
-		WRITE_ONCE(hw->aux_irqs_active, false);
+		WRITE_ONCE(hw->irq.aux_active, false);
 		hw->av1_afbc_armed_generation = 0;
-		raw_spin_unlock(&hw->aux_lock);
-		raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
+		raw_spin_unlock(&hw->irq.aux_lock);
+		raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 		goto err_disarm;
 	}
 	/* Publish all decoder/AFBC registers and the owner before START. */
@@ -96,8 +96,8 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u64 generation,
 	writel(start_value, hw->regs[0] + RK_MPP_AV1_IRQ_BASE);
 	writel(1, afbc + RK_MPP_AV1_AFBC_INT_ENABLE);
 	readl(afbc + RK_MPP_AV1_AFBC_INT_ENABLE);
-	raw_spin_unlock(&hw->aux_lock);
-	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
+	raw_spin_unlock(&hw->irq.aux_lock);
+	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 
 	return 0;
 
@@ -176,7 +176,7 @@ static int rk_mpp_av1_submit(
 		goto err_unlock;
 	rk_mpp_hw_deactivate_aux_irqs(hw);
 	rk_mpp_av1_disarm_afbc(hw);
-	if (hw->iommu_provider == RK_MPP_IOMMU_VSI) {
+	if (hw->iommu.provider == RK_MPP_IOMMU_VSI) {
 		ret = vsi_iommu_prepare_dma(hw->dev);
 		if (ret)
 			goto err_power_off;
@@ -191,7 +191,7 @@ static int rk_mpp_av1_submit(
 	if (ret)
 		goto err_power_off;
 	rk_mpp_av1_program_afbc(hw, &config);
-	if (hw->iommu_provider == RK_MPP_IOMMU_VSI) {
+	if (hw->iommu.provider == RK_MPP_IOMMU_VSI) {
 		ret = vsi_iommu_reserve_dma(hw->dev);
 		if (ret)
 			goto err_power_off;
@@ -320,9 +320,9 @@ rk_mpp_av1_irq(struct rk_mpp_hw *hw,
 	atomic_inc(&hw->srv->counters.irq_count);
 	writel(0, hw->regs[0] + RK_MPP_AV1_IRQ_BASE);
 
-	raw_spin_lock_irqsave(&hw->aux_lock, flags);
+	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
 	hw->av1_vcd_irq_ns = ktime_get_mono_fast_ns();
-	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
+	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 	rk_mpp_hw_record_irq_status(hw, lease, status);
 
 	return IRQ_WAKE_THREAD;

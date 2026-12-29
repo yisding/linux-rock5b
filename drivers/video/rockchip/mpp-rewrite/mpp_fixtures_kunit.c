@@ -341,11 +341,11 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	hw->srv = srv;
 	hw->match = &rk_mpp_rkvdec2_core;
 	hw->dev = hw_dev;
-	hw->online = true;
+	hw->admit.online = true;
 	ccu->srv = srv;
 	ccu->match = &rk_mpp_rkvdec2_ccu;
 	ccu->dev = ccu_dev;
-	ccu->online = true;
+	ccu->admit.online = true;
 
 	rk_mpp_hw_get(ccu);
 	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
@@ -384,8 +384,8 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&successor->refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 3);
-	KUNIT_EXPECT_TRUE(test, hw->recovery_failed);
-	KUNIT_EXPECT_TRUE(test, ccu->recovery_failed);
+	KUNIT_EXPECT_TRUE(test, hw->admit.failed);
+	KUNIT_EXPECT_TRUE(test, ccu->admit.failed);
 
 	spin_lock_irqsave(&hw->lock, flags);
 	claimed =
@@ -418,10 +418,10 @@ out_unlock:
 	KUNIT_EXPECT_PTR_EQ(test, successor->selected_hw, NULL);
 	KUNIT_EXPECT_PTR_EQ(test, initial->selected_hw, hw);
 
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 2);
 	rk_mpp_job_resources(job)->rkvdec_ccu = NULL;
 	rk_mpp_hw_put(ccu);
-	KUNIT_EXPECT_EQ(test, refcount_read(&ccu->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&ccu->admit.refs), 1);
 
 	mutex_lock(&srv->quarantine_lock);
 	quarantine_ref.activation = initial;
