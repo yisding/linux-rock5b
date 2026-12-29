@@ -47,6 +47,8 @@ struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 				    struct rga_req *tasks,
 				    u32 task_count, u32 import_count);
 u32 *rk_rga_kunit_cmd(struct rk_rga_job *job);
+int rk_rga_kunit_plan(struct rk_rga_job *job,
+		      const struct rk_rga_engine *engine);
 int rk_rga_kunit_emit_on(struct rk_rga_job *job,
 			 const struct rk_rga_engine *engine);
 int rk_rga_kunit_emit(struct rk_rga_job *job);

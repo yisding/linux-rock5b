@@ -529,44 +529,37 @@ VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw,
 	return IRQ_WAKE_THREAD;
 }
 
-VISIBLE_IF_KUNIT int rk_rga_run_build_plan(struct rk_rga_run *run,
-					   const struct rk_rga_engine *engine)
+/* Start the plan with the task as userspace wrote it. */
+VISIBLE_IF_KUNIT void rk_rga_run_init_plan(struct rk_rga_run *run)
+{
+	const struct rga_req *task = &run->job->tasks[run->job->current_task];
+
+	run->plan.req = *task;
+	/* Emitters see the destination as it lies in memory. */
+	run->plan.req.dst = rk_rga_canvas_dst(task);
+}
+
+/* Add what @engine makes of the task, whose addresses are known by now. */
+VISIBLE_IF_KUNIT int rk_rga_run_finish_plan(struct rk_rga_run *run,
+					    const struct rk_rga_engine *engine)
 {
 	struct rk_rga_job *job = run->job;
 	struct rga_req validation_task;
-	const struct rga_req *validate_task;
 	const struct rga_req *task;
-	struct rk_rga_plan *plan;
 	int ret;
 
-	if (!job->tasks || job->current_task >= job->task_count)
+	task = rk_rga_job_validation_task(job, job->current_task,
+					  &validation_task);
+	ret = engine->validate(task, &run->plan.profile);
+	if (ret)
+		return ret;
+	if (task->gauss_config.size && !job->gauss_coeffs)
 		return -EINVAL;
 
-	task = &job->tasks[job->current_task];
-	validate_task = rk_rga_job_validation_task(job, job->current_task,
-						   &validation_task);
-	plan = kzalloc(sizeof(*plan), GFP_KERNEL);
-	if (!plan)
-		return -ENOMEM;
-	plan->req = *task;
-	/* Emitters see the destination as it lies in memory. */
-	plan->req.dst = rk_rga_canvas_dst(task);
-
-	ret = engine->validate(validate_task, &plan->profile);
-	if (!ret && task->gauss_config.size && !job->gauss_coeffs)
-		ret = -EINVAL;
-	if (ret)
-		goto err_free;
-
 	if (engine->finish_plan)
-		engine->finish_plan(plan);
+		engine->finish_plan(&run->plan);
 
-	run->plan = plan;
 	return 0;
-
-err_free:
-	kfree(plan);
-	return ret;
 }
 
 /* Write the commands of the planned task.  Planning is what can fail. */
@@ -574,7 +567,7 @@ VISIBLE_IF_KUNIT void rk_rga_run_emit(struct rk_rga_run *run,
 				      const struct rk_rga_engine *engine)
 {
 	memset(run->cmd_vaddr, 0, run->cmd_size);
-	engine->emit(run->job, run->plan);
+	engine->emit(run->job, &run->plan);
 }
 
 /* Start the engine on a run whose command words are written. */
@@ -622,6 +615,8 @@ int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 	if (WARN_ON_ONCE(!run || run->hw != hw))
 		return -EUCLEAN;
 
+	rk_rga_run_init_plan(run);
+
 	/*
 	 * Power the core before establishing its IOMMU mappings, and keep it
 	 * powered until they are released again. The RGA IOMMU shares this
@@ -639,7 +634,7 @@ int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 	ret = rk_rga_run_map(hw, run);
 	if (ret)
 		return ret;
-	ret = rk_rga_run_build_plan(run, hw->engine);
+	ret = rk_rga_run_finish_plan(run, hw->engine);
 	if (ret)
 		return ret;
 

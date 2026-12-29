@@ -62,14 +62,13 @@ int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result)
 	return ret;
 }
 
-/* Free what planning and advancing allocated for a job that never ran. */
+/* Free the runs that advancing allocated for a job that never ran. */
 static void rk_rga_kunit_free_runs(void *data)
 {
 	struct rk_rga_job *job = data;
 	struct rk_rga_run *run, *tmp;
 
 	list_for_each_entry_safe(run, tmp, &job->runs, job_link) {
-		kfree(run->plan);
 		if (run != &job->first_run)
 			kfree(run);
 	}
@@ -105,20 +104,27 @@ u32 *rk_rga_kunit_cmd(struct rk_rga_job *job)
 	return rk_rga_job_run(job)->cmd_vaddr;
 }
 
-/* Plan the synthetic request as it stands now, emit it, drop the plan. */
+/* Plan the synthetic request as it stands now.  Its addresses are final. */
+int rk_rga_kunit_plan(struct rk_rga_job *job, const struct rk_rga_engine *engine)
+{
+	struct rk_rga_run *run = rk_rga_job_run(job);
+
+	memset(&run->plan, 0, sizeof(run->plan));
+	rk_rga_run_init_plan(run);
+
+	return rk_rga_run_finish_plan(run, engine);
+}
+
+/* Plan the request and emit it. */
 int rk_rga_kunit_emit_on(struct rk_rga_job *job,
 			 const struct rk_rga_engine *engine)
 {
-	struct rk_rga_run *run = rk_rga_job_run(job);
-	int ret = rk_rga_run_build_plan(run, engine);
+	int ret = rk_rga_kunit_plan(job, engine);
 
-	if (ret)
-		return ret;
-	rk_rga_run_emit(run, engine);
-	kfree(run->plan);
-	run->plan = NULL;
+	if (!ret)
+		rk_rga_run_emit(rk_rga_job_run(job), engine);
 
-	return 0;
+	return ret;
 }
 
 /* The same on the engine the task goes to, which is the return value. */

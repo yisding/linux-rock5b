@@ -438,46 +438,51 @@ map_image:
 	return ret;
 }
 
-/* Map what the current task names and put the addresses into the task. */
+/* Map what the task of @run names, and put the addresses into its plan. */
 int rk_rga_run_map(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
 	struct rk_rga_job *job = run->job;
-	struct rga_req *task;
-	struct rk_rga_task_imports *task_imports;
+	struct rga_req *req = &run->plan.req;
+	struct rga_img_info_t *images[] = { &req->src, &req->dst, &req->pat };
+	const struct rk_rga_task_imports *task_imports;
 	int ret;
 
-	if (!job->tasks || !job->task_imports ||
-	    job->current_task >= job->task_count)
+	if (!job->task_imports || job->current_task >= job->task_count)
 		return -EINVAL;
-
-	task = &job->tasks[job->current_task];
 	task_imports = &job->task_imports[job->current_task];
 
-	if (task->render_mode == RK_RGA_RENDER_BITBLT ||
-	    task->render_mode == RK_RGA_RENDER_COLOR_PALETTE) {
-		ret = rk_rga_job_rebase_img_to_hw(job, &task->src,
+	/* What userspace wrote there is not an address the engine may get. */
+	for (u32 i = 0; i < ARRAY_SIZE(images); i++) {
+		images[i]->yrgb_addr = 0;
+		images[i]->uv_addr = 0;
+		images[i]->v_addr = 0;
+	}
+
+	if (req->render_mode == RK_RGA_RENDER_BITBLT ||
+	    req->render_mode == RK_RGA_RENDER_COLOR_PALETTE) {
+		ret = rk_rga_job_rebase_img_to_hw(job, &req->src,
 						  &task_imports->src, hw,
 						  RK_RGA2_MMU_SRC0);
 		if (ret)
 			return ret;
-		ret = rk_rga_job_rebase_img_to_hw(job, &task->dst,
+		ret = rk_rga_job_rebase_img_to_hw(job, &req->dst,
 						  &task_imports->dst, hw,
 						  RK_RGA2_MMU_DST);
 		if (ret)
 			return ret;
 		if (task_imports->pat.yrgb)
 			return rk_rga_job_rebase_img_to_hw(
-				job, &task->pat, &task_imports->pat, hw,
+				job, &req->pat, &task_imports->pat, hw,
 				RK_RGA2_MMU_SRC1);
 		return 0;
 	}
 
-	if (task->render_mode == RK_RGA_RENDER_COLOR_FILL)
-		return rk_rga_job_rebase_img_to_hw(job, &task->dst,
+	if (req->render_mode == RK_RGA_RENDER_COLOR_FILL)
+		return rk_rga_job_rebase_img_to_hw(job, &req->dst,
 						   &task_imports->dst, hw,
 						   RK_RGA2_MMU_DST);
-	if (task->render_mode == RK_RGA_RENDER_UPDATE_PALETTE)
-		return rk_rga_job_rebase_img_to_hw(job, &task->pat,
+	if (req->render_mode == RK_RGA_RENDER_UPDATE_PALETTE)
+		return rk_rga_job_rebase_img_to_hw(job, &req->pat,
 						   &task_imports->pat, hw,
 						   RK_RGA2_MMU_ELS);
 

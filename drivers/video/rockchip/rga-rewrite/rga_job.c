@@ -34,8 +34,6 @@ VISIBLE_IF_KUNIT bool rk_rga_job_release_runs(struct rk_rga_job *job)
 		list_del_init(&run->job_link);
 		if (WARN_ON_ONCE(!refcount_dec_and_test(&run->refs)))
 			return false;
-		kfree(run->plan);
-		run->plan = NULL;
 		if (run != &job->first_run)
 			kfree(run);
 	}

@@ -168,7 +168,7 @@ static int rk_rga2_soft_reset(struct rk_rga_hw *hw)
 /* The run's deadline is armed and the engine is freshly reset. */
 static void rk_rga2_start(struct rk_rga_hw *hw, const struct rk_rga_run *run)
 {
-	const struct rga_req *req = &run->plan->req;
+	const struct rga_req *req = &run->plan.req;
 	const struct rga_pre_intr_info *intr = &req->pre_intr_info;
 	/*
 	 * Not AUTO_RST, the reset the engine does by itself after a job: at low

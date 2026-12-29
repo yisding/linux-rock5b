@@ -89,8 +89,7 @@ static void rk_rga3_librga_resize_interp_emit_kunit(struct kunit *test)
 			0xaa97aaa0U);
 
 	/* What the client writes to its request after planning has no effect. */
-	KUNIT_ASSERT_EQ(test, rk_rga_run_build_plan(job->run, &rk_rga3_engine),
-			0);
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_plan(job, &rk_rga3_engine), 0);
 	task.src.act_w = 640;
 	task.interp.horiz = RK_RGA2_INTERP_BICUBIC;
 	rk_rga_run_emit(job->run, &rk_rga3_engine);

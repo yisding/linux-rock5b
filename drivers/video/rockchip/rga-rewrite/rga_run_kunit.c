@@ -81,8 +81,6 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		hw->index = i + 1;
 		hw->regs = (void __iomem *)regs;
 		run->hw = hw;
-		run->plan = kunit_kzalloc(test, sizeof(*run->plan), GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, run->plan);
 
 		/* The deadline watches the slot, which is still empty. */
 		mutex_lock(&hw->run_lock);
@@ -196,7 +194,7 @@ static void rk_rga_hw_irq_kunit(struct kunit *test)
 {
 	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
 	u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
-	struct rk_rga_run run = {};
+	struct rk_rga_run *run = rk_rga_kunit_run(test, NULL);
 	struct rk_rga_service *rga;
 
 	KUNIT_ASSERT_NOT_NULL(test, regs);
@@ -207,27 +205,27 @@ static void rk_rga_hw_irq_kunit(struct kunit *test)
 
 	/* A DONE that follows an error does not undo it. */
 	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_RGA_MI_RD_BUS_ERR;
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_WAKE_THREAD);
-	KUNIT_EXPECT_EQ(test, run.irq.error, -EFAULT);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, run), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, run->irq.error, -EFAULT);
 	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_FRM_DONE;
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_WAKE_THREAD);
-	KUNIT_EXPECT_EQ(test, run.irq.error, -EFAULT);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, run), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, run->irq.error, -EFAULT);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.irq_error_count), 1);
-	run.iommu_fault_seen = true;
-	KUNIT_EXPECT_EQ(test, rk_rga_run_result(&run, 0), -EIO);
+	run->iommu_fault_seen = true;
+	KUNIT_EXPECT_EQ(test, rk_rga_run_result(run, 0), -EIO);
 
 	/* Nor does it hide an error that follows it. */
-	memset(&run, 0, sizeof(run));
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_WAKE_THREAD);
-	KUNIT_EXPECT_EQ(test, run.irq.error, 0);
+	memset(run, 0, sizeof(*run));
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, run), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, run->irq.error, 0);
 	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_RGA_MI_RD_BUS_ERR;
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_WAKE_THREAD);
-	KUNIT_EXPECT_EQ(test, run.irq.error, -EFAULT);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, run), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, run->irq.error, -EFAULT);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.irq_error_count), 2);
 
 	/* The peer on the shared line. */
 	regs[RK_RGA3_INT_RAW / 4] = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, run), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, NULL), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.irq_spurious_count), 0);
 
@@ -240,11 +238,11 @@ static void rk_rga_hw_irq_kunit(struct kunit *test)
 			(u32)(RK_RGA3_INT_DONE_MASK | RK_RGA3_INT_ERROR_MASK));
 
 	/* Progress ends nothing. */
-	memset(&run, 0, sizeof(run));
+	memset(run, 0, sizeof(*run));
 	hw->engine = &rk_rga2_engine;
 	regs[RK_RGA2_INT / 4] = RK_RGA2_INT_WRITE_CNT_FLAG;
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_HANDLED);
-	KUNIT_EXPECT_FALSE(test, run.irq_seen);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, run), IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, run->irq_seen);
 	KUNIT_EXPECT_EQ(test, regs[RK_RGA2_INT / 4],
 			(u32)(RK_RGA2_INT_LINE_RD_CLEAR |
 			      RK_RGA2_INT_LINE_WR_CLEAR));

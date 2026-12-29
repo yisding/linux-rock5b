@@ -455,7 +455,7 @@ static void rk_rga2_mmu_check_sinks(struct rk_rga_run *run, u32 channel,
 		[RK_RGA2_MMU_ELS] = "els",
 	};
 	struct rk_rga_hw *hw = run->hw;
-	const struct rga_req *task = run->plan ? &run->plan->req : NULL;
+	const struct rga_req *task = &run->plan.req;
 
 	if (!hw || !hw->rga2_mmu_sink || !table->guarded)
 		return;
@@ -480,19 +480,15 @@ static void rk_rga2_mmu_check_sinks(struct rk_rga_run *run, u32 channel,
 			"RGA2 MMU %s %s guard written: %u bytes at sink offset %#tx..%#x, table %u pages; mode %u src %ux%u+%u+%u vir %ux%u fmt %#x rot %#x dst %ux%u+%u+%u vir %ux%u fmt %#x rot %#x\n",
 			channel_names[channel], side ? "tail" : "head", dirty,
 			first - page, last, table->page_count,
-			task ? task->render_mode : 0,
-			task ? task->src.act_w : 0, task ? task->src.act_h : 0,
-			task ? task->src.x_offset : 0,
-			task ? task->src.y_offset : 0,
-			task ? task->src.vir_w : 0, task ? task->src.vir_h : 0,
-			task ? task->src.format : 0,
-			task ? task->src.rotate_mode : 0,
-			task ? task->dst.act_w : 0, task ? task->dst.act_h : 0,
-			task ? task->dst.x_offset : 0,
-			task ? task->dst.y_offset : 0,
-			task ? task->dst.vir_w : 0, task ? task->dst.vir_h : 0,
-			task ? task->dst.format : 0,
-			task ? task->dst.rotate_mode : 0);
+			task->render_mode,
+			task->src.act_w, task->src.act_h,
+			task->src.x_offset, task->src.y_offset,
+			task->src.vir_w, task->src.vir_h,
+			task->src.format, task->src.rotate_mode,
+			task->dst.act_w, task->dst.act_h,
+			task->dst.x_offset, task->dst.y_offset,
+			task->dst.vir_w, task->dst.vir_h,
+			task->dst.format, task->dst.rotate_mode);
 		memset(page, RK_RGA2_MMU_SINK_POISON, PAGE_SIZE);
 	}
 }

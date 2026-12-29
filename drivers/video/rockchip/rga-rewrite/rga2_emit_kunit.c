@@ -1003,18 +1003,13 @@ static void rk_rga2_mmu_emit_kunit(struct kunit *test)
 			.dma = 0x20000,
 		},
 	};
-	struct rk_rga_plan *plan;
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 0);
 	u32 *cmd = rk_rga_kunit_cmd(job);
 
-	/* The emitter reads the alpha routing from the published plan. */
-	plan = kzalloc_obj(*plan, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, plan);
-	plan->req.alpha_rop_flag = task.alpha_rop_flag;
-	job->first_run.plan = plan;
+	job->first_run.plan.req = task;
 	job->first_run.mem.rga2_mmu = tables;
 
-	rk_rga2_emit_mmu(job, plan);
+	rk_rga2_emit_mmu(job, &job->first_run.plan);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_CTRL1_OFFSET / 4],
 			BIT(0) | BIT(4) | BIT(8));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_SRC_BASE_OFFSET / 4],

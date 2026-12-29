@@ -246,24 +246,20 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 		.src = { .yrgb = &src, .uv = &src },
 		.dst = { .yrgb = &dst, .uv = &dst },
 	};
-	struct rk_rga_job job = {
-		.tasks = &task,
-		.task_imports = &task_imports,
-		.task_count = 1,
-		.import_count = 2,
-	};
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
 	u32 engines;
 
+	job->task_imports = &task_imports;
 	/* A 16-byte aligned USERPTR source may run on either engine. */
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+			rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_TRUE(test, engines & RK_RGA_CORE_RGA3_MASK);
 	KUNIT_EXPECT_TRUE(test, engines & RK_RGA_CORE_RGA2_MASK);
 
 	/* videotestsrc's 8-byte aligned NV12 frame goes to RGA2 only. */
 	src.page_offset = 0x4c8;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+			rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, (u32)RK_RGA_CORE_RGA2_MASK);
 
 	/* The same holds for a misaligned USERPTR destination. */
@@ -271,13 +267,13 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	dst.type = RK_RGA_IMPORT_USERPTR;
 	dst.page_offset = 0x8;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+			rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, (u32)RK_RGA_CORE_RGA2_MASK);
 
 	/* A DMA-BUF's page_offset is not an IOVA offset and is ignored. */
 	dst.type = RK_RGA_IMPORT_DMABUF;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+			rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_TRUE(test, engines & RK_RGA_CORE_RGA3_MASK);
 
 	/*
@@ -286,7 +282,7 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	 */
 	src.page_offset = 0x4c9;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+			rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_TRUE(test, engines & RK_RGA_CORE_RGA3_MASK);
 
 	/* RGBA on RGA2 needs a 4-byte aligned base. */
@@ -296,11 +292,11 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	task_imports.dst.uv = NULL;
 	src.page_offset = 0x4c4;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+			rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, (u32)RK_RGA_CORE_RGA2_MASK);
 	src.page_offset = 0x4c2;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+			rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_TRUE(test, engines & RK_RGA_CORE_RGA3_MASK);
 
 	/* A task pinned to RGA3 keeps it and is refused at map time. */
@@ -311,7 +307,7 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	src.page_offset = 0x4c8;
 	task.core = RK_RGA_CORE_RGA3_MASK;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+			rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, (u32)RK_RGA_CORE_RGA3_MASK);
 }
 

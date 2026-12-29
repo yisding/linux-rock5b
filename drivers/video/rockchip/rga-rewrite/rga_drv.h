@@ -95,8 +95,6 @@ struct rk_rga_acquire_fd {
 	bool kernel_close;
 };
 
-struct rk_rga_plan;
-
 enum rk_rga_run_state {
 	RK_RGA_RUN_UNINSTALLED,
 	RK_RGA_RUN_SLOTTED,
@@ -115,14 +113,30 @@ struct rk_rga_irq {
 	int error;		/* 0, or the errno the job ends with */
 };
 
+union rk_rga_profile {
+	struct rk_rga3_bitblt_profile rga3_bitblt;
+	struct rk_rga2_bitblt_profile rga2_bitblt;
+	struct rk_rga2_fill_profile rga2_fill;
+	struct rk_rga2_palette_profile rga2_palette;
+};
+
+/*
+ * All that an emitter reads: the task with device addresses and the
+ * destination as it lies in memory, and what the validator found out about it.
+ */
+struct rk_rga_plan {
+	struct rga_req req;
+	union rk_rga_profile profile;
+};
+
 /* One task of a job on one core, from its choice to the end of its power. */
 struct rk_rga_run {
 	struct list_head job_link;	/* in job->runs */
 	struct rk_rga_job *job;
 	struct rk_rga_hw *hw;
+	struct rk_rga_plan plan;
 	struct rk_rga_run_mem mem;
 	struct rk_rga_hw *cmd_hw;
-	struct rk_rga_plan *plan;
 	struct device *cmd_dev;
 	void *cmd_vaddr;
 	dma_addr_t cmd_dma;
@@ -282,22 +296,6 @@ static inline void rk_rga_write(struct rk_rga_hw *hw, u32 value, u32 offset)
 {
 	writel(value, hw->regs + offset);
 }
-
-union rk_rga_profile {
-	struct rk_rga3_bitblt_profile rga3_bitblt;
-	struct rk_rga2_bitblt_profile rga2_bitblt;
-	struct rk_rga2_fill_profile rga2_fill;
-	struct rk_rga2_palette_profile rga2_palette;
-};
-
-/*
- * All that an emitter reads: the task with device addresses and the
- * destination as it lies in memory, and what the validator found out about it.
- */
-struct rk_rga_plan {
-	struct rga_req req;
-	union rk_rga_profile profile;
-};
 
 /**
  * struct rk_rga_engine - one kind of RGA hardware
@@ -570,8 +568,9 @@ void rk_rga_run_forget_irq(struct rk_rga_hw *hw, struct rk_rga_run *run);
 int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw, struct rk_rga_run *run);
 int rk_rga_run_result(const struct rk_rga_run *run, int result);
 irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw, struct rk_rga_run *run);
-int rk_rga_run_build_plan(struct rk_rga_run *run,
-			  const struct rk_rga_engine *engine);
+void rk_rga_run_init_plan(struct rk_rga_run *run);
+int rk_rga_run_finish_plan(struct rk_rga_run *run,
+			   const struct rk_rga_engine *engine);
 void rk_rga_run_emit(struct rk_rga_run *run,
 		     const struct rk_rga_engine *engine);
 int rk_rga_run_go(struct rk_rga_hw *hw, struct rk_rga_run *run);

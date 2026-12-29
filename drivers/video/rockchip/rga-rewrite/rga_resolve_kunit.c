@@ -618,14 +618,10 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	struct rk_rga_import *dst;
 	struct rk_rga_import *pat;
 	struct rk_rga_task_imports task_imports = {};
-	struct rk_rga_job job = {
-		.tasks = &task,
-		.task_imports = &task_imports,
-		.task_count = 1,
-		.import_count = 2,
-	};
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
 	u32 engines;
 
+	job->task_imports = &task_imports;
 	fixture = kunit_kcalloc(test, 4, sizeof(*fixture), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, fixture);
 	y = &fixture[0];
@@ -637,12 +633,12 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	task_imports.src.yrgb = y;
 	task_imports.src.uv = uv;
 	task_imports.dst.yrgb = dst;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(&job, uv),
+	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(job, uv),
 			DMA_TO_DEVICE);
-	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(&job, dst),
+	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(job, dst),
 			DMA_BIDIRECTIONAL);
 	task_imports.dst.uv = uv;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(&job, uv),
+	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(job, uv),
 			DMA_BIDIRECTIONAL);
 	memset(&task_imports, 0, sizeof(task_imports));
 
@@ -670,7 +666,7 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	task_imports.dst.yrgb = dst;
 	task_imports.pat.yrgb = NULL;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+			rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_NE(test, engines, 0U);
 
 	task_imports.pat.yrgb = pat;
@@ -680,9 +676,9 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	task.feature.global_alpha_en = true;
 	task.fg_global_alpha = 0xff;
 	task.bg_global_alpha = 0xff;
-	job.import_count = 3;
+	job->import_count = 3;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+			rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_TRUE(test, engines & RK_RGA_CORE_RGA3_MASK);
 }
 

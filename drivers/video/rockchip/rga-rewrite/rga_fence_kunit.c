@@ -345,30 +345,27 @@ static void rk_rga_acquire_fence_status_kunit(struct kunit *test)
 {
 	struct dma_fence *fences[2];
 	struct dma_fence *err_fence;
-	struct rk_rga_job job = {
-		.acquires = {
-			.fences = fences,
-			.count = ARRAY_SIZE(fences),
-		},
-	};
+	struct rk_rga_job *job = rk_rga_kunit_job(test, NULL, 0, 0);
 	bool pending = false;
 
+	job->acquires.fences = fences;
+	job->acquires.count = ARRAY_SIZE(fences);
 	fences[0] = rk_rga_kunit_alloc_fence(test);
 	KUNIT_ASSERT_NOT_NULL(test, fences[0]);
 	fences[1] = rk_rga_kunit_alloc_fence(test);
 	KUNIT_ASSERT_NOT_NULL(test, fences[1]);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_acquire_status(&job, &pending), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_job_acquire_status(job, &pending), 0);
 	KUNIT_EXPECT_TRUE(test, pending);
 
 	rk_rga_fence_signal(fences[0], 0);
 	pending = false;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_acquire_status(&job, &pending), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_job_acquire_status(job, &pending), 0);
 	KUNIT_EXPECT_TRUE(test, pending);
 
 	rk_rga_fence_signal(fences[1], 0);
 	pending = false;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_acquire_status(&job, &pending), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_job_acquire_status(job, &pending), 0);
 	KUNIT_EXPECT_FALSE(test, pending);
 
 	kunit_release_action(test, rk_rga_kunit_fence_put, fences[0]);
@@ -377,11 +374,11 @@ static void rk_rga_acquire_fence_status_kunit(struct kunit *test)
 	err_fence = rk_rga_kunit_alloc_fence(test);
 	KUNIT_ASSERT_NOT_NULL(test, err_fence);
 	rk_rga_fence_signal(err_fence, -EIO);
-	job.acquires.fences = &err_fence;
-	job.acquires.count = 1;
+	job->acquires.fences = &err_fence;
+	job->acquires.count = 1;
 	pending = false;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_acquire_status(&job, &pending),
+	KUNIT_EXPECT_EQ(test, rk_rga_job_acquire_status(job, &pending),
 			-EIO);
 	KUNIT_EXPECT_FALSE(test, pending);
 
