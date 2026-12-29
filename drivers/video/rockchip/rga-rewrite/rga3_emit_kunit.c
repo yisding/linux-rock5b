@@ -275,6 +275,23 @@ static void rk_rga3_librga_translate_emit_kunit(struct kunit *test)
 	stride_bytes = cmd[RK_RGA3_WR_VIR_STRIDE_OFFSET / 4] << 2;
 	KUNIT_EXPECT_EQ(test, stride_bytes, 1920U * 4U);
 	rk_rga3_kunit_expect_placed(test, cmd, &task.dst);
+
+	/* A window further down needs the second layer as well. */
+	task.dst.x_offset = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
+	rk_rga3_kunit_expect_placed(test, cmd, &task.dst);
+
+	/* A source without alpha is opaque, and what is around it stays. */
+	task.src.format = RK_RGA_FORMAT_RGBX_8888;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_OVLP_TOP_CTRL_OFFSET / 4],
+			FIELD_PREP(RK_RGA3_ALPHA_GLOBAL, 0xff));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_OVLP_TOP_ALPHA_OFFSET / 4], 0U);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_OVLP_BOT_ALPHA_OFFSET / 4],
+			FIELD_PREP(RK_RGA3_ALPHA_BLEND_MODE,
+				   RK_RGA3_ALPHA_PER_PIXEL) |
+			FIELD_PREP(RK_RGA3_ALPHA_CAL_MODE,
+				   RK_RGA3_ALPHA_NO_SATURATION));
 }
 
 /* Copies onto a canvas of 1280x720 that turn and mirror the source. */
@@ -675,6 +692,13 @@ static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_U_BASE_OFFSET / 4],
 			lower_32_bits(task.dst.uv_addr + fbc_header_size));
 
+	/* Only 32-bit pixels change their order when they are compressed. */
+	task.src.format = RK_RGA_FORMAT_RGB_888;
+	task.dst.format = RK_RGA_FORMAT_RGB_888;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
+	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA3_WR_CTRL_OFFSET / 4] &
+			  RK_RGA3_WR_PIX_SWAP);
+
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_YCBCR_420_SP,
 				    1280, 720);
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YCBCR_420_SP,
@@ -765,6 +789,7 @@ static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 				    RK_RGA_FORMAT_YCBCR_420_SP_10B,
 				    1280, 720);
 	task.src.rd_mode = RK_RGA_FBC_MODE;
+	task.src.is_10b_endian = 1;
 	task.dst.rd_mode = RK_RGA_RASTER_MODE;
 	rk_rga_kunit_img_10b_stride(&task.dst);
 
@@ -777,6 +802,8 @@ static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WIN0_RD_MODE,
 			FIELD_PREP(RK_RGA3_WIN0_RD_MODE, 1));
 	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_YUV10_COMPACT);
+	/* The byte order is a matter of rows of samples. */
+	KUNIT_EXPECT_FALSE(test, ctrl & RK_RGA3_WIN0_ENDIAN_MODE);
 	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WIN0_PIC_FORMAT,
 			FIELD_PREP(RK_RGA3_WIN0_PIC_FORMAT, 0x2));
 	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WIN0_RD_FORMAT,
@@ -1088,6 +1115,16 @@ static void rk_rga3_librga_global_alpha_emit_kunit(struct kunit *test)
 			expected_bottom_ctrl);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_OVLP_TOP_ALPHA_OFFSET / 4],
 			expected_top_alpha);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_OVLP_BOT_ALPHA_OFFSET / 4],
+			expected_bottom_alpha);
+
+	/* A layer without alpha has only the global one. */
+	task.src.format = RK_RGA_FORMAT_RGBX_8888;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga3_engine), 0);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_OVLP_TOP_ALPHA_OFFSET / 4],
+			FIELD_PREP(RK_RGA3_ALPHA_BLEND_MODE,
+				   RK_RGA3_ALPHA_GLOBAL_BLEND) |
+			FIELD_PREP(RK_RGA3_ALPHA_FACTOR, RK_RGA3_ALPHA_ONE));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_OVLP_BOT_ALPHA_OFFSET / 4],
 			expected_bottom_alpha);
 }
@@ -1752,6 +1789,18 @@ static void rk_rga3_dst_offset_emit_kunit(struct kunit *test)
 			lower_32_bits(task.dst.yrgb_addr));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_U_BASE_OFFSET / 4],
 			lower_32_bits(task.dst.uv_addr + afbc_header_size));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN1_SRC_SIZE_OFFSET / 4],
+			1920U | (1080U << 16));
+
+	/* FBC consists of whole blocks: read by the top layer, or written. */
+	task.src.rd_mode = RK_RGA_FBC_MODE;
+	task.dst.vir_h = 728;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN1_SRC_SIZE_OFFSET / 4],
+			1920U | (1088U << 16));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_U_BASE_OFFSET / 4],
+			lower_32_bits(task.dst.uv_addr +
+				      (1280U >> 2) * 736U / 4));
 }
 
 static void rk_rga3_ffmpeg_p210_emit_kunit(struct kunit *test)

@@ -81,6 +81,12 @@ static void rk_rga3_tile8x8_profile_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_PL_VIR_STRIDE_OFFSET / 4],
 			dst_tile_uv_stride);
 
+	/* 4:2:2 has as many rows of chroma as of luma. */
+	task.dst.format = RK_RGA_FORMAT_YCBCR_422_SP;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_PL_VIR_STRIDE_OFFSET / 4],
+			dst_tile_stride);
+
 	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
 	task.dst.rd_mode = RK_RGA_TILE_MODE;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
@@ -386,41 +392,178 @@ static void rk_rga3_pattern_rotate_reject_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&task, &profile), 0);
 }
 
+struct rk_rga3_format_case {
+	u32 format;
+	int read;	/* the code, or -1 if RGA3 cannot */
+	int write;
+	bool read_swap;
+	bool write_swap;
+	bool yc_swap;
+};
+
 /* The rows of the format table that are easy to get wrong. */
 static void rk_rga3_format_table_kunit(struct kunit *test)
 {
-	static const struct {
-		u32 format;
-		int read;	/* the code, or -1 if RGA3 cannot */
-		int write;
-		bool write_swap;
-	} cases[] = {
-		{ RK_RGA_FORMAT_RGBA_8888, 0x8, 0x6, true },
-		{ RK_RGA_FORMAT_RGBX_8888, 0x8, 0x6, true },
-		{ RK_RGA_FORMAT_BGRA_8888, 0x6, 0x6, false },
-		{ RK_RGA_FORMAT_ARGB_8888, 0x9, -1, false },
-		{ RK_RGA_FORMAT_XBGR_8888, 0x7, -1, false },
-		{ RK_RGA_FORMAT_YCBCR_444_SP, -1, -1, false },
-		{ RK_RGA_FORMAT_YCBCR_420_P, -1, -1, false },
-		{ U32_MAX, -1, -1, false },
+	static const struct rk_rga3_format_case cases[] = {
+		{ RK_RGA_FORMAT_RGBA_8888, 0x8, 0x6, false, true },
+		{ RK_RGA_FORMAT_RGBX_8888, 0x8, 0x6, false, true },
+		{ RK_RGA_FORMAT_BGRA_8888, 0x6, 0x6 },
+		{ RK_RGA_FORMAT_ARGB_8888, 0x9, -1 },
+		{ RK_RGA_FORMAT_XBGR_8888, 0x7, -1 },
+		{ RK_RGA_FORMAT_RGB_888, 0x5, 0x5, true, true },
+		{ RK_RGA_FORMAT_YCRCB_422_SP_10B, 0x3, 0x3, true, true },
+		{ RK_RGA_FORMAT_YVYU_422, 0x1, 0x1, true, true, true },
+		{ RK_RGA_FORMAT_VYUY_422, 0x1, 0x1, true, true },
+		{ RK_RGA_FORMAT_YUYV_422, 0x1, 0x1, false, false, true },
+		{ RK_RGA_FORMAT_UYVY_422, 0x1, 0x1 },
+		{ RK_RGA_FORMAT_YCBCR_444_SP, -1, -1 },
+		{ RK_RGA_FORMAT_YCBCR_420_P, -1, -1 },
+		{ U32_MAX, -1, -1 },
 	};
 
-	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+	for (u32 i = 0; i < ARRAY_SIZE(cases) * 2; i++) {
+		const struct rk_rga3_format_case *c = &cases[i / 2];
+		bool write = i & 1;
+		int code = write ? c->write : c->read;
 		struct rk_rga3_format fmt;
-		int ret;
 
-		ret = rk_rga3_find_format(cases[i].format, false, &fmt);
-		KUNIT_EXPECT_EQ_MSG(test, ret ? -1 : fmt.code, cases[i].read,
-				    "read %u", i);
-		if (!ret)
-			KUNIT_EXPECT_FALSE_MSG(test, fmt.pix_swap, "read %u", i);
-		ret = rk_rga3_find_format(cases[i].format, true, &fmt);
-		KUNIT_EXPECT_EQ_MSG(test, ret ? -1 : fmt.code, cases[i].write,
-				    "write %u", i);
-		if (!ret)
-			KUNIT_EXPECT_EQ_MSG(test, fmt.pix_swap,
-					    cases[i].write_swap, "write %u", i);
+		KUNIT_ASSERT_EQ_MSG(test,
+				    rk_rga3_find_format(c->format, write, &fmt),
+				    code < 0 ? -EOPNOTSUPP : 0,
+				    "format %#x write %d", c->format, write);
+		if (code < 0)
+			continue;
+		KUNIT_EXPECT_EQ_MSG(test, fmt.code, code,
+				    "format %#x write %d", c->format, write);
+		KUNIT_EXPECT_EQ_MSG(test, fmt.pix_swap,
+				    write ? c->write_swap : c->read_swap,
+				    "format %#x write %d", c->format, write);
+		KUNIT_EXPECT_EQ_MSG(test, fmt.yc_swap, c->yc_swap,
+				    "format %#x write %d", c->format, write);
 	}
+
+	/* A format that RGA3 knows has a layout. */
+	for (u32 i = 0; i < 512; i++) {
+		struct rk_rga3_format fmt = { .info = NULL };
+
+		if (!rk_rga3_find_format(i / 2, i & 1, &fmt))
+			KUNIT_EXPECT_NOT_NULL_MSG(test, fmt.info,
+						  "format %#x", i / 2);
+	}
+}
+
+static noinline_for_stack int
+rk_rga3_kunit_verdict(const struct rga_req *task)
+{
+	struct rk_rga3_bitblt_profile profile;
+
+	return rk_rga3_validate_bitblt(task, &profile);
+}
+
+/* What RGA3 says to @task with one field changed. */
+#define RK_RGA3_KUNIT_WITH(test, task, change, verdict) do {		\
+	struct rga_req changed = (task);				\
+									\
+	changed.change;							\
+	KUNIT_EXPECT_EQ_MSG(test, rk_rga3_kunit_verdict(&changed),	\
+			    verdict, "%s", #change);			\
+} while (0)
+
+static void rk_rga3_bitblt_limits_kunit(struct kunit *test)
+{
+	const struct rga_req copy = {
+		.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_YCBCR_420_SP,
+					128, 256),
+		.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YCBCR_420_SP,
+					128, 256),
+	};
+	struct rga_req task = copy;
+
+	/* A tiled destination begins at the origin; rows are 16 bytes. */
+	task.src.act_h = 128;
+	task.dst.act_h = 128;
+	task.dst.rd_mode = RK_RGA_TILE_MODE;
+	RK_RGA3_KUNIT_WITH(test, task, dst.vir_w = 144, 0);
+	RK_RGA3_KUNIT_WITH(test, task, dst.vir_w = 136, -EINVAL);
+	RK_RGA3_KUNIT_WITH(test, task, dst.y_offset = 8, -EOPNOTSUPP);
+
+	/* 10-bit 4:2:0 begins at every fourth row. */
+	task.dst.rd_mode = RK_RGA_RASTER_MODE;
+	task.src.format = RK_RGA_FORMAT_YCBCR_420_SP_10B;
+	task.src.vir_w = 160;
+	RK_RGA3_KUNIT_WITH(test, task, src.y_offset = 4, 0);
+	RK_RGA3_KUNIT_WITH(test, task, src.y_offset = 2, -EINVAL);
+
+	/* Semiplanar blends onto semiplanar, not onto packed YUV. */
+	task = copy;
+	task.alpha_rop_flag = BIT(0) | BIT(3);
+	task.PD_mode = RK_RGA_ALPHA_BLEND_SRC;
+	RK_RGA3_KUNIT_WITH(test, task, dst.format = RK_RGA_FORMAT_YCRCB_422_SP,
+			   0);
+	RK_RGA3_KUNIT_WITH(test, task, dst.format = RK_RGA_FORMAT_YUYV_422,
+			   -EOPNOTSUPP);
+
+	/* Compressed, the destination can be written but not read as well. */
+	task.src.format = RK_RGA_FORMAT_RGBA_8888;
+	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
+	RK_RGA3_KUNIT_WITH(test, task, dst.rd_mode = RK_RGA_FBC_MODE,
+			   -EOPNOTSUPP);
+
+	/* The colour key needs its own mode and pixels that lie in rows. */
+	task.color_key_max = 1;
+	task.src_trans_mode = 0x1e;
+	RK_RGA3_KUNIT_WITH(test, task, alpha_rop_mode = 0x11, 0);
+	RK_RGA3_KUNIT_WITH(test, task, alpha_rop_mode = 0x1, -EOPNOTSUPP);
+	task.alpha_rop_mode = 0x11;
+	RK_RGA3_KUNIT_WITH(test, task, src.rd_mode = RK_RGA_FBC_MODE,
+			   -EOPNOTSUPP);
+
+	/* The colour matrix is fixed: from RGB to YUV. */
+	task = copy;
+	task.src.format = RK_RGA_FORMAT_RGBA_8888;
+	task.full_csc.flag = RK_RGA_FULL_CSC_ENABLE;
+	task.yuv2rgb_mode = 3 << 2;
+	RK_RGA3_KUNIT_WITH(test, task, dst.format = RK_RGA_FORMAT_YCBCR_422_SP,
+			   0);
+	RK_RGA3_KUNIT_WITH(test, task, dst.format = RK_RGA_FORMAT_RGBA_8888,
+			   -EOPNOTSUPP);
+}
+
+static void rk_rga3_pattern_limits_kunit(struct kunit *test)
+{
+	struct rk_rga3_bitblt_profile profile;
+	struct rga_req task = {
+		.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
+					128, 256),
+		.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
+					128, 256),
+		.pat = rk_rga_kunit_img(0x30000000, RK_RGA_FORMAT_RGBA_8888,
+					128, 256),
+		.bsfilter_flag = 1,
+		.alpha_rop_flag = BIT(0) | BIT(3),
+		.PD_mode = RK_RGA_ALPHA_BLEND_SRC,
+	};
+
+	/* A pattern has the size of the destination, wherever that lies... */
+	RK_RGA3_KUNIT_WITH(test, task, pat.rd_mode = RK_RGA_FBC_MODE, 0);
+	RK_RGA3_KUNIT_WITH(test, task, dst.rd_mode = RK_RGA_FBC_MODE, 0);
+	RK_RGA3_KUNIT_WITH(test, task, bsfilter_flag = 0, -EOPNOTSUPP);
+	RK_RGA3_KUNIT_WITH(test, task, pat.act_h = 128, -EOPNOTSUPP);
+	/* ... and what goes below can be read from four rows further up. */
+	task.src.act_h = 128;
+	task.dst.act_h = 128;
+	task.pat.act_h = 128;
+	task.dst.y_offset = 4;
+	RK_RGA3_KUNIT_WITH(test, task, pat.y_offset = 8, 0);
+	RK_RGA3_KUNIT_WITH(test, task, pat.y_offset = 6, -EOPNOTSUPP);
+	/* The source goes there if the mode says so and if it can. */
+	task.PD_mode = RK_RGA_ALPHA_BLEND_DST_OVER;
+	task.pat.y_offset = 8;
+	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&task, &profile), 0);
+	KUNIT_EXPECT_FALSE(test, profile.swap_layers);
+	task.src.y_offset = 4;
+	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&task, &profile), 0);
+	KUNIT_EXPECT_TRUE(test, profile.swap_layers);
 }
 
 static void rk_rga3_plan_axis_kunit(struct kunit *test)
@@ -449,6 +592,8 @@ static void rk_rga3_plan_axis_kunit(struct kunit *test)
 static struct kunit_case rk_rga_rga3_validate_test_cases[] = {
 	KUNIT_CASE(rk_rga3_plan_axis_kunit),
 	KUNIT_CASE(rk_rga3_format_table_kunit),
+	KUNIT_CASE(rk_rga3_bitblt_limits_kunit),
+	KUNIT_CASE(rk_rga3_pattern_limits_kunit),
 	KUNIT_CASE(rk_rga3_yuv422_rotate_policy_kunit),
 	KUNIT_CASE(rk_rga3_tile8x8_profile_kunit),
 	KUNIT_CASE(rk_rga3_tile8x8_alignment_kunit),
