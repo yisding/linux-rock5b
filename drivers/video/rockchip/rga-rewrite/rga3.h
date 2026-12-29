@@ -7,7 +7,6 @@
 #include "rga_uapi.h"
 #include "rga_image.h"
 
-struct rk_rga3_alpha_factor;
 struct rk_rga_engine;
 struct rk_rga_plan;
 struct rk_rga_transform;
@@ -39,6 +38,24 @@ struct rk_rga3_format {
 };
 
 /**
+ * struct rk_rga3_image - an image of a task as RGA3 sees it
+ * @fmt: its format in the direction of the access
+ * @mode: RK_RGA3_MODE_*
+ * @stride: in words, of a row of pixels, of blocks (tiled) or of headers (FBC)
+ * @uv_stride: the same for chroma, or for the pixels of a written FBC image
+ * @yuv10_compact: 10-bit samples are packed without gaps
+ * @yuv10_endian: see is_10b_endian of struct rga_img_info_t
+ */
+struct rk_rga3_image {
+	struct rk_rga3_format fmt;
+	u32 mode;
+	u32 stride;
+	u32 uv_stride;
+	bool yuv10_compact;
+	bool yuv10_endian;
+};
+
+/**
  * struct rk_rga3_axis - what one axis of the scaler has to do
  * @factor: for the factor register
  * @up: enlarge
@@ -51,12 +68,9 @@ struct rk_rga3_axis {
 };
 
 struct rk_rga3_bitblt_profile {
-	struct rk_rga3_format src_fmt;
-	struct rk_rga3_format bg_fmt;
-	struct rk_rga3_format dst_fmt;
-	u32 src_mode;
-	u32 bg_mode;
-	u32 dst_mode;
+	struct rk_rga3_image src;
+	struct rk_rga3_image bg;
+	struct rk_rga3_image dst;
 	struct rk_rga_transform transform;
 	struct rk_rga3_axis x;	/* of the source; nothing else is scaled */
 	struct rk_rga3_axis y;
@@ -65,22 +79,23 @@ struct rk_rga3_bitblt_profile {
 	bool swap_layers;
 	bool color_key;
 	bool overlap_copy;
+	/* What a blend multiplies the source and the background by. */
+	u8 top_factor;
+	u8 bottom_factor;
 };
 
-struct rk_rga3_alpha_factor {
-	u8 top;
-	u8 bottom;
-};
+static inline bool rk_rga3_is_yuv(const struct rk_rga3_image *image)
+{
+	return image->fmt.info->flags & RK_RGA_FMT_YUV;
+}
+
+static inline bool rk_rga3_has_alpha(const struct rk_rga3_image *image)
+{
+	return image->fmt.info->flags & RK_RGA_FMT_ALPHA;
+}
 
 int rk_rga3_find_format(u32 format, bool write, struct rk_rga3_format *fmt);
 
-static inline bool rk_rga3_is_yuv(const struct rk_rga3_format *fmt)
-{
-	return fmt->info->flags & RK_RGA_FMT_YUV;
-}
-
-extern const struct rk_rga3_alpha_factor
-rk_rga3_alpha_factors[RK_RGA_ALPHA_BLEND_CLEAR + 1];
 int rk_rga3_validate(const struct rga_req *task, union rk_rga_profile *profile);
 void rk_rga3_finish_plan(struct rk_rga_plan *plan);
 void rk_rga3_emit(const struct rk_rga_plan *plan, u32 *cmd);

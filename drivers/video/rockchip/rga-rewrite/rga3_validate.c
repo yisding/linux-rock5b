@@ -7,20 +7,20 @@
 
 VISIBLE_IF_KUNIT int rk_rga3_hw_rd_mode(u32 user_mode, u32 *hw_mode)
 {
-	if (!user_mode || user_mode == RK_RGA_RASTER_MODE) {
-		*hw_mode = 0;
+	switch (user_mode) {
+	case 0:
+	case RK_RGA_RASTER_MODE:
+		*hw_mode = RK_RGA3_MODE_RASTER;
 		return 0;
-	}
-	if (user_mode == RK_RGA_FBC_MODE) {
-		*hw_mode = 1;
+	case RK_RGA_FBC_MODE:
+		*hw_mode = RK_RGA3_MODE_FBC;
 		return 0;
-	}
-	if (user_mode == RK_RGA_TILE_MODE) {
-		*hw_mode = 2;
+	case RK_RGA_TILE_MODE:
+		*hw_mode = RK_RGA3_MODE_TILE;
 		return 0;
+	default:
+		return -EOPNOTSUPP;
 	}
-
-	return -EOPNOTSUPP;
 }
 
 /*
@@ -182,24 +182,51 @@ static int rk_rga3_validate_yuv_geometry(const struct rga_img_info_t *img,
 	return 0;
 }
 
-static int rk_rga3_decode_format(const struct rga_img_info_t *img, bool write,
-				 u32 mode, struct rk_rga3_format *fmt)
+/* Fill in @image.  Its mode is known already. */
+static int rk_rga3_decode_image(const struct rga_img_info_t *img, bool write,
+				struct rk_rga3_image *image)
 {
+	const struct rk_rga_format_info *info;
 	int ret;
 
-	ret = rk_rga3_find_format(img->format, write, fmt);
+	ret = rk_rga3_find_format(img->format, write, &image->fmt);
 	if (ret)
 		return ret;
-	ret = rk_rga3_validate_yuv_geometry(img, fmt->info);
+	info = image->fmt.info;
+	ret = rk_rga3_validate_yuv_geometry(img, info);
 	if (ret)
 		return ret;
-	/* FBC has no packed YUV layout, and TILE8x8 only the semiplanar ones. */
-	if ((mode == 1 && !fmt->info->fbc_bits) ||
-	    (mode == 2 && !fmt->info->chroma))
-		return -EOPNOTSUPP;
-	/* Written with FBC, the order of 32-bit pixels is the other one. */
-	if (write && mode == 1 && fmt->info->bits == 32)
-		fmt->pix_swap = !fmt->pix_swap;
+
+	if (info->flags & RK_RGA_FMT_YUV10) {
+		image->yuv10_compact = image->mode == RK_RGA3_MODE_FBC ||
+				       rk_rga_img_yuv10_compact(img);
+		image->yuv10_endian = image->mode == RK_RGA3_MODE_RASTER &&
+				      img->is_10b_endian;
+	}
+
+	if (image->mode == RK_RGA3_MODE_FBC) {
+		/* This refuses packed YUV, which FBC does not have. */
+		ret = rk_rga_fbc_strides(img, &image->stride,
+					 &image->uv_stride);
+		if (ret)
+			return ret;
+		if (!write)
+			image->uv_stride = image->stride;
+		else if (info->bits == 32)
+			/* The encoder has these pixels the other way round. */
+			image->fmt.pix_swap = !image->fmt.pix_swap;
+		return 0;
+	}
+
+	image->stride = img->vir_w * info->bits / 32;
+	image->uv_stride = image->stride;
+	if (image->mode == RK_RGA3_MODE_TILE) {
+		/* TILE8x8 has only the semiplanar formats. */
+		if (!info->chroma)
+			return -EOPNOTSUPP;
+		image->stride = img->vir_w * 8 / 4;
+		image->uv_stride = image->stride / info->vsub;
+	}
 
 	return 0;
 }
@@ -215,7 +242,10 @@ static bool rk_rga3_task_uses_color_key(const struct rga_req *task)
 }
 
 /* What each PD mode multiplies the top and the bottom layer by. */
-const struct rk_rga3_alpha_factor rk_rga3_alpha_factors[] = {
+static const struct {
+	u8 top;
+	u8 bottom;
+} rk_rga3_alpha_factors[] = {
 	[RK_RGA_ALPHA_BLEND_SRC] = { RK_RGA3_ALPHA_ONE, RK_RGA3_ALPHA_ZERO },
 	[RK_RGA_ALPHA_BLEND_DST] = { RK_RGA3_ALPHA_ZERO, RK_RGA3_ALPHA_ONE },
 	[RK_RGA_ALPHA_BLEND_SRC_OVER] = {
@@ -310,7 +340,6 @@ static int rk_rga3_choose_blend_layers(const struct rga_req *task,
 	bool src_fits = rk_rga3_img_can_be_bottom(&task->src, &task->dst);
 	bool pat_fits = rk_rga3_img_can_be_bottom(&task->pat, &task->dst);
 
-	profile->swap_layers = false;
 	if (!profile->pattern_blend ||
 	    (!task->dst.x_offset && !task->dst.y_offset))
 		return 0;
@@ -328,6 +357,8 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 	bool has_pat = rk_rga_img_has_addr(&task->pat);
 	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
 	int ret;
+
+	memset(profile, 0, sizeof(*profile));
 
 	if (task->render_mode != RK_RGA_RENDER_BITBLT)
 		return -EOPNOTSUPP;
@@ -356,7 +387,11 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 	profile->alpha_blend = rk_rga3_task_uses_alpha_blend(task);
 	profile->pattern_blend = has_pat;
 	profile->color_key = rk_rga3_task_uses_color_key(task);
-	profile->overlap_copy = false;
+	if (profile->alpha_blend) {
+		profile->top_factor = rk_rga3_alpha_factors[task->PD_mode].top;
+		profile->bottom_factor =
+			rk_rga3_alpha_factors[task->PD_mode].bottom;
+	}
 	if (profile->pattern_blend && !profile->alpha_blend)
 		return -EOPNOTSUPP;
 	if (profile->pattern_blend && task->pat.rotate_mode)
@@ -374,32 +409,33 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 	    (task->rotate_mode != 1 || task->sina || task->cosa != 65536))
 		return -EOPNOTSUPP;
 
-	ret = rk_rga3_hw_rd_mode(task->src.rd_mode, &profile->src_mode);
+	ret = rk_rga3_hw_rd_mode(task->src.rd_mode, &profile->src.mode);
 	if (ret)
 		return ret;
-	ret = rk_rga3_hw_rd_mode(task->dst.rd_mode, &profile->dst_mode);
+	ret = rk_rga3_hw_rd_mode(task->dst.rd_mode, &profile->dst.mode);
 	if (ret)
 		return ret;
 	if (profile->pattern_blend) {
-		ret = rk_rga3_hw_rd_mode(task->pat.rd_mode, &profile->bg_mode);
+		ret = rk_rga3_hw_rd_mode(task->pat.rd_mode, &profile->bg.mode);
 		if (ret)
 			return ret;
 	} else {
-		profile->bg_mode = profile->dst_mode;
+		profile->bg.mode = profile->dst.mode;
 	}
-	if (profile->src_mode == 2 || profile->dst_mode == 2 ||
-	    profile->bg_mode == 2) {
+	if (profile->src.mode == RK_RGA3_MODE_TILE ||
+	    profile->dst.mode == RK_RGA3_MODE_TILE ||
+	    profile->bg.mode == RK_RGA3_MODE_TILE) {
 		if (profile->alpha_blend || profile->pattern_blend ||
 		    profile->color_key)
 			return -EOPNOTSUPP;
 		if (task->src.yrgb_addr == task->dst.yrgb_addr)
 			return -EOPNOTSUPP;
 	}
-	if (profile->dst_mode == 2 &&
+	if (profile->dst.mode == RK_RGA3_MODE_TILE &&
 	    (task->dst.x_offset || task->dst.y_offset))
 		return -EOPNOTSUPP;
 	if (profile->alpha_blend && !profile->pattern_blend &&
-	    profile->bg_mode == 1 && profile->dst_mode == 1)
+	    profile->dst.mode == RK_RGA3_MODE_FBC)
 		return -EOPNOTSUPP;
 
 	ret = rk_rga3_validate_image(&task->src, false);
@@ -431,28 +467,26 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 	if (ret)
 		return ret;
 
-	ret = rk_rga3_decode_format(&task->src, false, profile->src_mode,
-				    &profile->src_fmt);
+	ret = rk_rga3_decode_image(&task->src, false, &profile->src);
 	if (ret)
 		return ret;
 	/* The engine cannot turn a 4:2:2 source by 90 or 270 degrees. */
 	if (profile->transform.rot_90 &&
-	    rk_rga3_is_yuv(&profile->src_fmt) &&
-	    profile->src_fmt.info->vsub != 2)
+	    rk_rga3_is_yuv(&profile->src) &&
+	    profile->src.fmt.info->vsub != 2)
 		return -EOPNOTSUPP;
-	ret = rk_rga3_decode_format(&dst, true, profile->dst_mode,
-				    &profile->dst_fmt);
+	ret = rk_rga3_decode_image(&dst, true, &profile->dst);
 	if (ret)
 		return ret;
 	/* The one full-CSC request RGA3's own R2Y conversion covers. */
 	if (task->full_csc.flag &&
 	    (task->full_csc.flag != RK_RGA_FULL_CSC_ENABLE ||
 	     task->yuv2rgb_mode != (3 << 2) ||
-	     rk_rga3_is_yuv(&profile->src_fmt) || !rk_rga3_is_yuv(&profile->dst_fmt)))
+	     rk_rga3_is_yuv(&profile->src) || !rk_rga3_is_yuv(&profile->dst)))
 		return -EOPNOTSUPP;
 	if (profile->color_key &&
-	    (profile->src_mode || profile->dst_mode ||
-	     rk_rga3_is_yuv(&profile->src_fmt) || rk_rga3_is_yuv(&profile->dst_fmt)))
+	    (profile->src.mode || profile->dst.mode ||
+	     rk_rga3_is_yuv(&profile->src) || rk_rga3_is_yuv(&profile->dst)))
 		return -EOPNOTSUPP;
 	profile->overlap_copy = !profile->alpha_blend &&
 				(task->src.yrgb_addr == task->dst.yrgb_addr ||
@@ -460,8 +494,8 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 	if (!profile->alpha_blend && !profile->overlap_copy)
 		return 0;
 
-	ret = rk_rga3_decode_format(profile->pattern_blend ? &task->pat : &dst,
-				    false, profile->bg_mode, &profile->bg_fmt);
+	ret = rk_rga3_decode_image(profile->pattern_blend ? &task->pat : &dst,
+				   false, &profile->bg);
 	if (ret)
 		return ret;
 	if (!profile->alpha_blend)
@@ -472,9 +506,9 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 	 * without one, semiplanar YUV onto the same, or anything onto RGB.
 	 */
 	if (profile->pattern_blend)
-		return rk_rga3_is_yuv(&profile->bg_fmt) ? -EOPNOTSUPP : 0;
-	if (rk_rga3_is_yuv(&profile->dst_fmt) &&
-	    (!profile->src_fmt.info->chroma || !profile->dst_fmt.info->chroma))
+		return rk_rga3_is_yuv(&profile->bg) ? -EOPNOTSUPP : 0;
+	if (rk_rga3_is_yuv(&profile->dst) &&
+	    (!profile->src.fmt.info->chroma || !profile->dst.fmt.info->chroma))
 		return -EOPNOTSUPP;
 
 	return 0;
@@ -496,12 +530,8 @@ static void rk_rga3_swap_blend_layers(struct rk_rga_plan *plan)
 	struct rk_rga3_bitblt_profile *profile = &plan->profile.rga3_bitblt;
 
 	swap(plan->req.src, plan->req.pat);
-	swap(profile->src_fmt, profile->bg_fmt);
-	swap(profile->src_mode, profile->bg_mode);
-	/* SRC/DST modes come in pairs; XOR and CLEAR treat both layers alike. */
-	if (plan->req.PD_mode >= RK_RGA_ALPHA_BLEND_SRC &&
-	    plan->req.PD_mode < RK_RGA_ALPHA_BLEND_XOR)
-		plan->req.PD_mode = ((plan->req.PD_mode - 1) ^ 1) + 1;
+	swap(profile->src, profile->bg);
+	swap(profile->top_factor, profile->bottom_factor);
 }
 
 void rk_rga3_finish_plan(struct rk_rga_plan *plan)
