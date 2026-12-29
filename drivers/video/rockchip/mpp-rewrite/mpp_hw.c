@@ -676,7 +676,7 @@ static void rk_mpp_hw_shutdown(struct platform_device *pdev)
 }
 
 /* Is a job on @hw or on its way there? */
-static bool rk_mpp_hw_has_work(struct rk_mpp_hw *hw)
+static bool rk_mpp_hw_busy(struct rk_mpp_hw *hw)
 {
 	guard(mutex)(&hw->run_lock);
 
@@ -685,18 +685,16 @@ static bool rk_mpp_hw_has_work(struct rk_mpp_hw *hw)
 	       rk_mpp_hw_powered(hw);
 }
 
-static int rk_mpp_hw_suspend(struct device *dev)
+/*
+ * Let everything around @hw, which is offline, come to an end.
+ * Return: 0, or -EBUSY if it still has work, or why the IOMMU is not ready
+ */
+static int rk_mpp_hw_settle(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_hw *hw = dev_get_drvdata(dev);
 	int ret;
 
-	hw->sleep.was_online = READ_ONCE(hw->admit.online);
-	rk_mpp_hw_set_online(hw, false);
-
-	if (rk_mpp_hw_has_work(hw)) {
-		ret = -EBUSY;
-		goto restore_online;
-	}
+	if (rk_mpp_hw_busy(hw))
+		return -EBUSY;
 
 	rk_mpp_hw_disarm_watchdog_sync(hw);
 	rk_mpp_hw_flush_iommu_fault(hw);
@@ -707,60 +705,39 @@ static int rk_mpp_hw_suspend(struct device *dev)
 			ret = vsi_iommu_prepare_dma(hw->dev);
 		}
 		if (ret)
-			goto restore_online;
+			return ret;
 	}
 	ret = rk_mpp_iommu_sync_fault_handler(hw);
 	if (ret)
-		goto restore_online;
+		return ret;
 	rk_mpp_hw_flush_iommu_fault(hw);
 
 	/*
-	 * The device is offline, so the second check closes the interval in
-	 * which a provider callback already in flight could publish fault work
-	 * after the first idle snapshot.
+	 * A callback of the IOMMU driver that was under way at the first check
+	 * may have reported a fault after it.
 	 */
-	if (rk_mpp_hw_has_work(hw)) {
-		ret = -EBUSY;
-		goto restore_online;
-	}
+	return rk_mpp_hw_busy(hw) ? -EBUSY : 0;
+}
+
+/* From here on neither the core nor its IOMMU calls back. */
+static int rk_mpp_hw_disconnect(struct rk_mpp_hw *hw)
+{
+	int ret;
 
 	ret = rk_mpp_iommu_unregister_fault_handler(hw);
-	if (ret) {
+	if (ret)
 		rk_mpp_hw_fail(hw, ret);
-		goto restore_online;
-	}
-	hw->sleep.irq_disabled = rk_mpp_hw_pause_irq(hw);
-	ret = pm_runtime_force_suspend(dev);
-	if (ret) {
-		int register_ret;
+	else
+		hw->sleep.irq_disabled = rk_mpp_hw_pause_irq(hw);
 
-		rk_mpp_hw_resume_irq(hw, hw->sleep.irq_disabled);
-		hw->sleep.irq_disabled = false;
-		register_ret = rk_mpp_iommu_register_fault_handler(hw);
-		if (register_ret)
-			rk_mpp_hw_fail(hw, register_ret);
-		goto restore_online;
-	}
-
-	return 0;
-
-restore_online:
-	if (hw->sleep.was_online && !READ_ONCE(hw->admit.failed) &&
-	    !READ_ONCE(hw->power.terminally_stopped)) {
-		rk_mpp_hw_set_online(hw, true);
-		schedule_work(&hw->srv->sched_work);
-	}
 	return ret;
 }
 
-static int rk_mpp_hw_resume(struct device *dev)
+/* Undo rk_mpp_hw_disconnect(). */
+static int rk_mpp_hw_reconnect(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_hw *hw = dev_get_drvdata(dev);
 	int ret;
 
-	ret = pm_runtime_force_resume(dev);
-	if (ret)
-		return ret;
 	ret = rk_mpp_iommu_register_fault_handler(hw);
 	if (ret) {
 		rk_mpp_hw_fail(hw, ret);
@@ -769,13 +746,46 @@ static int rk_mpp_hw_resume(struct device *dev)
 	rk_mpp_hw_resume_irq(hw, hw->sleep.irq_disabled);
 	hw->sleep.irq_disabled = false;
 
-	if (hw->sleep.was_online && !READ_ONCE(hw->admit.failed) &&
-	    !READ_ONCE(hw->power.terminally_stopped)) {
-		rk_mpp_hw_set_online(hw, true);
-		schedule_work(&hw->srv->sched_work);
-	}
-
 	return 0;
+}
+
+static void rk_mpp_hw_back_online(struct rk_mpp_hw *hw)
+{
+	if (!hw->sleep.was_online)
+		return;
+	rk_mpp_hw_set_online(hw, true);
+	schedule_work(&hw->srv->sched_work);
+}
+
+static int rk_mpp_hw_suspend(struct device *dev)
+{
+	struct rk_mpp_hw *hw = dev_get_drvdata(dev);
+	int ret;
+
+	hw->sleep.was_online = READ_ONCE(hw->admit.online);
+	rk_mpp_hw_set_online(hw, false);
+	ret = rk_mpp_hw_settle(hw) ?: rk_mpp_hw_disconnect(hw);
+	if (!ret) {
+		ret = pm_runtime_force_suspend(dev);
+		if (!ret)
+			return 0;
+		rk_mpp_hw_reconnect(hw);
+	}
+	rk_mpp_hw_back_online(hw);
+
+	return ret;
+}
+
+static int rk_mpp_hw_resume(struct device *dev)
+{
+	struct rk_mpp_hw *hw = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev) ?: rk_mpp_hw_reconnect(hw);
+	if (!ret)
+		rk_mpp_hw_back_online(hw);
+
+	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(rk_mpp_hw_pm_ops,

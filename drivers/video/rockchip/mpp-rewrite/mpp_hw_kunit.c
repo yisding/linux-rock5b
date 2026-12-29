@@ -5,6 +5,7 @@
 #include "mpp_fixtures_kunit.h"
 #include "mpp_av1_regs.h"
 #include "mpp_hw.h"
+#include "mpp_irq.h"
 #include "mpp_power.h"
 #include "mpp_rkvdec2.h"
 #include "mpp_rkvdec2_regs.h"
@@ -116,6 +117,41 @@ static void rk_mpp_core_topology_kunit(struct kunit *test)
 			0);
 }
 
+static void rk_mpp_kunit_free_irq(void *data)
+{
+	irq_free_desc((unsigned long)data);
+}
+
+/* An interrupt line that nobody raises.  Get it before the device that uses it. */
+static int rk_mpp_kunit_alloc_irq(struct kunit *test)
+{
+	int irq = irq_alloc_desc(NUMA_NO_NODE);
+
+	KUNIT_ASSERT_GT(test, irq, 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, rk_mpp_kunit_free_irq,
+						  (void *)(unsigned long)irq), 0);
+	irq_set_chip_and_handler(irq, &dummy_irq_chip, handle_simple_irq);
+
+	return irq;
+}
+
+static void rk_mpp_kunit_request_irq(struct kunit *test, struct rk_mpp_hw *hw,
+				     int irq)
+{
+	KUNIT_ASSERT_EQ(test,
+			devm_request_threaded_irq(hw->dev, irq, rk_mpp_hw_irq,
+						  rk_mpp_hw_irq_thread,
+						  IRQF_ONESHOT, "mpp-kunit", hw), 0);
+	hw->irq.line = irq;
+	hw->irq.registered = true;
+}
+
+static bool rk_mpp_kunit_irq_masked(int irq)
+{
+	return irqd_irq_disabled(irq_get_irq_data(irq));
+}
+
 static u32 rk_mpp_kunit_stops;
 
 static int rk_mpp_kunit_stop_every_other_time(struct rk_mpp_hw *hw,
@@ -150,6 +186,7 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
 	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
 	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	int irq = rk_mpp_kunit_alloc_irq(test);
 	struct platform_device *pdev;
 	struct rk_mpp_job *job;
 	u32 i;
@@ -162,6 +199,7 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 	hw->ops = &ops;
 	hw->group_ops = &group_ops;
 	rk_mpp_kunit_add_power(test, hw, "mpp-going-away");
+	rk_mpp_kunit_request_irq(test, hw, irq);
 	list_add_tail(&hw->admit.link, &srv->hw_list);
 
 	rk_mpp_kunit_stops = 0;
@@ -182,6 +220,8 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 			rk_mpp_hw_driver.remove(pdev);
 		else
 			rk_mpp_hw_driver.shutdown(pdev);
+		KUNIT_EXPECT_TRUE(test, rk_mpp_kunit_irq_masked(irq));
+		KUNIT_EXPECT_EQ(test, irq_has_action(irq), !i);
 		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_leaves, 3 * (i + 1));
 		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_stops, 2 * (i + 1));
 		KUNIT_EXPECT_EQ(test, job->state,
@@ -194,6 +234,7 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 	}
 	KUNIT_EXPECT_TRUE(test, list_empty(&srv->hw_list));
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&hw->irq.disable_depth), 0);
 }
 
 static int rk_mpp_kunit_stop_from_third_on(struct rk_mpp_hw *hw,
@@ -291,6 +332,78 @@ static void rk_mpp_hw_coordinator_going_away_kunit(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hws[i], &end), 0);
 }
 
+static int rk_mpp_kunit_runtime_suspend_ret;
+
+static int rk_mpp_kunit_runtime_suspend(struct device *dev)
+{
+	return rk_mpp_kunit_runtime_suspend_ret;
+}
+
+/* Suspend only takes a core that has nothing to do, and gives it back. */
+static void rk_mpp_hw_sleep_kunit(struct kunit *test)
+{
+	struct dev_pm_domain domain = {
+		.ops = { .runtime_suspend = rk_mpp_kunit_runtime_suspend },
+	};
+	const struct dev_pm_ops *pm = rk_mpp_hw_driver.driver.pm;
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	int irq = rk_mpp_kunit_alloc_irq(test);
+	struct rk_mpp_job *job;
+	int ret;
+
+	if (!pm)
+		kunit_skip(test, "no system sleep in this kernel");
+	hw->srv = srv;
+	hw->admit.online = true;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvenc2_core);
+	rk_mpp_kunit_add_power(test, hw, "mpp-sleep");
+	rk_mpp_kunit_request_irq(test, hw, irq);
+	dev_set_drvdata(hw->dev, hw);
+	list_add_tail(&hw->admit.link, &srv->hw_list);
+
+	job = rk_mpp_kunit_alloc_job(test, rk_mpp_kunit_alloc_session(test, srv),
+				     hw);
+	rk_mpp_kunit_run_job(test, hw, job);
+	KUNIT_EXPECT_EQ(test, pm->suspend(hw->dev), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_EQ(test, srv->bound_hw_count, 1U);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_kunit_irq_masked(irq));
+	rk_mpp_kunit_drop_job(test, hw, job);
+
+	KUNIT_EXPECT_EQ(test, pm->suspend(hw->dev), 0);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_EQ(test, srv->bound_hw_count, 0U);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_kunit_irq_masked(irq));
+	KUNIT_EXPECT_EQ(test, pm->resume(hw->dev), 0);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_EQ(test, srv->bound_hw_count, 1U);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_kunit_irq_masked(irq));
+
+	/* The power domain does not want to. */
+	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(hw->dev), 0);
+	hw->dev->pm_domain = &domain;
+	rk_mpp_kunit_runtime_suspend_ret = -EAGAIN;
+	ret = pm->suspend(hw->dev);
+	hw->dev->pm_domain = NULL;
+	pm_runtime_put_noidle(hw->dev);
+	KUNIT_EXPECT_EQ(test, ret, -EAGAIN);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_kunit_irq_masked(irq));
+
+	/* A core that could not be used before cannot be used after it. */
+	hw->admit.online = false;
+	KUNIT_EXPECT_EQ(test, pm->suspend(hw->dev), 0);
+	KUNIT_EXPECT_EQ(test, pm->resume(hw->dev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(hw->admit.online));
+	hw->admit.online = true;
+	rk_mpp_hw_fail(hw, -EIO);
+	KUNIT_EXPECT_EQ(test, pm->suspend(hw->dev), 0);
+	KUNIT_EXPECT_EQ(test, pm->resume(hw->dev), 0);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_kunit_irq_masked(irq));
+}
+
 static struct kunit_case rk_mpp_hw_test_cases[] = {
 	KUNIT_CASE(rk_mpp_clock_count_kunit),
 	KUNIT_CASE(rk_mpp_mmio_size_kunit),
@@ -298,6 +411,7 @@ static struct kunit_case rk_mpp_hw_test_cases[] = {
 	KUNIT_CASE(rk_mpp_core_topology_kunit),
 	KUNIT_CASE_SLOW(rk_mpp_hw_going_away_kunit),
 	KUNIT_CASE_SLOW(rk_mpp_hw_coordinator_going_away_kunit),
+	KUNIT_CASE(rk_mpp_hw_sleep_kunit),
 	{}
 };
 
