@@ -749,11 +749,6 @@ VISIBLE_IF_KUNIT void rk_rga2_emit_mmu(const struct rk_rga_plan *plan, u32 *cmd)
 	if (els)
 		ctrl |= BIT(12);
 
-	if (!ctrl)
-		return;
-
-	/* Publish coherent page-table writes before the command can be queued. */
-	dma_wmb();
 	rk_rga_cmd_write(cmd, RK_RGA2_MMU_CTRL1_OFFSET, ctrl);
 	rk_rga_cmd_write(cmd, RK_RGA2_MMU_SRC_BASE_OFFSET, src0 >> 4);
 	rk_rga_cmd_write(cmd, RK_RGA2_MMU_SRC1_BASE_OFFSET, src1 >> 4);

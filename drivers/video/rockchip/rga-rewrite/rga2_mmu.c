@@ -336,6 +336,8 @@ static int rk_rga2_mmu_make_table(struct rk_rga_hw *hw, struct rk_rga_run *run,
 		rk_rga2_mmu_free_table(table);
 		return ret;
 	}
+	/* The entries are there before anything can tell RGA2 about them. */
+	dma_wmb();
 	run->plan.mmu_base[channel] = lower_32_bits(table->dma);
 
 	return 0;
