@@ -1257,8 +1257,7 @@ int rk_mpp_cluster_start_ccu_job(struct rk_mpp_job *job)
 	 * core shares this domain, so one flush covers whichever core the CCU
 	 * dispatches the descriptor to.
 	 */
-	if (hw->iommu_domain && hw->iommu_domain->ops)
-		iommu_flush_iotlb_all(hw->iommu_domain);
+	rk_mpp_iommu_flush(hw);
 	if (!add_mode) {
 		ret = rk_mpp_cluster_publish_register_leases(job);
 		if (ret)

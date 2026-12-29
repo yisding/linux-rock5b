@@ -45,8 +45,17 @@ const struct rk_mpp_hw_match rk_mpp_av1_core = {
 	.ops = &rk_mpp_av1_backend_ops,
 };
 
-VISIBLE_IF_KUNIT int rk_mpp_av1_publish_and_start(struct rk_mpp_hw *hw, u64 generation,
-						  bool afbc_enabled, u32 start_value)
+/*
+ * Start a frame whose output goes through the AFBC compressor.
+ *
+ * Keep the dedicated AFBC source masked while stale UPDATE status is drained
+ * and this generation is published.  START and unmask are in the same
+ * hard-IRQ-safe critical section: an old status cannot satisfy the new
+ * observation, and a real status cannot be cleared as pre-start.  That is why
+ * this does not use rk_mpp_hw_start().
+ */
+VISIBLE_IF_KUNIT int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u64 generation,
+					   u32 start_value)
 {
 	void __iomem *afbc = hw->regs[2];
 	unsigned long flags;
@@ -54,26 +63,10 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_publish_and_start(struct rk_mpp_hw *hw, u64 gene
 	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
-
-	if (!afbc_enabled) {
-		ret = rk_mpp_hw_open_window(hw, generation);
-		if (ret)
-			return ret;
-		/* Publish every decoder register before the START doorbell. */
-		wmb();
-		writel(start_value, hw->regs[0] + RK_MPP_AV1_IRQ_BASE);
-		return 0;
-	}
+	rk_mpp_hw_arm_watchdog(hw);
 
 	raw_spin_lock_irqsave(&hw->regs_lock, flags);
 	raw_spin_lock(&hw->aux_lock);
-	/*
-	 * Keep the dedicated AFBC source masked while stale UPDATE status is
-	 * drained and this generation is published.  START and unmask are in
-	 * the same hard-IRQ-safe critical section: an old status cannot satisfy
-	 * the new observation, and a real status cannot be cleared as
-	 * pre-start.
-	 */
 	rk_mpp_av1_afbc_ack_locked(hw);
 	ret = readl_poll_timeout_atomic(afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE,
 					status, !(status & BIT(0)), 1, 100);
@@ -84,7 +77,7 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_publish_and_start(struct rk_mpp_hw *hw, u64 gene
 		dev_err_ratelimited(hw->dev,
 				    "AFBC status did not deassert before START: %d (status %#x)\n",
 				    ret, status);
-		return ret;
+		goto err_disarm;
 	}
 	hw->av1_afbc_armed_generation = generation;
 	hw->av1_afbc_status_generation = 0;
@@ -96,7 +89,7 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_publish_and_start(struct rk_mpp_hw *hw, u64 gene
 		hw->av1_afbc_armed_generation = 0;
 		raw_spin_unlock(&hw->aux_lock);
 		raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
-		return ret;
+		goto err_disarm;
 	}
 	/* Publish all decoder/AFBC registers and the owner before START. */
 	wmb();
@@ -107,23 +100,9 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_publish_and_start(struct rk_mpp_hw *hw, u64 gene
 	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
 
 	return 0;
-}
 
-static int
-rk_mpp_av1_activation_publish_and_start(struct rk_mpp_job *job,
-					u64 generation, bool afbc_enabled,
-					u32 start_value)
-{
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
-	int ret;
-
-	lockdep_assert_held(&hw->run_lock);
-	rk_mpp_hw_arm_watchdog(hw);
-	ret = rk_mpp_av1_publish_and_start(hw, generation, afbc_enabled,
-					   start_value);
-	if (ret)
-		rk_mpp_hw_disarm_watchdog(hw);
-
+err_disarm:
+	rk_mpp_hw_disarm_watchdog(hw);
 	return ret;
 }
 
@@ -231,9 +210,11 @@ static int rk_mpp_av1_submit(
 		goto err_power_off;
 	}
 
-	ret = rk_mpp_av1_activation_publish_and_start(job, generation,
-						      config.enabled,
-						      start_value);
+	if (config.enabled)
+		ret = rk_mpp_av1_start_afbc(hw, generation, start_value);
+	else
+		ret = rk_mpp_hw_start(hw, generation, start_value,
+				      RK_MPP_AV1_IRQ_BASE);
 	if (iommu_reserved) {
 		vsi_iommu_release_dma(hw->dev);
 		iommu_reserved = false;

@@ -1609,6 +1609,36 @@ snapshot_deadline:
 	}
 }
 
+/**
+ * rk_mpp_hw_start - start the job that is installed on a core
+ * @hw: the core; its run_lock is held and its registers are written
+ * @generation: the number the job got when it was installed
+ * @value: what to write
+ * @reg: the START register, as an offset into the first register block
+ *
+ * From the moment START is written, an interrupt can arrive and the watchdog
+ * must be running, so both come first.
+ *
+ * Return: 0, or a negative error; then nothing was written and nothing is armed.
+ */
+int rk_mpp_hw_start(struct rk_mpp_hw *hw, u64 generation, u32 value, u32 reg)
+{
+	int ret;
+
+	lockdep_assert_held(&hw->run_lock);
+	rk_mpp_hw_arm_watchdog(hw);
+	ret = rk_mpp_hw_open_window(hw, generation);
+	if (ret) {
+		rk_mpp_hw_disarm_watchdog(hw);
+		return ret;
+	}
+	/* Every register and the watchdog must be visible before START. */
+	wmb();
+	writel(value, hw->regs[0] + reg);
+
+	return 0;
+}
+
 static void
 rk_mpp_hw_recover_active(struct rk_mpp_hw *hw, bool iommu_fault,
 			 const struct rk_mpp_activation_ref *timeout_ref)

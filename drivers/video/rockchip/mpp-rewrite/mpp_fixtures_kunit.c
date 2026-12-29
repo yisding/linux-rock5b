@@ -110,6 +110,40 @@ rk_mpp_kunit_alloc_job(struct kunit *test, struct rk_mpp_session *session,
 	return job;
 }
 
+u64 rk_mpp_kunit_run_job(struct kunit *test, struct rk_mpp_hw *hw,
+			 struct rk_mpp_job *job)
+{
+	unsigned long flags;
+	u64 generation;
+
+	spin_lock_irqsave(&hw->lock, flags);
+	generation = rk_mpp_hw_install_active_locked(hw, job);
+	spin_unlock_irqrestore(&hw->lock, flags);
+	KUNIT_ASSERT_NE(test, generation, 0ULL);
+
+	return generation;
+}
+
+void rk_mpp_kunit_drop_job(struct kunit *test, struct rk_mpp_hw *hw,
+			   struct rk_mpp_job *job)
+{
+	struct rk_mpp_activation_claim_token claim = {};
+	bool finished = false;
+	bool cleared;
+
+	mutex_lock(&hw->run_lock);
+	cleared = rk_mpp_hw_clear_active_job(hw, job, RK_MPP_END_START_FAILURE,
+					     &claim);
+	if (cleared)
+		finished = rk_mpp_kunit_finish_observed(hw, NULL, &claim,
+							RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED,
+							0, false, 0);
+	mutex_unlock(&hw->run_lock);
+	KUNIT_ASSERT_TRUE(test, cleared);
+	KUNIT_ASSERT_TRUE(test, finished);
+	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&claim));
+}
+
 struct device *rk_mpp_kunit_device(struct kunit *test, const char *name)
 {
 	struct device *dev = kunit_device_register(test, name);

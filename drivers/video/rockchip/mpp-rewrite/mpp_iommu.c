@@ -281,6 +281,16 @@ int rk_mpp_hw_terminal_isolate(struct rk_mpp_hw *hw)
 }
 
 /*
+ * Drop the cached translations of @hw's domain.  Every core attached to the
+ * domain shares them, so one call serves all of them.
+ */
+void rk_mpp_iommu_flush(struct rk_mpp_hw *hw)
+{
+	if (hw->iommu_domain && hw->iommu_domain->ops)
+		iommu_flush_iotlb_all(hw->iommu_domain);
+}
+
+/*
  * Put the MMU serving @hw back into translation after @hw's reset. The reset
  * pulses the block that embeds the MMU, so this has to be a per-device
  * reprogram of directory address, fault interrupts and paging; a domain-wide
@@ -322,7 +332,7 @@ __rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw, struct rk_mpp_service *srv,
 		}
 		fallthrough;
 	default:
-		iommu_flush_iotlb_all(hw->iommu_domain);
+		rk_mpp_iommu_flush(hw);
 		break;
 	}
 	if (ret)

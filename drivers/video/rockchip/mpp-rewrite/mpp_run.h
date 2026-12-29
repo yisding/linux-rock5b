@@ -114,6 +114,7 @@ rk_mpp_hw_get_active_ccu_if(struct rk_mpp_hw *hw,
 bool rk_mpp_hw_abort_job(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
 			 int result, bool queue_owner);
 void rk_mpp_hw_arm_watchdog(struct rk_mpp_hw *hw);
+int rk_mpp_hw_start(struct rk_mpp_hw *hw, u64 generation, u32 value, u32 reg);
 void rk_mpp_hw_timeout_work(struct work_struct *work);
 void rk_mpp_hw_iommu_fault_work(struct work_struct *work);
 int rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,

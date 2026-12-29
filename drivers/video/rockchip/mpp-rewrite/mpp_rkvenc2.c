@@ -165,27 +165,6 @@ static int rk_mpp_rkvenc2_validate(
 					      RK_MPP_RKVENC_START_BASE);
 }
 
-static int rk_mpp_rkvenc2_publish_and_start(struct rk_mpp_job *job,
-					    u64 generation,
-					    u32 start_value)
-{
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
-	int ret;
-
-	lockdep_assert_held(&hw->run_lock);
-	rk_mpp_hw_arm_watchdog(hw);
-	ret = rk_mpp_hw_open_window(hw, generation);
-	if (ret) {
-		rk_mpp_hw_disarm_watchdog(hw);
-		return ret;
-	}
-	/* Publish the register image and watchdog generation before START. */
-	wmb();
-	writel(start_value, hw->regs[0] + RK_MPP_RKVENC_START_BASE);
-
-	return 0;
-}
-
 /*
  * Drain any interrupt status the encoder latched after the top half sampled
  * it, while the clocks are still running.
@@ -289,7 +268,8 @@ static int rk_mpp_rkvenc2_submit(
 		goto err_power_off;
 	}
 
-	ret = rk_mpp_rkvenc2_publish_and_start(job, generation, start_value);
+	ret = rk_mpp_hw_start(hw, generation, start_value,
+			      RK_MPP_RKVENC_START_BASE);
 	if (ret)
 		goto err_power_off;
 	rk_mpp_count_started_core(job);

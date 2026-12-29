@@ -6,6 +6,7 @@
 #define __MPP_FIXTURES_KUNIT_H__
 
 #include <linux/fdtable.h>
+#include <linux/kthread.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <kunit/device.h>
@@ -37,6 +38,14 @@ rk_mpp_kunit_alloc_session(struct kunit *test, struct rk_mpp_service *srv);
 struct rk_mpp_job *
 rk_mpp_kunit_alloc_job(struct kunit *test, struct rk_mpp_session *session,
 		       struct rk_mpp_hw *hw);
+/*
+ * Put @job on @hw as a start does, and take it off again.  Neither touches a
+ * register.  Return: the generation the job got.
+ */
+u64 rk_mpp_kunit_run_job(struct kunit *test, struct rk_mpp_hw *hw,
+			 struct rk_mpp_job *job);
+void rk_mpp_kunit_drop_job(struct kunit *test, struct rk_mpp_hw *hw,
+			   struct rk_mpp_job *job);
 struct device *rk_mpp_kunit_device(struct kunit *test, const char *name);
 void rk_mpp_kunit_cancel_service_work(void *data);
 struct rk_mpp_service *

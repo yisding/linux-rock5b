@@ -11,6 +11,7 @@
 #include "mpp.h"
 #include "mpp_debug.h"
 #include "mpp_image.h"
+#include "mpp_iommu.h"
 #include "mpp_power.h"
 #include "mpp_regio.h"
 #include "mpp_reset.h"
@@ -358,6 +359,8 @@ VISIBLE_IF_KUNIT int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job)
 }
 
 /*
+ * Tell the coordinator which core starts next.
+ *
  * BSP contract (rkvdec2_soft_ccu_enqueue): CORE_STA is the last CCU word
  * before the start doorbell, written back-to-back with it, and the whole
  * arm -> core cache/task-register setup -> CORE_STA -> START sequence is
@@ -369,37 +372,24 @@ VISIBLE_IF_KUNIT int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job)
  * the interconnect (silent dual-core mpi_dec_mt START wedge, 2026-07-29;
  * mpi_dec_h265 first-submit wedge through the then-unlocked cache and
  * task-register window, 2026-07-30). The caller holds ccu->run_lock from
- * before rk_mpp_cluster_arm_soft_ccu() until this helper returns.
+ * before rk_mpp_cluster_arm_soft_ccu() until the doorbell has rung.
  */
-static int
-rk_mpp_cluster_publish_soft_ccu_job(struct rk_mpp_job *job, u64 generation,
-				    u32 start_value)
+static int rk_mpp_rkvdec2_soft_ccu_announce(struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
-	struct rk_mpp_cluster *cluster = READ_ONCE(ccu->cluster);
 
 	lockdep_assert_held(&hw->run_lock);
 	lockdep_assert_held(&ccu->run_lock);
-	if (rk_mpp_cluster_validate_job(cluster, job))
+	if (rk_mpp_cluster_validate_job(READ_ONCE(ccu->cluster), job))
 		return -EXDEV;
-	if (!rk_mpp_hw_usable(ccu) || !rk_mpp_hw_usable(hw) ||
-	    READ_ONCE(job->canceled))
-		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-	/* CORE_STA hits the coordinator; START hits the core. */
+	if (READ_ONCE(job->canceled))
+		return -ECANCELED;
+	if (!rk_mpp_hw_usable(ccu) || !rk_mpp_hw_usable(hw))
+		return -ENODEV;
 	rk_mpp_hw_assert_powered(ccu);
-	rk_mpp_hw_assert_powered(hw);
 	writel_relaxed(hw->core_mask,
 		       ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_STA_BASE);
-	rk_mpp_hw_arm_watchdog(hw);
-	if (rk_mpp_hw_open_window(hw, generation)) {
-		rk_mpp_hw_disarm_watchdog(hw);
-		return -ENODEV;
-	}
-	/* Publish the register image and watchdog generation before START. */
-	wmb();
-	writel(start_value | RK_MPP_RKVDEC_START_EN,
-	       hw->regs[0] + RK_MPP_RKVDEC_START_BASE);
 
 	return 0;
 }
@@ -409,24 +399,18 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_publish_and_start_core(struct rk_mpp_job *jo
 							   u32 start_value)
 {
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
-
-	lockdep_assert_held(&hw->run_lock);
-	if (rk_mpp_job_resources(job)->rkvdec_ccu)
-		return rk_mpp_cluster_publish_soft_ccu_job(job, generation,
-							   start_value);
+	int ret;
 
 	rk_mpp_hw_assert_powered(hw);
-	rk_mpp_hw_arm_watchdog(hw);
-	if (rk_mpp_hw_open_window(hw, generation)) {
-		rk_mpp_hw_disarm_watchdog(hw);
-		return -ENODEV;
+	if (rk_mpp_job_resources(job)->rkvdec_ccu) {
+		ret = rk_mpp_rkvdec2_soft_ccu_announce(job);
+		if (ret)
+			return ret;
 	}
-	/* Publish the register image and watchdog generation before START. */
-	wmb();
-	writel(start_value | RK_MPP_RKVDEC_START_EN,
-	       hw->regs[0] + RK_MPP_RKVDEC_START_BASE);
 
-	return 0;
+	return rk_mpp_hw_start(hw, generation,
+			       start_value | RK_MPP_RKVDEC_START_EN,
+			       RK_MPP_RKVDEC_START_BASE);
 }
 
 static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_job *job)
@@ -783,8 +767,8 @@ static int rk_mpp_rkvdec2_submit(
 	 * Match rkvdec2_soft_ccu_enqueue(): invalidate the shared IOTLB after
 	 * cache setup and before the task-register writes, CORE_STA, and START.
 	 */
-	if (soft_ccu && hw->iommu_domain && hw->iommu_domain->ops)
-		iommu_flush_iotlb_all(hw->iommu_domain);
+	if (soft_ccu)
+		rk_mpp_iommu_flush(hw);
 	ret = rk_mpp_job_write_regs(job, image, RK_MPP_RKVDEC_START_BASE,
 				    &start_value);
 	if (ret)

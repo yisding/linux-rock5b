@@ -13,6 +13,7 @@ __rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw, struct rk_mpp_service *srv,
 			  bool core_reset);
 int rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw,
 			    struct rk_mpp_job *job, bool core_reset);
+void rk_mpp_iommu_flush(struct rk_mpp_hw *hw);
 int rk_mpp_iommu_register_fault_handler(struct rk_mpp_hw *hw);
 int
 rk_mpp_iommu_unregister_fault_handler(struct rk_mpp_hw *hw,

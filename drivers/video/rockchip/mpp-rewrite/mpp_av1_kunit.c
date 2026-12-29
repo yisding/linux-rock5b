@@ -204,7 +204,7 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	hw->av1_start_ns = 0;
 	writel(0, afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_av1_publish_and_start(hw, 6, true, 0x1234);
+	ret = rk_mpp_av1_start_afbc(hw, 6, 0x1234);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, hw->av1_afbc_armed_generation, 6ULL);
@@ -216,7 +216,7 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	writel(0, vcd + RK_MPP_AV1_IRQ_BASE);
 	writel(BIT(0), afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_av1_publish_and_start(hw, 7, true, 0x5678);
+	ret = rk_mpp_av1_start_afbc(hw, 7, 0x5678);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, readl(vcd + RK_MPP_AV1_IRQ_BASE), 0U);

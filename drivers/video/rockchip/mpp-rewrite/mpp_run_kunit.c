@@ -4,6 +4,7 @@
 #include "mpp.h"
 #include "mpp_av1.h"
 #include "mpp_fixtures_kunit.h"
+#include "mpp_power.h"
 #include "mpp_rkvdec2.h"
 #include "mpp_rkvenc2.h"
 #include "mpp_run.h"
@@ -967,6 +968,82 @@ static void rk_mpp_hw_abort_defers_to_frame_kunit(struct kunit *test)
 							   RK_MPP_END_SESSION_CLOSE));
 }
 
+struct rk_mpp_kunit_start_watch {
+	struct rk_mpp_hw *hw;
+	u32 reg;
+	bool armed;
+	bool open;
+	struct completion ready;
+};
+
+/* Note what the hardware would find at the moment it sees START. */
+static int rk_mpp_kunit_watch_start(void *data)
+{
+	struct rk_mpp_kunit_start_watch *watch = data;
+	struct rk_mpp_hw *hw = watch->hw;
+
+	complete(&watch->ready);
+	while (!readl(hw->regs[0] + watch->reg) && !kthread_should_stop())
+		cond_resched();
+	watch->armed = delayed_work_pending(&hw->timeout_work);
+	watch->open = READ_ONCE(hw->register_lease_live);
+	while (!kthread_should_stop())
+		schedule_timeout_interruptible(1);
+
+	return 0;
+}
+
+static void rk_mpp_hw_start_order_kunit(struct kunit *test)
+{
+	struct rk_mpp_kunit_start_watch watch = { .reg = 0x10 };
+	struct task_struct *task;
+	struct rk_mpp_job *job;
+	struct rk_mpp_hw *hw;
+	void __iomem *start;
+	u64 generation;
+	u32 *regs;
+	int round;
+	int ret;
+
+	hw = rk_mpp_kunit_alloc_hw(test, false);
+	job = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	regs = kunit_kzalloc(test, 0x20, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	hw->regs[0] = (void __iomem *)regs;
+	start = hw->regs[0] + watch.reg;
+	watch.hw = hw;
+	generation = rk_mpp_kunit_run_job(test, hw, job);
+
+	/* The core has no power, so the window cannot open: nothing happens. */
+	mutex_lock(&hw->run_lock);
+	ret = rk_mpp_hw_start(hw, generation, 1, watch.reg);
+	mutex_unlock(&hw->run_lock);
+	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
+	KUNIT_EXPECT_EQ(test, readl(start), 0U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->timeout_work));
+
+	hw->regs_live_count = 1;
+	for (round = 0; round < 32; round++) {
+		init_completion(&watch.ready);
+		task = kthread_run(rk_mpp_kunit_watch_start, &watch,
+				   "mpp-start-watch");
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+		wait_for_completion(&watch.ready);
+		mutex_lock(&hw->run_lock);
+		ret = rk_mpp_hw_start(hw, generation, 1, watch.reg);
+		mutex_unlock(&hw->run_lock);
+		kthread_stop(task);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_TRUE(test, watch.armed);
+		KUNIT_EXPECT_TRUE(test, watch.open);
+
+		rk_mpp_hw_disarm_watchdog(hw);
+		rk_mpp_hw_close_window(hw, 0);
+		writel(0, start);
+	}
+	rk_mpp_kunit_drop_job(test, hw, job);
+}
+
 static struct kunit_case rk_mpp_run_test_cases[] = {
 	KUNIT_CASE(rk_mpp_hw_take_active_if_kunit),
 	KUNIT_CASE(rk_mpp_activation_recovered_terminal_kunit),
@@ -976,6 +1053,7 @@ static struct kunit_case rk_mpp_run_test_cases[] = {
 	KUNIT_CASE(rk_mpp_iommu_fault_generation_kunit),
 	KUNIT_CASE(rk_mpp_timeout_target_replacement_kunit),
 	KUNIT_CASE(rk_mpp_hw_abort_defers_to_frame_kunit),
+	KUNIT_CASE(rk_mpp_hw_start_order_kunit),
 	{}
 };
 
