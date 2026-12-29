@@ -143,7 +143,7 @@ static void rk_rga_import_pages_kunit(struct kunit *test)
 		.memory_parm.size = PAGE_SIZE,
 	};
 	const unsigned long prot = PROT_READ | PROT_WRITE;
-	struct rk_rga_import *import = NULL;
+	struct rk_rga_import *import = NULL, *other = NULL;
 	struct file *file;
 	unsigned long user;
 	struct page *page;
@@ -162,6 +162,17 @@ static void rk_rga_import_pages_kunit(struct kunit *test)
 	rk_rga_import_put(import);
 	KUNIT_EXPECT_TRUE(test, PageDirty(page));
 	put_page(page);
+
+	/* Two parts of one page are two buffers. */
+	buffer.memory_parm.size = SZ_1K;
+	KUNIT_ASSERT_EQ(test, rk_rga_import_userptr(rga, &buffer, &import), 0);
+	buffer.memory = user + SZ_1K;
+	KUNIT_ASSERT_EQ(test, rk_rga_import_userptr(rga, &buffer, &other), 0);
+	KUNIT_EXPECT_FALSE(test, rk_rga_import_same_memory(import, other));
+	rk_rga_import_put(import);
+	rk_rga_import_put(other);
+	buffer.memory = user;
+	buffer.memory_parm.size = PAGE_SIZE;
 
 	/* Shared memory is a file, whose first page can be in both places. */
 	KUNIT_ASSERT_EQ(test,
