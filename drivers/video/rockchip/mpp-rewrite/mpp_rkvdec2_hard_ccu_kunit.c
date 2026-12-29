@@ -525,24 +525,6 @@ static void rk_mpp_rkvdec2_ccu_descriptor_kunit(struct kunit *test)
 	job->rkvdec2.hard.desc_iova = 0x12345000;
 	job->rkvdec2.hard.has_desc = true;
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_fill_ccu_descriptor(job,
-								 0x30000), 0);
-	KUNIT_EXPECT_TRUE(test, job->rkvdec2.hard.desc_valid);
-	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.core_work, 0x30000U);
-	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.cfg_addr, 0x12345000U);
-	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.link_mode,
-			(u32)RK_MPP_RKVDEC_LINK_ADD_CFG_NUM);
-	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.ctrl,
-			(u32)RK_MPP_RKVDEC_CCU_AUTOGATE);
-	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.work,
-			(u32)RK_MPP_RKVDEC_CCU_WORK_EN);
-	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.cfg_done,
-			(u32)RK_MPP_RKVDEC_CCU_CFG_DONE);
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_ccu_link_mode(job, false),
-			(u32)RK_MPP_RKVDEC_LINK_ADD_CFG_NUM);
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_ccu_link_mode(job, true),
-			(u32)(RK_MPP_RKVDEC_CCU_ADD_MODE |
-			      RK_MPP_RKVDEC_LINK_ADD_CFG_NUM));
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(job->rkvdec2.hard.started));
 	rk_mpp_rkvdec2_write_ccu_doorbell(job, (void __iomem *)ccu_regs);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(job->rkvdec2.hard.started));
@@ -551,11 +533,6 @@ static void rk_mpp_rkvdec2_ccu_descriptor_kunit(struct kunit *test)
 			ccu_regs[RK_MPP_RKVDEC_CCU_CFG_DONE_BASE /
 				 sizeof(*ccu_regs)],
 			(u32)RK_MPP_RKVDEC_CCU_CFG_DONE);
-
-	job->rkvdec2.hard.desc_valid = false;
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_fill_ccu_descriptor(job, 0),
-			-EINVAL);
-	KUNIT_EXPECT_FALSE(test, job->rkvdec2.hard.desc_valid);
 }
 
 static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
@@ -599,12 +576,11 @@ static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
 	job->rkvdec2.hard.desc_iova = 0x12345000;
 	job->rkvdec2.hard.has_desc = true;
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_prepare_ccu_descriptor(job), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_pick_cores(job), 0);
 	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.core_work, 0x00030003U);
 
 	core1->admit.online = false;
-	job->rkvdec2.hard.desc_valid = false;
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_prepare_ccu_descriptor(job), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_pick_cores(job), 0);
 	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.core_work, 0x00010001U);
 
 	core1->admit.online = true;
@@ -612,10 +588,9 @@ static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
 	core1->iommu.domain = kunit_kzalloc(test, 1, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, core1->iommu.domain);
 	rk_mpp_kunit_set_hard_ccu(core0);
-	job->rkvdec2.hard.desc_valid = false;
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_prepare_ccu_descriptor(job),
-			-EXDEV);
-	KUNIT_EXPECT_FALSE(test, job->rkvdec2.hard.desc_valid);
+	job->rkvdec2.hard.core_work = 0;
+	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_pick_cores(job), -EXDEV);
+	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.core_work, 0U);
 }
 
 static void rk_mpp_rkvdec2_ccu_stop_command_kunit(struct kunit *test)
@@ -1047,7 +1022,7 @@ static void rk_mpp_hard_ccu_resend_kunit(struct kunit *test)
 			      sizeof(u32), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job->rkvdec2.hard.desc);
 	job->rkvdec2.hard.desc_iova = 0x12345000;
-	KUNIT_ASSERT_EQ(test, rk_mpp_rkvdec2_fill_ccu_descriptor(job, 0x30003), 0);
+	job->rkvdec2.hard.core_work = 0x30003;
 	job->rkvdec2.hard.started = true;
 	rk_mpp_hard_ccu_add_job(job);
 	generation = rk_mpp_kunit_run_job(test, cores[1], job);

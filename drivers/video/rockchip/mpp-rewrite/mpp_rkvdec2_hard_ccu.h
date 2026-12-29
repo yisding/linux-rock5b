@@ -43,34 +43,21 @@ struct rk_mpp_hard_ccu_hw {
  * @node: in the chain of the coordinator; under the chain's lock like @listed
  * @listed: @node is in the chain
  * @has_desc: the job has a descriptor
- * @desc_valid: the descriptor is complete
  * @started: the hardware may be working on it
  * @desc_index: number of the descriptor in the core's pool
  * @desc: the descriptor
  * @desc_iova: where the hardware sees it
- * @core_work: the cores that may run the job.  This and the rest go to the
- *	       coordinator's registers when the job is started.
- * @cfg_addr: address of the first descriptor
- * @link_mode: how to add it to the chain
- * @ctrl: control register
- * @work: work register
- * @cfg_done: value that starts it
+ * @core_work: the cores that may run the job
  */
 struct rk_mpp_hard_ccu_job {
 	struct list_head node;
 	bool listed;
 	bool has_desc;
-	bool desc_valid;
 	bool started;
 	u32 desc_index;
 	void *desc;
 	dma_addr_t desc_iova;
 	u32 core_work;
-	u32 cfg_addr;
-	u32 link_mode;
-	u32 ctrl;
-	u32 work;
-	u32 cfg_done;
 };
 
 int rk_mpp_rkvdec2_hard_ccu_init(struct rk_mpp_hw *hw);
@@ -93,13 +80,10 @@ rk_mpp_hard_ccu_get_jobs(struct rk_mpp_hw *ccu, bool unfinished_only,
 void rk_mpp_hard_ccu_add_job(struct rk_mpp_job *job);
 bool rk_mpp_hard_ccu_remove_job(struct rk_mpp_job *job);
 struct rk_mpp_job *rk_mpp_hard_ccu_first_done(struct rk_mpp_hw *ccu);
-u32 rk_mpp_rkvdec2_ccu_link_mode(struct rk_mpp_job *job, bool add_mode);
-int rk_mpp_rkvdec2_fill_ccu_descriptor(struct rk_mpp_job *job,
-				       u32 core_work);
 void
 rk_mpp_rkvdec2_write_ccu_doorbell(struct rk_mpp_job *job,
 				  void __iomem *regs);
-int rk_mpp_rkvdec2_prepare_ccu_descriptor(struct rk_mpp_job *job);
+int rk_mpp_hard_ccu_pick_cores(struct rk_mpp_job *job);
 int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job);
 u32 rk_mpp_rkvdec2_stop_command(u32 core_work);
 #endif
