@@ -124,11 +124,28 @@ static int rk_mpp_kunit_stop_every_other_time(struct rk_mpp_hw *hw,
 	return ++rk_mpp_kunit_stops % 2 ? -EIO : 0;
 }
 
+static u32 rk_mpp_kunit_leaves;
+
+/* Fail before the first stop, that is, once for each time a core goes away. */
+static int rk_mpp_kunit_leave(struct rk_mpp_hw *hw, const struct rk_mpp_end *end)
+{
+	return rk_mpp_kunit_leaves++ % 3 ? 0 : -EIO;
+}
+
+static struct rk_mpp_hw *rk_mpp_kunit_no_group(struct rk_mpp_hw *hw)
+{
+	return NULL;
+}
+
 /* Neither unbind nor shutdown goes on while the core may still use memory. */
 static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 {
 	static const struct rk_mpp_backend_ops ops = {
 		.stop = rk_mpp_kunit_stop_every_other_time,
+	};
+	static const struct rk_mpp_group_ops group_ops = {
+		.lock = rk_mpp_kunit_no_group,
+		.leave = rk_mpp_kunit_leave,
 	};
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
 	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
@@ -143,10 +160,12 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 	hw->srv = srv;
 	hw->match = &rk_mpp_rkvdec2_core;
 	hw->ops = &ops;
+	hw->group_ops = &group_ops;
 	rk_mpp_kunit_add_power(test, hw, "mpp-going-away");
 	list_add_tail(&hw->admit.link, &srv->hw_list);
 
 	rk_mpp_kunit_stops = 0;
+	rk_mpp_kunit_leaves = 0;
 	for (i = 0; i < 2; i++) {
 		hw->admit.online = true;
 		hw->admit.failed = false;
@@ -163,6 +182,7 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 			rk_mpp_hw_driver.remove(pdev);
 		else
 			rk_mpp_hw_driver.shutdown(pdev);
+		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_leaves, 3 * (i + 1));
 		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_stops, 2 * (i + 1));
 		KUNIT_EXPECT_EQ(test, job->state,
 				(enum rk_mpp_job_state)RK_MPP_JOB_DONE);

@@ -274,6 +274,12 @@ static void rk_mpp_hw_handle_irq_kunit(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, hw->io.count, 0U);
 		hw->slot->fault_pending = false;
 	}
+
+	/* A core that is out of use has nothing to say. */
+	hw->admit.failed = true;
+	hw->io.irq_status = 0x1;
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_irq_thread(0, hw), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0x1U);
 }
 
 static void rk_mpp_iommu_fault_generation_kunit(struct kunit *test)
@@ -427,6 +433,7 @@ struct rk_mpp_kunit_bad_start {
 	bool power;
 	bool arm;
 	bool maybe_started;
+	bool cancel;
 	int stop_ret;
 };
 
@@ -435,6 +442,7 @@ static const struct rk_mpp_kunit_bad_start rk_mpp_kunit_bad_starts[] = {
 	{ .name = "installed", .install = true },
 	{ .name = "powered", .power = true },
 	{ .name = "installed and powered", .install = true, .power = true },
+	{ .name = "canceled", .install = true, .power = true, .cancel = true },
 	{ .name = "armed", .install = true, .power = true, .arm = true },
 	{ .name = "maybe started", .install = true, .power = true, .arm = true,
 	  .maybe_started = true },
@@ -451,6 +459,7 @@ static int rk_mpp_kunit_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	int ret;
 
 	ret = bad->install ? rk_mpp_hw_install_job(hw, job) : 0;
+	job->canceled = bad->cancel;
 	if (!ret && bad->power)
 		ret = rk_mpp_job_power_on(hw, job);
 	if (ret)
@@ -521,7 +530,8 @@ static void rk_mpp_hw_start_undo_kunit(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, job->result, -ENODEV);
 			hw->admit.failed = false;
 		} else {
-			KUNIT_EXPECT_EQ(test, job->result, -EPROTO);
+			KUNIT_EXPECT_EQ(test, job->result,
+					job->canceled ? -ECANCELED : -EPROTO);
 		}
 		KUNIT_EXPECT_EQ(test, job->state,
 				(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
@@ -542,7 +552,7 @@ static void rk_mpp_hw_start_undo_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_start_job(hw, job), -ECANCELED);
 
 	/* The slot belongs to somebody else. */
-	rk_mpp_kunit_bad_start = &rk_mpp_kunit_bad_starts[4];
+	rk_mpp_kunit_bad_start = &rk_mpp_kunit_bad_starts[5];
 	job->canceled = false;
 	running = rk_mpp_kunit_start_on(test, hw);
 	hw->io.irq_status = 0x1234;

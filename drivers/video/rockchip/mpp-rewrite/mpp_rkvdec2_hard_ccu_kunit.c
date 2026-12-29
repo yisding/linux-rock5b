@@ -735,6 +735,11 @@ static void rk_mpp_iommu_hard_ccu_fault_target_kunit(struct kunit *test)
 	rk_mpp_hw_close_window(source);
 	target = source->group_ops->fault_owner(source, &fault_hws, &descriptor);
 	KUNIT_EXPECT_PTR_EQ(test, target, owner);
+	/* The chain does not have a job that is only on its way into it. */
+	owner->hard->running_desc = 0;
+	target = source->group_ops->fault_owner(source, &fault_hws, &descriptor);
+	KUNIT_EXPECT_PTR_EQ(test, target, peer);
+	owner->hard->running_desc = 0x2000;
 
 	source_job = rk_mpp_kunit_run_chain_job(test, source, 0x1000);
 	KUNIT_ASSERT_EQ(test, rk_mpp_hw_open_window(source, 0), 0);
@@ -963,6 +968,47 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, cores[1]->admit.failed);
 	KUNIT_EXPECT_TRUE(test, ccu->admit.failed);
 }
+
+/**
+ * struct rk_mpp_kunit_stop_case - what can go wrong when a chain is stopped
+ * @name: the case
+ * @fail_reset: which move of a reset line fails, counted from 1
+ * @cut_off: who is isolated from memory already; bit 2 is the coordinator
+ * @not_held: nobody holds the second core, but the coordinator may use it
+ * @running: which cores do not stop when the coordinator tells them to
+ * @usable: the chain can go on; if not, the whole decoder is out of use
+ * @ret: 0 if the jobs can be ended
+ * @again: what the next stop returns
+ */
+struct rk_mpp_kunit_stop_case {
+	const char *name;
+	u32 fail_reset;
+	u32 cut_off;
+	bool not_held;
+	u32 running;
+	bool usable;
+	int ret;
+	int again;
+};
+
+static const struct rk_mpp_kunit_stop_case rk_mpp_kunit_stop_cases[] = {
+	{ .name = "all stop", .usable = true },
+	{ .name = "a core runs until it is reset", .running = 0x2,
+	  .usable = true },
+	{ .name = "a core stays in reset", .fail_reset = 5,
+	  .ret = -EIO, .again = -EIO },
+	{ .name = "a core stays in reset, only the coordinator is cut off",
+	  .fail_reset = 5, .cut_off = 0x4, .ret = -EIO, .again = -EIO },
+	{ .name = "a core stays in reset, all are cut off", .fail_reset = 5,
+	  .cut_off = 0x7 },
+	{ .name = "an IOMMU is not refreshed", .cut_off = 0x1, .again = -EIO },
+	{ .name = "a core that nobody holds", .not_held = true, .cut_off = 0x5,
+	  .again = -ENODEV },
+	{ .name = "a core that nobody holds runs on", .not_held = true,
+	  .cut_off = 0x5, .running = 0x2, .ret = -ENODEV, .again = -ENODEV },
+};
+
+KUNIT_ARRAY_PARAM_DESC(rk_mpp_kunit_stop, rk_mpp_kunit_stop_cases, name);
 
 struct rk_mpp_kunit_lock_holder {
 	struct work_struct work;
@@ -1258,7 +1304,48 @@ static void rk_mpp_hard_ccu_start_kunit(struct kunit *test)
 	}
 }
 
-/* A core that comes while a chain runs is not held, so that chain does not use it. */
+/* When may the jobs be ended, and which devices may work after that? */
+static void rk_mpp_hard_ccu_stop_kunit(struct kunit *test)
+{
+	const struct rk_mpp_kunit_stop_case *param = test->param_value;
+	struct rk_mpp_kunit_chain *chain = rk_mpp_kunit_alloc_chain(test);
+	struct rk_mpp_hw *hws[] = { chain->cores[0], chain->cores[1], chain->ccu };
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, chain->session, hws[0]);
+	void __iomem *regs = chain->ccu->regs[0];
+	u32 i;
+
+	job->rkvdec2.ccu = chain->ccu;
+	job->rkvdec2.hard.core_work = 0x30003;
+	job->rkvdec2.hold.count = param->not_held ? 1 : 2;
+	memcpy(job->rkvdec2.hold.cores, chain->cores, sizeof(chain->cores));
+	rk_mpp_hard_ccu_add_job(job);
+	writel(RK_MPP_RKVDEC_CCU_WORK_EN, regs + RK_MPP_RKVDEC_CCU_WORK_BASE);
+	writel(param->running, regs + RK_MPP_RKVDEC_CCU_CORE_STA_BASE);
+	chain->cut_off.isolated = true;
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		if (param->cut_off & BIT(i))
+			hws[i]->iommu.group = &chain->cut_off;
+	}
+	if (param->not_held)
+		rk_mpp_hw_close_window(hws[1]);
+	rk_mpp_kunit_restart_trace(chain->trace, param->fail_reset - 1);
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_force_stop(chain->ccu), param->ret);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_usable(chain->ccu), param->usable);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_ccu_reg(chain, RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE),
+			rk_mpp_rkvdec2_stop_command(0x3));
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_ccu_reg(chain, RK_MPP_RKVDEC_CCU_WORK_BASE), 0U);
+	for (i = 0; i < ARRAY_SIZE(hws); i++)
+		KUNIT_EXPECT_EQ(test, hws[i]->admit.failed, !param->usable);
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_force_stop(chain->ccu), param->again);
+	for (i = 0; i < ARRAY_SIZE(hws); i++)
+		KUNIT_EXPECT_EQ(test, refcount_read(&hws[i]->admit.refs), 1);
+}
+
+/* A chain uses the cores that are held, not one that comes while it runs. */
 static void rk_mpp_hard_ccu_late_core_kunit(struct kunit *test)
 {
 	const struct rk_mpp_end timeout = {
@@ -1284,6 +1371,12 @@ static void rk_mpp_hard_ccu_late_core_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_kunit_ccu_reg(chain, RK_MPP_RKVDEC_CCU_CORE_WORK_BASE),
 			0x10001U);
+
+	/* But if it fails, its job cannot be sent again. */
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hard_ccu_usable(chain->ccu));
+	cores[1]->admit.failed = true;
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hard_ccu_usable(chain->ccu));
+	cores[1]->admit.failed = false;
 
 	KUNIT_EXPECT_EQ(test, chain->ccu->group_ops->leave(chain->ccu, &end), 0);
 	KUNIT_EXPECT_EQ(test, chain->jobs[1]->result, -ESHUTDOWN);
@@ -1367,6 +1460,10 @@ static const struct rk_mpp_kunit_chain_case rk_mpp_kunit_chain_cases[] = {
 	  .timeouts = 1 },
 	{ .name = "IOMMU fault", .reason = RK_MPP_END_IOMMU_FAULT, .result = -EIO,
 	  .results = { -EIO, -EIO }, .resets = 6 + 2 + 6 + 2 },
+	{ .name = "IOMMU fault of a frame that is done",
+	  .reason = RK_MPP_END_IOMMU_FAULT, .result = -EIO,
+	  .done = { RK_MPP_KUNIT_FRAME_DONE },
+	  .results = { -EIO, -EIO }, .resets = 6 + 2 + 6 + 2 },
 	{ .name = "session reset", .reason = RK_MPP_END_SESSION_RESET,
 	  .result = -ECANCELED, .results = { -ECANCELED, -EINPROGRESS },
 	  .resent = true, .resets = 6 + 2 + 2 },
@@ -1380,6 +1477,9 @@ static const struct rk_mpp_kunit_chain_case rk_mpp_kunit_chain_cases[] = {
 	  .results = { -ESHUTDOWN, -ESHUTDOWN }, .resets = 6 + 2 + 2 },
 	{ .name = "shutdown, chain does not stop", .reason = RK_MPP_END_SHUTDOWN,
 	  .result = -ESHUTDOWN, .fail_reset = 1, .ret = -EIO,
+	  .results = { -EINPROGRESS, -EINPROGRESS }, .resets = 5 },
+	{ .name = "unbind, other core is not reset", .reason = RK_MPP_END_REMOVE,
+	  .result = -ENODEV, .fail_reset = 2, .ret = -EIO,
 	  .results = { -EINPROGRESS, -EINPROGRESS }, .resets = 5 },
 	{ .name = "shutdown, core does not stop",
 	  .reason = RK_MPP_END_SHUTDOWN, .result = -ESHUTDOWN, .fail_reset = 7,
@@ -1407,6 +1507,9 @@ static int rk_mpp_kunit_end_first(struct kunit *test,
 		hw->io.irq_status = param->done[0];
 		KUNIT_EXPECT_EQ(test, rk_mpp_hw_irq_thread(0, hw), IRQ_HANDLED);
 		return 0;
+	case RK_MPP_END_REMOVE:
+		list_del_init(&hw->admit.link);
+		fallthrough;
 	case RK_MPP_END_SHUTDOWN:
 		if (param->ccu_offline)
 			hw = chain->ccu;
@@ -1456,6 +1559,9 @@ static void rk_mpp_hard_ccu_end_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&chain->srv->counters.timeout_count),
 			param->timeouts);
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&chain->ccu->hard->chain_lock));
+	/* It may still use the memory of its job. */
+	if (param->ret && param->results[0] == -EINPROGRESS)
+		KUNIT_EXPECT_TRUE(test, chain->cores[0]->admit.failed);
 
 	for (i = 0; i < ARRAY_SIZE(chain->jobs); i++) {
 		struct rk_mpp_hw *hw = chain->cores[i];
@@ -1473,6 +1579,7 @@ static void rk_mpp_hard_ccu_end_kunit(struct kunit *test)
 			KUNIT_EXPECT_FALSE(test, delayed_work_pending(timer));
 			KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 			KUNIT_EXPECT_PTR_EQ(test, job->rkvdec2.ccu, NULL);
+			KUNIT_EXPECT_EQ(test, hw->hard->running_desc, 0U);
 		}
 		if (i && param->resent) {
 			KUNIT_EXPECT_TRUE(test, delayed_work_pending(timer));
@@ -1628,6 +1735,7 @@ static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE(rk_mpp_iommu_hard_ccu_fault_target_kunit),
 	KUNIT_CASE(rk_mpp_cluster_dma_recovery_kunit),
 	KUNIT_CASE(rk_mpp_cluster_reset_group_kunit),
+	KUNIT_CASE_PARAM(rk_mpp_hard_ccu_stop_kunit, rk_mpp_kunit_stop_gen_params),
 	KUNIT_CASE(rk_mpp_hard_ccu_resend_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_start_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_late_core_kunit),

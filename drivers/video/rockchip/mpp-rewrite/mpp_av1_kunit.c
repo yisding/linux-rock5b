@@ -99,6 +99,14 @@ static void rk_mpp_av1_afbc_config_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job), -EINVAL);
 	regs[RK_MPP_AV1_AFBC_OUTPUT_WORD]--;
 
+	/* The register for the size has 15 bits for the width. */
+	regs[RK_MPP_AV1_DIMENSIONS_WORD] = (4096U << 19) | (1U << 6);
+	regs[RK_MPP_AV1_BIT_DEPTH_WORD] = 0;
+	regs[RK_MPP_AV1_PADDING_WORD] = 0;
+	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job), -ERANGE);
+	regs[RK_MPP_AV1_DIMENSIONS_WORD] = (4095U << 19) | (1U << 6);
+	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job), 0);
+
 	/* Floor-before-align must remain distinguishable from DIV_ROUND_UP. */
 	regs[RK_MPP_AV1_DIMENSIONS_WORD] = (4U << 19) | (1U << 6);
 	regs[RK_MPP_AV1_BIT_DEPTH_WORD] = 0;
