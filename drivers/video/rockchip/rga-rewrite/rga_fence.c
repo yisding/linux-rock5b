@@ -249,8 +249,8 @@ void rk_rga_session_cancel_waits(struct rk_rga_session *session, u32 core_mask,
 
 /*
  * Wait for the fences of @job, and pass it on to rk_rga_job_acquired().  This
- * takes the caller's reference.  He needs another one, because the job can be
- * complete before this returns.
+ * takes one of the caller's references.  The other one keeps @job alive here: it
+ * can be complete before this returns.
  */
 void rk_rga_acquire_start(struct rk_rga_job *job)
 {

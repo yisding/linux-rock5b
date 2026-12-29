@@ -504,7 +504,7 @@ static void rk_rga_kunit_run_tasks(void *data)
 	struct rk_rga_kunit_busy_cores *cores = data;
 	struct rk_rga_hw *hw;
 
-	for (u32 i = 0; !smp_load_acquire(&cores->job->done); i++) {
+	for (u32 i = 0; !READ_ONCE(cores->job->done); i++) {
 		hw = cores->hw[i % ARRAY_SIZE(cores->hw)];
 		if (rk_rga_irq_handler(0, hw) == IRQ_WAKE_THREAD)
 			rk_rga_irq_thread(0, hw);
