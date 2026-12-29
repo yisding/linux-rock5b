@@ -1465,6 +1465,45 @@ static void rk_mpp_hard_ccu_end_kunit(struct kunit *test)
 	}
 }
 
+/*
+ * The first core interrupts for a frame that the second one holds, and a new job
+ * is started on it before its interrupt thread runs.  That wipes the status, but
+ * the descriptor still says that the frame is done.
+ */
+static void rk_mpp_hard_ccu_wiped_status_kunit(struct kunit *test)
+{
+	struct rk_mpp_kunit_chain *chain = rk_mpp_kunit_alloc_chain(test);
+	const struct rk_mpp_end end = {
+		.reason = RK_MPP_END_SHUTDOWN, .result = -ESHUTDOWN,
+	};
+	struct rk_mpp_hw *hw = chain->cores[0];
+	u32 *table;
+
+	rk_mpp_kunit_start_chain_job(test, chain, 1);
+	table = chain->jobs[1]->rkvdec2.hard.desc;
+	table[rk_mpp_rkvdec2_vdpu381_link_info.irq_status_word] =
+		RK_MPP_KUNIT_FRAME_DONE;
+	hw->io.irq_status = RK_MPP_KUNIT_FRAME_DONE;
+	rk_mpp_kunit_start_chain_job(test, chain, 0);
+	KUNIT_ASSERT_EQ(test, hw->io.irq_status, 0U);
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_irq_thread(0, hw), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, chain->jobs[1]->result, 0);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(chain->cores[1]));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, chain->jobs[0]));
+	KUNIT_EXPECT_EQ(test, atomic_read(&chain->srv->counters.spurious_irq_count),
+			0);
+
+	/* Now it is spurious. */
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_irq_thread(0, hw), IRQ_HANDLED);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, chain->jobs[0]));
+	KUNIT_EXPECT_EQ(test, atomic_read(&chain->srv->counters.spurious_irq_count),
+			1);
+
+	KUNIT_EXPECT_EQ(test, hw->group_ops->leave(hw, &end), 0);
+	KUNIT_EXPECT_EQ(test, chain->jobs[0]->result, -ESHUTDOWN);
+}
+
 /* Unbind and shutdown end what the chain works on, and nothing else. */
 static void rk_mpp_hard_ccu_leave_kunit(struct kunit *test)
 {
@@ -1539,6 +1578,7 @@ static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE(rk_mpp_hard_ccu_resend_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_start_kunit),
 	KUNIT_CASE_PARAM(rk_mpp_hard_ccu_end_kunit, rk_mpp_kunit_chain_gen_params),
+	KUNIT_CASE(rk_mpp_hard_ccu_wiped_status_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_leave_kunit),
 	{}
 };

@@ -1358,21 +1358,18 @@ static irqreturn_t rk_mpp_rkvdec2_hard_ccu_irq(struct rk_mpp_hw *hw)
 
 /*
  * The coordinator can finish a frame on another core than the one that holds its
- * job, so look at the whole chain.  Its lock comes before the run_lock of a core.
+ * job, so look at the whole chain.  Do that whatever the status of this core says:
+ * a job that was started on it meanwhile has wiped it.
  */
 static void rk_mpp_hard_ccu_handle_irq(struct rk_mpp_hw *hw)
 {
 	u32 status = rk_mpp_hw_take_irq_status(hw);
-	struct rk_mpp_hw *ccu = NULL;
+	struct rk_mpp_hw *ccu = rk_mpp_hard_ccu_lock(hw);
 	u32 completed = 0;
 
-	if (status)
-		ccu = rk_mpp_hw_get_ccu_for_core(hw->srv, hw);
 	if (ccu) {
-		mutex_lock(&ccu->hard->chain_lock);
 		completed = rk_mpp_rkvdec2_drain_ccu_done_jobs(ccu);
-		mutex_unlock(&ccu->hard->chain_lock);
-		rk_mpp_hw_put(ccu);
+		rk_mpp_hard_ccu_unlock(ccu);
 	}
 	if (!completed)
 		rk_mpp_count_spurious_irq(hw, status);
