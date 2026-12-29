@@ -16,21 +16,6 @@
 #define kzalloc_obj(obj, flags)	kzalloc(sizeof(obj), flags)
 #endif
 
-struct rk_rga_kunit_sync_ioctl {
-	struct work_struct work;
-	struct completion completed;
-	struct rk_rga_session *session;
-	void __user *task_user;
-	long ret;
-	bool done;
-};
-
-struct rk_rga_kunit_sync_cleanup {
-	struct rk_rga_kunit_sync_ioctl *ioctl;
-	struct rk_rga_session *session;
-	struct rk_rga_hw *hw;
-};
-
 /* What hw->engine points to in a core of rk_rga_kunit_fake_hw(). */
 struct rk_rga_kunit_engine {
 	struct rk_rga_engine ops;
@@ -82,7 +67,6 @@ u32 rk_rga3_kunit_src_win(const u32 *cmd, u32 win0_offset);
 void rk_rga3_kunit_expect_placed(struct kunit *test, const u32 *cmd,
 				 const struct rga_img_info_t *dst);
 struct rga_req rk_rga_fill_task(u32 core);
-void rk_rga_kunit_sync_cleanup(void *data);
 struct rk_rga_service *
 rk_rga_kunit_alloc_service(struct kunit *test);
 struct rk_rga_session *rk_rga_kunit_session(struct rk_rga_hw *hw);

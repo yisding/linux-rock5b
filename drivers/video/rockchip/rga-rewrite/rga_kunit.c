@@ -181,19 +181,6 @@ struct rk_rga_kunit_service {
 	struct rk_rga_session session;
 };
 
-void rk_rga_kunit_sync_cleanup(void *data)
-{
-	struct rk_rga_kunit_sync_cleanup *cleanup = data;
-	unsigned long flags;
-
-	spin_lock_irqsave(&cleanup->hw->job_lock, flags);
-	cleanup->hw->removing = true;
-	spin_unlock_irqrestore(&cleanup->hw->job_lock, flags);
-	rk_rga_sched_abort(cleanup->hw, cleanup->session, -ECANCELED);
-	cancel_work_sync(&cleanup->ioctl->work);
-	cancel_delayed_work_sync(&cleanup->hw->recover_work);
-}
-
 struct rk_rga_service *
 rk_rga_kunit_alloc_service(struct kunit *test)
 {

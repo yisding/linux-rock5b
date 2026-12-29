@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
 
-static void rk_rga_kunit_sync_ioctl_work(struct work_struct *work)
-{
-	struct rk_rga_kunit_sync_ioctl *ioctl =
-		container_of(work, struct rk_rga_kunit_sync_ioctl, work);
+/* A blit of another thread that shares our memory and file. */
+struct rk_rga_kunit_blit {
+	struct rk_rga_session *session;
+	struct mm_struct *mm;
+	void __user *task;
+	long ret;
+};
 
-	ioctl->ret = rk_rga_kunit_ioctl(ioctl->session, RGA_BLIT_SYNC,
-					ioctl->task_user);
-	WRITE_ONCE(ioctl->done, true);
-	complete(&ioctl->completed);
+static void rk_rga_kunit_sync_blit(void *data)
+{
+	struct rk_rga_kunit_blit *blit = data;
+
+	kthread_use_mm(blit->mm);
+	blit->ret = rk_rga_kunit_ioctl(blit->session, RGA_BLIT_SYNC,
+				       blit->task);
+	kthread_unuse_mm(blit->mm);
 }
 
 static void rk_rga_kunit_fput(void *data)
@@ -113,7 +120,6 @@ static void rk_rga_kunit_expect_async_end(struct kunit *test,
 {
 	struct dma_fence *release_fence;
 	struct dma_fence *fd_fence;
-	unsigned long deadline;
 
 	fd_fence = rk_rga_kunit_get_fence(test, acquire_fd);
 	KUNIT_ASSERT_NOT_NULL(test, fd_fence);
@@ -127,19 +133,12 @@ static void rk_rga_kunit_expect_async_end(struct kunit *test,
 					       msecs_to_jiffies(1000)),
 			0L);
 	/*
-	 * The release fence signals before acquire_work unlinks the job from
-	 * the caller's on-stack session and drops its import references.  Reuse the
-	 * rk_rga_release() drain so the worker can never touch the session
-	 * after this function returns, then give its final import puts the
-	 * same 1 s budget the fence wait got so the refcount reads below are
-	 * deterministic.
+	 * The fence signals first.  Then the job leaves the caller's session
+	 * and puts its imports.
 	 */
 	rk_rga_session_end_jobs(session);
-	deadline = jiffies + msecs_to_jiffies(1000);
-	while ((refcount_read(&src_import->refs) > 1 ||
-		refcount_read(&dst_import->refs) > 1) &&
-	       time_before(jiffies, deadline))
-		usleep_range(50, 200);
+	rk_rga_kunit_wait_refs(&src_import->refs, 1);
+	rk_rga_kunit_wait_refs(&dst_import->refs, 1);
 	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -ENODEV);
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 1);
@@ -474,131 +473,70 @@ static void rk_rga_release_configured_request_kunit(struct kunit *test)
 	kunit_release_action(test, rk_rga_kunit_fence_put, acquire_fence);
 }
 
+/* A synchronous blit returns when its job is complete, and not before. */
 static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 {
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
-	struct rga_req *user_task;
-	struct rk_rga_session session = {};
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
+	struct rk_rga_session *session = rk_rga_kunit_session(hw);
 	struct rk_rga_import *src_import;
 	struct rk_rga_import *dst_import;
-	struct rk_rga_hw *hw;
-	struct rk_rga_job *active;
-	struct rk_rga_kunit_sync_ioctl *ioctl;
-	struct rk_rga_kunit_sync_cleanup *cleanup;
-	void __user *task_user;
-	unsigned long uncopied;
-	unsigned long completed;
+	struct rk_rga_kunit_racer *caller;
+	struct rk_rga_kunit_blit *blit;
 	u32 queued;
-	int ret;
 
-	task_user = rk_rga_kunit_user_buffer(test, sizeof(task));
-	KUNIT_ASSERT_NOT_NULL(test, task_user);
-	user_task = kunit_kzalloc(test, sizeof(*user_task), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, user_task);
+	blit = kunit_kzalloc(test, sizeof(*blit), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, blit);
+	blit->session = session;
+	blit->task = rk_rga_kunit_user_buffer(test, sizeof(task));
+	KUNIT_ASSERT_NOT_NULL(test, blit->task);
+	blit->mm = current->mm;
 
 	rk_rga_kunit_use_handles(&task, 11, 12);
 	/* Legacy librga leaves an absent acquire fence at zero. */
 	task.in_fence_fd = 0;
 	task.out_fence_fd = -1;
-
-	uncopied = copy_to_user(task_user, &task, sizeof(task));
-	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
-
-	KUNIT_ASSERT_NOT_NULL(test,
-			      rk_rga_kunit_session_init(test, &session));
-	hw = rk_rga_kunit_alloc_hw(test);
-	active = kunit_kzalloc(test, sizeof(*active), GFP_KERNEL);
-	ioctl = kunit_kzalloc(test, sizeof(*ioctl), GFP_KERNEL);
-	cleanup = kunit_kzalloc(test, sizeof(*cleanup), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, active);
-	KUNIT_ASSERT_NOT_NULL(test, ioctl);
-	KUNIT_ASSERT_NOT_NULL(test, cleanup);
-
-	rk_rga_kunit_add_imports(test, &session, 11, &src_import,
+	KUNIT_ASSERT_EQ(test, copy_to_user(blit->task, &task, sizeof(task)),
+			0UL);
+	rk_rga_kunit_add_imports(test, session, 11, &src_import,
 				 12, &dst_import);
 
-	hw->engine = &rk_rga3_engine;
+	/* The job stays in the queue of a core that sleeps. */
 	hw->core_mask = BIT(0);
-	rk_rga_job_init(active);
-	hw->active = active;
-	hw->rga = session.rga;
-	list_add_tail(&hw->node, &session.rga->hw_list);
+	hw->suspended = true;
+	list_add_tail(&hw->node, &hw->rga->hw_list);
 
-	ioctl->session = &session;
-	ioctl->task_user = task_user;
-	ioctl->ret = -EINVAL;
-	init_completion(&ioctl->completed);
-	INIT_WORK(&ioctl->work, rk_rga_kunit_sync_ioctl_work);
-	cleanup->ioctl = ioctl;
-	cleanup->session = &session;
-	cleanup->hw = hw;
-	ret = kunit_add_action_or_reset(test, rk_rga_kunit_sync_cleanup,
-					cleanup);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	schedule_work(&ioctl->work);
+	caller = rk_rga_kunit_racer(test, rk_rga_kunit_sync_blit, blit);
+	rk_rga_kunit_go(caller);
+	KUNIT_EXPECT_EQ(test,
+			read_poll_timeout(READ_ONCE, queued, queued, 1000,
+					  USEC_PER_SEC, false,
+					  hw->queued_jobs), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&caller->ended), 0);
+	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 2);
 
-	if (!read_poll_timeout(READ_ONCE, queued, queued, 1000, USEC_PER_SEC,
-			       false, hw->queued_jobs)) {
-		KUNIT_EXPECT_FALSE(test, READ_ONCE(ioctl->done));
-		KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 2);
-		KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 2);
-		/* The queued job's, plus the dispatcher's until it returns. */
-		KUNIT_EXPECT_GE(test, refcount_read(&hw->refs), 2);
-		KUNIT_EXPECT_EQ(test,
-				rk_rga_sched_abort(hw, &session, 0),
-				0);
-	} else {
-		unsigned long flags;
-
-		KUNIT_FAIL(test, "sync legacy blit did not queue before returning");
-		spin_lock_irqsave(&hw->job_lock, flags);
-		hw->removing = true;
-		spin_unlock_irqrestore(&hw->job_lock, flags);
-		rk_rga_sched_abort(hw, &session, -ETIMEDOUT);
-	}
-
-	completed = wait_for_completion_timeout(&ioctl->completed,
-						msecs_to_jiffies(1000));
-	KUNIT_EXPECT_GT(test, completed, 0UL);
-	if (!completed) {
-		unsigned long drain_flags;
-
-		/*
-		 * The worker still owns the on-stack session and the queued
-		 * completion.  Force it out before the teardown below frees
-		 * anything it can reach; blocking here turns a would-be
-		 * use-after-free into a plain test failure.
-		 */
-		spin_lock_irqsave(&hw->job_lock, drain_flags);
-		hw->removing = true;
-		spin_unlock_irqrestore(&hw->job_lock, drain_flags);
-		rk_rga_sched_abort(hw, &session, -ETIMEDOUT);
-		cancel_work_sync(&ioctl->work);
-	}
-	KUNIT_EXPECT_TRUE(test, READ_ONCE(ioctl->done));
-	KUNIT_EXPECT_EQ(test, ioctl->ret, 0L);
-	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_abort(hw, session, 0), 0);
+	/* Whatever went wrong above, this lets the other thread go. */
+	rk_rga_session_end_jobs(session);
+	rk_rga_kunit_join(caller);
+	KUNIT_EXPECT_EQ(test, blit->ret, 0L);
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 1);
 
-	uncopied = copy_from_user(user_task, task_user, sizeof(*user_task));
-	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
-	KUNIT_EXPECT_EQ(test, user_task->handle_flag & 1, 1U);
-	KUNIT_EXPECT_EQ(test, user_task->src.yrgb_addr, 11ULL);
-	KUNIT_EXPECT_EQ(test, user_task->dst.yrgb_addr, 12ULL);
-	KUNIT_EXPECT_EQ(test, user_task->in_fence_fd, 0);
-	KUNIT_EXPECT_EQ(test, user_task->out_fence_fd, -1);
+	/* The request is as it was. */
+	KUNIT_ASSERT_EQ(test, copy_from_user(&task, blit->task, sizeof(task)),
+			0UL);
+	KUNIT_EXPECT_EQ(test, task.handle_flag & 1, 1U);
+	KUNIT_EXPECT_EQ(test, task.src.yrgb_addr, 11ULL);
+	KUNIT_EXPECT_EQ(test, task.dst.yrgb_addr, 12ULL);
+	KUNIT_EXPECT_EQ(test, task.in_fence_fd, 0);
+	KUNIT_EXPECT_EQ(test, task.out_fence_fd, -1);
 
-	KUNIT_EXPECT_PTR_EQ(test, hw->active, active);
-	hw->active = NULL;
-	list_del_init(&hw->node);
-	rk_rga_kunit_drop_imports(test, &session, 11, src_import,
+	rk_rga_kunit_drop_imports(test, session, 11, src_import,
 				  12, dst_import);
-	kunit_remove_action(test, rk_rga_kunit_sync_cleanup, cleanup);
 }
 
 static void rk_rga_legacy_blit_async_acquire_kunit(struct kunit *test)
