@@ -138,6 +138,7 @@ void rk_mpp_job_record_hw_stats(struct rk_mpp_job *job);
 void rk_mpp_count_scheduled_core(struct rk_mpp_job *job);
 void rk_mpp_count_dispatched_core(struct rk_mpp_job *job);
 void rk_mpp_count_started_core(struct rk_mpp_job *job);
+void rk_mpp_count_spurious_irq(struct rk_mpp_hw *hw, u32 irq_status);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 void rk_mpp_debug_ring_push(struct rk_mpp_service *srv,

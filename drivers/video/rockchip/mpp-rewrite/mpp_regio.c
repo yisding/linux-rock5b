@@ -7,6 +7,8 @@
  * Does not: change the image, or start the core.
  */
 
+#include <kunit/visibility.h>
+
 #include "mpp.h"
 #include "mpp_av1_regs.h"
 #include "mpp_image.h"
@@ -119,8 +121,8 @@ int rk_mpp_job_copy_readback(struct rk_mpp_job *job)
 	return 0;
 }
 
-int rk_mpp_job_store_result_word(struct rk_mpp_job *job, u32 offset,
-				 u32 value)
+VISIBLE_IF_KUNIT int rk_mpp_job_store_result_word(struct rk_mpp_job *job,
+						  u32 offset, u32 value)
 {
 	u32 region;
 	u32 region_offset;
@@ -321,7 +323,11 @@ static void rk_mpp_job_read_perf_sel(struct rk_mpp_job *job,
 	}
 }
 
-int rk_mpp_job_read_regs(struct rk_mpp_job *job)
+/*
+ * Keep what the core has for userspace.  Its status register is clear by now, so
+ * the word at @status_offset becomes the @status that the interrupt handler read.
+ */
+int rk_mpp_job_read_regs(struct rk_mpp_job *job, u32 status_offset, u32 status)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
@@ -346,5 +352,5 @@ int rk_mpp_job_read_regs(struct rk_mpp_job *job)
 					      span->offset + pos);
 	}
 
-	return 0;
+	return rk_mpp_job_store_result_word(job, status_offset, status);
 }

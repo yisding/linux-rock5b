@@ -414,13 +414,14 @@ static void rk_mpp_job_read_regs_kunit(struct kunit *test)
 	mmio[RK_MPP_RKVDEC_SEL_VAL1_BASE / 4] = 0xa1;
 	mmio[RK_MPP_RKVDEC_SEL_VAL2_BASE / 4] = 0xa2;
 
-	KUNIT_ASSERT_EQ(test, rk_mpp_job_read_regs(job), 0);
+	KUNIT_ASSERT_EQ(test, rk_mpp_job_read_regs(job, 0x84, 0x44), 0);
 	KUNIT_ASSERT_EQ(test, rk_mpp_job_copy_readback(job), 0);
 
 	KUNIT_ASSERT_EQ(test,
 			copy_from_user(values, job->reqs[0].req.data, 8), 0UL);
 	KUNIT_EXPECT_EQ(test, values[0], 0x22U);
-	KUNIT_EXPECT_EQ(test, values[1], 0x33U);
+	/* What the interrupt handler read, not what is there now. */
+	KUNIT_EXPECT_EQ(test, values[1], 0x44U);
 	KUNIT_ASSERT_EQ(test,
 			copy_from_user(values, job->reqs[1].req.data, 4), 0UL);
 	KUNIT_EXPECT_EQ(test, values[0], 0x11U);

@@ -33,8 +33,7 @@ void
 rk_mpp_av1_program_afbc(struct rk_mpp_hw *hw,
 			const struct rk_mpp_av1_afbc_config *config);
 void rk_mpp_av1_disarm_afbc(struct rk_mpp_hw *hw);
-void rk_mpp_av1_observe_afbc_at_vcd(struct rk_mpp_hw *hw,
-				    u64 generation);
+void rk_mpp_av1_observe_afbc_at_vcd(struct rk_mpp_hw *hw);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 int

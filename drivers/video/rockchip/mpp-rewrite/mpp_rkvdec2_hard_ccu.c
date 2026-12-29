@@ -1433,51 +1433,26 @@ static irqreturn_t rk_mpp_rkvdec2_hard_ccu_irq(struct rk_mpp_hw *hw)
 	return IRQ_WAKE_THREAD;
 }
 
-static irqreturn_t rk_mpp_rkvdec2_hard_ccu_thread(struct rk_mpp_hw *hw)
+/*
+ * The coordinator can finish a frame on another core than the one that holds its
+ * job, so look at the whole chain.  Its lock comes before the run_lock of a core.
+ */
+static void rk_mpp_hard_ccu_handle_irq(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_hw *ccu;
+	u32 status = rk_mpp_hw_take_irq_status(hw);
+	struct rk_mpp_hw *ccu = NULL;
 	u32 completed = 0;
-	u32 irq_status;
 
-	irq_status = rk_mpp_hw_take_irq_status(hw);
-	if (!irq_status) {
-		atomic_inc(&hw->srv->counters.spurious_irq_count);
-		rk_mpp_debug_record_values(hw->srv, hw,
-					   RK_MPP_DEBUG_SPURIOUS_IRQ,
-					   0, 0, RK_MPP_DEVICE_RKVDEC,
-					   -ESTALE, 0, 0);
-		return IRQ_HANDLED;
+	if (status)
+		ccu = rk_mpp_hw_get_ccu_for_core(hw->srv, hw);
+	if (ccu) {
+		mutex_lock(&ccu->ccu_recovery_lock);
+		completed = rk_mpp_rkvdec2_drain_ccu_done_jobs(ccu);
+		mutex_unlock(&ccu->ccu_recovery_lock);
+		rk_mpp_hw_put(ccu);
 	}
-
-	ccu = rk_mpp_hw_get_ccu_for_core(hw->srv, hw);
-	if (!ccu) {
-		atomic_inc(&hw->srv->counters.spurious_irq_count);
-		rk_mpp_debug_record_values(hw->srv, hw,
-					   RK_MPP_DEBUG_SPURIOUS_IRQ,
-					   0, 0, RK_MPP_DEVICE_RKVDEC,
-					   -ENODEV, irq_status, 0);
-		return IRQ_HANDLED;
-	}
-
-	/*
-	 * The CCU can finish a table on a core other than its software owner.
-	 * Serialize error stop/reset and dependent aborts with admission.
-	 * Every HARD-CCU owner takes recovery before a core run lock, so the
-	 * drain can wait for the descriptor owner without an ABBA cycle.
-	 */
-	mutex_lock(&ccu->ccu_recovery_lock);
-	completed = rk_mpp_rkvdec2_drain_ccu_done_jobs(ccu);
-	mutex_unlock(&ccu->ccu_recovery_lock);
-	if (!completed) {
-		atomic_inc(&hw->srv->counters.spurious_irq_count);
-		rk_mpp_debug_record_values(hw->srv, hw,
-					   RK_MPP_DEBUG_SPURIOUS_IRQ,
-					   0, 0, RK_MPP_DEVICE_RKVDEC,
-					   -ENOENT, irq_status, 0);
-	}
-	rk_mpp_hw_put(ccu);
-
-	return IRQ_HANDLED;
+	if (!completed)
+		rk_mpp_count_spurious_irq(hw, status);
 }
 
 VISIBLE_IF_KUNIT const struct rk_mpp_backend_ops rk_mpp_rkvdec2_hard_ccu_ops = {
@@ -1486,7 +1461,6 @@ VISIBLE_IF_KUNIT const struct rk_mpp_backend_ops rk_mpp_rkvdec2_hard_ccu_ops = {
 	.start = rk_mpp_rkvdec2_hard_ccu_start,
 	.release = rk_mpp_rkvdec2_hard_ccu_release,
 	.irq = rk_mpp_rkvdec2_hard_ccu_irq,
-	.thread = rk_mpp_rkvdec2_hard_ccu_thread,
 };
 
 VISIBLE_IF_KUNIT const struct rk_mpp_group_ops
@@ -1495,6 +1469,7 @@ rk_mpp_rkvdec2_hard_ccu_group_ops = {
 	.fault_owner = rk_mpp_rkvdec2_hard_ccu_fault_owner,
 	.lock = rk_mpp_hard_ccu_lock,
 	.unlock = rk_mpp_hard_ccu_unlock,
+	.handle_irq = rk_mpp_hard_ccu_handle_irq,
 	.stop = rk_mpp_hard_ccu_stop,
 	.ended = rk_mpp_hard_ccu_ended,
 };

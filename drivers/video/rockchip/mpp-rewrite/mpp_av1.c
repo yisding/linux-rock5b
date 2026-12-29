@@ -268,56 +268,31 @@ static irqreturn_t rk_mpp_av1_irq(struct rk_mpp_hw *hw)
 	return IRQ_WAKE_THREAD;
 }
 
-static irqreturn_t rk_mpp_av1_thread(struct rk_mpp_hw *hw)
+/* Every interrupt ends the frame.  Only note if the compressor was faster. */
+static bool rk_mpp_av1_progress(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+				u32 *status)
 {
-	struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ };
-	struct rk_mpp_job *job;
-	bool fault_pending = false;
-	u64 generation = 0;
-	u32 irq_status = 0;
-	u32 pp_config = 0;
+	if (job->av1.afbc.enabled && !(*status & RK_MPP_AV1_ERR_MASK))
+		rk_mpp_av1_observe_afbc_at_vcd(hw);
 
-	mutex_lock(&hw->run_lock);
-	job = rk_mpp_hw_peek_irq_job(hw, &irq_status,
-				     &generation, &fault_pending);
-	if (job && job->av1.afbc.enabled &&
-	    !(irq_status & RK_MPP_AV1_ERR_MASK))
-		rk_mpp_av1_observe_afbc_at_vcd(hw, generation);
-	job = rk_mpp_hw_take_irq_job(hw, &irq_status, &fault_pending);
-	if (!job) {
-		if (fault_pending) {
-			mutex_unlock(&hw->run_lock);
-			return IRQ_HANDLED;
-		}
-		atomic_inc(&hw->srv->counters.spurious_irq_count);
-		rk_mpp_debug_record_values(hw->srv, hw,
-					   RK_MPP_DEBUG_SPURIOUS_IRQ,
-					   0, 0, RK_MPP_DEVICE_AV1DEC,
-					   -ENOENT, irq_status, 0);
-		mutex_unlock(&hw->run_lock);
-		return IRQ_HANDLED;
-	}
-	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, 0, irq_status, 0);
-	rk_mpp_hw_disarm_watchdog(hw);
+	return true;
+}
+
+static int rk_mpp_av1_collect(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+			      u32 status, bool *stop)
+{
+	int ret;
 
 	rk_mpp_av1_clear_cache(hw);
-	if (!rk_mpp_av1_required_word(job, &job->reg_image,
-				      RK_MPP_AV1_PP_CONFIG_WORD,
-				      &pp_config) &&
-	    (pp_config & RK_MPP_AV1_PP_TILE_MASK) ==
-	    RK_MPP_AV1_PP_TILE_16X16)
+	if (job->av1.afbc.enabled)
 		rk_mpp_av1_afbc_ack(hw);
-	end.result = rk_mpp_job_read_regs(job);
-	if (!end.result)
-		end.result = rk_mpp_job_store_result_word(job,
-							  RK_MPP_AV1_IRQ_BASE,
-							  irq_status);
-	if (!end.result && (irq_status & RK_MPP_AV1_ERR_MASK))
-		end.result = -EIO;
-	rk_mpp_hw_retire(hw, job, &end, irq_status & RK_MPP_AV1_ERR_MASK);
-	mutex_unlock(&hw->run_lock);
+	ret = rk_mpp_job_read_regs(job, RK_MPP_AV1_IRQ_BASE, status);
 
-	return IRQ_HANDLED;
+	*stop = status & RK_MPP_AV1_ERR_MASK;
+	if (*stop && !ret)
+		ret = -EIO;
+
+	return ret;
 }
 
 static const struct rk_mpp_backend_ops rk_mpp_av1_backend_ops = {
@@ -325,6 +300,7 @@ static const struct rk_mpp_backend_ops rk_mpp_av1_backend_ops = {
 	.validate = rk_mpp_av1_validate,
 	.start = rk_mpp_av1_start,
 	.irq = rk_mpp_av1_irq,
-	.thread = rk_mpp_av1_thread,
+	.progress = rk_mpp_av1_progress,
+	.collect = rk_mpp_av1_collect,
 	.quiesce_aux_irqs = rk_mpp_av1_quiesce_aux_irqs,
 };

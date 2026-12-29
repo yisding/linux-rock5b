@@ -3,7 +3,7 @@
  * The job a core is running: its start, the watchdog, and every way it can end.
  *
  * Locking: run_lock serialises start and end; slot->lock covers what interrupts read.
- * Whoever claims a job also takes its interrupt status, so io.lock comes first.
+ * Whoever claims a job also drops its interrupt status, so io.lock comes first.
  * Does not: know what the registers of a codec mean.
  */
 
@@ -304,15 +304,30 @@ int rk_mpp_hw_start(struct rk_mpp_hw *hw, u32 value, u32 reg)
 	return 0;
 }
 
-static struct rk_mpp_job *rk_mpp_slot_claim_locked(struct rk_mpp_hw *hw,
-						   struct rk_mpp_end *end)
+/**
+ * rk_mpp_slot_claim - decide whether a reason to end a job applies
+ * @hw: the core; its run_lock is held
+ * @end: the reason, and which job it is about
+ *
+ * The job stays in the slot, but no other event can act on it any more.  Follow
+ * up with rk_mpp_hw_retire() or rk_mpp_slot_unclaim() before run_lock is
+ * released.
+ *
+ * Return: the job to end; -ENOENT if @end does not apply; -EALREADY for a fault
+ * that has been dealt with
+ */
+struct rk_mpp_job *rk_mpp_slot_claim(struct rk_mpp_hw *hw,
+				     const struct rk_mpp_end *end)
 {
 	struct rk_mpp_slot *slot = hw->slot;
-	struct rk_mpp_job *job = rk_mpp_slot_running_locked(slot);
-	bool applies = job && (!end->job || end->job == job);
+	struct rk_mpp_job *job;
+	bool applies;
 
 	lockdep_assert_held(&hw->run_lock);
-	lockdep_assert_held(&hw->io.lock);
+	guard(raw_spinlock_irqsave)(&hw->io.lock);
+	guard(spinlock)(&slot->lock);
+	job = rk_mpp_slot_running_locked(slot);
+	applies = job && (!end->job || end->job == job);
 	switch (end->reason) {
 	case RK_MPP_END_IOMMU_FAULT:
 		if (!slot->fault_pending)
@@ -337,31 +352,9 @@ static struct rk_mpp_job *rk_mpp_slot_claim_locked(struct rk_mpp_hw *hw,
 		return ERR_PTR(-ENOENT);
 
 	slot->ending = true;
-	end->irq_status = hw->io.irq_status;
 	hw->io.irq_status = 0;
 
 	return job;
-}
-
-/**
- * rk_mpp_slot_claim - decide whether a reason to end a job applies
- * @hw: the core; its run_lock is held
- * @end: the reason, and which job it is about.  Gets the interrupt status.
- *
- * The job stays in the slot, but no other event can act on it any more.  Follow
- * up with rk_mpp_hw_retire() or rk_mpp_slot_unclaim() before run_lock is
- * released.
- *
- * Return: the job to end; -ENOENT if @end does not apply; -EALREADY for a fault
- * that has been dealt with
- */
-struct rk_mpp_job *rk_mpp_slot_claim(struct rk_mpp_hw *hw,
-				     struct rk_mpp_end *end)
-{
-	guard(raw_spinlock_irqsave)(&hw->io.lock);
-	guard(spinlock)(&hw->slot->lock);
-
-	return rk_mpp_slot_claim_locked(hw, end);
 }
 
 /*
@@ -382,66 +375,6 @@ void rk_mpp_slot_unclaim(struct rk_mpp_hw *hw, const struct rk_mpp_end *end)
 		slot->fault_pending = true;
 	if (slot->fault_pending)
 		slot->fault_generation = slot->generation;
-}
-
-/**
- * rk_mpp_hw_peek_irq_job - look at the job that an interrupt is about
- * @hw: the core; its run_lock is held
- * @irq_status: gets what the interrupt handler recorded
- * @generation: gets the number of the run; may be NULL
- * @fault_pending: gets whether a fault is about to end the job instead
- *
- * Return: the job, or NULL if there is nothing to do
- */
-struct rk_mpp_job *
-rk_mpp_hw_peek_irq_job(struct rk_mpp_hw *hw, u32 *irq_status,
-		       u64 *generation, bool *fault_pending)
-{
-	lockdep_assert_held(&hw->run_lock);
-	guard(raw_spinlock_irqsave)(&hw->io.lock);
-	guard(spinlock)(&hw->slot->lock);
-	*irq_status = hw->io.irq_status;
-	if (generation)
-		*generation = hw->slot->generation;
-	*fault_pending = hw->slot->fault_pending;
-	if (!*irq_status || *fault_pending)
-		return NULL;
-
-	return rk_mpp_slot_running_locked(hw->slot);
-}
-
-/**
- * rk_mpp_hw_take_irq_job - claim the job that an interrupt has finished
- * @hw: the core; its run_lock is held
- * @irq_status: gets what the interrupt handler recorded; may be NULL
- * @fault_pending: gets whether a fault is about to end the job instead
- *
- * Return: the job, or NULL if there is nothing to do
- */
-struct rk_mpp_job *
-rk_mpp_hw_take_irq_job(struct rk_mpp_hw *hw, u32 *irq_status,
-		       bool *fault_pending)
-{
-	struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ };
-	struct rk_mpp_job *job;
-	u32 status;
-
-	guard(raw_spinlock_irqsave)(&hw->io.lock);
-	guard(spinlock)(&hw->slot->lock);
-	*fault_pending = hw->slot->fault_pending;
-	if (*fault_pending)
-		return NULL;
-
-	status = hw->io.irq_status;
-	if (irq_status)
-		*irq_status = status;
-	if (!status)
-		return NULL;
-	job = rk_mpp_slot_claim_locked(hw, &end);
-	/* Without a job, the interrupt was spurious. */
-	hw->io.irq_status = 0;
-
-	return IS_ERR(job) ? NULL : job;
 }
 
 /* Stop the core running @job, the way this kind of core needs it. */
@@ -566,6 +499,46 @@ int rk_mpp_hw_retire(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 		mutex_unlock(hw->pair_lock);
 
 	return ret;
+}
+
+/**
+ * rk_mpp_hw_handle_irq - threaded half of the interrupt of a core
+ * @hw: the core.  Its hard interrupt handler left a status, and its line stays
+ *	masked until this returns.
+ *
+ * An IOMMU fault says more about the job than its interrupt.  If there is one, it
+ * is left to end the job.
+ */
+void rk_mpp_hw_handle_irq(struct rk_mpp_hw *hw)
+{
+	struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ };
+	struct rk_mpp_job *job;
+	bool stop = false;
+	u32 status;
+
+	guard(mutex)(&hw->run_lock);
+	scoped_guard(raw_spinlock_irqsave, &hw->io.lock) {
+		guard(spinlock)(&hw->slot->lock);
+		if (hw->slot->fault_pending)
+			return;
+		job = rk_mpp_slot_running_locked(hw->slot);
+		status = hw->io.irq_status;
+		hw->io.irq_status = 0;
+	}
+	if (!status || !job) {
+		rk_mpp_count_spurious_irq(hw, status);
+		return;
+	}
+	if (hw->ops->progress && !hw->ops->progress(hw, job, &status))
+		return;
+
+	end.job = job;
+	if (IS_ERR(rk_mpp_slot_claim(hw, &end)))
+		return;
+	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, 0, status, 0);
+	rk_mpp_hw_disarm_watchdog(hw);
+	end.result = hw->ops->collect(hw, job, status, &stop);
+	rk_mpp_hw_retire(hw, job, &end, stop);
 }
 
 /* Tell people about an ending that is not a normal one. */

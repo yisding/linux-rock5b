@@ -177,9 +177,15 @@ struct rk_mpp_hw_match {
  *	  that function is enough.
  * @release: give back what the job holds besides its core.  Also runs for a job
  *	     that never started.  May be NULL.
- * @irq: hard interrupt; io.lock held.  It leaves the status for @thread in
- *	 io.irq_status.
- * @thread: threaded half of @irq
+ * @irq: hard interrupt; io.lock held.  It leaves the status for the interrupt
+ *	 thread in io.irq_status, and returns IRQ_WAKE_THREAD.
+ * @progress: take what @job has produced so far; it still runs.  May add to
+ *	      @status.  Return: whether the hardware has finished it.  NULL if
+ *	      every interrupt says so.
+ * @collect: the hardware has finished @job.  Read its registers, and set @stop if
+ *	     the core must be reset before anything else runs on it.  Returns the
+ *	     result of the job, 0 or an error.  These two are called by the
+ *	     interrupt thread with run_lock held.
  * @quiesce_aux_irqs: silence the auxiliary lines at their source.  May be NULL.
  */
 struct rk_mpp_backend_ops {
@@ -191,7 +197,10 @@ struct rk_mpp_backend_ops {
 	int (*stop)(struct rk_mpp_hw *hw, struct rk_mpp_job *job);
 	void (*release)(struct rk_mpp_job *job);
 	irqreturn_t (*irq)(struct rk_mpp_hw *hw);
-	irqreturn_t (*thread)(struct rk_mpp_hw *hw);
+	bool (*progress)(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+			 u32 *status);
+	int (*collect)(struct rk_mpp_hw *hw, struct rk_mpp_job *job, u32 status,
+		       bool *stop);
 	void (*quiesce_aux_irqs)(struct rk_mpp_hw *hw);
 };
 
@@ -206,6 +215,8 @@ struct rk_mpp_backend_ops {
  * @lock: lock the engine that @hw belongs to and return it, or NULL if there is
  *	  none.  Taken before the run_lock of a core.
  * @unlock: undo @lock
+ * @handle_irq: threaded half of the interrupt of @hw.  Which job it is about, only
+ *		the engine knows.
  * @stop: stop @group to end @job.  It may find that the job is finished, and then
  *	  sets the result in @end.  Returns 0 or an error.  The run_lock of the
  *	  job's core is held as well.
@@ -222,6 +233,7 @@ struct rk_mpp_group_ops {
 					 u32 *descriptor);
 	struct rk_mpp_hw *(*lock)(struct rk_mpp_hw *hw);
 	void (*unlock)(struct rk_mpp_hw *group);
+	void (*handle_irq)(struct rk_mpp_hw *hw);
 	int (*stop)(struct rk_mpp_hw *group, struct rk_mpp_job *job,
 		    struct rk_mpp_end *end);
 	void (*ended)(struct rk_mpp_hw *group, struct rk_mpp_hw *hw,

@@ -15,6 +15,7 @@
 #include "mpp_image.h"
 #include "mpp_import.h"
 #include "mpp_job.h"
+#include "mpp_run.h"
 
 int rk_mpp_av1_required_word(
 	const struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
@@ -396,9 +397,9 @@ void rk_mpp_av1_disarm_afbc(struct rk_mpp_hw *hw)
 	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 }
 
-void rk_mpp_av1_observe_afbc_at_vcd(struct rk_mpp_hw *hw,
-				    u64 generation)
+void rk_mpp_av1_observe_afbc_at_vcd(struct rk_mpp_hw *hw)
 {
+	const u64 generation = rk_mpp_hw_generation(hw);
 	struct rk_mpp_service *srv = hw->srv;
 	unsigned long flags;
 	bool done;

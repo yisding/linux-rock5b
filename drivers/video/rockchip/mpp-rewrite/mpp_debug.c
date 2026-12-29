@@ -172,6 +172,14 @@ void rk_mpp_debug_record_active(struct rk_mpp_hw *hw,
 				   result, irq_status, data);
 }
 
+/* The interrupt of @hw belongs to no job. */
+void rk_mpp_count_spurious_irq(struct rk_mpp_hw *hw, u32 irq_status)
+{
+	atomic_inc(&hw->srv->counters.spurious_irq_count);
+	rk_mpp_debug_record_values(hw->srv, hw, RK_MPP_DEBUG_SPURIOUS_IRQ, 0, 0,
+				   hw->match->type, -ENOENT, irq_status, 0);
+}
+
 static int rk_mpp_debug_client_index(enum rk_mpp_device_type type)
 {
 	switch (type) {

@@ -9,6 +9,7 @@
 #include "mpp.h"
 #include "mpp_irq.h"
 #include "mpp_power.h"
+#include "mpp_run.h"
 
 void rk_mpp_hw_quarantine_irq(struct rk_mpp_hw *hw)
 {
@@ -146,8 +147,10 @@ irqreturn_t rk_mpp_hw_irq_thread(int irq, void *data)
 
 	if (unlikely(READ_ONCE(hw->admit.failed)))
 		return IRQ_HANDLED;
-	if (!hw->ops->thread)
-		return IRQ_HANDLED;
+	if (hw->group_ops)
+		hw->group_ops->handle_irq(hw);
+	else
+		rk_mpp_hw_handle_irq(hw);
 
-	return hw->ops->thread(hw);
+	return IRQ_HANDLED;
 }

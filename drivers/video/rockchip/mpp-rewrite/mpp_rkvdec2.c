@@ -676,55 +676,25 @@ irqreturn_t rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw)
 	return IRQ_WAKE_THREAD;
 }
 
-static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
+static int rk_mpp_rkvdec2_collect(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+				  u32 status, bool *stop)
 {
-	const struct rk_mpp_rkvdec2_link_info *link_info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
-	struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ };
-	struct rk_mpp_job *job;
-	bool fault_pending = false;
-	bool decode_error;
-	u32 irq_status = 0;
+	const struct rk_mpp_reg_region *results = &job->reg_result.regions[0];
+	int ret = rk_mpp_job_read_regs(job, RK_MPP_RKVDEC_INT_STA_BASE, status);
 
-	mutex_lock(&hw->run_lock);
-	job = rk_mpp_hw_take_irq_job(hw, &irq_status, &fault_pending);
-	if (!job) {
-		if (fault_pending) {
-			mutex_unlock(&hw->run_lock);
-			return IRQ_HANDLED;
-		}
-		atomic_inc(&hw->srv->counters.spurious_irq_count);
-		rk_mpp_debug_record_values(hw->srv, hw,
-					   RK_MPP_DEBUG_SPURIOUS_IRQ,
-					   0, 0, RK_MPP_DEVICE_RKVDEC,
-					   -ENOENT, irq_status, 0);
-		mutex_unlock(&hw->run_lock);
-		return IRQ_HANDLED;
-	}
-	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, 0, irq_status, 0);
-	rk_mpp_hw_disarm_watchdog(hw);
-	end.result = rk_mpp_job_read_regs(job);
-	if (!end.result)
-		end.result = rk_mpp_job_store_result_word(job,
-							  RK_MPP_RKVDEC_INT_STA_BASE,
-							  irq_status);
-	if (!end.result &&
-	    job->reg_result.regions[0].reg_words > RK_MPP_RKVDEC_RLC_WORD) {
-		u32 dec_get = readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_RLC_BASE);
-		u32 stream_addr = job->reg_image.regs[RK_MPP_RKVDEC_RLC_WORD];
-		u32 dec_length;
+	if (!ret && results->reg_words > RK_MPP_RKVDEC_RLC_WORD) {
+		u32 end = readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_RLC_BASE);
+		u32 start = job->reg_image.regs[RK_MPP_RKVDEC_RLC_WORD];
 
-		dec_length = rk_mpp_rkvdec2_decoded_length(dec_get, stream_addr);
-		job->reg_result.regions[0].regs[RK_MPP_RKVDEC_RLC_WORD] = dec_length;
+		results->regs[RK_MPP_RKVDEC_RLC_WORD] =
+			rk_mpp_rkvdec2_decoded_length(end, start);
 	}
 
-	decode_error = irq_status & link_info->err_mask;
-	if (!decode_error)
+	*stop = status & rk_mpp_rkvdec2_vdpu381_link_info.err_mask;
+	if (!*stop)
 		rk_mpp_rkvdec2_wait_bus_idle(hw);
-	rk_mpp_hw_retire(hw, job, &end, decode_error);
-	mutex_unlock(&hw->run_lock);
 
-	return IRQ_HANDLED;
+	return ret;
 }
 
 /* How the device tree wants the cores of this coordinator to be scheduled. */
@@ -764,5 +734,5 @@ static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_backend_ops = {
 	.stop = rk_mpp_rkvdec2_stop,
 	.release = rk_mpp_rkvdec2_release,
 	.irq = rk_mpp_rkvdec2_irq,
-	.thread = rk_mpp_rkvdec2_thread,
+	.collect = rk_mpp_rkvdec2_collect,
 };

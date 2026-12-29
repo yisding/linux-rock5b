@@ -158,11 +158,50 @@ static void rk_mpp_rkvenc_bs_overflow_kunit(struct kunit *test)
 			rk_mpp_rkvenc2_advance_bs_write(U32_MAX - 63,
 						   U32_MAX, 0x1000),
 			0x1000U);
-	KUNIT_EXPECT_FALSE(test, rk_mpp_rkvenc2_irq_needs_reset(RK_MPP_RKVENC_INT_DONE));
-	KUNIT_EXPECT_FALSE(test, rk_mpp_rkvenc2_irq_needs_reset(RK_MPP_RKVENC_INT_SLICE_DONE));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_rkvenc2_irq_needs_reset(RK_MPP_RKVENC_INT_BS_OVERFLOW));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_rkvenc2_irq_needs_reset(RK_MPP_RKVENC_INT_WATCHDOG));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_rkvenc2_irq_needs_reset(BIT(9)));
+}
+
+/* An error needs a reset.  Without one, a status that came late is dropped. */
+static void rk_mpp_rkvenc2_collect_kunit(struct kunit *test)
+{
+	static const struct {
+		u32 status;
+		bool stop;
+	} cases[] = {
+		{ RK_MPP_RKVENC_INT_DONE, false },
+		{ RK_MPP_RKVENC_INT_DONE | RK_MPP_RKVENC_INT_SLICE_DONE, false },
+		{ RK_MPP_RKVENC_INT_DONE | RK_MPP_RKVENC_INT_BS_OVERFLOW, true },
+		{ RK_MPP_RKVENC_INT_WATCHDOG, true },
+		{ BIT(9), true },
+	};
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	u32 results[RK_MPP_RKVENC_INT_STA_BASE / sizeof(u32) + 1] = {};
+	u32 regs[ARRAY_SIZE(results)] = {};
+	u32 *clear = &regs[RK_MPP_RKVENC_INT_CLR_BASE / sizeof(u32)];
+	u32 i;
+
+	hw->regs[0] = (void __iomem *)regs;
+	hw->reg_size[0] = sizeof(regs);
+	job->client_type = RK_MPP_DEVICE_RKVENC;
+	job->reg_result.regions[0].regs = results;
+	job->reg_result.regions[0].reg_words = ARRAY_SIZE(results);
+	job->reg_result.regions[0].reg_bytes = sizeof(results);
+	regs[RK_MPP_RKVENC_INT_STA_BASE / sizeof(u32)] = BIT(3);
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		bool stop = !cases[i].stop;
+
+		*clear = 0;
+		KUNIT_EXPECT_EQ(test,
+				rk_mpp_rkvenc2_core.ops->collect(hw, job,
+								 cases[i].status,
+								 &stop), 0);
+		KUNIT_EXPECT_EQ(test, stop, cases[i].stop);
+		KUNIT_EXPECT_EQ(test, *clear, stop ? 0U : (u32)BIT(3));
+		KUNIT_EXPECT_EQ(test,
+				results[RK_MPP_RKVENC_INT_STA_BASE / sizeof(u32)],
+				cases[i].status);
+	}
 }
 
 static void rk_mpp_rkvenc2_watchdog_threshold_kunit(struct kunit *test)
@@ -187,6 +226,7 @@ static struct kunit_case rk_mpp_rkvenc2_test_cases[] = {
 	KUNIT_CASE(rk_mpp_rkvenc_slice_mode_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc_slice_fifo_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc_bs_overflow_kunit),
+	KUNIT_CASE(rk_mpp_rkvenc2_collect_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc2_watchdog_threshold_kunit),
 	{}
 };

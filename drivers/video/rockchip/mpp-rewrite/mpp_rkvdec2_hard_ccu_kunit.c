@@ -4,6 +4,7 @@
 #include "mpp.h"
 #include "mpp_fixtures_kunit.h"
 #include "mpp_iommu.h"
+#include "mpp_irq.h"
 #include "mpp_job.h"
 #include "mpp_reset.h"
 #include "mpp_rkvdec2.h"
@@ -1457,7 +1458,7 @@ static int rk_mpp_kunit_end_first(struct kunit *test,
 	switch (param->reason) {
 	case RK_MPP_END_IRQ:
 		hw->io.irq_status = param->done[0];
-		KUNIT_EXPECT_EQ(test, hw->ops->thread(hw), IRQ_HANDLED);
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_irq_thread(0, hw), IRQ_HANDLED);
 		return 0;
 	case RK_MPP_END_SHUTDOWN:
 		hw->admit.online = false;

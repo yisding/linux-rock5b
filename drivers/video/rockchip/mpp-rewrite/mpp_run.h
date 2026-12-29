@@ -27,14 +27,11 @@ struct rk_mpp_hw_activity {
  * @reason: what happened
  * @result: what userspace gets, unless something worse has been noted
  * @job: end only this job; NULL: whatever runs
- * @irq_status: set by rk_mpp_slot_claim(): what the interrupt handler had
- *		recorded until then
  */
 struct rk_mpp_end {
 	enum rk_mpp_end_reason reason;
 	int result;
 	const struct rk_mpp_job *job;
-	u32 irq_status;
 };
 
 int rk_mpp_hw_alloc_slot(struct rk_mpp_hw *hw);
@@ -56,14 +53,9 @@ void rk_mpp_hw_disarm_watchdog_sync(struct rk_mpp_hw *hw);
 u64 rk_mpp_hw_generation(struct rk_mpp_hw *hw);
 int rk_mpp_hw_start(struct rk_mpp_hw *hw, u32 value, u32 reg);
 
-struct rk_mpp_job *
-rk_mpp_hw_peek_irq_job(struct rk_mpp_hw *hw, u32 *irq_status,
-		       u64 *generation, bool *fault_pending);
-struct rk_mpp_job *
-rk_mpp_hw_take_irq_job(struct rk_mpp_hw *hw, u32 *irq_status,
-		       bool *fault_pending);
+void rk_mpp_hw_handle_irq(struct rk_mpp_hw *hw);
 struct rk_mpp_job *rk_mpp_slot_claim(struct rk_mpp_hw *hw,
-				     struct rk_mpp_end *end);
+				     const struct rk_mpp_end *end);
 void rk_mpp_slot_unclaim(struct rk_mpp_hw *hw, const struct rk_mpp_end *end);
 int rk_mpp_hw_retire(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 		     const struct rk_mpp_end *end, bool stop);

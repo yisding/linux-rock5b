@@ -393,11 +393,6 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvenc2_advance_bs_write(u32 write, u32 top, u32 bot
 	return next;
 }
 
-VISIBLE_IF_KUNIT bool rk_mpp_rkvenc2_irq_needs_reset(u32 irq_status)
-{
-	return irq_status & RK_MPP_RKVENC_RESET_MASK;
-}
-
 static void
 rk_mpp_rkvenc2_handle_bs_overflow(struct rk_mpp_hw *hw,
 				  struct rk_mpp_job *job)
@@ -440,47 +435,20 @@ static irqreturn_t rk_mpp_rkvenc2_irq(struct rk_mpp_hw *hw)
 	return IRQ_WAKE_THREAD;
 }
 
-static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
+/* Slices come before the end of the frame, and so does an overflow. */
+static bool rk_mpp_rkvenc2_progress(struct rk_mpp_hw *hw,
+				    struct rk_mpp_job *job, u32 *status)
 {
-	struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ };
-	struct rk_mpp_job *job;
-	bool fault_pending = false;
 	bool slice_ready = false;
-	bool needs_reset;
-	u32 irq_status = 0;
 
-	mutex_lock(&hw->run_lock);
-	job = rk_mpp_hw_peek_irq_job(hw, &irq_status, NULL,
-				     &fault_pending);
-	if (!job) {
-		if (fault_pending) {
-			mutex_unlock(&hw->run_lock);
-			return IRQ_HANDLED;
-		}
-		atomic_inc(&hw->srv->counters.spurious_irq_count);
-		rk_mpp_debug_record_values(hw->srv, hw,
-					   RK_MPP_DEBUG_SPURIOUS_IRQ,
-					   0, 0, RK_MPP_DEVICE_RKVENC,
-					   -ENOENT, irq_status, 0);
-		mutex_unlock(&hw->run_lock);
-		return IRQ_HANDLED;
-	}
-
-	if (irq_status & (RK_MPP_RKVENC_INT_SLICE_DONE |
-			  RK_MPP_RKVENC_INT_END))
-		slice_ready = rk_mpp_rkvenc2_read_slice_len(hw, job, &irq_status);
-	if (irq_status & RK_MPP_RKVENC_INT_BS_OVERFLOW) {
+	if (*status & (RK_MPP_RKVENC_INT_SLICE_DONE | RK_MPP_RKVENC_INT_END))
+		slice_ready = rk_mpp_rkvenc2_read_slice_len(hw, job, status);
+	if (*status & RK_MPP_RKVENC_INT_BS_OVERFLOW) {
 		rk_mpp_rkvenc2_handle_bs_overflow(hw, job);
 		job->rkvenc2.bs_overflow = true;
 	}
 	if (slice_ready)
 		rk_mpp_session_poll_notify(job->session);
-
-	if (!(irq_status & RK_MPP_RKVENC_INT_END)) {
-		rk_mpp_hw_take_irq_status(hw);
-		mutex_unlock(&hw->run_lock);
-		return IRQ_HANDLED;
-	}
 
 	/*
 	 * An overflow restarts the write at the bottom of the buffer, so the
@@ -488,38 +456,22 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 	 * own; report it with the one that ends the frame.
 	 */
 	if (job->rkvenc2.bs_overflow)
-		irq_status |= RK_MPP_RKVENC_INT_BS_OVERFLOW;
+		*status |= RK_MPP_RKVENC_INT_BS_OVERFLOW;
 
-	job = rk_mpp_hw_take_irq_job(hw, NULL, &fault_pending);
-	if (!job) {
-		if (!fault_pending) {
-			atomic_inc(&hw->srv->counters.spurious_irq_count);
-			rk_mpp_debug_record_values(hw->srv, hw,
-						   RK_MPP_DEBUG_SPURIOUS_IRQ,
-						   0, 0,
-						   RK_MPP_DEVICE_RKVENC,
-						   -ENOENT, irq_status, 0);
-		}
-		mutex_unlock(&hw->run_lock);
-		return IRQ_HANDLED;
-	}
-	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, 0, irq_status, 0);
-	rk_mpp_hw_disarm_watchdog(hw);
+	return *status & RK_MPP_RKVENC_INT_END;
+}
 
-	end.result = rk_mpp_job_read_regs(job);
-	if (!end.result)
-		end.result = rk_mpp_job_store_result_word(job,
-							  RK_MPP_RKVENC_INT_STA_BASE,
-							  irq_status);
+static int rk_mpp_rkvenc2_collect(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+				  u32 status, bool *stop)
+{
+	int ret = rk_mpp_job_read_regs(job, RK_MPP_RKVENC_INT_STA_BASE, status);
 
 	/* A reset clears the status, and it may leave the clocks off. */
-	needs_reset = rk_mpp_rkvenc2_irq_needs_reset(irq_status);
-	if (!needs_reset)
+	*stop = status & RK_MPP_RKVENC_RESET_MASK;
+	if (!*stop)
 		rk_mpp_rkvenc2_drain_int_status(hw);
-	rk_mpp_hw_retire(hw, job, &end, needs_reset);
-	mutex_unlock(&hw->run_lock);
 
-	return IRQ_HANDLED;
+	return ret;
 }
 
 static const struct rk_mpp_backend_ops rk_mpp_rkvenc2_backend_ops = {
@@ -529,5 +481,6 @@ static const struct rk_mpp_backend_ops rk_mpp_rkvenc2_backend_ops = {
 	.start = rk_mpp_rkvenc2_start,
 	.release = rk_mpp_rkvenc2_dchs_release,
 	.irq = rk_mpp_rkvenc2_irq,
-	.thread = rk_mpp_rkvenc2_thread,
+	.progress = rk_mpp_rkvenc2_progress,
+	.collect = rk_mpp_rkvenc2_collect,
 };
