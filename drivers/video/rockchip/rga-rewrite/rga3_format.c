@@ -9,10 +9,10 @@ int rk_rga3_format_info(u32 format, bool write,
 	memset(info, 0, sizeof(*info));
 	info->bus_format = 1;
 	info->pixel_width = 1;
-	info->yuv = rk_rga_format_is_yuv(format);
+	info->yuv = rk_rga_format_has(format, RK_RGA_FMT_YUV);
 	info->rgb = !info->yuv;
-	info->alpha = rk_rga_format_is_alpha(format);
-	info->yuv10 = rk_rga_format_is_yuv10(format);
+	info->alpha = rk_rga_format_has(format, RK_RGA_FMT_ALPHA);
+	info->yuv10 = rk_rga_format_has(format, RK_RGA_FMT_YUV10);
 
 	switch (format) {
 	case RK_RGA_FORMAT_RGBA_8888:

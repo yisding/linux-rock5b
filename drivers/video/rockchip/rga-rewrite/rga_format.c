@@ -9,47 +9,100 @@
 
 #include "rga_drv.h"
 
+/* By wire format code.  A row without bits is a code that has no layout. */
+static const struct rk_rga_format_info rk_rga_formats[] = {
+	/* bits, chroma, hsub, vsub, fbc_bits, flags */
+	[RK_RGA_FORMAT_RGBA_8888] = { 32, 0, 1, 1, 32, RK_RGA_FMT_ALPHA },
+	[RK_RGA_FORMAT_BGRA_8888] = { 32, 0, 1, 1, 32, RK_RGA_FMT_ALPHA },
+	[RK_RGA_FORMAT_ARGB_8888] = { 32, 0, 1, 1, 32, RK_RGA_FMT_ALPHA },
+	[RK_RGA_FORMAT_ABGR_8888] = { 32, 0, 1, 1, 32, RK_RGA_FMT_ALPHA },
+	[RK_RGA_FORMAT_RGBX_8888] = { 32, 0, 1, 1, 32, 0 },
+	[RK_RGA_FORMAT_BGRX_8888] = { 32, 0, 1, 1, 32, 0 },
+	[RK_RGA_FORMAT_XRGB_8888] = { 32, 0, 1, 1, 32, 0 },
+	[RK_RGA_FORMAT_XBGR_8888] = { 32, 0, 1, 1, 32, 0 },
+	[RK_RGA_FORMAT_RGB_888] = { 24, 0, 1, 1, 24, 0 },
+	[RK_RGA_FORMAT_BGR_888] = { 24, 0, 1, 1, 24, 0 },
+	[RK_RGA_FORMAT_RGB_565] = { 16, 0, 1, 1, 16, 0 },
+	[RK_RGA_FORMAT_BGR_565] = { 16, 0, 1, 1, 16, 0 },
+	[RK_RGA_FORMAT_RGBA_5551] = { 16, 0, 1, 1, 0, RK_RGA_FMT_ALPHA },
+	[RK_RGA_FORMAT_BGRA_5551] = { 16, 0, 1, 1, 0, RK_RGA_FMT_ALPHA },
+	[RK_RGA_FORMAT_ARGB_5551] = { 16, 0, 1, 1, 0, RK_RGA_FMT_ALPHA },
+	[RK_RGA_FORMAT_ABGR_5551] = { 16, 0, 1, 1, 0, RK_RGA_FMT_ALPHA },
+	[RK_RGA_FORMAT_RGBA_4444] = { 16, 0, 1, 1, 0, RK_RGA_FMT_ALPHA },
+	[RK_RGA_FORMAT_BGRA_4444] = { 16, 0, 1, 1, 0, RK_RGA_FMT_ALPHA },
+	[RK_RGA_FORMAT_ARGB_4444] = { 16, 0, 1, 1, 0, RK_RGA_FMT_ALPHA },
+	[RK_RGA_FORMAT_ABGR_4444] = { 16, 0, 1, 1, 0, RK_RGA_FMT_ALPHA },
+
+	[RK_RGA_FORMAT_YCBCR_444_SP] = { 8, 2, 1, 1, 0, RK_RGA_FMT_YUV },
+	[RK_RGA_FORMAT_YCRCB_444_SP] = { 8, 2, 1, 1, 0, RK_RGA_FMT_YUV },
+	[RK_RGA_FORMAT_YCBCR_422_SP] = { 8, 2, 2, 1, 16, RK_RGA_FMT_YUV },
+	[RK_RGA_FORMAT_YCRCB_422_SP] = { 8, 2, 2, 1, 16, RK_RGA_FMT_YUV },
+	[RK_RGA_FORMAT_YCBCR_420_SP] = { 8, 2, 2, 2, 12, RK_RGA_FMT_YUV },
+	[RK_RGA_FORMAT_YCRCB_420_SP] = { 8, 2, 2, 2, 12, RK_RGA_FMT_YUV },
+	[RK_RGA_FORMAT_YCBCR_422_P] = { 8, 1, 2, 1, 0, RK_RGA_FMT_YUV },
+	[RK_RGA_FORMAT_YCRCB_422_P] = { 8, 1, 2, 1, 0, RK_RGA_FMT_YUV },
+	[RK_RGA_FORMAT_YCBCR_420_P] = { 8, 1, 2, 2, 0, RK_RGA_FMT_YUV },
+	[RK_RGA_FORMAT_YCRCB_420_P] = { 8, 1, 2, 2, 0, RK_RGA_FMT_YUV },
+
+	/* Compressed 4:2:0 takes 16 bits per pixel, not the 15 it holds. */
+	[RK_RGA_FORMAT_YCBCR_420_SP_10B] = { 8, 2, 2, 2, 16, RK_RGA_FMT_YUV | RK_RGA_FMT_YUV10 },
+	[RK_RGA_FORMAT_YCRCB_420_SP_10B] = { 8, 2, 2, 2, 16, RK_RGA_FMT_YUV | RK_RGA_FMT_YUV10 },
+	[RK_RGA_FORMAT_YCBCR_422_SP_10B] = { 8, 2, 2, 1, 20, RK_RGA_FMT_YUV | RK_RGA_FMT_YUV10 },
+	[RK_RGA_FORMAT_YCRCB_422_SP_10B] = { 8, 2, 2, 1, 20, RK_RGA_FMT_YUV | RK_RGA_FMT_YUV10 },
+
+	[RK_RGA_FORMAT_YVYU_422] = { 16, 0, 1, 1, 0, RK_RGA_FMT_YUV | RK_RGA_FMT_PACKED_422 },
+	[RK_RGA_FORMAT_VYUY_422] = { 16, 0, 1, 1, 0, RK_RGA_FMT_YUV | RK_RGA_FMT_PACKED_422 },
+	[RK_RGA_FORMAT_YUYV_422] = { 16, 0, 1, 1, 0, RK_RGA_FMT_YUV | RK_RGA_FMT_PACKED_422 },
+	[RK_RGA_FORMAT_UYVY_422] = { 16, 0, 1, 1, 0, RK_RGA_FMT_YUV | RK_RGA_FMT_PACKED_422 },
+	[RK_RGA_FORMAT_YVYU_420] = { 16, 0, 1, 1, 0, RK_RGA_FMT_YUV | RK_RGA_FMT_PACKED_420 },
+	[RK_RGA_FORMAT_VYUY_420] = { 16, 0, 1, 1, 0, RK_RGA_FMT_YUV | RK_RGA_FMT_PACKED_420 },
+	[RK_RGA_FORMAT_YUYV_420] = { 16, 0, 1, 1, 0, RK_RGA_FMT_YUV | RK_RGA_FMT_PACKED_420 },
+	[RK_RGA_FORMAT_UYVY_420] = { 16, 0, 1, 1, 0, RK_RGA_FMT_YUV | RK_RGA_FMT_PACKED_420 },
+
+	/* Y4 and Y8 take no part in the YUV rules; YCBCR_400 does. */
+	[RK_RGA_FORMAT_YCBCR_400] = { 8, 0, 1, 1, 0, RK_RGA_FMT_YUV | RK_RGA_FMT_GREY },
+	[RK_RGA_FORMAT_Y8] = { 8, 0, 1, 1, 0, RK_RGA_FMT_GREY },
+	[RK_RGA_FORMAT_Y4] = { 4, 0, 1, 1, 0, RK_RGA_FMT_GREY },
+	[RK_RGA_FORMAT_A8] = { 8, 0, 1, 1, 0, 0 },
+
+	[RK_RGA_FORMAT_BPP8] = { 8, 0, 1, 1, 0, RK_RGA_FMT_PALETTE },
+	[RK_RGA_FORMAT_BPP4] = { 4, 0, 1, 1, 0, RK_RGA_FMT_PALETTE },
+	[RK_RGA_FORMAT_BPP2] = { 2, 0, 1, 1, 0, RK_RGA_FMT_PALETTE },
+	[RK_RGA_FORMAT_BPP1] = { 1, 0, 1, 1, 0, RK_RGA_FMT_PALETTE },
+};
+
+/* NULL for a code that has no layout. */
+const struct rk_rga_format_info *rk_rga_format_info(u32 format)
+{
+	if (format >= ARRAY_SIZE(rk_rga_formats) ||
+	    !rk_rga_formats[format].bits)
+		return NULL;
+
+	return &rk_rga_formats[format];
+}
+
+/* Whether the format is known and has any of @flags, RK_RGA_FMT_*. */
+bool rk_rga_format_has(u32 format, u16 flags)
+{
+	const struct rk_rga_format_info *info = rk_rga_format_info(format);
+
+	return info && (info->flags & flags);
+}
+
+/* The strides of a compressed image, in words as the registers want them. */
 int rk_rga_fbc_strides(const struct rga_img_info_t *img,
 		       u32 *header_stride, u32 *payload_stride)
 {
+	const struct rk_rga_format_info *info = rk_rga_format_info(img->format);
 	u32 aligned_w = ALIGN((u32)img->vir_w, 16);
 
-	*header_stride = aligned_w >> 2;
-
-	switch (img->format) {
-	case RK_RGA_FORMAT_RGBA_8888:
-	case RK_RGA_FORMAT_RGBX_8888:
-	case RK_RGA_FORMAT_BGRA_8888:
-	case RK_RGA_FORMAT_BGRX_8888:
-	case RK_RGA_FORMAT_ARGB_8888:
-	case RK_RGA_FORMAT_XRGB_8888:
-	case RK_RGA_FORMAT_ABGR_8888:
-	case RK_RGA_FORMAT_XBGR_8888:
-		*payload_stride = aligned_w;
-		return 0;
-	case RK_RGA_FORMAT_RGB_888:
-	case RK_RGA_FORMAT_BGR_888:
-		*payload_stride = (aligned_w >> 2) * 3;
-		return 0;
-	case RK_RGA_FORMAT_RGB_565:
-	case RK_RGA_FORMAT_BGR_565:
-	case RK_RGA_FORMAT_YCBCR_422_SP:
-	case RK_RGA_FORMAT_YCRCB_422_SP:
-	case RK_RGA_FORMAT_YCBCR_420_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_420_SP_10B:
-		*payload_stride = aligned_w >> 1;
-		return 0;
-	case RK_RGA_FORMAT_YCBCR_420_SP:
-	case RK_RGA_FORMAT_YCRCB_420_SP:
-		*payload_stride = (aligned_w >> 3) * 3;
-		return 0;
-	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
-		*payload_stride = (aligned_w >> 3) * 5;
-		return 0;
-	default:
+	if (!info || !info->fbc_bits)
 		return -EOPNOTSUPP;
-	}
+
+	*header_stride = aligned_w / 4;
+	*payload_stride = aligned_w * info->fbc_bits / 32;
+
+	return 0;
 }
 
 static int rk_rga_fbc_layout(const struct rga_img_info_t *img,
@@ -94,11 +147,7 @@ bool rk_rga_img_single_buffer_compressed(const struct rga_img_info_t *img)
 int rk_rga_img_layout(const struct rga_img_info_t *img,
 		      struct rk_rga_img_layout *layout)
 {
-	/* Bytes per vir_w unit are mul / div; no uv_mul means no chroma. */
-	u32 mul = 1, div = 1, align = 1;
-	u32 uv_mul = 0, uv_div = 1;
-	u32 chroma_h = img->vir_h;
-	bool planar = false;
+	const struct rk_rga_format_info *info = rk_rga_format_info(img->format);
 
 	if (!img->vir_w || !img->vir_h)
 		return -EINVAL;
@@ -111,91 +160,19 @@ int rk_rga_img_layout(const struct rga_img_info_t *img,
 	if (img->rd_mode == RK_RGA_RKFBC_MODE ||
 	    img->rd_mode == RK_RGA_AFBC32X8_MODE)
 		return -EOPNOTSUPP;
-
-	switch (img->format) {
-	case RK_RGA_FORMAT_RGBA_8888:
-	case RK_RGA_FORMAT_RGBX_8888:
-	case RK_RGA_FORMAT_BGRA_8888:
-	case RK_RGA_FORMAT_BGRX_8888:
-	case RK_RGA_FORMAT_ARGB_8888:
-	case RK_RGA_FORMAT_XRGB_8888:
-	case RK_RGA_FORMAT_ABGR_8888:
-	case RK_RGA_FORMAT_XBGR_8888:
-		mul = 4;
-		break;
-	case RK_RGA_FORMAT_RGB_888:
-	case RK_RGA_FORMAT_BGR_888:
-		mul = 3;
-		break;
-	case RK_RGA_FORMAT_RGB_565:
-	case RK_RGA_FORMAT_RGBA_5551:
-	case RK_RGA_FORMAT_RGBA_4444:
-	case RK_RGA_FORMAT_BGR_565:
-	case RK_RGA_FORMAT_BGRA_5551:
-	case RK_RGA_FORMAT_BGRA_4444:
-	case RK_RGA_FORMAT_ARGB_5551:
-	case RK_RGA_FORMAT_ARGB_4444:
-	case RK_RGA_FORMAT_ABGR_5551:
-	case RK_RGA_FORMAT_ABGR_4444:
-	case RK_RGA_FORMAT_YVYU_422:
-	case RK_RGA_FORMAT_VYUY_422:
-	case RK_RGA_FORMAT_YUYV_422:
-	case RK_RGA_FORMAT_UYVY_422:
-	case RK_RGA_FORMAT_YVYU_420:
-	case RK_RGA_FORMAT_VYUY_420:
-	case RK_RGA_FORMAT_YUYV_420:
-	case RK_RGA_FORMAT_UYVY_420:
-		mul = 2;
-		break;
-	case RK_RGA_FORMAT_YCBCR_444_SP:
-	case RK_RGA_FORMAT_YCRCB_444_SP:
-		uv_mul = 2;
-		break;
-	case RK_RGA_FORMAT_YCBCR_420_SP:
-	case RK_RGA_FORMAT_YCRCB_420_SP:
-	case RK_RGA_FORMAT_YCBCR_420_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_420_SP_10B:
-		chroma_h = DIV_ROUND_UP(chroma_h, 2);
-		fallthrough;
-	case RK_RGA_FORMAT_YCBCR_422_SP:
-	case RK_RGA_FORMAT_YCRCB_422_SP:
-	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
-		uv_mul = 1;
-		break;
-	case RK_RGA_FORMAT_YCBCR_420_P:
-	case RK_RGA_FORMAT_YCRCB_420_P:
-		chroma_h = DIV_ROUND_UP(chroma_h, 2);
-		fallthrough;
-	case RK_RGA_FORMAT_YCBCR_422_P:
-	case RK_RGA_FORMAT_YCRCB_422_P:
-		uv_mul = 1;
-		uv_div = 2;
-		planar = true;
-		break;
-	case RK_RGA_FORMAT_YCBCR_400:
-	case RK_RGA_FORMAT_A8:
-	case RK_RGA_FORMAT_Y8:
-		break;
-	case RK_RGA_FORMAT_Y4:
-		div = 2;
-		break;
-	case RK_RGA_FORMAT_BPP8:
-	case RK_RGA_FORMAT_BPP4:
-	case RK_RGA_FORMAT_BPP2:
-	case RK_RGA_FORMAT_BPP1:
-		div = 1 << (RK_RGA_FORMAT_BPP8 - img->format);
-		align = 4;
-		break;
-	default:
+	if (!info)
 		return -EINVAL;
-	}
 
-	layout->yrgb_stride = ALIGN(DIV_ROUND_UP(img->vir_w * mul, div), align);
+	layout->yrgb_stride = DIV_ROUND_UP(img->vir_w * info->bits, 8);
+	if (info->flags & RK_RGA_FMT_PALETTE)
+		layout->yrgb_stride = ALIGN(layout->yrgb_stride, 4);
 	layout->yrgb_size = layout->yrgb_stride * img->vir_h;
-	layout->uv_stride = DIV_ROUND_UP(img->vir_w * uv_mul, uv_div);
-	layout->uv_size = layout->uv_stride * chroma_h;
-	if (planar) {
+
+	layout->uv_stride = DIV_ROUND_UP(img->vir_w * info->chroma, info->hsub);
+	layout->uv_size = layout->uv_stride *
+			  DIV_ROUND_UP(img->vir_h, info->vsub);
+	/* Samples of one byte are Cb alone; Cr has a plane of its own. */
+	if (info->chroma == 1) {
 		layout->v_stride = layout->uv_stride;
 		layout->v_size = layout->uv_size;
 	}
@@ -212,7 +189,7 @@ rk_rga_validate_virtual_row_strides(const struct rga_img_info_t *img)
 	struct rk_rga_img_layout layout;
 	int ret;
 
-	if (rk_rga_format_is_yuv10(img->format)) {
+	if (rk_rga_format_has(img->format, RK_RGA_FMT_YUV10)) {
 		size_t bytes;
 		u32 act_end;
 
@@ -275,72 +252,6 @@ int rk_rga_addr_add_size(__u64 base, size_t offset, __u64 *addr)
 		return -EOVERFLOW;
 
 	return 0;
-}
-
-bool rk_rga_format_is_yuv(u32 format)
-{
-	switch (format) {
-	case RK_RGA_FORMAT_YCBCR_422_SP:
-	case RK_RGA_FORMAT_YCBCR_422_P:
-	case RK_RGA_FORMAT_YCBCR_420_SP:
-	case RK_RGA_FORMAT_YCBCR_420_P:
-	case RK_RGA_FORMAT_YCRCB_422_SP:
-	case RK_RGA_FORMAT_YCRCB_422_P:
-	case RK_RGA_FORMAT_YCRCB_420_SP:
-	case RK_RGA_FORMAT_YCRCB_420_P:
-	case RK_RGA_FORMAT_YCBCR_420_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_420_SP_10B:
-	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
-	case RK_RGA_FORMAT_YVYU_422:
-	case RK_RGA_FORMAT_YVYU_420:
-	case RK_RGA_FORMAT_VYUY_422:
-	case RK_RGA_FORMAT_VYUY_420:
-	case RK_RGA_FORMAT_YUYV_422:
-	case RK_RGA_FORMAT_YUYV_420:
-	case RK_RGA_FORMAT_UYVY_422:
-	case RK_RGA_FORMAT_UYVY_420:
-	case RK_RGA_FORMAT_YCBCR_444_SP:
-	case RK_RGA_FORMAT_YCRCB_444_SP:
-	case RK_RGA_FORMAT_YCBCR_400:
-		return true;
-	default:
-		return false;
-	}
-}
-
-bool rk_rga_format_is_yuv10(u32 format)
-{
-	switch (format) {
-	case RK_RGA_FORMAT_YCBCR_420_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_420_SP_10B:
-	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
-	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
-		return true;
-	default:
-		return false;
-	}
-}
-
-bool rk_rga_format_is_alpha(u32 format)
-{
-	switch (format) {
-	case RK_RGA_FORMAT_RGBA_8888:
-	case RK_RGA_FORMAT_BGRA_8888:
-	case RK_RGA_FORMAT_ARGB_8888:
-	case RK_RGA_FORMAT_ABGR_8888:
-	case RK_RGA_FORMAT_RGBA_5551:
-	case RK_RGA_FORMAT_BGRA_5551:
-	case RK_RGA_FORMAT_ARGB_5551:
-	case RK_RGA_FORMAT_ABGR_5551:
-	case RK_RGA_FORMAT_RGBA_4444:
-	case RK_RGA_FORMAT_BGRA_4444:
-	case RK_RGA_FORMAT_ARGB_4444:
-	case RK_RGA_FORMAT_ABGR_4444:
-		return true;
-	default:
-		return false;
-	}
 }
 
 bool rk_rga_img_yuv10_compact(const struct rga_img_info_t *img)

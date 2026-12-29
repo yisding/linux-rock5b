@@ -330,7 +330,8 @@ struct rga_img_info_t rk_rga_kunit_img(u64 addr, u32 format,
 {
 	return (struct rga_img_info_t) {
 		.yrgb_addr = addr,
-		.uv_addr = rk_rga_format_is_yuv(format) ? addr + 0x100000 : 0,
+		.uv_addr = rk_rga_format_has(format, RK_RGA_FMT_YUV) ?
+			   addr + 0x100000 : 0,
 		.format = format,
 		.act_w = width,
 		.act_h = height,

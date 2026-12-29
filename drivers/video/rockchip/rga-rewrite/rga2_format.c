@@ -10,8 +10,8 @@ int rk_rga2_format_info(u32 format, bool write,
 	info->pixel_width = 1;
 	info->x_div = 1;
 	info->y_div = 1;
-	info->yuv = rk_rga_format_is_yuv(format);
-	info->alpha = rk_rga_format_is_alpha(format);
+	info->yuv = rk_rga_format_has(format, RK_RGA_FMT_YUV);
+	info->alpha = rk_rga_format_has(format, RK_RGA_FMT_ALPHA);
 
 	switch (format) {
 	case RK_RGA_FORMAT_RGBA_8888:

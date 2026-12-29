@@ -121,7 +121,7 @@ VISIBLE_IF_KUNIT int rk_rga3_validate_tile_image(const struct rga_img_info_t *im
 		return -EINVAL;
 
 	/* RGA3's non-raster encoding has no incompact TILE representation. */
-	if (rk_rga_format_is_yuv10(img->format) &&
+	if (rk_rga_format_has(img->format, RK_RGA_FMT_YUV10) &&
 	    !rk_rga_img_yuv10_compact(img))
 		return -EOPNOTSUPP;
 

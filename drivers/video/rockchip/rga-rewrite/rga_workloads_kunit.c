@@ -95,15 +95,7 @@ struct rk_rga_gstreamer_format_case {
 
 static bool rk_rga_kunit_format_is_planar_yuv(u32 format)
 {
-	switch (format) {
-	case RK_RGA_FORMAT_YCBCR_422_P:
-	case RK_RGA_FORMAT_YCRCB_422_P:
-	case RK_RGA_FORMAT_YCBCR_420_P:
-	case RK_RGA_FORMAT_YCRCB_420_P:
-		return true;
-	default:
-		return false;
-	}
+	return rk_rga_format_info(format)->chroma == 1;
 }
 
 static void
@@ -126,9 +118,9 @@ rk_rga_gstreamer_legacy_convert_matrix_case(struct kunit *test,
 	    (profile->dst_format == RK_RGA_FORMAT_RGB_888 ||
 	     profile->dst_format == RK_RGA_FORMAT_BGR_888))
 		task.dst.vir_w = 368;
-	if (rk_rga_format_is_yuv10(profile->src_format))
+	if (rk_rga_format_has(profile->src_format, RK_RGA_FMT_YUV10))
 		rk_rga_kunit_img_10b_stride(&task.src);
-	if (rk_rga_format_is_yuv10(profile->dst_format))
+	if (rk_rga_format_has(profile->dst_format, RK_RGA_FMT_YUV10))
 		rk_rga_kunit_img_10b_stride(&task.dst);
 	if (rk_rga_kunit_format_is_planar_yuv(profile->src_format))
 		task.src.v_addr = 0x10180000;

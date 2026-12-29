@@ -20,6 +20,35 @@ enum rk_rga2_mmu_channel {
 	RK_RGA2_MMU_CHANNEL_COUNT,
 };
 
+/* struct rk_rga_format_info.flags */
+#define RK_RGA_FMT_YUV			BIT(0)
+#define RK_RGA_FMT_YUV10		BIT(1)
+#define RK_RGA_FMT_ALPHA		BIT(2)
+#define RK_RGA_FMT_GREY			BIT(3)	/* one plane, no colour */
+#define RK_RGA_FMT_PACKED_422		BIT(4)	/* luma and chroma in one plane */
+#define RK_RGA_FMT_PACKED_420		BIT(5)
+#define RK_RGA_FMT_PALETTE		BIT(6)	/* indices; rows of whole words */
+
+/**
+ * struct rk_rga_format_info - what does not depend on the engine about a format
+ * @bits: per unit of vir_w in the first plane.  8 for the 10-bit formats, whose
+ *	vir_w counts bytes (see rk_rga_img_layout()).
+ * @chroma: bytes per sample of a chroma plane: 2 where Cb and Cr share one
+ *	plane, 1 where each has its own, 0 without a chroma plane
+ * @hsub: pixels in a row per chroma sample, 1 without a chroma plane
+ * @vsub: rows per row of chroma, 1 without a chroma plane
+ * @fbc_bits: per pixel of a compressed image; 0: has no compressed form
+ * @flags: RK_RGA_FMT_*
+ */
+struct rk_rga_format_info {
+	u8 bits;
+	u8 chroma;
+	u8 hsub;
+	u8 vsub;
+	u8 fbc_bits;
+	u16 flags;
+};
+
 struct rk_rga_img_layout {
 	size_t yrgb_stride;
 	size_t uv_stride;
@@ -115,6 +144,8 @@ bool rk_rga_in_place_bitblt_allowed(const struct rga_req *task);
 int rk_rga_task_validate_ignored_semantics(const struct rga_req *task);
 
 /* rga_format.c */
+const struct rk_rga_format_info *rk_rga_format_info(u32 format);
+bool rk_rga_format_has(u32 format, u16 flags);
 int rk_rga_fbc_strides(const struct rga_img_info_t *img,
 		       u32 *header_stride, u32 *payload_stride);
 bool rk_rga_img_single_buffer_compressed(const struct rga_img_info_t *img);
@@ -123,9 +154,6 @@ int rk_rga_img_layout(const struct rga_img_info_t *img,
 int
 rk_rga_validate_virtual_row_strides(const struct rga_img_info_t *img);
 int rk_rga_addr_add_size(__u64 base, size_t offset, __u64 *addr);
-bool rk_rga_format_is_yuv(u32 format);
-bool rk_rga_format_is_yuv10(u32 format);
-bool rk_rga_format_is_alpha(u32 format);
 bool rk_rga_img_yuv10_compact(const struct rga_img_info_t *img);
 bool rk_rga_format_is_565(u32 format);
 
