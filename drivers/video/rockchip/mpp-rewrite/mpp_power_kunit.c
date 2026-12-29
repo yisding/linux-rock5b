@@ -3,18 +3,31 @@
 
 #include "mpp.h"
 #include "mpp_fixtures_kunit.h"
+#include "mpp_irq.h"
 #include "mpp_power.h"
 #include "mpp_run.h"
 
-/* What the interrupt dispatcher and a backend's handler do with @status. */
+/* What the backend below finds in its status register. */
+static u32 rk_mpp_kunit_status_reg;
+
+static irqreturn_t rk_mpp_kunit_irq(struct rk_mpp_hw *hw)
+{
+	lockdep_assert_held(&hw->io.lock);
+	hw->io.irq_status |= rk_mpp_kunit_status_reg;
+
+	return IRQ_WAKE_THREAD;
+}
+
+static const struct rk_mpp_backend_ops rk_mpp_kunit_irq_ops = {
+	.irq = rk_mpp_kunit_irq,
+};
+
+/* Return: the dispatcher let the backend read its registers */
 static bool rk_mpp_kunit_interrupt(struct rk_mpp_hw *hw, u32 status)
 {
-	guard(raw_spinlock_irqsave)(&hw->io.lock);
-	if (!rk_mpp_hw_window_current_locked(hw))
-		return false;
-	hw->io.irq_status |= status;
+	rk_mpp_kunit_status_reg = status;
 
-	return true;
+	return rk_mpp_hw_irq(0, hw) == IRQ_WAKE_THREAD;
 }
 
 static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
@@ -28,6 +41,7 @@ static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
 	int ret;
 
 	hw->srv = srv;
+	hw->ops = &rk_mpp_kunit_irq_ops;
 	hw->admit.online = true;
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_open_window(hw, 0), -ENODEV);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_kunit_interrupt(hw, 0x1));
