@@ -5,7 +5,6 @@ static void rk_rga_iommu_refresh_kunit(struct kunit *test)
 {
 	static const struct rk_rga_engine engine = { .name = "kunit" };
 	struct rk_rga_service *rga;
-	struct iommu_domain domain = {};
 	struct rk_rga_hw hw = {
 		.engine = &engine,
 	};
@@ -32,7 +31,7 @@ static void rk_rga_iommu_refresh_kunit(struct kunit *test)
 	 * be counted, and must quarantine the core instead of leaving it
 	 * startable behind an MMU that may not translate.
 	 */
-	hw.iommu_domain = &domain;
+	hw.has_iommu = true;
 	mutex_lock(&hw.run_lock);
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_refresh_iommu(&hw), -ENODEV);
 	KUNIT_EXPECT_FALSE(test, hw.recovery_failed);

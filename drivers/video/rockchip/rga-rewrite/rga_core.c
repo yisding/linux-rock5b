@@ -173,7 +173,7 @@ VISIBLE_IF_KUNIT int rk_rga_hw_refresh_iommu(struct rk_rga_hw *hw)
 
 	lockdep_assert_held(&hw->run_lock);
 
-	if (!hw->iommu_domain)
+	if (!hw->has_iommu)
 		return 0;
 
 	ret = rockchip_iommu_restore(hw->dev);

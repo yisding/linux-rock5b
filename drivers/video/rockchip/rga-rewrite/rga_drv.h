@@ -220,11 +220,9 @@ static inline struct rk_rga_hw *rk_rga_job_hw(const struct rk_rga_job *job)
 
 struct rk_rga_hw {
 	struct list_head node;
-	struct list_head fault_node;
 	struct device *dev;
 	struct rk_rga_service *rga;
-	struct device_node *iommu_node;
-	struct iommu_domain *iommu_domain;
+	bool has_iommu;			/* a Rockchip one: RGA3 */
 	void __iomem *regs;
 	/* RGA2 only: RK_RGA2_MMU_SINK_PAGES poisoned pages behind table guards */
 	void *rga2_mmu_sink;
@@ -253,7 +251,6 @@ struct rk_rga_hw {
 	u32 queued_jobs;
 	/* job_lock-held count of clock-live power holders; gates IRQ MMIO */
 	unsigned int regs_live_count;
-	bool iommu_fault_handler_registered;
 	bool irq_registered;
 	bool recovery_failed;
 	bool removing;
@@ -281,10 +278,8 @@ struct rk_rga_service {
 	struct dentry *debugfs_root;
 	struct mutex hw_lock;
 	struct mutex session_lock;
-	spinlock_t fault_lock; /* protects fault_hws in fault handler context */
 	struct list_head hw_list;
 	struct list_head sessions;
-	struct list_head fault_hws;
 	struct rk_rga_debug_event *debug_events;
 	raw_spinlock_t debug_lock; /* the debug_events ring */
 	u64 debug_event_next_seq;
@@ -505,10 +500,6 @@ int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw);
 #if IS_ENABLED(CONFIG_KUNIT)
 /* rga_drv.c */
 void rk_rga_service_state_init(struct rk_rga_service *rga);
-struct rk_rga_hw *
-rk_rga_iommu_find_fault_hw(struct list_head *fault_hws,
-			   struct iommu_domain *domain,
-			   struct device *iommu_dev);
 int rk_rga_hw_read_version(struct rk_rga_hw *hw, u32 *raw_version);
 void rk_rga_hw_state_init(struct rk_rga_hw *hw);
 

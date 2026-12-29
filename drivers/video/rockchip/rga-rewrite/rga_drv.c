@@ -31,153 +31,62 @@ VISIBLE_IF_KUNIT void rk_rga_service_state_init(struct rk_rga_service *rga)
 	memset(rga, 0, sizeof(*rga));
 	mutex_init(&rga->hw_lock);
 	mutex_init(&rga->session_lock);
-	spin_lock_init(&rga->fault_lock);
 	INIT_LIST_HEAD(&rga->hw_list);
 	INIT_LIST_HEAD(&rga->sessions);
-	INIT_LIST_HEAD(&rga->fault_hws);
 	spin_lock_init(&rga->fence_lock);
 	raw_spin_lock_init(&rga->debug_lock);
 	atomic_long_set(&rga->pinned_userptr_pages, 0);
 	rga->debug_trace_mask = RK_RGA_DEBUG_TRACE_DEFAULT;
 }
 
-static void rk_rga_of_node_put(void *data)
-{
-	of_node_put(data);
-}
-
-VISIBLE_IF_KUNIT struct rk_rga_hw *
-rk_rga_iommu_find_fault_hw(struct list_head *fault_hws,
-			   struct iommu_domain *domain,
-			   struct device *iommu_dev)
-{
-	struct rk_rga_hw *fallback = NULL;
-	struct rk_rga_hw *match = NULL;
-	struct rk_rga_hw *hw;
-
-	list_for_each_entry(hw, fault_hws, fault_node) {
-		if (hw->iommu_domain != domain)
-			continue;
-
-		if (!fallback)
-			fallback = hw;
-		if (iommu_dev &&
-		    (hw->dev == iommu_dev ||
-		     (iommu_dev->of_node &&
-		      hw->iommu_node == iommu_dev->of_node))) {
-			match = hw;
-			break;
-		}
-	}
-
-	/* A reported source must match exactly within a shared domain. */
-	return iommu_dev ? match : fallback;
-}
-
+/*
+ * Runs in the hard interrupt of the core's IOMMU.  An IOMMU keeps one handler
+ * with one token, which is enough as long as it serves one core.  Two cores
+ * behind the same IOMMU would need a list to find out whose fault it is.
+ */
 static int rk_rga_iommu_fault_handler(struct iommu_domain *domain,
 				      struct device *iommu_dev,
 				      unsigned long iova, int status,
 				      void *arg)
 {
-	struct rk_rga_service *rga = arg;
-	struct rk_rga_hw *match = NULL;
-	unsigned long flags;
+	struct rk_rga_hw *hw = arg;
 
-	atomic_inc(&rga->stats.iommu_fault_count);
-
-	spin_lock_irqsave(&rga->fault_lock, flags);
-	match = rk_rga_iommu_find_fault_hw(&rga->fault_hws, domain,
-					   iommu_dev);
-	if (match) {
-		if (rk_rga_hw_mark_iommu_fault(match))
-			schedule_work(&match->iommu_fault_work);
-		dev_err_ratelimited(match->dev,
-				    "IOMMU fault iova %#lx status %#x\n",
-				    iova, status);
-	}
-	spin_unlock_irqrestore(&rga->fault_lock, flags);
-
-	if (!match) {
-		pr_err_ratelimited("unmatched RGA IOMMU fault iova %#lx status %#x\n",
-				   iova, status);
-		return -ENODEV;
-	}
+	atomic_inc(&hw->rga->stats.iommu_fault_count);
+	if (rk_rga_hw_mark_iommu_fault(hw))
+		schedule_work(&hw->iommu_fault_work);
+	dev_err_ratelimited(hw->dev, "IOMMU fault iova %#lx status %#x\n", iova,
+			    status);
 
 	return 0;
 }
 
-static int rk_rga_iommu_register_fault_handler(struct rk_rga_hw *hw)
+static int rk_rga_hw_hook_faults(struct rk_rga_hw *hw)
 {
-	unsigned long flags;
 	int ret;
 
-	hw->iommu_domain = iommu_get_domain_for_dev(hw->dev);
-	if (!hw->iommu_domain)
+	if (!hw->has_iommu)
 		return 0;
-
-	/* Publish lookup state before the provider can deliver the first fault. */
-	spin_lock_irqsave(&hw->rga->fault_lock, flags);
-	list_add_tail(&hw->fault_node, &hw->rga->fault_hws);
-	spin_unlock_irqrestore(&hw->rga->fault_lock, flags);
 
 	ret = rockchip_iommu_set_fault_handler(hw->dev,
-					       rk_rga_iommu_fault_handler,
-					       hw->rga);
-	if (ret) {
-		spin_lock_irqsave(&hw->rga->fault_lock, flags);
-		list_del_init(&hw->fault_node);
-		spin_unlock_irqrestore(&hw->rga->fault_lock, flags);
+					       rk_rga_iommu_fault_handler, hw);
+	if (ret)
 		return dev_err_probe(hw->dev, ret,
 				     "failed to register IOMMU fault handler\n");
-	}
-	hw->iommu_fault_handler_registered = true;
 
 	return 0;
 }
 
-static int rk_rga_iommu_unregister_fault_handler(struct rk_rga_hw *hw)
+/*
+ * When this returns, no handler that could use @hw still runs.  Neither call
+ * can fail: they need the same Rockchip IOMMU that took the hook.
+ */
+static void rk_rga_hw_unhook_faults(struct rk_rga_hw *hw)
 {
-	unsigned long flags;
-	int ret;
-	int sync_ret;
+	if (!hw->has_iommu)
+		return;
 
-	if (!hw->iommu_fault_handler_registered)
-		return 0;
-
-	/* Provider callbacks are per IOMMU, even when the DMA domain is shared. */
-	/*
-	 * The clear fails only as -ENODEV, when the device has no Rockchip
-	 * IOMMU: there is then no provider IRQ to mask and no stored token to
-	 * invoke, so this path cannot leave a stale callback behind. MPP's
-	 * equivalent teardown reports the same failure and returns.
-	 */
-	ret = rockchip_iommu_set_fault_handler(hw->dev, NULL, NULL);
-	if (ret) {
-		dev_warn(hw->dev, "failed to clear IOMMU fault handler: %pe\n",
-			 ERR_PTR(ret));
-		return ret;
-	}
-	/* rga may be freed after unbind; wait out every in-flight callback. */
-	sync_ret = rockchip_iommu_sync_fault_handler(hw->dev);
-	if (sync_ret) {
-		dev_warn(hw->dev,
-			 "failed to synchronize IOMMU fault handler: %pe\n",
-			 ERR_PTR(sync_ret));
-		return sync_ret;
-	}
-
-	/*
-	 * Keep the lookup node reachable until callback execution is proven
-	 * finished: the provider token points at rga and resolves the core by
-	 * walking this list.
-	 */
-	spin_lock_irqsave(&hw->rga->fault_lock, flags);
-	if (!list_empty(&hw->fault_node))
-		list_del_init(&hw->fault_node);
-	spin_unlock_irqrestore(&hw->rga->fault_lock, flags);
-	hw->iommu_fault_handler_registered = false;
-
-	return 0;
+	rockchip_iommu_set_fault_handler(hw->dev, NULL, NULL);
+	rockchip_iommu_sync_fault_handler(hw->dev);
 }
 
 static const struct of_device_id rk_rga_of_match[] = {
@@ -238,7 +147,6 @@ VISIBLE_IF_KUNIT void rk_rga_hw_state_init(struct rk_rga_hw *hw)
 	INIT_DELAYED_WORK(&hw->timeout_work, rk_rga_hw_timeout_work);
 	INIT_WORK(&hw->iommu_fault_work, rk_rga_hw_iommu_fault_work);
 	INIT_LIST_HEAD(&hw->iommu_fault_events);
-	INIT_LIST_HEAD(&hw->fault_node);
 	INIT_LIST_HEAD(&hw->job_queue);
 	INIT_LIST_HEAD(&hw->node);
 }
@@ -317,13 +225,6 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 	rk_rga_hw_state_init(hw);
 	platform_set_drvdata(pdev, hw);
 
-	hw->iommu_node = of_parse_phandle(dev->of_node, "iommus", 0);
-	if (hw->iommu_node) {
-		ret = devm_add_action_or_reset(dev, rk_rga_of_node_put,
-					       hw->iommu_node);
-		if (ret)
-			return ret;
-	}
 	ret = devm_request_threaded_irq(dev, hw->irq, rk_rga_irq_handler,
 					rk_rga_irq_thread, engine->irq_flags,
 					dev_name(dev), hw);
@@ -345,7 +246,8 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 				     engine->name);
 	}
 
-	ret = rk_rga_iommu_register_fault_handler(hw);
+	hw->has_iommu = iommu_get_domain_for_dev(dev);
+	ret = rk_rga_hw_hook_faults(hw);
 	if (ret) {
 		pm_runtime_disable(dev);
 		return ret;
@@ -357,7 +259,7 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 	if (!hw->core_mask) {
 		mutex_unlock(&hw->rga->hw_lock);
 		ret = -ENOSPC;
-		goto err_unregister_fault_handler;
+		goto err_unhook_faults;
 	}
 	hw->index = __ffs(hw->core_mask);
 	list_add_tail(&hw->node, &hw->rga->hw_list);
@@ -371,9 +273,8 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 
 	return 0;
 
-err_unregister_fault_handler:
-	while (rk_rga_iommu_unregister_fault_handler(hw))
-		msleep(1000);
+err_unhook_faults:
+	rk_rga_hw_unhook_faults(hw);
 	cancel_work_sync(&hw->iommu_fault_work);
 	pm_runtime_disable(dev);
 
@@ -406,13 +307,7 @@ static void rk_rga_hw_remove(struct platform_device *pdev)
 			msleep(1000);
 		}
 	} while (stop_ret);
-	while ((stop_ret = rk_rga_iommu_unregister_fault_handler(hw))) {
-		if (!(stop_attempt++ % 10))
-			dev_crit(hw->dev,
-				 "unbind retrying until IOMMU callback ownership is released: %d\n",
-				 stop_ret);
-		msleep(1000);
-	}
+	rk_rga_hw_unhook_faults(hw);
 	cancel_work_sync(&hw->iommu_fault_work);
 	wait_event(hw->idle, rk_rga_hw_unreferenced(hw));
 	/* The fail-fast handler makes balancing safe before devres frees the IRQ. */
@@ -458,7 +353,7 @@ static int rk_rga_hw_suspend(struct device *dev)
 
 	rk_rga_hw_cancel_timeout_sync(hw);
 	flush_work(&hw->iommu_fault_work);
-	if (hw->iommu_fault_handler_registered) {
+	if (hw->has_iommu) {
 		ret = rockchip_iommu_sync_fault_handler(hw->dev);
 		if (ret)
 			goto restore_admission;
@@ -470,11 +365,7 @@ static int rk_rga_hw_suspend(struct device *dev)
 		goto restore_admission;
 	}
 
-	ret = rk_rga_iommu_unregister_fault_handler(hw);
-	if (ret) {
-		rk_rga_hw_mark_recovery_failed(hw, ret);
-		goto restore_admission;
-	}
+	rk_rga_hw_unhook_faults(hw);
 	hw->suspend_fault_handler_unregistered = true;
 	hw->suspend_irq_disabled = rk_rga_hw_disable_irq(hw);
 	ret = pm_runtime_force_suspend(dev);
@@ -483,7 +374,7 @@ static int rk_rga_hw_suspend(struct device *dev)
 
 		rk_rga_hw_enable_irq(hw, hw->suspend_irq_disabled);
 		hw->suspend_irq_disabled = false;
-		register_ret = rk_rga_iommu_register_fault_handler(hw);
+		register_ret = rk_rga_hw_hook_faults(hw);
 		if (!register_ret)
 			hw->suspend_fault_handler_unregistered = false;
 		else
@@ -515,7 +406,7 @@ static int rk_rga_hw_resume(struct device *dev)
 		return ret;
 	}
 	if (hw->suspend_fault_handler_unregistered) {
-		ret = rk_rga_iommu_register_fault_handler(hw);
+		ret = rk_rga_hw_hook_faults(hw);
 		if (ret) {
 			rk_rga_hw_mark_recovery_failed(hw, ret);
 			rk_rga_hw_fail_resume(hw);
@@ -562,13 +453,7 @@ static void rk_rga_hw_shutdown(struct platform_device *pdev)
 	} while (ret);
 
 	rk_rga_hw_disable_irq(hw);
-	while ((ret = rk_rga_iommu_unregister_fault_handler(hw))) {
-		if (!(stop_attempt++ % 10))
-			dev_crit(hw->dev,
-				 "shutdown retrying until IOMMU callback ownership is released: %d\n",
-				 ret);
-		msleep(1000);
-	}
+	rk_rga_hw_unhook_faults(hw);
 	cancel_work_sync(&hw->iommu_fault_work);
 }
 
