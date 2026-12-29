@@ -299,6 +299,7 @@ static void rk_rga_remove_unmasks_line_kunit(struct kunit *test)
 				    masks != 0, "masks %#x", masks);
 
 		rk_rga_hw_remove(pdev);
+		KUNIT_EXPECT_FALSE(test, rk_rga_hw_accepting_jobs(hw));
 		KUNIT_EXPECT_FALSE_MSG(test, rk_rga_kunit_line_masked(hw),
 				       "masks %#x", masks);
 	}

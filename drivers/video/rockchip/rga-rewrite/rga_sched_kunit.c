@@ -634,6 +634,8 @@ static void rk_rga_stop_session_kunit(struct kunit *test)
 
 	rk_rga_sched_stop_session(rk_rga_kunit_session(hw[0]), -EFAULT);
 
+	/* Close has one, too: the core can be unbound meanwhile. */
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine_of(hw[0])->start_refs, 3U);
 	for (u32 i = 0; i < ARRAY_SIZE(hw); i++) {
 		rk_rga_kunit_expect_ended(test, closed[i], -EFAULT);
 		KUNIT_EXPECT_FALSE(test, kept[i]->done);

@@ -226,9 +226,10 @@ struct rk_rga_kunit_submit {
 static void rk_rga_kunit_try_submit(struct kunit *test,
 				    const struct rk_rga_kunit_submit *c)
 {
-	struct rga_req task =
-		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
-					  RK_RGA_FORMAT_RGBA_8888);
+	struct rga_req tasks[2] = {
+		[0 ... 1] = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
+						      RK_RGA_FORMAT_RGBA_8888),
+	};
 	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
 	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 	struct dma_fence *acquire = rk_rga_kunit_alloc_fence(test);
@@ -246,8 +247,8 @@ static void rk_rga_kunit_try_submit(struct kunit *test,
 	list_add_tail(&hw->node, &hw->rga->hw_list);
 	rk_rga_kunit_engine_of(hw)->start_result = c->start;
 
-	task.uvhds_mode = c->bad_task;
-	rk_rga_kunit_set_tasks(test, job, &task, 1);
+	tasks[1].uvhds_mode = c->bad_task;
+	rk_rga_kunit_set_tasks(test, job, tasks, ARRAY_SIZE(tasks));
 	job->sync_mode = c->async ? RGA_BLIT_ASYNC : RGA_BLIT_SYNC;
 	job->acquire.fences = &acquire;
 	job->acquire.count = c->waits || c->fence;
@@ -265,10 +266,15 @@ static void rk_rga_kunit_try_submit(struct kunit *test,
 	if (c->waits)
 		rk_rga_fence_signal(acquire, 0);
 	flush_work(&job->acquire.work);
-	if (hw->active)
+	while (hw->active)
 		rk_rga_kunit_interrupt(test, hw);
 
 	rk_rga_kunit_expect_ended(test, job, c->result);
+	/* All tasks run or none, even if its fence comes at a bad moment. */
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine_of(hw)->starts,
+			c->result ? 0U : job->task_count);
+	if (c->bad_task)
+		KUNIT_EXPECT_EQ(test, job->tasks[0].core_mask, 0U);
 	KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.completed_job_count),
 			1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.unsupported_count),
@@ -281,8 +287,12 @@ static void rk_rga_kunit_try_submit(struct kunit *test,
 				    job->release_fence);
 		close_fd(fd);
 	}
-	/* Nobody else has got one. */
+	/* A submit that failed keeps neither a number nor a file. */
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_lowest_free_fd(), free_fd);
+	if (c->async)
+		KUNIT_EXPECT_TRUE(test,
+				  rk_rga_kunit_wait_refs(&job->release_fence->refcount.refcount,
+							 c->ret ? 1 : 2));
 	dma_fence_put(job->release_fence);
 }
 

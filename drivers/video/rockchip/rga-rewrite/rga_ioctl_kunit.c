@@ -65,6 +65,7 @@ static void rk_rga_request_create_cancel_ioctl_kunit(struct kunit *test)
 {
 	struct rk_rga_session session = {};
 	void __user *user;
+	unsigned long read_only;
 	unsigned long uncopied;
 	__u32 value = 0x55;
 	__u32 id = 0;
@@ -103,6 +104,16 @@ static void rk_rga_request_create_cancel_ioctl_kunit(struct kunit *test)
 			rk_rga_kunit_ioctl(&session, RGA_IOC_REQUEST_CANCEL,
 					   (void __user *)TASK_SIZE),
 			-EFAULT);
+
+	/* An id that the caller cannot be told does not stay. */
+	read_only = kunit_vm_mmap(test, NULL, 0, PAGE_SIZE, PROT_READ,
+				  MAP_ANONYMOUS | MAP_PRIVATE, 0);
+	KUNIT_ASSERT_NE(test, read_only, 0UL);
+	KUNIT_EXPECT_EQ(test,
+			rk_rga_kunit_ioctl(&session, RGA_IOC_REQUEST_CREATE,
+					   (void __user *)read_only),
+			-EFAULT);
+	KUNIT_EXPECT_TRUE(test, idr_is_empty(&session.requests));
 
 	idr_destroy(&session.requests);
 }
