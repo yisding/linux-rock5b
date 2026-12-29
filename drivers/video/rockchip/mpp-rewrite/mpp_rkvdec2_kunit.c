@@ -89,7 +89,6 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_job *job;
-	struct rk_mpp_cluster_recovery_result recovery;
 	u32 *ccu_regs;
 	u32 *core_regs;
 	u32 *link;
@@ -113,7 +112,6 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	hw->reg_size[RK_MPP_RKVDEC_LINK_REGION] = 0x60;
 	ccu->regs[0] = (void __iomem *)ccu_regs;
 	ccu->reg_size[0] = RK_MPP_RKVDEC_CCU_CORE_ERR_BASE + sizeof(*ccu_regs);
-	hw->power.terminally_stopped = true;
 	/* Simulate a powered core+coordinator so the MMIO power assertions
 	 * (rk_mpp_hw_assert_powered) are satisfied on the arm/start/reset path.
 	 */
@@ -162,15 +160,12 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	mutex_unlock(&ccu->run_lock);
 	mutex_unlock(&hw->run_lock);
 
+	/* A core that is cut off from memory stays disconnected. */
+	hw->power.terminally_stopped = true;
+	hw->admit.failed = true;
 	mutex_lock(&hw->run_lock);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_rkvdec2_stop(hw, job, &recovery), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_stop(hw, job), 0);
 	mutex_unlock(&hw->run_lock);
-	KUNIT_EXPECT_EQ(test, recovery.reset_effect,
-			(enum rk_mpp_reset_effect)
-			RK_MPP_RESET_TERMINALLY_ISOLATED);
-	KUNIT_EXPECT_TRUE(test, recovery.quiesced);
-	KUNIT_EXPECT_FALSE(test, recovery.reusable);
 	KUNIT_EXPECT_EQ(test,
 			ccu_regs[RK_MPP_RKVDEC_CCU_CORE_ERR_BASE / sizeof(*ccu_regs)],
 			0U);
@@ -224,7 +219,6 @@ static void rk_mpp_rkvdec2_wait_bus_idle_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv;
 	struct rk_mpp_hw *hw;
-	bool checked = true;
 	u32 *regs;
 
 	srv = rk_mpp_kunit_alloc_service(test);
@@ -239,22 +233,19 @@ static void rk_mpp_rkvdec2_wait_bus_idle_kunit(struct kunit *test)
 	hw->reg_size[0] = RK_MPP_RKVDEC_DEBUG_INT_BASE + sizeof(u32);
 
 	/* Unpowered cores must not be touched or counted. */
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_wait_bus_idle(hw, &checked),
+	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_wait_bus_idle(hw),
 			-EOPNOTSUPP);
-	KUNIT_EXPECT_FALSE(test, checked);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.rkvdec_bus_not_idle_count), 0);
 
 	hw->io.count = 1;
 	regs[RK_MPP_RKVDEC_DEBUG_INT_BASE / sizeof(u32)] =
 		RK_MPP_RKVDEC_DEBUG_BUS_IDLE;
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_wait_bus_idle(hw, &checked), 0);
-	KUNIT_EXPECT_TRUE(test, checked);
+	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_wait_bus_idle(hw), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.rkvdec_bus_not_idle_count), 0);
 
 	regs[RK_MPP_RKVDEC_DEBUG_INT_BASE / sizeof(u32)] = 0;
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_wait_bus_idle(hw, &checked),
+	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_wait_bus_idle(hw),
 			-ETIMEDOUT);
-	KUNIT_EXPECT_TRUE(test, checked);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.rkvdec_bus_not_idle_count), 1);
 }
 

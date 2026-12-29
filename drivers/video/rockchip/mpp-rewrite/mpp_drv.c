@@ -44,7 +44,6 @@ VISIBLE_IF_KUNIT void rk_mpp_service_state_init(struct rk_mpp_service *srv)
 	mutex_init(&srv->reset_lock);
 	mutex_init(&srv->dma_group_lock);
 	mutex_init(&srv->sched_lock);
-	mutex_init(&srv->quarantine_lock);
 	mutex_init(&srv->rkvenc_dchs_lifecycle_lock);
 	spin_lock_init(&srv->fault_lock);
 	spin_lock_init(&srv->rkvenc_dchs_lock);
@@ -54,7 +53,6 @@ VISIBLE_IF_KUNIT void rk_mpp_service_state_init(struct rk_mpp_service *srv)
 	INIT_LIST_HEAD(&srv->dma_groups);
 	INIT_LIST_HEAD(&srv->fault_hws);
 	INIT_LIST_HEAD(&srv->queued_jobs);
-	INIT_LIST_HEAD(&srv->quarantined_activations);
 	INIT_WORK(&srv->sched_work, rk_mpp_scheduler_work);
 }
 

@@ -81,7 +81,6 @@ struct rk_mpp_counters {
 	atomic_t reset_deassert_count;
 	atomic_t reset_deassert_contended_count;
 	atomic_t recovery_failure_count;
-	atomic_t quarantine_count;
 	atomic_t iommu_fault_count;
 	atomic_t iommu_idle_fault_count;
 	atomic_t iommu_refresh_count;

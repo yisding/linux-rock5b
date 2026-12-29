@@ -236,11 +236,8 @@ static int rk_mpp_rkvenc2_submit(struct rk_mpp_job *job)
 	struct rk_mpp_activation_claim_token claim = {};
 	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
 	u32 start_value = 0;
-	bool cleared;
 	struct mutex *dchs_lock = NULL;
-	bool finished;
 	bool irq_disabled;
-	bool quarantined;
 	u64 generation;
 	int ret;
 
@@ -332,27 +329,8 @@ err_power_off:
 	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);
 	rk_mpp_hw_synchronize_hardirq(hw);
 	rk_mpp_hw_power_off(hw);
-	cleared = rk_mpp_hw_clear_active_job(hw, job,
-					     RK_MPP_END_START_FAILURE, &claim);
-	if (WARN_ON_ONCE(!cleared)) {
-		rk_mpp_hw_fail(hw, -EUCLEAN);
-		ret = 0;
-	} else {
-		finished = rk_mpp_activation_finish_observed_terminal(hw, NULL,
-								      &claim,
-			RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED,
-			0, false, 0);
-		if (WARN_ON_ONCE(!finished)) {
-			quarantined =
-				rk_mpp_activation_claim_quarantine(hw, NULL, &claim,
-								   -EUCLEAN, 0, NULL,
-								   0, NULL);
-			WARN_ON_ONCE(!quarantined);
-			ret = 0;
-		} else {
-			WARN_ON_ONCE(!rk_mpp_activation_claim_put(&claim));
-		}
-	}
+	rk_mpp_hw_clear_active_job(hw, job, RK_MPP_END_START_FAILURE, &claim);
+	rk_mpp_activation_claim_put(&claim);
 	rk_mpp_hw_enable_irq(hw, irq_disabled);
 	rk_mpp_rkvenc2_dchs_lifecycle_unlock(dchs_lock);
 	mutex_unlock(&hw->run_lock);
@@ -361,27 +339,8 @@ err_power_off:
 err_clear_active:
 	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);
 	rk_mpp_hw_synchronize_hardirq(hw);
-	cleared = rk_mpp_hw_clear_active_job(hw, job,
-					     RK_MPP_END_START_FAILURE, &claim);
-	if (WARN_ON_ONCE(!cleared)) {
-		rk_mpp_hw_fail(hw, -EUCLEAN);
-		ret = 0;
-	} else {
-		finished = rk_mpp_activation_finish_observed_terminal(hw, NULL,
-								      &claim,
-			RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED,
-			0, false, 0);
-		if (WARN_ON_ONCE(!finished)) {
-			quarantined =
-				rk_mpp_activation_claim_quarantine(hw, NULL, &claim,
-								   -EUCLEAN, 0, NULL,
-								   0, NULL);
-			WARN_ON_ONCE(!quarantined);
-			ret = 0;
-		} else {
-			WARN_ON_ONCE(!rk_mpp_activation_claim_put(&claim));
-		}
-	}
+	rk_mpp_hw_clear_active_job(hw, job, RK_MPP_END_START_FAILURE, &claim);
+	rk_mpp_activation_claim_put(&claim);
 	rk_mpp_hw_enable_irq(hw, irq_disabled);
 err_unlock:
 	mutex_unlock(&hw->run_lock);
@@ -525,16 +484,10 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_activation_claim_token claim = {};
 	struct rk_mpp_job *job;
-	struct rk_mpp_cluster_recovery_result recovery;
-	enum rk_mpp_activation_terminal_observation observation =
-		RK_MPP_ACTIVATION_OBSERVATION_IRQ_ACCEPTED;
-	struct mutex *dchs_lock = NULL;
+	struct mutex *dchs_lock;
 	bool fault_pending = false;
-	bool finished;
-	bool quarantined;
 	bool slice_ready = false;
 	u32 irq_status = 0;
-	int reset_ret;
 	int ret;
 
 	mutex_lock(&hw->run_lock);
@@ -602,28 +555,9 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 
 	dchs_lock = rk_mpp_rkvenc2_dchs_lifecycle_lock(job);
 	if (rk_mpp_rkvenc2_irq_needs_reset(irq_status)) {
-		reset_ret = rk_mpp_hw_stop_and_recover(hw, &recovery);
-		if (reset_ret) {
-			rk_mpp_hw_restore_or_quarantine(hw, NULL, &claim, false,
-							reset_ret, reset_ret,
-							&recovery, 0,
-							NULL);
-			rk_mpp_rkvenc2_dchs_lifecycle_unlock(dchs_lock);
-			mutex_unlock(&hw->run_lock);
-			return IRQ_HANDLED;
-		}
-		if (WARN_ON_ONCE(!rk_mpp_activation_finish_terminal(hw, NULL,
-								    &claim,
-								       reset_ret,
-								       &recovery, 0,
-								       NULL))) {
-			rk_mpp_hw_restore_or_quarantine(hw, NULL, &claim, false,
-							-EUCLEAN, reset_ret,
-							&recovery, 0,
-							NULL);
-			rk_mpp_rkvenc2_dchs_lifecycle_unlock(dchs_lock);
-			mutex_unlock(&hw->run_lock);
-			return IRQ_HANDLED;
+		if (rk_mpp_hw_stop_and_recover(hw)) {
+			rk_mpp_hw_restore_job(hw, &claim, false);
+			goto out_unlock;
 		}
 	} else {
 		/*
@@ -632,21 +566,9 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 		 */
 		rk_mpp_rkvenc2_drain_int_status(hw);
 	}
-	finished = rk_mpp_rkvenc2_irq_needs_reset(irq_status) ||
-		rk_mpp_activation_finish_observed_terminal(hw, NULL, &claim,
-							   observation, irq_status,
-								   false, 0);
-	if (WARN_ON_ONCE(!finished)) {
-		quarantined =
-			rk_mpp_activation_claim_quarantine(hw, NULL, &claim,
-							   -EUCLEAN, 0, NULL, 0, NULL);
-		WARN_ON_ONCE(!quarantined);
-		rk_mpp_rkvenc2_dchs_lifecycle_unlock(dchs_lock);
-		mutex_unlock(&hw->run_lock);
-		return IRQ_HANDLED;
-	}
 	rk_mpp_hw_power_off(hw);
-	WARN_ON_ONCE(!rk_mpp_activation_complete_claim(job, &claim, ret));
+	rk_mpp_activation_complete_claim(&claim, ret);
+out_unlock:
 	rk_mpp_rkvenc2_dchs_lifecycle_unlock(dchs_lock);
 	mutex_unlock(&hw->run_lock);
 

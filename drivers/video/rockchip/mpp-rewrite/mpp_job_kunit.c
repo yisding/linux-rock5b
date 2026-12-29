@@ -118,20 +118,7 @@ rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 	terminal->transition_reason = RK_MPP_END_IRQ;
 	released = rk_mpp_activation_release_selected_hw(terminal);
 	KUNIT_EXPECT_FALSE(test, released);
-	terminal->slot_state = RK_MPP_ACTIVATION_QUARANTINED;
-	terminal->closure.state =
-		RK_MPP_ACTIVATION_CLOSURE_QUARANTINED;
-	released = rk_mpp_activation_release_selected_hw(terminal);
-	KUNIT_EXPECT_FALSE(test, released);
-	memset(&terminal->closure, 0, sizeof(terminal->closure));
 	terminal->slot_state = RK_MPP_ACTIVATION_RETIRED;
-	terminal->transition_reason =
-		RK_MPP_END_START_FAILURE;
-	terminal->closure.observation.kind =
-		RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED;
-	terminal->closure.observation.valid = true;
-	terminal->closure.state =
-		RK_MPP_ACTIVATION_CLOSURE_RETIRED;
 	released = rk_mpp_activation_release_selected_hw(terminal);
 	KUNIT_ASSERT_TRUE(test, released);
 	KUNIT_EXPECT_TRUE(test, completion_done(&terminal_hw->admit.released));

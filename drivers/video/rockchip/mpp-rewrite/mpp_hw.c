@@ -485,7 +485,6 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 	struct rk_mpp_hw *hw = platform_get_drvdata(pdev);
 	struct rk_mpp_service *srv = hw->srv;
 	struct rk_mpp_hw *ccu = NULL;
-	struct rk_mpp_cluster_recovery_result ccu_recovery;
 	bool ccu_was_online = false;
 	bool dma_unquiesced = false;
 	unsigned int stop_attempt = 0;
@@ -522,10 +521,9 @@ retry_stop:
 
 	if (ccu) {
 		mutex_lock(&ccu->ccu_recovery_lock);
-		stop_ret = rk_mpp_rkvdec2_force_stop_ccu(ccu, &ccu_recovery);
+		stop_ret = rk_mpp_rkvdec2_force_stop_ccu(ccu);
 		if (!stop_ret)
-			stop_ret = rk_mpp_hw_abort_ccu_dependents(ccu,
-								  &ccu_recovery, -ENODEV,
+			stop_ret = rk_mpp_hw_abort_ccu_dependents(ccu, -ENODEV,
 								  RK_MPP_END_REMOVE);
 		if (stop_ret) {
 			dma_unquiesced = true;
@@ -533,21 +531,15 @@ retry_stop:
 		}
 		mutex_unlock(&ccu->ccu_recovery_lock);
 	} else if (rk_mpp_hw_is_coordinator(hw)) {
-		bool chain;
-
 		/*
 		 * Encoder and soft-CCU jobs run outside the coordinator and are
 		 * stopped core by core; only a chain has a group stop to prove.
 		 */
 		mutex_lock(&hw->ccu_recovery_lock);
-		chain = rk_mpp_hw_has_ccu_chain(hw);
-		if (chain)
-			stop_ret = rk_mpp_rkvdec2_force_stop_ccu(hw,
-								 &ccu_recovery);
+		if (rk_mpp_hw_has_ccu_chain(hw))
+			stop_ret = rk_mpp_rkvdec2_force_stop_ccu(hw);
 		if (!stop_ret)
-			stop_ret = rk_mpp_hw_abort_ccu_dependents(hw,
-								  chain ? &ccu_recovery :
-								  NULL, -ENODEV,
+			stop_ret = rk_mpp_hw_abort_ccu_dependents(hw, -ENODEV,
 								  RK_MPP_END_REMOVE);
 		if (stop_ret)
 			dma_unquiesced = true;
@@ -566,11 +558,6 @@ retry_stop:
 	 * With online already false, no new submit can pass after this drain.
 	 */
 	rk_mpp_hw_disarm_watchdog_sync(hw);
-	if (rk_mpp_hw_has_quarantined_activation(hw)) {
-		dma_unquiesced = true;
-		if (!stop_ret)
-			stop_ret = -EUCLEAN;
-	}
 	if (dma_unquiesced) {
 		if (!(stop_attempt++ % 10))
 			dev_crit(hw->dev,
@@ -759,12 +746,6 @@ retry_stop:
 		stop_ret = rk_mpp_hw_abort_active(hw, -ESHUTDOWN,
 						  RK_MPP_END_SHUTDOWN);
 	rk_mpp_hw_disarm_watchdog_sync(hw);
-	if (rk_mpp_hw_has_quarantined_activation(hw)) {
-		dev_crit(hw->dev,
-			 "shutdown retaining quarantined DMA ownership until reboot\n");
-		rk_mpp_hw_disable_irq(hw);
-		return;
-	}
 	if (stop_ret) {
 		if (!(stop_attempt++ % 10))
 			dev_crit(hw->dev,

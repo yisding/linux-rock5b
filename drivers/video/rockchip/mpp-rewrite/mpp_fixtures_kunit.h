@@ -78,12 +78,6 @@ int rk_mpp_kunit_dmabuf_fd(struct kunit *test, size_t size,
 			   struct dma_buf **held_dmabuf);
 void __user *rk_mpp_kunit_user_payload(struct kunit *test,
 				       const void *src, size_t size);
-bool
-rk_mpp_kunit_finish_observed(struct rk_mpp_hw *hw, struct rk_mpp_hw *ccu,
-			     struct rk_mpp_activation_claim_token *token,
-			     enum rk_mpp_activation_terminal_observation observation,
-			     u32 hw_status, bool bus_idle_checked,
-			     int bus_idle_status);
 /* Record every move of a reset line from here on, and move none. */
 struct rk_mpp_kunit_reset_trace *rk_mpp_kunit_trace_resets(struct kunit *test);
 /* Make @hw a device that has a reset line and an open register window. */

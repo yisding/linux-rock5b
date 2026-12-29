@@ -62,7 +62,7 @@ int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_service *srv,
 				 struct rk_mpp_hw *ccu,
 				 struct rk_mpp_hw *core,
 				 u32 *mask);
-int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw, bool *checked);
+int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw);
 void rk_mpp_rkvdec2_read_perf_sel(struct rk_mpp_job *job,
 				  const struct rk_mpp_request *req);
 
@@ -76,9 +76,7 @@ irqreturn_t rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw);
 #if IS_ENABLED(CONFIG_KUNIT)
 u32 rk_mpp_rkvdec2_read_ccu_mode(struct rk_mpp_hw *hw);
 int rk_mpp_rkvdec2_init(struct rk_mpp_hw *hw);
-int
-rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
-		    struct rk_mpp_cluster_recovery_result *result);
+int rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job);
 u32 rk_mpp_rkvdec2_ccu_timeout_threshold(u32 width, u32 height,
 					 u32 bitdepth);
 int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_job *job);

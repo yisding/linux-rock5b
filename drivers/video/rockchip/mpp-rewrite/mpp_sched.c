@@ -26,11 +26,7 @@ rk_mpp_activation_selectable_locked(struct rk_mpp_job *job,
 	return job->state == RK_MPP_JOB_STAGED && activation &&
 	       activation == READ_ONCE(job->activation) &&
 	       activation->job == job && !list_empty(&activation->job_link) &&
-	       activation->slot_state == RK_MPP_ACTIVATION_UNINSTALLED &&
-	       activation->transition_reason == RK_MPP_END_NONE &&
-	       !activation->generation && !activation->watchdog_deadline &&
-	       !activation->watchdog_deadline_valid &&
-	       rk_mpp_activation_closure_pristine(activation);
+	       activation->slot_state == RK_MPP_ACTIVATION_UNINSTALLED;
 }
 
 int rk_mpp_job_select_hw(struct rk_mpp_job *job)

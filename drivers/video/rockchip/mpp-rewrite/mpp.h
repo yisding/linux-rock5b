@@ -168,8 +168,9 @@ struct rk_mpp_hw_match {
  *	     May be NULL.
  * @validate: refuse a register image that must not reach the hardware
  * @submit: start a job
- * @stop: stop the core under a running job and make it usable again; run_lock
- *	  held.  NULL: rk_mpp_hw_stop_and_recover() is enough.
+ * @stop: stop the core under a running job and make it usable again, returning
+ *	  0 or an error like rk_mpp_hw_stop_and_recover(); run_lock held.  NULL:
+ *	  that function is enough.
  * @release: give back what the job holds besides its core.  Also runs for a job
  *	     that never started, and may run twice.  May be NULL.
  * @irq: hard interrupt; io.lock held.  It leaves the status for @thread in
@@ -182,8 +183,7 @@ struct rk_mpp_backend_ops {
 	void (*prepare)(struct rk_mpp_job *job);
 	int (*validate)(struct rk_mpp_job *job);
 	int (*submit)(struct rk_mpp_job *job);
-	int (*stop)(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
-		    struct rk_mpp_cluster_recovery_result *result);
+	int (*stop)(struct rk_mpp_hw *hw, struct rk_mpp_job *job);
 	void (*release)(struct rk_mpp_job *job);
 	irqreturn_t (*irq)(struct rk_mpp_hw *hw);
 	irqreturn_t (*thread)(struct rk_mpp_hw *hw);
@@ -297,9 +297,6 @@ struct rk_mpp_hw {
  * @sched_scan_stamp: number of the last search in @queued_jobs, see
  *		      session->sched_defer_stamp
  * @sched_work: starts queued jobs
- * @quarantine_lock: guards @quarantined_activations
- * @quarantined_activations: jobs whose core could not be stopped.  They keep
- *			     their buffers for good.
  * @rkvenc_dchs_lifecycle_lock: held from giving an encoder job its channel until
  *				the job runs, and to end, reset or power off a
  *				core that uses one; taken after run_lock
@@ -342,8 +339,6 @@ struct rk_mpp_service {
 	struct list_head queued_jobs;
 	u64 sched_scan_stamp;
 	struct work_struct sched_work;
-	struct mutex quarantine_lock; /* quarantined_activations */
-	struct list_head quarantined_activations;
 
 	/* Encoder jobs that hand rows to each other. */
 	struct mutex rkvenc_dchs_lifecycle_lock; /* order of the two cores */

@@ -97,79 +97,23 @@ int rk_mpp_hw_leave_reset(struct rk_mpp_hw *hw)
 	return rk_mpp_reset_line_deassert(hw);
 }
 
-void
-rk_mpp_recovery_result_init(struct rk_mpp_cluster_recovery_result *result)
-{
-	memset(result, 0, sizeof(*result));
-}
-
-void
-rk_mpp_recovery_result_terminal(struct rk_mpp_cluster_recovery_result *result)
-{
-	result->reset_effect = RK_MPP_RESET_TERMINALLY_ISOLATED;
-	result->quiesced = true;
-	result->reusable = false;
-}
-
-static int
-rk_mpp_hw_reset_active(struct rk_mpp_hw *hw,
-		       struct rk_mpp_cluster_recovery_result *result)
+/* Reset one core.  Return: 0 if that proves that it stopped and can go on. */
+static int rk_mpp_hw_reset(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_reset_line line = { .hw = hw };
 	int ret;
 
+	if (!hw->power.resets)
+		return -EOPNOTSUPP;
+
 	rk_mpp_count_core(hw->srv->counters.reset_core_count, hw);
 	rk_mpp_reset_pulse(hw->srv, &line, 1);
 	ret = line.assert_ret ?: line.deassert_ret;
-	if (!ret) {
-		result->reset_effect = RK_MPP_RESET_TRANSLATIONS_LOST;
-		result->quiesced = true;
-		return 0;
+	if (ret) {
+		dev_err_ratelimited(hw->dev, "hardware reset failed: %d\n", ret);
+		return ret;
 	}
-
-	result->reset_error = ret;
-	dev_err_ratelimited(hw->dev, "hardware reset failed: %d\n", ret);
-	rk_mpp_hw_fail(hw, ret);
-	return ret;
-}
-
-static int
-rk_mpp_hw_stop_active(struct rk_mpp_hw *hw,
-		      struct rk_mpp_cluster_recovery_result *result)
-{
-	int isolate_ret;
-	int ret;
-
-	lockdep_assert_held(&hw->run_lock);
-	rk_mpp_recovery_result_init(result);
-	if (READ_ONCE(hw->power.terminally_stopped)) {
-		rk_mpp_recovery_result_terminal(result);
-		return 0;
-	}
-	if (READ_ONCE(hw->power.terminally_drained)) {
-		isolate_ret = rk_mpp_hw_terminal_isolate(hw);
-		result->isolation_error = isolate_ret;
-		if (!isolate_ret)
-			rk_mpp_recovery_result_terminal(result);
-		return isolate_ret;
-	}
-
-	rk_mpp_hw_deactivate_aux_irqs(hw);
-	if (!hw->power.resets) {
-		ret = -EOPNOTSUPP;
-		result->reset_error = ret;
-		rk_mpp_hw_fail(hw, ret);
-		isolate_ret = rk_mpp_hw_terminal_isolate(hw);
-		result->isolation_error = isolate_ret;
-		if (!isolate_ret)
-			rk_mpp_recovery_result_terminal(result);
-		return isolate_ret ?: 0;
-	}
-
-	ret = rk_mpp_hw_reset_active(hw, result);
-	if (!ret && !hw->match->reset_requires_terminal_isolation)
-		return 0;
-	if (!ret) {
+	if (hw->match->reset_requires_terminal_isolation) {
 		/*
 		 * AV1 exposes no documented idle handshake proving that its
 		 * reset pulse has retired every VCD/AFBC DMA transaction.  Keep
@@ -177,85 +121,60 @@ rk_mpp_hw_stop_active(struct rk_mpp_hw *hw,
 		 * such a proof.
 		 */
 		atomic_inc(&hw->srv->counters.av1_reset_idle_unproven_count);
-		rk_mpp_hw_fail(hw, -EOPNOTSUPP);
-		isolate_ret = rk_mpp_hw_terminal_isolate(hw);
-		result->isolation_error = isolate_ret;
-		if (!isolate_ret)
-			rk_mpp_recovery_result_terminal(result);
-		return isolate_ret;
+		return -EOPNOTSUPP;
 	}
-
-	isolate_ret = rk_mpp_hw_terminal_isolate(hw);
-	result->isolation_error = isolate_ret;
-	if (!isolate_ret)
-		rk_mpp_recovery_result_terminal(result);
-	return isolate_ret ?: 0;
-}
-
-/*
- * Complete the DMA side of one reset before any caller may report the core as
- * reusable. A failed refresh permanently closes admission and attempts
- * terminal isolation, but a successful physical reset remains sufficient to
- * retire the current job even when that final isolation proof also fails.
- * @core_reset says whether this recovery pulsed @hw's reset lines itself.
- */
-static int
-rk_mpp_hw_finish_recovery(struct rk_mpp_hw *hw,
-			  struct rk_mpp_cluster_recovery_result *result,
-			  bool core_reset)
-{
-	int isolate_ret;
-	int ret;
-
-	lockdep_assert_held(&hw->run_lock);
-	if (result->reset_effect == RK_MPP_RESET_TERMINALLY_ISOLATED)
-		return 0;
-	if (WARN_ON_ONCE(result->reset_effect !=
-			 RK_MPP_RESET_TRANSLATIONS_LOST ||
-			 !result->quiesced))
-		return -EIO;
-
-	ret = rk_mpp_iommu_refresh(hw, core_reset);
-	if (!ret) {
-		result->reusable = rk_mpp_hw_usable(hw);
-		return 0;
-	}
-
-	result->refresh_error = ret;
-	rk_mpp_hw_fail(hw, ret);
-	isolate_ret = rk_mpp_hw_terminal_isolate(hw);
-	result->isolation_error = isolate_ret;
-	if (!isolate_ret)
-		rk_mpp_recovery_result_terminal(result);
 
 	return 0;
 }
 
-int
-rk_mpp_hw_stop_and_recover(struct rk_mpp_hw *hw,
-			   struct rk_mpp_cluster_recovery_result *result)
+/**
+ * rk_mpp_hw_refresh_iommu() - drop the translations of a job that has ended
+ * @hw: a core that does not access memory now; its run_lock is held
+ * @core_reset: its reset lines were pulsed for this
+ *
+ * A core whose translations cannot be refreshed runs no more jobs.  That does
+ * not keep the ended job: the core has stopped already.
+ */
+void rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw, bool core_reset)
 {
 	int ret;
 
-	ret = rk_mpp_hw_stop_active(hw, result);
-	if (ret)
-		return ret;
+	ret = rk_mpp_iommu_refresh(hw, core_reset);
+	if (!ret)
+		return;
 
-	return rk_mpp_hw_finish_recovery(hw, result, true);
+	dev_err_ratelimited(hw->dev, "IOMMU refresh failed: %d\n", ret);
+	rk_mpp_hw_fail(hw, ret);
+	rk_mpp_hw_terminal_isolate(hw);
 }
 
-/*
- * Refresh for a provider fault whose job was retired before the fault worker
- * could claim it. No reset is issued here; the effect is recorded only so the
- * common refresh and failure handling apply.
+/**
+ * rk_mpp_hw_stop_and_recover() - make sure that a core does not access memory
+ * @hw: the core; its run_lock is held
+ *
+ * Resets the core, or cuts it off from memory for good if that does not work.
+ * rk_mpp_hw_usable() tells afterwards whether it can run another job.
+ *
+ * Return: 0 if the core has stopped, so that its job can be ended; otherwise it
+ * may still use the job's buffers
  */
-int
-rk_mpp_hw_recover_iommu_fault(struct rk_mpp_hw *hw,
-			      struct rk_mpp_cluster_recovery_result *result)
+int rk_mpp_hw_stop_and_recover(struct rk_mpp_hw *hw)
 {
-	rk_mpp_recovery_result_init(result);
-	result->reset_effect = RK_MPP_RESET_TRANSLATIONS_LOST;
-	result->quiesced = true;
+	int ret;
 
-	return rk_mpp_hw_finish_recovery(hw, result, false);
+	lockdep_assert_held(&hw->run_lock);
+	if (READ_ONCE(hw->power.terminally_stopped))
+		return 0;
+	if (READ_ONCE(hw->power.terminally_drained))
+		return rk_mpp_hw_terminal_isolate(hw);
+
+	rk_mpp_hw_deactivate_aux_irqs(hw);
+	ret = rk_mpp_hw_reset(hw);
+	if (ret) {
+		rk_mpp_hw_fail(hw, ret);
+		return rk_mpp_hw_terminal_isolate(hw);
+	}
+	rk_mpp_hw_refresh_iommu(hw, true);
+
+	return 0;
 }

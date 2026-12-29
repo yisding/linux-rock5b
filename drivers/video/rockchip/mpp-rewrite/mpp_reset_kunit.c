@@ -7,9 +7,8 @@
 #include "mpp_rkvdec2.h"
 #include "mpp_rkvdec2_regs.h"
 
-static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
+static void rk_mpp_hw_stop_and_recover_kunit(struct kunit *test)
 {
-	struct rk_mpp_cluster_recovery_result result;
 	struct rk_mpp_kunit_reset_trace *trace;
 	struct rk_mpp_service *srv;
 	struct rk_mpp_hw *ccu;
@@ -28,17 +27,10 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	hw->admit.online = true;
 
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_hw_stop_and_recover(hw, &result);
+	ret = rk_mpp_hw_stop_and_recover(hw);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, result.reset_effect,
-			(enum rk_mpp_reset_effect)
-			RK_MPP_RESET_TRANSLATIONS_LOST);
-	KUNIT_EXPECT_EQ(test, result.reset_error, 0);
-	KUNIT_EXPECT_EQ(test, result.refresh_error, 0);
-	KUNIT_EXPECT_EQ(test, result.isolation_error, 0);
-	KUNIT_EXPECT_TRUE(test, result.quiesced);
-	KUNIT_EXPECT_TRUE(test, result.reusable);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_usable(hw));
 	KUNIT_EXPECT_EQ(test, trace->count, 2U);
 	KUNIT_EXPECT_FALSE(test, hw->io.window_open);
 
@@ -55,10 +47,10 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	hw->core_mask = 0x00030000;
 	hw->admit.online = false;
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_rkvdec2_stop(hw, job, &result);
+	ret = rk_mpp_rkvdec2_stop(hw, job);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_FALSE(test, result.reusable);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
 	KUNIT_EXPECT_EQ(test, trace->count, 4U);
 	KUNIT_EXPECT_EQ(test,
 			ccu_regs[RK_MPP_RKVDEC_CCU_CORE_ERR_BASE / sizeof(*ccu_regs)],
@@ -68,16 +60,12 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 			hw->core_mask & RK_MPP_RKVDEC_CCU_CORE_RW_MASK);
 	hw->admit.online = true;
 
+	/* A core that was cut off from memory has stopped, reset or not. */
 	WRITE_ONCE(hw->power.terminally_stopped, true);
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_hw_stop_and_recover(hw, &result);
+	ret = rk_mpp_hw_stop_and_recover(hw);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, result.reset_effect,
-			(enum rk_mpp_reset_effect)
-			RK_MPP_RESET_TERMINALLY_ISOLATED);
-	KUNIT_EXPECT_TRUE(test, result.quiesced);
-	KUNIT_EXPECT_FALSE(test, result.reusable);
 	KUNIT_EXPECT_EQ(test, trace->count, 4U);
 }
 
@@ -169,7 +157,7 @@ static void rk_mpp_hw_leave_reset_kunit(struct kunit *test)
 }
 
 static struct kunit_case rk_mpp_reset_test_cases[] = {
-	KUNIT_CASE(rk_mpp_cluster_recovery_result_kunit),
+	KUNIT_CASE(rk_mpp_hw_stop_and_recover_kunit),
 	KUNIT_CASE(rk_mpp_reset_pulse_kunit),
 	KUNIT_CASE(rk_mpp_hw_leave_reset_kunit),
 	{}

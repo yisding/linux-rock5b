@@ -35,72 +35,6 @@ enum rk_mpp_activation_slot_state {
 	RK_MPP_ACTIVATION_CLAIMED,
 	RK_MPP_ACTIVATION_SUPERSEDED,
 	RK_MPP_ACTIVATION_RETIRED,
-	RK_MPP_ACTIVATION_QUARANTINED,
-};
-
-enum rk_mpp_activation_resource_state {
-	RK_MPP_ACTIVATION_RESOURCES_PRISTINE,
-	RK_MPP_ACTIVATION_RESOURCES_OWNED,
-	RK_MPP_ACTIVATION_RESOURCES_HANDED_OFF,
-	RK_MPP_ACTIVATION_RESOURCES_DRAINED,
-	RK_MPP_ACTIVATION_RESOURCES_QUARANTINED,
-};
-
-enum rk_mpp_activation_closure_state {
-	RK_MPP_ACTIVATION_CLOSURE_NONE,
-	RK_MPP_ACTIVATION_CLOSURE_PENDING,
-	RK_MPP_ACTIVATION_CLOSURE_RETIRED,
-	RK_MPP_ACTIVATION_CLOSURE_QUARANTINED,
-};
-
-enum rk_mpp_activation_retirement_scope {
-	RK_MPP_ACTIVATION_RETIREMENT_NONE,
-	RK_MPP_ACTIVATION_RETIREMENT_CORE,
-	RK_MPP_ACTIVATION_RETIREMENT_CCU_GROUP,
-};
-
-enum rk_mpp_activation_terminal_observation {
-	RK_MPP_ACTIVATION_OBSERVATION_NONE,
-	RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED,
-	RK_MPP_ACTIVATION_OBSERVATION_IRQ_ACCEPTED,
-	RK_MPP_ACTIVATION_OBSERVATION_CCU_DONE_ACCEPTED,
-	RK_MPP_ACTIVATION_OBSERVATION_COUNT,
-};
-
-struct rk_mpp_activation_recovery_record {
-	struct rk_mpp_cluster_recovery_result result;
-	int status;
-	bool valid;
-};
-
-/*
- * Immutable backend observation for a terminal that needed no recovery.
- * This fixes the attempt's terminal identity and policy decision; it is not
- * a reset, isolation, DMA-quiescence, or future-reuse proof.  RKVDEC records
- * its advisory BUS_IDLE poll separately so a later reclaimability gate cannot
- * mistake an accepted completion for a successful drain.
- */
-struct rk_mpp_activation_observation_record {
-	enum rk_mpp_activation_terminal_observation kind;
-	u32 hw_status;
-	int bus_idle_status;
-	bool bus_idle_checked;
-	bool valid;
-};
-
-/*
- * Immutable proof for a retry predecessor. The group record proves that the
- * old HARD-CCU descriptor chain and its DMA translations are retired. The
- * later per-core record decides whether the already-published successor may
- * restart; its failure does not invalidate the earlier retirement proof.
- */
-struct rk_mpp_activation_closure {
-	enum rk_mpp_activation_closure_state state;
-	struct rk_mpp_activation_recovery_record group;
-	struct rk_mpp_activation_recovery_record core;
-	struct rk_mpp_activation_recovery_record terminal;
-	enum rk_mpp_activation_retirement_scope terminal_scope;
-	struct rk_mpp_activation_observation_record observation;
 };
 
 /*
@@ -114,11 +48,8 @@ struct rk_mpp_activation_ref {
 };
 
 /*
- * Exact active-slot reference ownership. A nonempty token owns the one
- * activation/job reference pair transferred out of slot->active. It may only
- * restore that pair, release it after cleanup, or transfer it to the service
- * quarantine list. Retry predecessor tokens use the separate owning type above
- * because their closure rules differ from ordinary terminal claims.
+ * What a claim took out of slot->active: the slot's reference on the attempt and
+ * its job.  It has to be put back, or dropped when the job is off the core.
  */
 struct rk_mpp_activation_claim_token {
 	struct rk_mpp_activation_ref ref;
@@ -135,11 +66,9 @@ struct rk_mpp_activation_claim_token {
 struct rk_mpp_activation {
 	refcount_t refs;
 	struct list_head job_link;
-	struct list_head quarantine_link;
 	struct rk_mpp_job *job;
 	struct rk_mpp_hw *selected_hw;
 	enum rk_mpp_activation_slot_state slot_state;
-	enum rk_mpp_activation_resource_state resource_state;
 	enum rk_mpp_end_reason transition_reason;
 	/* The strongest reason reported so far; written under session->lock. */
 	enum rk_mpp_end_reason outcome_reason;
@@ -148,7 +77,6 @@ struct rk_mpp_activation {
 	u64 generation;
 	unsigned long watchdog_deadline;
 	bool watchdog_deadline_valid;
-	struct rk_mpp_activation_closure closure;
 };
 
 #endif /* __MPP_ACTIVATION_H__ */

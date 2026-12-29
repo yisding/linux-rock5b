@@ -293,38 +293,14 @@ unlock:
 	return finalized;
 }
 
-static bool
-rk_mpp_activation_drain_resources(struct rk_mpp_activation *activation)
-{
-	struct rk_mpp_job *job = activation ? activation->job : NULL;
-	struct rk_mpp_hw *hw;
-
-	if (!job || activation != READ_ONCE(job->activation))
-		return false;
-	if (activation->resource_state !=
-			RK_MPP_ACTIVATION_RESOURCES_PRISTINE &&
-	    activation->resource_state != RK_MPP_ACTIVATION_RESOURCES_OWNED)
-		return false;
-
-	hw = activation->selected_hw;
-	if (hw && hw->ops->release)
-		hw->ops->release(job);
-	activation->resource_state = RK_MPP_ACTIVATION_RESOURCES_DRAINED;
-
-	return true;
-}
-
 /*
- * Sole successful terminal tail.  It fixes the result first, gives back what
- * the backend holds for the activation, releases the exact selected-core and
- * dispatch identities, and only then publishes DONE.  Quarantine never calls
- * this function, so it cannot accidentally report a leak-free completion.
+ * The one way for a job to end: fix the result, give back what the backend holds
+ * for the job and the core, and only then publish DONE.
  */
 bool rk_mpp_job_complete(struct rk_mpp_job *job, int result)
 {
 	struct rk_mpp_session *session = job->session;
-	struct rk_mpp_activation *activation =
-		READ_ONCE(job->activation);
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	u64 hw_elapsed_ns;
 	int final_result;
 
@@ -334,8 +310,8 @@ bool rk_mpp_job_complete(struct rk_mpp_job *job, int result)
 	if (WARN_ON_ONCE(!rk_mpp_activation_finalize_result(job, result,
 							    &final_result)))
 		return false;
-	if (WARN_ON_ONCE(!rk_mpp_activation_drain_resources(activation)))
-		return false;
+	if (hw && hw->ops->release)
+		hw->ops->release(job);
 	/*
 	 * Record DONE while the job still has its core; without one, the event
 	 * could not name it.

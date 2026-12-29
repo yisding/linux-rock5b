@@ -65,7 +65,7 @@ struct rk_mpp_hard_ccu_job {
 	u32 cfg_done;
 };
 
-/* Stack-local owning reference carried from retry publication to closure. */
+/* The attempt that a resend replaced, until its power has been dropped. */
 struct rk_mpp_activation_retry_token {
 	struct rk_mpp_activation_ref ref;
 };
@@ -76,25 +76,13 @@ rk_mpp_rkvdec2_ccu_job_error(const struct rk_mpp_job *job,
 bool
 rk_mpp_rkvdec2_ccu_job_done(const struct rk_mpp_job *job,
 			    const struct rk_mpp_rkvdec2_link_info *info);
-void rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu);
 int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job);
 int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job);
-int
-rk_mpp_rkvdec2_restart_ccu_unfinished_jobs(struct rk_mpp_hw *ccu,
-					   const struct rk_mpp_cluster_recovery_result *group);
-u32 rk_mpp_rkvdec2_drain_ccu_done_jobs(struct rk_mpp_hw *ccu);
-int
-rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
-			      struct rk_mpp_cluster_recovery_result *result);
-int
-rk_mpp_hw_abort_ccu_dependents(struct rk_mpp_hw *ccu,
-			       const struct rk_mpp_cluster_recovery_result *group,
-			       int result,
-			       enum rk_mpp_end_reason reason);
-void
-rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
-				      struct rk_mpp_hw *skip, int result,
-				      const struct rk_mpp_cluster_recovery_result *group);
+int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu);
+void rk_mpp_hard_ccu_finish_stop(struct rk_mpp_hw *ccu, struct rk_mpp_hw *hw,
+				 bool resend, int result);
+int rk_mpp_hw_abort_ccu_dependents(struct rk_mpp_hw *ccu, int result,
+				   enum rk_mpp_end_reason reason);
 int rk_mpp_rkvdec2_hard_ccu_init(struct rk_mpp_hw *hw);
 int rk_mpp_rkvdec2_hard_ccu_init_chain(struct rk_mpp_hw *ccu);
 bool rk_mpp_hw_has_ccu_chain(struct rk_mpp_hw *ccu);
@@ -105,6 +93,10 @@ void rk_mpp_hard_ccu_hw_init(struct rk_mpp_hard_ccu_hw *hard);
 extern const struct rk_mpp_backend_ops rk_mpp_rkvdec2_hard_ccu_ops;
 extern const struct rk_mpp_group_ops rk_mpp_rkvdec2_hard_ccu_group_ops;
 void rk_mpp_rkvdec2_hard_ccu_release(struct rk_mpp_job *job);
+void rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu);
+bool rk_mpp_hard_ccu_usable(struct rk_mpp_hw *ccu);
+void rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
+					   struct rk_mpp_hw *skip, int result);
 struct rk_mpp_activation *
 rk_mpp_activation_alloc_successor(struct rk_mpp_job *job);
 void
@@ -132,18 +124,10 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 			      struct rk_mpp_job *job,
 			      struct rk_mpp_activation *old,
 			      struct rk_mpp_activation *successor,
-			      const struct rk_mpp_cluster_recovery_result *group,
 			      struct rk_mpp_activation_retry_token *token);
-bool
-rk_mpp_activation_finish_retry_locked(struct rk_mpp_hw *hw,
-				      struct rk_mpp_activation_retry_token *token,
-				      int status,
-				      const struct rk_mpp_cluster_recovery_result *core);
-bool
+void
 rk_mpp_activation_finish_retry(struct rk_mpp_hw *hw,
-			       struct rk_mpp_activation_retry_token *token,
-			       int status,
-			       const struct rk_mpp_cluster_recovery_result *core);
+			       struct rk_mpp_activation_retry_token *token);
 u32 rk_mpp_rkvdec2_stop_command(u32 core_work);
 #endif
 

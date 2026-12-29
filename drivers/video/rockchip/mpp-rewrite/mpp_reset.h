@@ -10,27 +10,6 @@
 #error "include mpp.h instead"
 #endif
 
-enum rk_mpp_reset_effect {
-	RK_MPP_RESET_NONE,
-	RK_MPP_RESET_TRANSLATIONS_LOST,
-	RK_MPP_RESET_TERMINALLY_ISOLATED,
-};
-
-/*
- * One reset/translation outcome. A zero function return means hardware is
- * quiesced enough for the caller to retire its current job; only reusable
- * permits another activation. Terminal isolation is therefore a successful
- * retirement proof, never a reusable recovery.
- */
-struct rk_mpp_cluster_recovery_result {
-	enum rk_mpp_reset_effect reset_effect;
-	int reset_error;
-	int refresh_error;
-	int isolation_error;
-	bool quiesced;
-	bool reusable;
-};
-
 /**
  * struct rk_mpp_reset_line - one device in a reset pulse
  * @hw: the device
@@ -46,16 +25,8 @@ struct rk_mpp_reset_line {
 void rk_mpp_reset_pulse(struct rk_mpp_service *srv,
 			struct rk_mpp_reset_line *lines, u32 count);
 int rk_mpp_hw_leave_reset(struct rk_mpp_hw *hw);
-void
-rk_mpp_recovery_result_init(struct rk_mpp_cluster_recovery_result *result);
-void
-rk_mpp_recovery_result_terminal(struct rk_mpp_cluster_recovery_result *result);
-int
-rk_mpp_hw_stop_and_recover(struct rk_mpp_hw *hw,
-			   struct rk_mpp_cluster_recovery_result *result);
-int
-rk_mpp_hw_recover_iommu_fault(struct rk_mpp_hw *hw,
-			      struct rk_mpp_cluster_recovery_result *result);
+void rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw, bool core_reset);
+int rk_mpp_hw_stop_and_recover(struct rk_mpp_hw *hw);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 int rk_mpp_reset_line_assert(struct rk_mpp_hw *hw);

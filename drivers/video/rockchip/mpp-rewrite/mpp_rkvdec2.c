@@ -419,16 +419,15 @@ unlock:
  * vendor applies to every soft-CCU core reset.  The job must still own its
  * coordinator power reference.
  */
-VISIBLE_IF_KUNIT int
-rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
-		    struct rk_mpp_cluster_recovery_result *result)
+VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw,
+					 struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
 	u32 core_mask;
 	int ret;
 
 	if (!ccu)
-		return rk_mpp_hw_stop_and_recover(hw, result);
+		return rk_mpp_hw_stop_and_recover(hw);
 
 	core_mask = hw->core_mask & RK_MPP_RKVDEC_CCU_CORE_RW_MASK;
 	mutex_lock(&ccu->run_lock);
@@ -436,13 +435,12 @@ rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	rk_mpp_hw_assert_powered(ccu);
 	writel(hw->core_mask,
 	       ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE);
-	ret = rk_mpp_hw_stop_and_recover(hw, result);
+	ret = rk_mpp_hw_stop_and_recover(hw);
 	/*
 	 * Reconnect every core whose reset worked, also one an unbind has taken
 	 * offline: nothing else does, and a rebind would start it disconnected.
 	 */
-	if (!ret && !READ_ONCE(hw->admit.failed) &&
-	    result->reset_effect != RK_MPP_RESET_TERMINALLY_ISOLATED) {
+	if (!ret && !READ_ONCE(hw->admit.failed)) {
 		writel(core_mask,
 		       ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_ERR_BASE);
 		writel(core_mask,
@@ -464,17 +462,13 @@ rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
  * Callers hold the core's run_lock with the completing job still accounted
  * as in flight, so the register window is provably powered.
  */
-int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw, bool *checked)
+int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw)
 {
 	u32 value;
 	int ret;
 
-	if (checked)
-		*checked = false;
 	if (!rk_mpp_hw_powered(hw))
 		return -EOPNOTSUPP;
-	if (checked)
-		*checked = true;
 
 	ret = readl_poll_timeout(hw->regs[0] + RK_MPP_RKVDEC_DEBUG_INT_BASE,
 				 value, value & RK_MPP_RKVDEC_DEBUG_BUS_IDLE,
@@ -588,13 +582,8 @@ int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job)
 	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
 	struct rk_mpp_hw *ccu = NULL;
 	struct rk_mpp_hw *soft_ccu = NULL;
-	enum rk_mpp_activation_terminal_observation observation =
-		RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED;
 	u32 start_value = 0;
-	bool cleared;
-	bool finished;
 	bool hard_ccu;
-	bool quarantined;
 	u64 generation;
 	int ret;
 
@@ -749,25 +738,10 @@ err_unlock_soft_ccu:
 err_power_off:
 	rk_mpp_hw_power_off(hw);
 err_clear_active:
-	cleared = rk_mpp_hw_clear_active_job(hw, job,
-					     RK_MPP_END_START_FAILURE, &claim);
-	if (WARN_ON_ONCE(!cleared)) {
-		rk_mpp_hw_fail(hw, -EUCLEAN);
-		ret = 0;
-		goto err_retain_active;
-	}
-	finished = rk_mpp_activation_finish_observed_terminal(hw, NULL, &claim,
-							      observation, 0, false, 0);
-	if (WARN_ON_ONCE(!finished)) {
-		quarantined = rk_mpp_activation_claim_quarantine(hw, ccu, &claim,
-								 -EUCLEAN, 0, NULL, 0, NULL);
-		WARN_ON_ONCE(!quarantined);
-		ret = 0;
-		goto err_retain_active;
-	}
+	rk_mpp_hw_clear_active_job(hw, job, RK_MPP_END_START_FAILURE, &claim);
 	hw->ops->release(job);
-	WARN_ON_ONCE(!rk_mpp_activation_claim_put(&claim));
-	goto err_retain_active;
+	rk_mpp_activation_claim_put(&claim);
+	goto out_unlock;
 err_unlock:
 	/*
 	 * Resolve descriptor/CCU ownership before the active activation becomes
@@ -776,7 +750,7 @@ err_unlock:
 	 * nothing left to tear down.
 	 */
 	hw->ops->release(job);
-err_retain_active:
+out_unlock:
 	mutex_unlock(&hw->run_lock);
 	if (ccu)
 		mutex_unlock(&ccu->ccu_recovery_lock);
@@ -823,16 +797,8 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_job *job;
 	struct rk_mpp_activation_claim_token claim = {};
-	struct rk_mpp_cluster_recovery_result recovery;
-	enum rk_mpp_activation_terminal_observation observation =
-		RK_MPP_ACTIVATION_OBSERVATION_IRQ_ACCEPTED;
-	bool bus_idle_checked = false;
 	bool fault_pending = false;
-	bool finished;
-	bool quarantined;
 	u32 irq_status = 0;
-	int bus_idle_status;
-	int reset_ret;
 	int ret;
 
 	mutex_lock(&hw->run_lock);
@@ -867,48 +833,15 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 		job->reg_result.regions[0].regs[RK_MPP_RKVDEC_RLC_WORD] = dec_length;
 	}
 
-	if (irq_status & link_info->err_mask) {
-		reset_ret = rk_mpp_rkvdec2_stop(hw, job, &recovery);
-		if (reset_ret) {
-			rk_mpp_hw_restore_or_quarantine(hw, NULL, &claim, false,
-							reset_ret, reset_ret,
-							&recovery, 0,
-							NULL);
-			mutex_unlock(&hw->run_lock);
-			return IRQ_HANDLED;
-		}
-		if (WARN_ON_ONCE(!rk_mpp_activation_finish_terminal(hw, NULL,
-								    &claim,
-								       reset_ret,
-								       &recovery, 0,
-								       NULL))) {
-			rk_mpp_hw_restore_or_quarantine(hw, NULL, &claim, false,
-							-EUCLEAN, reset_ret,
-							&recovery, 0,
-							NULL);
-			mutex_unlock(&hw->run_lock);
-			return IRQ_HANDLED;
-		}
-		if (!ret)
-			ret = reset_ret;
+	if (irq_status & link_info->err_mask &&
+	    rk_mpp_rkvdec2_stop(hw, job)) {
+		rk_mpp_hw_restore_job(hw, &claim, false);
+		goto out_unlock;
 	}
-	bus_idle_status =
-		rk_mpp_rkvdec2_wait_bus_idle(hw, &bus_idle_checked);
-	finished = !!(irq_status & link_info->err_mask) ||
-		rk_mpp_activation_finish_observed_terminal(hw, NULL, &claim,
-							   observation, irq_status,
-								   bus_idle_checked,
-								   bus_idle_status);
-	if (WARN_ON_ONCE(!finished)) {
-		quarantined =
-			rk_mpp_activation_claim_quarantine(hw, NULL, &claim,
-							   -EUCLEAN, 0, NULL, 0, NULL);
-		WARN_ON_ONCE(!quarantined);
-		mutex_unlock(&hw->run_lock);
-		return IRQ_HANDLED;
-	}
+	rk_mpp_rkvdec2_wait_bus_idle(hw);
 	rk_mpp_hw_power_off(hw);
-	WARN_ON_ONCE(!rk_mpp_activation_complete_claim(job, &claim, ret));
+	rk_mpp_activation_complete_claim(&claim, ret);
+out_unlock:
 	mutex_unlock(&hw->run_lock);
 
 	return IRQ_HANDLED;

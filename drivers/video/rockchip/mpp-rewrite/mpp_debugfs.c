@@ -33,7 +33,6 @@ static const struct {
 	RK_MPP_COUNTER(aborted_job_count),
 	RK_MPP_COUNTER(reset_count),
 	RK_MPP_COUNTER(recovery_failure_count),
-	RK_MPP_COUNTER(quarantine_count),
 	RK_MPP_COUNTER(reset_deassert_contended_count),
 	RK_MPP_COUNTER(reset_deassert_count),
 	RK_MPP_COUNTER(irq_count),

@@ -155,20 +155,14 @@ void rk_mpp_kunit_drop_job(struct kunit *test, struct rk_mpp_hw *hw,
 			   struct rk_mpp_job *job)
 {
 	struct rk_mpp_activation_claim_token claim = {};
-	bool finished = false;
 	bool cleared;
 
 	mutex_lock(&hw->run_lock);
 	cleared = rk_mpp_hw_clear_active_job(hw, job, RK_MPP_END_START_FAILURE,
 					     &claim);
-	if (cleared)
-		finished = rk_mpp_kunit_finish_observed(hw, NULL, &claim,
-							RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED,
-							0, false, 0);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_TRUE(test, cleared);
-	KUNIT_ASSERT_TRUE(test, finished);
-	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&claim));
+	rk_mpp_activation_claim_put(&claim);
 }
 
 struct device *rk_mpp_kunit_device(struct kunit *test, const char *name)
@@ -313,19 +307,6 @@ void __user *rk_mpp_kunit_user_payload(struct kunit *test,
 	}
 
 	return dst;
-}
-
-bool
-rk_mpp_kunit_finish_observed(struct rk_mpp_hw *hw, struct rk_mpp_hw *ccu,
-			     struct rk_mpp_activation_claim_token *token,
-			     enum rk_mpp_activation_terminal_observation observation,
-			     u32 hw_status, bool bus_idle_checked,
-			     int bus_idle_status)
-{
-	return rk_mpp_activation_finish_observed_terminal(hw, ccu, token,
-							  observation, hw_status,
-							  bus_idle_checked,
-							  bus_idle_status);
 }
 
 static int rk_mpp_kunit_record_reset(struct rk_mpp_hw *hw, bool deassert)

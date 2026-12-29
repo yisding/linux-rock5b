@@ -28,8 +28,6 @@ u64 rk_mpp_hw_active_generation_locked(const struct rk_mpp_hw *hw);
 void
 rk_mpp_activation_storage_init(struct rk_mpp_activation *activation,
 			       struct rk_mpp_job *job);
-bool
-rk_mpp_activation_closure_pristine(const struct rk_mpp_activation *activation);
 void rk_mpp_activation_init(struct rk_mpp_job *job);
 bool rk_mpp_job_activation_storage_released(struct rk_mpp_job *job);
 bool rk_mpp_job_activation_hardware_released(struct rk_mpp_job *job);
@@ -62,50 +60,13 @@ bool rk_mpp_job_drop_hw(struct rk_mpp_job *job);
 int rk_mpp_hw_begin_active_job(struct rk_mpp_hw *hw,
 			       struct rk_mpp_job *job,
 			       u64 *generation);
-bool
-rk_mpp_activation_claim_put(struct rk_mpp_activation_claim_token *token);
-bool
-rk_mpp_activation_complete_claim(struct rk_mpp_job *job,
-				 struct rk_mpp_activation_claim_token *token,
+void rk_mpp_activation_claim_put(struct rk_mpp_activation_claim_token *token);
+void
+rk_mpp_activation_complete_claim(struct rk_mpp_activation_claim_token *token,
 				 int result);
-bool
-rk_mpp_activation_finish_terminal(struct rk_mpp_hw *hw,
-				  struct rk_mpp_hw *ccu,
-				  struct rk_mpp_activation_claim_token *token,
-				  int core_status,
-				  const struct rk_mpp_cluster_recovery_result *core,
-				  int group_status,
-				  const struct rk_mpp_cluster_recovery_result *group);
-bool
-rk_mpp_activation_finish_observed_terminal(struct rk_mpp_hw *hw,
-					   struct rk_mpp_hw *ccu,
-					   struct rk_mpp_activation_claim_token *token,
-					   enum rk_mpp_activation_terminal_observation observation,
-					   u32 hw_status,
-					   bool bus_idle_checked,
-					   int bus_idle_status);
-void rk_mpp_activation_quarantine_locked(struct rk_mpp_service *srv,
-					 struct rk_mpp_activation_ref *ref,
-					 enum rk_mpp_end_reason reason);
-bool
-rk_mpp_activation_claim_quarantine(struct rk_mpp_hw *hw,
-				   struct rk_mpp_hw *ccu,
-				   struct rk_mpp_activation_claim_token *token,
-				   int quarantine_error,
-				   int core_status,
-				   const struct rk_mpp_cluster_recovery_result *core,
-				   int group_status,
-				   const struct rk_mpp_cluster_recovery_result *group);
-bool
-rk_mpp_hw_restore_or_quarantine(struct rk_mpp_hw *hw,
-				struct rk_mpp_hw *ccu,
-				struct rk_mpp_activation_claim_token *token,
-				bool force_iommu_fault, int quarantine_error,
-				int core_status,
-				const struct rk_mpp_cluster_recovery_result *core,
-				int group_status,
-				const struct rk_mpp_cluster_recovery_result *group);
-bool rk_mpp_hw_has_quarantined_activation(struct rk_mpp_hw *hw);
+void rk_mpp_hw_restore_job(struct rk_mpp_hw *hw,
+			   struct rk_mpp_activation_claim_token *token,
+			   bool iommu_fault);
 bool rk_mpp_hw_clear_active_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 				enum rk_mpp_end_reason reason,
 				struct rk_mpp_activation_claim_token *token);
@@ -137,11 +98,8 @@ int rk_mpp_hw_start(struct rk_mpp_hw *hw, u64 generation, u32 value, u32 reg);
 int rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,
 			   enum rk_mpp_end_reason reason);
 int
-rk_mpp_hw_abort_active_recovery_locked(struct rk_mpp_hw *hw,
-				       struct rk_mpp_hw *ccu,
-				       int result,
-				       enum rk_mpp_end_reason reason,
-				       const struct rk_mpp_cluster_recovery_result *group);
+rk_mpp_hw_abort_active_recovery_locked(struct rk_mpp_hw *hw, int result,
+				       enum rk_mpp_end_reason reason);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 void rk_mpp_slot_init(struct rk_mpp_hw *hw, struct rk_mpp_slot *slot);
@@ -174,9 +132,6 @@ rk_mpp_hw_take_active_if_generation(struct rk_mpp_hw *hw,
 struct rk_mpp_job *
 rk_mpp_hw_take_iommu_fault_job(struct rk_mpp_hw *hw, bool *consumed,
 			       struct rk_mpp_activation_claim_token *token);
-bool
-rk_mpp_hw_job_is_quarantined(struct rk_mpp_hw *hw,
-			     const struct rk_mpp_job *job);
 #endif
 
 #endif /* __MPP_RUN_H__ */
