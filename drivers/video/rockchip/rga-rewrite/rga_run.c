@@ -118,7 +118,7 @@ void rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_job *job, bool stopped)
 	lockdep_assert_held(&hw->run_lock);
 	if (!stopped) {
 		guard(spinlock_irqsave)(&hw->job_lock);
-		/* What was seen has been dealt with, as far as it could be. */
+		/* This interrupt has been answered: only a new one counts. */
 		run->irq_seen = false;
 		hw->active = job;
 		return;
