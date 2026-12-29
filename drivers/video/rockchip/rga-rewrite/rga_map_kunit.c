@@ -17,7 +17,7 @@ static void rk_rga_run_map_kunit(struct kunit *test)
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1, 2);
 	struct rk_rga_task *task = &job->tasks[0];
 	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
-	struct rk_rga_run *run = job->run;
+	struct rk_rga_run *run = rk_rga_job_run(job);
 	const struct rga_req *planned = &run->plan.req;
 	struct rk_rga_import *imports;
 	atomic_t *misaligned;

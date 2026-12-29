@@ -991,7 +991,7 @@ static void rk_rga2_mmu_emit_kunit(struct kunit *test)
 		.alpha_rop_flag = BIT(0),
 	};
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 0);
-	struct rk_rga_plan *plan = &job->first_run.plan;
+	struct rk_rga_plan *plan = &rk_rga_job_run(job)->plan;
 	u32 *cmd = rk_rga_kunit_cmd(job);
 
 	plan->req = task;

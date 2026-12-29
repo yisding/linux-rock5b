@@ -582,7 +582,7 @@ static void rk_rga_pending_multitask_core_mask_kunit(struct kunit *test)
 
 	/* RGA2 could not map the fill, which RGA3 cannot run either. */
 	job->current_task = 1;
-	rk_rga_run_exclude_rga2(job->run);
+	rk_rga_run_exclude_rga2(rk_rga_job_run(job));
 	KUNIT_EXPECT_EQ(test, job->tasks[0].core_mask, BIT(0));
 	KUNIT_EXPECT_EQ(test, job->tasks[1].core_mask, 0U);
 
