@@ -140,96 +140,51 @@ static void rk_rga2_fill_yuv_emit_kunit(struct kunit *test)
 
 static void rk_rga2_fill_packed_yuv_emit_kunit(struct kunit *test)
 {
+	static const struct {
+		u32 format;
+		u32 dst_info;
+	} cases[] = {
+		{ RK_RGA_FORMAT_YUYV_422, 0xe | RK_RGA2_DST_UV_SWAP },
+		{ RK_RGA_FORMAT_UYVY_422, 0xc | RK_RGA2_DST_UV_SWAP },
+		{ RK_RGA_FORMAT_YUYV_420, 0xf | RK_RGA2_DST_UV_SWAP },
+		{ RK_RGA_FORMAT_YVYU_420, 0xf },
+		{ RK_RGA_FORMAT_VYUY_420, 0xd },
+		{ RK_RGA_FORMAT_UYVY_420, 0xd | RK_RGA2_DST_UV_SWAP },
+	};
+	const u32 stride_bytes = 256 * 2;
 	struct rga_req task = rk_rga_fill_task(BIT(2));
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 1);
 	u32 *cmd = rk_rga_kunit_cmd(job);
-	u32 stride_bytes;
-	u32 expected_base;
-	u32 expected_dst_info;
 
-	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YUYV_422,
-				    128, 64);
-	task.dst.vir_w = 256;
-	task.dst.vir_h = 128;
-	task.dst.x_offset = 16;
-	task.dst.y_offset = 8;
-	task.yuv2rgb_mode = 2 << 2;
-	task.fg_color = 0xff00ff00;
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		task.dst = rk_rga_kunit_img(0x20000000, cases[i].format,
+					    128, 64);
+		task.dst.vir_w = 256;
+		task.dst.vir_h = 128;
+		task.dst.x_offset = 16;
+		task.dst.y_offset = 8;
+		task.yuv2rgb_mode = 2 << 2;
+		task.fg_color = 0xff00ff00;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
-
-	stride_bytes = ALIGN((u32)task.dst.vir_w * 2, 4);
-	expected_base = lower_32_bits(task.dst.yrgb_addr +
-				      (u64)task.dst.y_offset *
-				      stride_bytes +
-				      (u64)task.dst.x_offset * 2);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE0_OFFSET / 4],
-			expected_base);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE1_OFFSET / 4], 0U);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE2_OFFSET / 4], 0U);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_VIR_INFO_OFFSET / 4],
-			stride_bytes >> 2);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_ACT_INFO_OFFSET / 4],
-			((u32)task.dst.act_w - 1) |
-			(((u32)task.dst.act_h - 1) << 16));
-	expected_dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, 0xe) |
-			    RK_RGA2_DST_UV_SWAP |
-			    FIELD_PREP(RK_RGA2_DST_CSC_MODE, 2);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4],
-			expected_dst_info);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_SRC_FG_COLOR_OFFSET / 4],
-			task.fg_color);
-
-	task.dst.format = RK_RGA_FORMAT_UYVY_422;
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
-	expected_dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, 0xc) |
-			    RK_RGA2_DST_UV_SWAP |
-			    FIELD_PREP(RK_RGA2_DST_CSC_MODE, 2);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4],
-			expected_dst_info);
-
-	task.dst.format = RK_RGA_FORMAT_YUYV_420;
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
-	expected_dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, 0xf) |
-			    RK_RGA2_DST_UV_SWAP |
-			    FIELD_PREP(RK_RGA2_DST_CSC_MODE, 2);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4],
-			expected_dst_info);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE0_OFFSET / 4],
-			expected_base);
-
-	task.dst.format = RK_RGA_FORMAT_YVYU_420;
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
-	expected_dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, 0xf) |
-			    FIELD_PREP(RK_RGA2_DST_CSC_MODE, 2);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4],
-			expected_dst_info);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE0_OFFSET / 4],
-			expected_base);
-
-	task.dst.format = RK_RGA_FORMAT_VYUY_420;
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
-	expected_dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, 0xd) |
-			    FIELD_PREP(RK_RGA2_DST_CSC_MODE, 2);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4],
-			expected_dst_info);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE0_OFFSET / 4],
-			expected_base);
-
-	task.dst.format = RK_RGA_FORMAT_UYVY_420;
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
-	expected_dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, 0xd) |
-			    RK_RGA2_DST_UV_SWAP |
-			    FIELD_PREP(RK_RGA2_DST_CSC_MODE, 2);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4],
-			expected_dst_info);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE0_OFFSET / 4],
-			expected_base);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    rk_rga_kunit_emit_on(job, &rk_rga2_engine),
+				    0, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4],
+				    cases[i].dst_info |
+				    FIELD_PREP(RK_RGA2_DST_CSC_MODE, 2),
+				    "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[RK_RGA2_DST_BASE0_OFFSET / 4],
+				    0x20000000 + 8 * stride_bytes + 16 * 2,
+				    "case %u", i);
+		KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE1_OFFSET / 4], 0U);
+		KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE2_OFFSET / 4], 0U);
+		KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_VIR_INFO_OFFSET / 4],
+				stride_bytes >> 2);
+		KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_ACT_INFO_OFFSET / 4],
+				127U | (63U << 16));
+		KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_SRC_FG_COLOR_OFFSET / 4],
+				task.fg_color);
+	}
 }
 
 static void rk_rga2_rectangle_task_emit_kunit(struct kunit *test)
