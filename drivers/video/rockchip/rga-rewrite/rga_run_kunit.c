@@ -16,17 +16,28 @@ static int rk_rga_kunit_pre_start_fails(struct rk_rga_hw *hw)
 	return -ETIMEDOUT;
 }
 
+/* A reset that leaves an interrupt behind, already recorded for the run. */
+static int rk_rga_kunit_pre_start_latches(struct rk_rga_hw *hw)
+{
+	hw->active_ref.run->irq_seen = true;
+
+	return 0;
+}
+
 static void rk_rga_kunit_start_is_watched(struct rk_rga_hw *hw,
 					  const struct rk_rga_run *run)
 {
-	KUNIT_EXPECT_TRUE(kunit_get_current_test(),
-			  delayed_work_pending(&hw->timeout_work));
+	struct kunit *test = kunit_get_current_test();
+
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
+	KUNIT_EXPECT_FALSE(test, run->irq_seen);
 }
 
 /*
  * The doorbell may ring only once the deadline is armed, or an engine that
  * hangs at once would never be recovered.  A start that cannot arm it, or
- * whose reset fails, must not reach the doorbell at all.
+ * whose reset fails, must not reach the doorbell at all.  An interrupt that was
+ * latched before the doorbell must not end the run.
  */
 static void rk_rga_start_order_kunit(struct kunit *test)
 {
@@ -67,6 +78,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 						&hw->timeout_work);
 		KUNIT_ASSERT_EQ(test, ret, 0);
 		hw->engine = engines[i].engine;
+		hw->index = i + 1;
 		hw->regs = (void __iomem *)regs;
 		run->hw = hw;
 		run->plan = kunit_kzalloc(test, sizeof(*run->plan), GFP_KERNEL);
@@ -94,6 +106,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 				0);
 		KUNIT_EXPECT_FALSE(test, hw->recovery_failed);
 
+		watched.pre_start = rk_rga_kunit_pre_start_latches;
 		watched.start = rk_rga_kunit_start_is_watched;
 		hw->engine = &watched;
 		KUNIT_EXPECT_EQ(test, rk_rga_run_go(hw, run), 0);
@@ -107,6 +120,9 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
 		KUNIT_EXPECT_NE(test, run->start_ns, 0ULL);
 		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.started_job_count),
+				2);
+		KUNIT_EXPECT_EQ(test,
+				atomic_read(&hw->rga->stats.started_core_count[hw->index]),
 				2);
 		mutex_unlock(&hw->run_lock);
 	}
@@ -199,6 +215,15 @@ static void rk_rga_hw_irq_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.irq_error_count), 1);
 	run.iommu_fault_seen = true;
 	KUNIT_EXPECT_EQ(test, rk_rga_run_result(&run, 0), -EIO);
+
+	/* Nor does it hide an error that follows it. */
+	memset(&run, 0, sizeof(run));
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, run.irq.error, 0);
+	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_RGA_MI_RD_BUS_ERR;
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, run.irq.error, -EFAULT);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.irq_error_count), 2);
 
 	/* The peer on the shared line. */
 	regs[RK_RGA3_INT_RAW / 4] = 0;
