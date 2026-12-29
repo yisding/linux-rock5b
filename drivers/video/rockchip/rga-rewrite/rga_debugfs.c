@@ -58,7 +58,7 @@ void rk_rga_debug_record(struct rk_rga_service *rga,
 		event.job = job;
 		event.session = READ_ONCE(job->session);
 		if (task_index < job->task_count && job->tasks)
-			event.render_mode = job->tasks[task_index].render_mode;
+			event.render_mode = job->tasks[task_index].req->render_mode;
 		if (rk_rga_job_hw(job))
 			strscpy(event.hw_name, dev_name(rk_rga_job_hw(job)->dev),
 				sizeof(event.hw_name));

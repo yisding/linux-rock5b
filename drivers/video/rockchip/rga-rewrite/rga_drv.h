@@ -157,6 +157,22 @@ struct rk_rga_run_ref {
 	u64 generation;
 };
 
+/*
+ * One task of a job.  Everything but @core_mask is final once the job exists.
+ *
+ * The plane addresses in @req are no longer what userspace wrote but the
+ * imports that this meant, so that equal addresses mean the same memory and
+ * zero means none.  They are kernel pointers: do not print them, and never
+ * give them to the engine.
+ */
+struct rk_rga_task {
+	const struct rga_req *req;
+	/* NULL where the task has no such image or plane.  The job counts them. */
+	struct rk_rga_import *planes[RK_RGA_IMAGES][RK_RGA_PLANES];
+	u32 gauss;	/* the weights of a blur, as RGA2 takes them */
+	u32 core_mask;	/* that can run it; mapping may take RGA2 out */
+};
+
 struct rk_rga_job {
 	struct list_head node;
 	struct list_head session_node;
@@ -167,10 +183,9 @@ struct rk_rga_job {
 	struct rk_rga_service *rga;
 	struct rk_rga_acquire_set acquires;
 	refcount_t refs;
-	struct rga_req *tasks;
-	struct rk_rga_task_imports *task_imports;
+	struct rga_req *reqs;		/* one allocation for all tasks */
+	struct rk_rga_task *tasks;
 	struct rk_rga_import **imports;
-	u32 *gauss_coeffs;
 	struct dma_fence *release_fence;
 	wait_queue_head_t wait;
 	u32 task_count;
@@ -186,6 +201,11 @@ struct rk_rga_job {
 static inline struct rk_rga_run *rk_rga_job_run(const struct rk_rga_job *job)
 {
 	return READ_ONCE(job->run);
+}
+
+static inline struct rk_rga_task *rk_rga_run_task(const struct rk_rga_run *run)
+{
+	return &run->job->tasks[run->job->current_task];
 }
 
 static inline struct rk_rga_hw *rk_rga_job_hw(const struct rk_rga_job *job)
@@ -359,7 +379,7 @@ struct rk_rga_engine {
 	void (*finish_plan)(struct rk_rga_plan *plan);
 	void (*emit)(struct rk_rga_job *job, const struct rk_rga_plan *plan);
 	int (*map_image)(struct rk_rga_job *job, struct rga_img_info_t *img,
-			 const struct rk_rga_img_imports *imports,
+			 struct rk_rga_import *const planes[RK_RGA_PLANES],
 			 const struct rk_rga_img_layout *layout,
 			 struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel);
 	void (*unmap)(struct rk_rga_hw *hw, struct rk_rga_run *run);
@@ -393,7 +413,7 @@ void rk_rga_session_mark_closing(struct rk_rga_session *session);
 bool rk_rga_session_dispatches_idle(struct rk_rga_session *session);
 struct rk_rga_job *
 rk_rga_job_create(struct rk_rga_session *session,
-		  const struct rga_user_request *request, struct rga_req *tasks,
+		  const struct rga_user_request *request, struct rga_req *reqs,
 		  bool consume);
 void rk_rga_job_complete(struct rk_rga_job *job, int result);
 void rk_rga_job_complete_queued(struct rk_rga_job *job, int result);
@@ -443,9 +463,6 @@ void rk_rga_session_abort_hw_jobs(struct rk_rga_session *session,
 /* rga_run.c */
 void rk_rga_job_init_first_run(struct rk_rga_job *job);
 struct rk_rga_run *rk_rga_run_alloc(struct rk_rga_job *job);
-const struct rga_req *
-rk_rga_job_validation_task(const struct rk_rga_job *job, u32 task_index,
-			   struct rga_req *validation_task);
 struct rk_rga_job *
 rk_rga_hw_active_job_locked(const struct rk_rga_hw *hw);
 bool rk_rga_hw_install_active_locked(struct rk_rga_hw *hw,

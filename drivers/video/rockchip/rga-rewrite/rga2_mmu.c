@@ -72,15 +72,11 @@ static bool rk_rga2_import_requires_mmu(struct rk_rga_job *job,
 
 static bool
 rk_rga2_img_uses_userptr_mmu(struct rk_rga_job *job,
-			     const struct rk_rga_img_imports *imports,
+			     struct rk_rga_import *const planes[RK_RGA_PLANES],
 			     struct rk_rga_hw *hw)
 {
-	struct rk_rga_import *plane_imports[] = {
-		imports->yrgb, imports->uv, imports->v,
-	};
-
-	for (u32 i = 0; i < ARRAY_SIZE(plane_imports); i++) {
-		struct rk_rga_import *import = plane_imports[i];
+	for (u32 p = 0; p < RK_RGA_PLANES; p++) {
+		struct rk_rga_import *import = planes[p];
 
 		if (import && import->type == RK_RGA_IMPORT_USERPTR &&
 		    rk_rga2_import_requires_mmu(job, import, hw))
@@ -270,16 +266,16 @@ static int rk_rga2_mmu_append_import(struct rk_rga_job *job,
 
 VISIBLE_IF_KUNIT int rk_rga2_mmu_fill_img(struct rk_rga_job *job,
 					  struct rga_img_info_t *img,
-					  const struct rk_rga_img_imports *imports,
+					  struct rk_rga_import *const planes[RK_RGA_PLANES],
 					  const struct rk_rga_img_layout *layout,
 					  struct rk_rga_hw *hw, u32 *page_table,
 					  u32 capacity, u32 *page_count)
 {
 	int ret;
 
-	if (imports->uv == imports->yrgb &&
-	    (!imports->v || imports->v == imports->yrgb)) {
-		ret = rk_rga2_mmu_append_import(job, imports->yrgb, hw, 0,
+	if (planes[1] == planes[0] &&
+	    (!planes[2] || planes[2] == planes[0])) {
+		ret = rk_rga2_mmu_append_import(job, planes[0], hw, 0,
 						layout->total_size, page_table,
 						capacity, page_count,
 						&img->yrgb_addr);
@@ -307,18 +303,18 @@ VISIBLE_IF_KUNIT int rk_rga2_mmu_fill_img(struct rk_rga_job *job,
 		return 0;
 	}
 
-	ret = rk_rga2_mmu_append_import(job, imports->yrgb, hw, 0,
+	ret = rk_rga2_mmu_append_import(job, planes[0], hw, 0,
 					layout->yrgb_size, page_table, capacity,
 					page_count, &img->yrgb_addr);
 	if (ret || !layout->uv_size)
 		return ret;
-	ret = rk_rga2_mmu_append_import(job, imports->uv, hw, 0,
+	ret = rk_rga2_mmu_append_import(job, planes[1], hw, 0,
 					layout->uv_size, page_table, capacity,
 					page_count, &img->uv_addr);
 	if (ret)
 		return ret;
 	if (layout->v_size)
-		return rk_rga2_mmu_append_import(job, imports->v, hw, 0,
+		return rk_rga2_mmu_append_import(job, planes[2], hw, 0,
 						 layout->v_size, page_table,
 						 capacity, page_count,
 						 &img->v_addr);
@@ -329,16 +325,13 @@ VISIBLE_IF_KUNIT int rk_rga2_mmu_fill_img(struct rk_rga_job *job,
 
 static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
 				   struct rga_img_info_t *img,
-				   const struct rk_rga_img_imports *imports,
+				   struct rk_rga_import *const planes[RK_RGA_PLANES],
 				   const struct rk_rga_img_layout *layout,
 				   struct rk_rga_hw *hw,
 				   enum rk_rga2_mmu_channel channel)
 {
 	struct rk_rga_run *run = rk_rga_job_run(job);
 	struct rk_rga2_mmu_table *table;
-	struct rk_rga_import *plane_imports[] = {
-		imports->yrgb, imports->uv, imports->v,
-	};
 	u32 guard = hw->rga2_mmu_sink ? RK_RGA2_MMU_GUARD_ENTRIES : 0;
 	u32 page_count = 0;
 	u32 filled;
@@ -348,12 +341,10 @@ static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
 	bool required = false;
 	int ret;
 
-	for (u32 i = 0; i < ARRAY_SIZE(plane_imports); i++) {
-		if (!plane_imports[i])
-			continue;
-		required |= rk_rga2_import_requires_mmu(job,
-							 plane_imports[i], hw);
-	}
+	for (u32 p = 0; p < RK_RGA_PLANES; p++)
+		if (planes[p] &&
+		    rk_rga2_import_requires_mmu(job, planes[p], hw))
+			required = true;
 	if (!required)
 		return 0;
 	if (channel >= RK_RGA2_MMU_CHANNEL_COUNT)
@@ -371,7 +362,7 @@ static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
 	if (table->vaddr)
 		return -EINVAL;
 
-	ret = rk_rga2_mmu_fill_img(job, img, imports, layout, hw, NULL,
+	ret = rk_rga2_mmu_fill_img(job, img, planes, layout, hw, NULL,
 				   U32_MAX, &page_count);
 	if (ret)
 		return ret;
@@ -408,7 +399,7 @@ static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
 			lower_32_bits(rk_rga2_mmu_sink_dma(hw, channel, 1));
 	}
 	filled = guard;
-	ret = rk_rga2_mmu_fill_img(job, img, imports, layout, hw,
+	ret = rk_rga2_mmu_fill_img(job, img, planes, layout, hw,
 				   table->vaddr, guard + page_count, &filled);
 	if (ret)
 		goto err_free_table;
@@ -427,15 +418,15 @@ err_free_table:
 }
 
 int rk_rga2_map_image(struct rk_rga_job *job, struct rga_img_info_t *img,
-		      const struct rk_rga_img_imports *imports,
+		      struct rk_rga_import *const planes[RK_RGA_PLANES],
 		      const struct rk_rga_img_layout *layout,
 		      struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel)
 {
 	struct rk_rga_stats *stats = &job->rga->stats;
 	int ret;
 
-	ret = rk_rga2_prepare_img_mmu(job, img, imports, layout, hw, channel);
-	if (ret && rk_rga2_img_uses_userptr_mmu(job, imports, hw))
+	ret = rk_rga2_prepare_img_mmu(job, img, planes, layout, hw, channel);
+	if (ret && rk_rga2_img_uses_userptr_mmu(job, planes, hw))
 		atomic_inc(&stats->userptr_rga2_mmu_prepare_failure_count);
 
 	return ret;

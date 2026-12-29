@@ -131,20 +131,6 @@ VISIBLE_IF_KUNIT bool rk_rga_run_retire(struct rk_rga_run *run)
 	return true;
 }
 
-const struct rga_req *
-rk_rga_job_validation_task(const struct rk_rga_job *job, u32 task_index,
-			   struct rga_req *validation_task)
-{
-	if (!job->task_imports)
-		return &job->tasks[task_index];
-
-	*validation_task = job->tasks[task_index];
-	rk_rga_task_use_import_identities(validation_task,
-					  &job->task_imports[task_index]);
-
-	return validation_task;
-}
-
 static struct rk_rga_run *
 rk_rga_hw_active_run_locked(const struct rk_rga_hw *hw)
 {
@@ -529,37 +515,27 @@ VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw,
 	return IRQ_WAKE_THREAD;
 }
 
-/* Start the plan with the task as userspace wrote it. */
+/* Start the plan with the request.  Mapping replaces the addresses in it. */
 VISIBLE_IF_KUNIT void rk_rga_run_init_plan(struct rk_rga_run *run)
 {
-	const struct rga_req *task = &run->job->tasks[run->job->current_task];
+	const struct rga_req *req = rk_rga_run_task(run)->req;
 
-	run->plan.req = *task;
+	run->plan.req = *req;
 	/* Emitters see the destination as it lies in memory. */
-	run->plan.req.dst = rk_rga_canvas_dst(task);
+	run->plan.req.dst = rk_rga_canvas_dst(req);
 }
 
-/* Add what @engine makes of the task, whose addresses are known by now. */
+/* Add what @engine makes of the task to the plan, which has its addresses. */
 VISIBLE_IF_KUNIT int rk_rga_run_finish_plan(struct rk_rga_run *run,
 					    const struct rk_rga_engine *engine)
 {
-	struct rk_rga_job *job = run->job;
-	struct rga_req validation_task;
-	const struct rga_req *task;
-	int ret;
+	int ret = engine->validate(rk_rga_run_task(run)->req,
+				   &run->plan.profile);
 
-	task = rk_rga_job_validation_task(job, job->current_task,
-					  &validation_task);
-	ret = engine->validate(task, &run->plan.profile);
-	if (ret)
-		return ret;
-	if (task->gauss_config.size && !job->gauss_coeffs)
-		return -EINVAL;
-
-	if (engine->finish_plan)
+	if (!ret && engine->finish_plan)
 		engine->finish_plan(&run->plan);
 
-	return 0;
+	return ret;
 }
 
 /* Write the commands of the planned task.  Planning is what can fail. */

@@ -203,8 +203,15 @@ static void rk_rga_request_config_handles_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job->import_count, 2U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 2);
-	KUNIT_EXPECT_PTR_EQ(test, job->task_imports[0].src.yrgb, src_import);
-	KUNIT_EXPECT_PTR_EQ(test, job->task_imports[0].dst.yrgb, dst_import);
+	KUNIT_EXPECT_PTR_EQ(test, job->tasks[0].planes[RK_RGA_IMAGE_SRC][0],
+			    src_import);
+	KUNIT_EXPECT_PTR_EQ(test, job->tasks[0].planes[RK_RGA_IMAGE_DST][0],
+			    dst_import);
+	/* The handles are gone from the request. */
+	KUNIT_EXPECT_EQ(test, job->tasks[0].req->src.yrgb_addr,
+			(u64)(uintptr_t)src_import);
+	KUNIT_EXPECT_EQ(test, job->tasks[0].req->dst.yrgb_addr,
+			(u64)(uintptr_t)dst_import);
 	rk_rga_job_put(job);
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 1);

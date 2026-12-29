@@ -198,8 +198,7 @@ static void rk_rga_request_gauss_kunit(struct kunit *test)
 				kmemdup(&task, sizeof(task), GFP_KERNEL),
 				true);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, job);
-	KUNIT_ASSERT_NOT_NULL(test, job->gauss_coeffs);
-	KUNIT_EXPECT_EQ(test, job->gauss_coeffs[0], expected);
+	KUNIT_EXPECT_EQ(test, job->tasks[0].gauss, expected);
 	rk_rga_job_put(job);
 
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);

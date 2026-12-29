@@ -7,8 +7,8 @@
 #include "rga_uapi.h"
 
 struct rk_rga_import;
-struct rk_rga_job;
 struct rk_rga_session;
+struct rk_rga_task;
 
 #define RK_RGA_MAX_BYTE_STRIDE			32768
 
@@ -59,18 +59,16 @@ struct rk_rga_img_layout {
 	size_t total_size;
 };
 
-struct rk_rga_img_imports {
-	struct rk_rga_import *yrgb;
-	struct rk_rga_import *uv;
-	struct rk_rga_import *v;
+/* The images of a task, in the order in which they are resolved and mapped. */
+enum rk_rga_image {
+	RK_RGA_IMAGE_SRC,
+	RK_RGA_IMAGE_DST,
+	RK_RGA_IMAGE_PAT,
+	RK_RGA_IMAGES
 };
 
-struct rk_rga_task_imports {
-	struct rk_rga_img_imports src;
-	struct rk_rga_img_imports dst;
-	struct rk_rga_img_imports pat;
-	u32 core_mask;	/* cores that can run the task, decided at submit */
-};
+/* The planes of an image: Y or packed pixels, chroma, and Cr on its own. */
+#define RK_RGA_PLANES		3
 
 enum rk_rga_alpha_blend_mode {
 	RK_RGA_ALPHA_NONE = 0,
@@ -107,23 +105,16 @@ struct rk_rga_transform {
 };
 
 /* rga_resolve.c */
-void
-rk_rga_task_use_import_identities(struct rga_req *task,
-				  const struct rk_rga_task_imports *imports);
+void rk_rga_task_use_import_identities(struct rga_req *req,
+				       const struct rk_rga_task *task);
 int rk_rga_preflight_direct_task(const struct rga_req *task);
-int
-rk_rga_validate_task_import_aliases(const struct rga_req *task,
-				    const struct rk_rga_task_imports *imports);
+int rk_rga_validate_task_import_aliases(const struct rk_rga_task *task);
 int rk_rga_resolve_task_locked(struct rk_rga_session *session,
-			       const struct rga_req *task,
+			       struct rk_rga_task *task,
 			       struct rk_rga_import **imports,
-			       u32 *import_count,
-			       struct rk_rga_task_imports *out);
-bool rk_rga2_task_bases_aligned(const struct rk_rga_job *job,
-				const struct rga_req *task,
-				u32 task_index);
-bool rk_rga_task_rga3_misaligned(const struct rk_rga_job *job,
-				 u32 task_index);
+			       u32 *import_count);
+bool rk_rga2_task_bases_aligned(const struct rk_rga_task *task);
+bool rk_rga_task_rga3_misaligned(const struct rk_rga_task *task);
 
 /* rga_task.c */
 struct rga_img_info_t rk_rga_canvas_dst(const struct rga_req *task);
@@ -168,7 +159,7 @@ int rk_rga_resolve_img_handles_locked(struct rk_rga_session *session,
 				      const struct rga_img_info_t *img,
 				      struct rk_rga_import **imports,
 				      u32 *import_count,
-				      struct rk_rga_img_imports *out);
+				      struct rk_rga_import *planes[RK_RGA_PLANES]);
 #endif
 
 #endif /* __RGA_IMAGE_H__ */

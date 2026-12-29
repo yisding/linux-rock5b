@@ -74,9 +74,23 @@ static void rk_rga_kunit_free_runs(void *data)
 	}
 }
 
-/* A job as submission leaves it, with room for either engine's commands. */
+/* Give @job a task for each request.  They have no imports. */
+void rk_rga_kunit_set_tasks(struct kunit *test, struct rk_rga_job *job,
+			    const struct rga_req *reqs, u32 count)
+{
+	job->tasks = kunit_kcalloc(test, count, sizeof(*job->tasks), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job->tasks);
+	for (u32 i = 0; i < count; i++)
+		job->tasks[i].req = &reqs[i];
+	job->task_count = count;
+}
+
+/*
+ * A job as submission leaves it, with room for either engine's commands.  The
+ * test can still change @reqs.
+ */
 struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
-				    struct rga_req *tasks,
+				    const struct rga_req *reqs,
 				    u32 task_count, u32 import_count)
 {
 	const size_t cmd_size = sizeof(u32) * max(RK_RGA2_CMD_REG_COUNT,
@@ -85,8 +99,7 @@ struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 
 	KUNIT_ASSERT_NOT_NULL(test, job);
 	rk_rga_job_init(job);
-	job->tasks = tasks;
-	job->task_count = task_count;
+	rk_rga_kunit_set_tasks(test, job, reqs, task_count);
 	job->import_count = import_count;
 	job->run->cmd_size = cmd_size;
 	job->run->cmd_vaddr = kunit_kzalloc(test, cmd_size, GFP_KERNEL);

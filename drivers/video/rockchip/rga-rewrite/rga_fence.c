@@ -285,7 +285,7 @@ VISIBLE_IF_KUNIT bool rk_rga_job_can_finish_on(const struct rk_rga_job *job,
 					       u32 available_core_mask)
 {
 	for (u32 i = 0; i < job->task_count; i++) {
-		if (!(job->task_imports[i].core_mask & available_core_mask))
+		if (!(job->tasks[i].core_mask & available_core_mask))
 			return false;
 	}
 

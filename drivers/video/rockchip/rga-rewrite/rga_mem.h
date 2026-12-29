@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 #include "rga_uapi.h"
+#include "rga_image.h"
 
 struct device;
 struct dma_buf;
@@ -13,10 +14,10 @@ struct iommu_domain;
 struct page;
 struct rk_rga2_mmu_table;
 struct rk_rga_hw;
-struct rk_rga_img_imports;
 struct rk_rga_job;
 struct rk_rga_service;
 struct rk_rga_run;
+struct rk_rga_task;
 struct sg_table;
 
 #define RK_RGA_IOMMU_DMA_LIMIT		(DMA_BIT_MASK(32) - SZ_512M)
@@ -190,12 +191,12 @@ unsigned int rk_rga_dma_max_segment_size(struct device *dev);
 #if IS_ENABLED(CONFIG_KUNIT)
 /* rga_map.c */
 enum dma_data_direction
-rk_rga_job_import_dma_dir(const struct rk_rga_job *job,
-			  const struct rk_rga_import *import);
-void rk_rga_job_exclude_rga2(struct rk_rga_job *job);
+rk_rga_task_dma_dir(const struct rk_rga_task *task,
+		    const struct rk_rga_import *import);
+void rk_rga_run_exclude_rga2(struct rk_rga_run *run);
 int rk_rga_job_rebase_img_to_hw(struct rk_rga_job *job,
 				struct rga_img_info_t *img,
-				const struct rk_rga_img_imports *img_imports,
+				struct rk_rga_import *const planes[RK_RGA_PLANES],
 				struct rk_rga_hw *hw,
 				enum rk_rga2_mmu_channel channel);
 

@@ -28,10 +28,9 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 			.iova = 0x70000000,
 		},
 	};
-	struct rk_rga_job *job = rk_rga_kunit_job(test, NULL, 0, 0);
-	struct rk_rga_img_imports img_imports = {
-		.yrgb = &import_b,
-	};
+	struct rga_req req = {};
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1, 0);
+	struct rk_rga_import *planes[RK_RGA_PLANES] = { &import_b };
 	struct rga_img_info_t img =
 		rk_rga_kunit_img(0x50000000, RK_RGA_FORMAT_RGBA_8888,
 				  16, 16);
@@ -55,7 +54,7 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 	 * on the colliding numeric address.
 	 */
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_job_rebase_img_to_hw(job, &img, &img_imports,
+			rk_rga_job_rebase_img_to_hw(job, &img, planes,
 						    core_a,
 						    RK_RGA2_MMU_SRC0),
 			0);
@@ -63,7 +62,7 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 
 	/* A later core handoff remains tied to B despite the mutated address. */
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_job_rebase_img_to_hw(job, &img, &img_imports,
+			rk_rga_job_rebase_img_to_hw(job, &img, planes,
 						    core_b,
 						    RK_RGA2_MMU_SRC0),
 			0);
@@ -71,6 +70,27 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job->first_run.mem.count, ARRAY_SIZE(mappings));
 	KUNIT_EXPECT_EQ(test, refcount_read(&import_a.refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import_b.refs), 1);
+}
+
+/* Only the running task's destination is mapped for writing. */
+static void rk_rga_task_dma_dir_kunit(struct kunit *test)
+{
+	struct rk_rga_import y = {};
+	struct rk_rga_import uv = {};
+	struct rk_rga_import dst = {};
+	struct rk_rga_task task = {
+		.planes = {
+			[RK_RGA_IMAGE_SRC] = { &y, &uv },
+			[RK_RGA_IMAGE_DST] = { &dst },
+		},
+	};
+
+	KUNIT_EXPECT_EQ(test, rk_rga_task_dma_dir(&task, &uv), DMA_TO_DEVICE);
+	KUNIT_EXPECT_EQ(test, rk_rga_task_dma_dir(&task, &dst),
+			DMA_BIDIRECTIONAL);
+	task.planes[RK_RGA_IMAGE_DST][1] = &uv;
+	KUNIT_EXPECT_EQ(test, rk_rga_task_dma_dir(&task, &uv),
+			DMA_BIDIRECTIONAL);
 }
 
 static void rk_rga_dma_mapping_hw_lifetime_kunit(struct kunit *test)
@@ -97,6 +117,7 @@ static void rk_rga_dma_mapping_hw_lifetime_kunit(struct kunit *test)
 
 static struct kunit_case rk_rga_map_test_cases[] = {
 	KUNIT_CASE(rk_rga_iova_import_identity_kunit),
+	KUNIT_CASE(rk_rga_task_dma_dir_kunit),
 	KUNIT_CASE(rk_rga_dma_mapping_hw_lifetime_kunit),
 	{ }
 };

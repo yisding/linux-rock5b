@@ -585,11 +585,9 @@ static void rk_rga2_colorkey_emit_kunit(struct kunit *test)
 
 static void rk_rga2_gauss_emit_kunit(struct kunit *test)
 {
-	u32 gauss_coeffs[] = {
-		FIELD_PREP(RK_RGA2_GAUSS_COE0, 1) |
-		FIELD_PREP(RK_RGA2_GAUSS_COE1, 2) |
-		FIELD_PREP(RK_RGA2_GAUSS_COE2, 3),
-	};
+	u32 weights = FIELD_PREP(RK_RGA2_GAUSS_COE0, 1) |
+		      FIELD_PREP(RK_RGA2_GAUSS_COE1, 2) |
+		      FIELD_PREP(RK_RGA2_GAUSS_COE2, 3);
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
@@ -605,13 +603,12 @@ static void rk_rga2_gauss_emit_kunit(struct kunit *test)
 	task.fg_global_alpha = 0xfe;
 	task.gauss_config.size = 3;
 	task.gauss_config.coe_ptr = 0x1000;
-	job->gauss_coeffs = gauss_coeffs;
+	job->tasks[0].gauss = weights;
 
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA2_MASK);
 	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA2_MODE_CTRL_OFFSET / 4] &
 			  RK_RGA2_MODE_SRC_GAUSS_EN);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_GAUSS_COE_OFFSET / 4],
-			gauss_coeffs[0]);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_GAUSS_COE_OFFSET / 4], weights);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_ALPHA_CTRL0_OFFSET / 4],
 			FIELD_PREP(RK_RGA2_ALPHA_SRC_GLOBAL, 0xfe));
 

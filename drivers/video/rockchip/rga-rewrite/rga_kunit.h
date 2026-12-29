@@ -43,8 +43,10 @@ int rk_rga_kunit_task_engines(struct rk_rga_job *job, u32 task_index,
 int rk_rga_kunit_engines(struct rk_rga_job *job, u32 *engines);
 int rk_rga_kunit_engine(struct rk_rga_job *job);
 int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result);
+void rk_rga_kunit_set_tasks(struct kunit *test, struct rk_rga_job *job,
+			    const struct rga_req *reqs, u32 count);
 struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
-				    struct rga_req *tasks,
+				    const struct rga_req *reqs,
 				    u32 task_count, u32 import_count);
 u32 *rk_rga_kunit_cmd(struct rk_rga_job *job);
 int rk_rga_kunit_plan(struct rk_rga_job *job,

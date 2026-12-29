@@ -52,12 +52,11 @@ VISIBLE_IF_KUNIT void rk_rga_job_free(struct rk_rga_job *job)
 		dma_fence_put(job->release_fence);
 	}
 	rk_rga_job_cancel_acquire_callbacks(job);
-	kfree(job->task_imports);
+	kfree(job->tasks);
 	rk_rga_put_import_array(job->imports, job->import_count);
 	rk_rga_put_fence_array(job->acquires.fences, job->acquires.count);
 	kfree(job->acquires.waiters);
-	kfree(job->gauss_coeffs);
-	kfree(job->tasks);
+	kfree(job->reqs);
 	if (WARN_ON_ONCE(!rk_rga_job_release_runs(job)))
 		return;
 	kfree(job);
@@ -196,14 +195,13 @@ VISIBLE_IF_KUNIT void rk_rga_job_init(struct rk_rga_job *job)
 	atomic_set(&job->acquires.work_queued, 0);
 }
 
-static u8 rk_rga_job_priority_from_tasks(const struct rga_req *tasks,
-					 u32 task_count)
+static u8 rk_rga_job_priority_from_reqs(const struct rga_req *reqs, u32 count)
 {
 	u8 priority = 0;
 
-	for (u32 i = 0; i < task_count; i++)
+	for (u32 i = 0; i < count; i++)
 		priority = max_t(u8, priority,
-				 min_t(u8, tasks[i].priority,
+				 min_t(u8, reqs[i].priority,
 				       RK_RGA_SCHED_PRIORITY_MAX));
 
 	return priority;
@@ -218,20 +216,18 @@ static int rk_rga_job_prepare_locked(struct rk_rga_session *session,
 				     struct rk_rga_job *job,
 				     int acquire_fence_fd)
 {
-	struct rga_req *tasks = job->tasks;
+	struct rga_req *reqs = job->reqs;
 	struct rk_rga_acquire_fd *fds;
 	u32 fd_count = 0;
 	int ret = -ENOMEM;
 
-	job->imports = kcalloc(job->task_count, 9 * sizeof(*job->imports),
-			       GFP_KERNEL);
-	job->task_imports = kcalloc(job->task_count,
-				    sizeof(*job->task_imports), GFP_KERNEL);
+	job->imports = kcalloc(job->task_count * RK_RGA_IMAGES * RK_RGA_PLANES,
+			       sizeof(*job->imports), GFP_KERNEL);
 	job->acquires.fences = kcalloc(job->task_count + 1,
 				       sizeof(*job->acquires.fences),
 				       GFP_KERNEL);
 	fds = kcalloc(job->task_count + 1, sizeof(*fds), GFP_KERNEL);
-	if (!job->imports || !job->task_imports || !job->acquires.fences || !fds)
+	if (!job->imports || !job->acquires.fences || !fds)
 		goto out_close_fds;
 
 	/*
@@ -240,26 +236,28 @@ static int rk_rga_job_prepare_locked(struct rk_rga_session *session,
 	 * it recorded first.
 	 */
 	ret = rk_rga_job_get_fence_fd(job, acquire_fence_fd,
-				      !tasks[0].feature.user_close_fence,
+				      !reqs[0].feature.user_close_fence,
 				      fds, &fd_count);
 	for (u32 i = 0; !ret && i < job->task_count; i++)
-		ret = rk_rga_job_get_fence_fd(job, tasks[i].in_fence_fd,
-					      !tasks[i].feature.user_close_fence,
+		ret = rk_rga_job_get_fence_fd(job, reqs[i].in_fence_fd,
+					      !reqs[i].feature.user_close_fence,
 					      fds, &fd_count);
 
 	/* Check every direct image before importing any of them. */
 	for (u32 i = 0; !ret && i < job->task_count; i++)
-		if (!(tasks[i].handle_flag & 1))
-			ret = rk_rga_preflight_direct_task(&tasks[i]);
+		if (!(reqs[i].handle_flag & 1))
+			ret = rk_rga_preflight_direct_task(&reqs[i]);
 
 	for (u32 i = 0; !ret && i < job->task_count; i++) {
-		ret = rk_rga_resolve_task_locked(session, &tasks[i],
+		ret = rk_rga_resolve_task_locked(session, &job->tasks[i],
 						 job->imports,
-						 &job->import_count,
-						 &job->task_imports[i]);
+						 &job->import_count);
 		if (!ret)
-			ret = rk_rga_validate_task_import_aliases(
-				&tasks[i], &job->task_imports[i]);
+			ret = rk_rga_validate_task_import_aliases(&job->tasks[i]);
+		/* Last: both read what userspace wrote. */
+		if (!ret)
+			rk_rga_task_use_import_identities(&reqs[i],
+							  &job->tasks[i]);
 	}
 
 out_close_fds:
@@ -269,56 +267,30 @@ out_close_fds:
 	return ret;
 }
 
-static int rk_rga_copy_gauss_coeffs(struct rga_req *tasks, u32 task_count,
-				    u32 **coeffs_out)
+/* The weights of a blur are not in the request; it points to them. */
+static int rk_rga_task_copy_gauss(struct rk_rga_task *task)
 {
-	u32 *coeffs = NULL;
-	int ret = 0;
+	const struct rga_req *req = task->req;
+	u32 weights[3];
 
-	for (u32 i = 0; i < task_count; i++) {
-		struct rga_req *task = &tasks[i];
-		u32 user_coeffs[3];
+	if (!req->gauss_config.size)
+		return 0;
+	if (req->gauss_config.size != ARRAY_SIZE(weights) ||
+	    !req->gauss_config.coe_ptr)
+		return -EINVAL;
+	if (copy_from_user(weights, u64_to_user_ptr(req->gauss_config.coe_ptr),
+			   sizeof(weights)))
+		return -EFAULT;
 
-		if (!task->gauss_config.size)
-			continue;
-
-		if (task->gauss_config.size != 3 || !task->gauss_config.coe_ptr) {
-			ret = -EINVAL;
-			goto err_free;
-		}
-
-		if (!coeffs) {
-			coeffs = kcalloc(task_count, sizeof(*coeffs), GFP_KERNEL);
-			if (!coeffs) {
-				ret = -ENOMEM;
-				goto err_free;
-			}
-		}
-
-		if (copy_from_user(user_coeffs,
-				   u64_to_user_ptr(task->gauss_config.coe_ptr),
-				   sizeof(user_coeffs))) {
-			ret = -EFAULT;
-			goto err_free;
-		}
-
-		coeffs[i] = FIELD_PREP(RK_RGA2_GAUSS_COE0, user_coeffs[0]) |
-			    FIELD_PREP(RK_RGA2_GAUSS_COE1, user_coeffs[1]) |
-			    FIELD_PREP(RK_RGA2_GAUSS_COE2, user_coeffs[2]);
-	}
-
-	*coeffs_out = coeffs;
+	task->gauss = FIELD_PREP(RK_RGA2_GAUSS_COE0, weights[0]) |
+		      FIELD_PREP(RK_RGA2_GAUSS_COE1, weights[1]) |
+		      FIELD_PREP(RK_RGA2_GAUSS_COE2, weights[2]);
 
 	return 0;
-
-err_free:
-	kfree(coeffs);
-
-	return ret;
 }
 
 /*
- * Build a job from @tasks, which it takes over on every path.  @request names
+ * Build a job from @reqs, which it takes over on every path.  @request names
  * the id the tasks came with, or 0 for a legacy blit, which has none.
  *
  * A request is only an id: every submit brings its own tasks.  @consume frees
@@ -327,28 +299,33 @@ err_free:
  */
 struct rk_rga_job *
 rk_rga_job_create(struct rk_rga_session *session,
-		  const struct rga_user_request *request, struct rga_req *tasks,
+		  const struct rga_user_request *request, struct rga_req *reqs,
 		  bool consume)
 {
 	struct rk_rga_job *job;
-	int ret;
+	int ret = -ENOMEM;
 
 	job = kzalloc(sizeof(*job), GFP_KERNEL);
 	if (!job) {
-		kfree(tasks);
+		kfree(reqs);
 		return ERR_PTR(-ENOMEM);
 	}
 	rk_rga_job_init(job);
 	job->rga = session->rga;
-	job->tasks = tasks;
+	job->reqs = reqs;
 	job->task_count = request->task_num;
 	job->sync_mode = request->sync_mode;
-	job->priority = rk_rga_job_priority_from_tasks(tasks, job->task_count);
+	job->priority = rk_rga_job_priority_from_reqs(reqs, job->task_count);
 
-	ret = rk_rga_copy_gauss_coeffs(tasks, job->task_count,
-				       &job->gauss_coeffs);
-	if (ret)
+	job->tasks = kcalloc(job->task_count, sizeof(*job->tasks), GFP_KERNEL);
+	if (!job->tasks)
 		goto err_free_job;
+	for (u32 i = 0; i < job->task_count; i++) {
+		job->tasks[i].req = &reqs[i];
+		ret = rk_rga_task_copy_gauss(&job->tasks[i]);
+		if (ret)
+			goto err_free_job;
+	}
 
 	mutex_lock(&session->lock);
 	if (request->id && !idr_find(&session->requests, request->id))

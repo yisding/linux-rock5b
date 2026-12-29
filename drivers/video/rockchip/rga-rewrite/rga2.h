@@ -10,8 +10,8 @@
 struct device;
 struct rk_rga_engine;
 struct rk_rga_hw;
-struct rk_rga_img_imports;
 struct rk_rga_img_layout;
+struct rk_rga_import;
 struct rk_rga_job;
 struct rk_rga_run;
 struct rk_rga_plan;
@@ -99,7 +99,7 @@ struct rk_rga2_palette_profile {
 };
 
 int rk_rga2_map_image(struct rk_rga_job *job, struct rga_img_info_t *img,
-		      const struct rk_rga_img_imports *imports,
+		      struct rk_rga_import *const planes[RK_RGA_PLANES],
 		      const struct rk_rga_img_layout *layout,
 		      struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel);
 void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run);
@@ -122,7 +122,7 @@ int rk_rga2_mmu_append_sgt(struct sg_table *sgt, size_t offset,
 			   u32 *head_offset);
 int rk_rga2_mmu_fill_img(struct rk_rga_job *job,
 			 struct rga_img_info_t *img,
-			 const struct rk_rga_img_imports *imports,
+			 struct rk_rga_import *const planes[RK_RGA_PLANES],
 			 const struct rk_rga_img_layout *layout,
 			 struct rk_rga_hw *hw, u32 *page_table,
 			 u32 capacity, u32 *page_count);

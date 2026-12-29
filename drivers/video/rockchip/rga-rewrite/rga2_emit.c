@@ -676,7 +676,7 @@ static void rk_rga2_emit_simple_bitblt(struct rk_rga_job *job,
 					    task->feature.global_alpha_en ?
 					    task->fg_global_alpha : 0xff));
 		rk_rga_cmd_write(job, RK_RGA2_GAUSS_COE_OFFSET,
-				 job->gauss_coeffs[job->current_task]);
+				 job->tasks[job->current_task].gauss);
 		break;
 	case RK_RGA2_FEATURE_QUANTIZE:
 		rk_rga_cmd_write(job, RK_RGA2_DST_QUANTIZE_SCALE_OFFSET,

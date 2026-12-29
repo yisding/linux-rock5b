@@ -173,14 +173,15 @@ rk_rga_incompatible_hw_pending_acquire_kunit(struct kunit *test)
 	job = kzalloc_obj(*job, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job);
 	rk_rga_job_init(job);
+	job->reqs = kcalloc(1, sizeof(*job->reqs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job->reqs);
+	job->reqs[0] = rk_rga_fill_task(BIT(2));
 	job->tasks = kcalloc(1, sizeof(*job->tasks), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job->tasks);
-	job->tasks[0] = rk_rga_fill_task(BIT(2));
-	job->task_imports = kcalloc(1, sizeof(*job->task_imports), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job->task_imports);
+	job->tasks[0].req = job->reqs;
 	job->task_count = 1;
 	KUNIT_ASSERT_EQ(test, rk_rga_job_validate_tasks(job), 0);
-	KUNIT_EXPECT_EQ(test, job->task_imports[0].core_mask, BIT(2));
+	KUNIT_EXPECT_EQ(test, job->tasks[0].core_mask, BIT(2));
 	job->sync_mode = RGA_BLIT_ASYNC;
 
 	import = rk_rga_kunit_import(test);
@@ -239,8 +240,8 @@ rk_rga_incompatible_pending_acquire_walk_kunit(struct kunit *test)
 	struct rk_rga_session *session;
 	struct rk_rga_job *compatible;
 	struct rk_rga_job *incompatible;
-	struct rk_rga_task_imports compatible_cores = { .core_mask = BIT(2) };
-	struct rk_rga_task_imports incompatible_cores = { .core_mask = BIT(3) };
+	struct rk_rga_task compatible_task = { .core_mask = BIT(2) };
+	struct rk_rga_task incompatible_task = { .core_mask = BIT(3) };
 	int ret;
 
 	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
@@ -260,13 +261,13 @@ rk_rga_incompatible_pending_acquire_walk_kunit(struct kunit *test)
 					&incompatible->acquires.work);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 
-	compatible->task_imports = &compatible_cores;
+	compatible->tasks = &compatible_task;
 	compatible->task_count = 1;
 	compatible->acquires.waiting = true;
 	compatible->session = session;
 	compatible->rga = session->rga;
 
-	incompatible->task_imports = &incompatible_cores;
+	incompatible->tasks = &incompatible_task;
 	incompatible->task_count = 1;
 	incompatible->acquires.waiting = true;
 	incompatible->session = session;

@@ -144,7 +144,6 @@ static void rk_rga2_compact_10bit_profile_kunit(struct kunit *test)
 					 RK_RGA_FORMAT_YCBCR_420_SP_10B);
 	rk_rga_kunit_img_10b_stride(&task.dst);
 	task.core = BIT(2);
-	job->tasks = &task;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 }
 

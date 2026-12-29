@@ -101,10 +101,13 @@ static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 	struct rk_rga_import *tail;
 	struct rk_rga_import *built;
 	struct rk_rga_import *duplicate;
-	struct rk_rga_task_imports planes = {};
-	struct rga_req task = {
+	struct rga_req req = {
 		.render_mode = RK_RGA_RENDER_BITBLT,
 	};
+	struct rk_rga_task task = { .req = &req };
+	struct rk_rga_import **src = task.planes[RK_RGA_IMAGE_SRC];
+	struct rk_rga_import **dst = task.planes[RK_RGA_IMAGE_DST];
+	struct rk_rga_import **pat = task.planes[RK_RGA_IMAGE_PAT];
 
 	KUNIT_ASSERT_NOT_NULL(test, backing);
 	fixture = kunit_kcalloc(test, 6, sizeof(*fixture), GFP_KERNEL);
@@ -167,38 +170,33 @@ static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
 	candidate->pages = partial_pages;
 	candidate->userptr_extents = partial_extents;
 	KUNIT_EXPECT_FALSE(test, rk_rga_import_same_memory(first, candidate));
-	planes.src.yrgb = first;
-	planes.dst.yrgb = candidate;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_task_import_aliases(&task, &planes),
+	src[0] = first;
+	dst[0] = candidate;
+	KUNIT_EXPECT_EQ(test, rk_rga_validate_task_import_aliases(&task),
 			-EOPNOTSUPP);
-	planes.dst.yrgb = tail;
-	planes.pat.yrgb = candidate;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_task_import_aliases(&task, &planes), 0);
-	planes.pat.yrgb = NULL;
-	planes.dst.yrgb = first;
-	planes.dst.uv = candidate;
-	planes.src.yrgb = tail;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_task_import_aliases(&task, &planes),
+	dst[0] = tail;
+	pat[0] = candidate;
+	KUNIT_EXPECT_EQ(test, rk_rga_validate_task_import_aliases(&task), 0);
+	pat[0] = NULL;
+	dst[0] = first;
+	dst[1] = candidate;
+	src[0] = tail;
+	KUNIT_EXPECT_EQ(test, rk_rga_validate_task_import_aliases(&task),
 			-EOPNOTSUPP);
-	planes.dst.uv = NULL;
+	dst[1] = NULL;
 
 	/* Equal coverage in a different logical page order is still unsafe. */
 	candidate->pages = reordered_pages;
 	candidate->userptr_extents = reordered_extents;
 	KUNIT_EXPECT_FALSE(test, rk_rga_import_same_memory(first, candidate));
-	planes.src.yrgb = candidate;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_task_import_aliases(&task, &planes),
+	src[0] = candidate;
+	KUNIT_EXPECT_EQ(test, rk_rga_validate_task_import_aliases(&task),
 			-EOPNOTSUPP);
 
 	/* Sharing a page is safe when the covered byte intervals are disjoint. */
-	planes.src.yrgb = head;
-	planes.dst.yrgb = tail;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_task_import_aliases(&task, &planes), 0);
+	src[0] = head;
+	dst[0] = tail;
+	KUNIT_EXPECT_EQ(test, rk_rga_validate_task_import_aliases(&task), 0);
 
 	/* Extent construction preserves per-page byte coverage while sorting. */
 	KUNIT_ASSERT_EQ(test, rk_rga_userptr_build_extents(built), 0);
@@ -394,7 +392,7 @@ static void rk_rga_explicit_plane_dmabuf_alias_kunit(struct kunit *test)
 		.size = PAGE_SIZE,
 	};
 	struct rk_rga_import *imports[2] = {};
-	struct rk_rga_img_imports img_imports = {};
+	struct rk_rga_import *planes[RK_RGA_PLANES] = {};
 	struct rga_img_info_t img = {
 		.format = RK_RGA_FORMAT_YCBCR_420_SP,
 		.act_w = 32,
@@ -427,18 +425,18 @@ static void rk_rga_explicit_plane_dmabuf_alias_kunit(struct kunit *test)
 			rk_rga_resolve_img_handles_locked(session, &img,
 							  imports,
 							  &import_count,
-							  &img_imports),
+							  planes),
 			0);
 	KUNIT_EXPECT_EQ(test, import_count, 1U);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.yrgb, &y);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.uv, &y);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.v, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, planes[0], &y);
+	KUNIT_EXPECT_PTR_EQ(test, planes[1], &y);
+	KUNIT_EXPECT_PTR_EQ(test, planes[2], NULL);
 	for (u32 i = 0; i < import_count; i++)
 		refcount_dec(&imports[i]->refs);
 
 	/* The same placeholder is valid for a single-handle FBC image. */
 	memset(imports, 0, sizeof(imports));
-	memset(&img_imports, 0, sizeof(img_imports));
+	memset(planes, 0, sizeof(planes));
 	import_count = 0;
 	img.yrgb_addr = y_handle;
 	img.uv_addr = 0;
@@ -449,18 +447,18 @@ static void rk_rga_explicit_plane_dmabuf_alias_kunit(struct kunit *test)
 			rk_rga_resolve_img_handles_locked(session, &img,
 							  imports,
 							  &import_count,
-							  &img_imports),
+							  planes),
 			0);
 	KUNIT_EXPECT_EQ(test, import_count, 1U);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.yrgb, &y);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.uv, &y);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.v, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, planes[0], &y);
+	KUNIT_EXPECT_PTR_EQ(test, planes[1], &y);
+	KUNIT_EXPECT_PTR_EQ(test, planes[2], NULL);
 	for (u32 i = 0; i < import_count; i++)
 		refcount_dec(&imports[i]->refs);
 
 	/* Explicit planes cannot both start at offset zero in one object. */
 	memset(imports, 0, sizeof(imports));
-	memset(&img_imports, 0, sizeof(img_imports));
+	memset(planes, 0, sizeof(planes));
 	import_count = 0;
 	img.yrgb_addr = y_handle;
 	img.uv_addr = uv_handle;
@@ -471,7 +469,7 @@ static void rk_rga_explicit_plane_dmabuf_alias_kunit(struct kunit *test)
 			rk_rga_resolve_img_handles_locked(session, &img,
 							  imports,
 							  &import_count,
-							  &img_imports),
+							  planes),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[0], &y);
@@ -510,7 +508,7 @@ static void rk_rga_explicit_plane_userptr_alias_kunit(struct kunit *test)
 		.userptr_extent_count = 1,
 	};
 	struct rk_rga_import *imports[2] = {};
-	struct rk_rga_img_imports img_imports = {};
+	struct rk_rga_import *planes[RK_RGA_PLANES] = {};
 	struct rga_img_info_t img = {
 		.format = RK_RGA_FORMAT_YCBCR_420_SP,
 		.act_w = 32,
@@ -536,7 +534,7 @@ static void rk_rga_explicit_plane_userptr_alias_kunit(struct kunit *test)
 			rk_rga_resolve_img_handles_locked(&session, &img,
 							  imports,
 							  &import_count,
-							  &img_imports),
+							  planes),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[0], &y);
@@ -565,7 +563,7 @@ static void rk_rga_explicit_plane_distinct_kunit(struct kunit *test)
 		.size = PAGE_SIZE,
 	};
 	struct rk_rga_import *imports[2] = {};
-	struct rk_rga_img_imports img_imports = {};
+	struct rk_rga_import *planes[RK_RGA_PLANES] = {};
 	struct rga_img_info_t img = {
 		.format = RK_RGA_FORMAT_YCBCR_420_SP,
 		.act_w = 32,
@@ -593,13 +591,13 @@ static void rk_rga_explicit_plane_distinct_kunit(struct kunit *test)
 			rk_rga_resolve_img_handles_locked(session, &img,
 							  imports,
 							  &import_count,
-							  &img_imports),
+							  planes),
 			0);
 	KUNIT_EXPECT_EQ(test, import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[0], &y);
 	KUNIT_EXPECT_PTR_EQ(test, imports[1], &uv);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.yrgb, &y);
-	KUNIT_EXPECT_PTR_EQ(test, img_imports.uv, &uv);
+	KUNIT_EXPECT_PTR_EQ(test, planes[0], &y);
+	KUNIT_EXPECT_PTR_EQ(test, planes[1], &uv);
 	for (u32 i = 0; i < import_count; i++)
 		refcount_dec(&imports[i]->refs);
 	KUNIT_EXPECT_EQ(test, refcount_read(&y.refs), 1);
@@ -609,76 +607,65 @@ static void rk_rga_explicit_plane_distinct_kunit(struct kunit *test)
 	idr_destroy(&session->requests);
 }
 
-static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
+/*
+ * In a resolved request equal addresses mean the same memory and zero means
+ * none, whatever userspace wrote there.
+ */
+static void rk_rga_import_identity_kunit(struct kunit *test)
 {
-	struct rga_req task = {};
+	struct rga_req req = {
+		.render_mode = RK_RGA_RENDER_BITBLT,
+	};
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1, 2);
+	struct rk_rga_task *task = &job->tasks[0];
 	struct rk_rga_import *fixture;
-	struct rk_rga_import *y;
-	struct rk_rga_import *uv;
-	struct rk_rga_import *dst;
-	struct rk_rga_import *pat;
-	struct rk_rga_task_imports task_imports = {};
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
 	u32 engines;
 
-	job->task_imports = &task_imports;
-	fixture = kunit_kcalloc(test, 4, sizeof(*fixture), GFP_KERNEL);
+	fixture = kunit_kcalloc(test, 3, sizeof(*fixture), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, fixture);
-	y = &fixture[0];
-	uv = &fixture[1];
-	dst = &fixture[2];
-	pat = &fixture[3];
 
-	/* Only the running task's destination is mapped for writing. */
-	task_imports.src.yrgb = y;
-	task_imports.src.uv = uv;
-	task_imports.dst.yrgb = dst;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(job, uv),
-			DMA_TO_DEVICE);
-	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(job, dst),
-			DMA_BIDIRECTIONAL);
-	task_imports.dst.uv = uv;
-	KUNIT_EXPECT_EQ(test, rk_rga_job_import_dma_dir(job, uv),
-			DMA_BIDIRECTIONAL);
-	memset(&task_imports, 0, sizeof(task_imports));
-
-	task.src = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 64, 64);
-	task.dst = task.src;
-	task.src.act_w = 32;
-	task.dst.act_w = 32;
-	task.dst.x_offset = 32;
-	task_imports.src.yrgb = y;
-	task_imports.dst.yrgb = y;
-	rk_rga_task_use_import_identities(&task, &task_imports);
-	KUNIT_EXPECT_TRUE(test, rk_rga_in_place_bitblt_allowed(&task));
+	/* One import named in two ways is one surface. */
+	req.src = rk_rga_kunit_img(0x1000, RK_RGA_FORMAT_RGBA_8888, 64, 64);
+	req.dst = rk_rga_kunit_img(0x2000, RK_RGA_FORMAT_RGBA_8888, 64, 64);
+	req.src.act_w = 32;
+	req.dst.act_w = 32;
+	req.dst.x_offset = 32;
+	task->planes[RK_RGA_IMAGE_SRC][0] = &fixture[0];
+	task->planes[RK_RGA_IMAGE_DST][0] = &fixture[0];
+	rk_rga_task_use_import_identities(&req, task);
+	KUNIT_EXPECT_TRUE(test, rk_rga_same_surface_and_size(&req.src,
+							     &req.dst));
+	KUNIT_EXPECT_TRUE(test, rk_rga_in_place_bitblt_allowed(&req));
+	req.dst.x_offset = 16;
+	KUNIT_EXPECT_FALSE(test, rk_rga_in_place_bitblt_allowed(&req));
 
 	/*
-	 * Scheduling derives presence and aliasing from import identities:
-	 * unused pattern geometry stays absent, while a pattern mapped at
-	 * IOVA zero remains present.
+	 * Two imports are two, although both addresses are zero.  128 wide:
+	 * RGA3 takes no window below 68 pixels.
 	 */
-	task.render_mode = RK_RGA_RENDER_BITBLT;
-	/* 128 wide: at/above RGA3's declared 68-pixel minimum window. */
-	task.src = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 128, 64);
-	task.dst = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 128, 64);
-	task.pat = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 128, 64);
-	task_imports.src.yrgb = y;
-	task_imports.dst.yrgb = dst;
-	task_imports.pat.yrgb = NULL;
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(job, 0, &engines), 0);
+	req.src = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 128, 64);
+	req.dst = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 128, 64);
+	task->planes[RK_RGA_IMAGE_DST][0] = &fixture[1];
+	/* The task does not use the pattern, but its geometry is filled in. */
+	req.pat = rk_rga_kunit_img(0x3000, RK_RGA_FORMAT_RGBA_8888, 128, 64);
+	rk_rga_task_use_import_identities(&req, task);
+	KUNIT_EXPECT_FALSE(test, rk_rga_same_surface_and_size(&req.src,
+							      &req.dst));
+	KUNIT_EXPECT_FALSE(test, rk_rga_img_has_addr(&req.pat));
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_NE(test, engines, 0U);
 
-	task_imports.pat.yrgb = pat;
-	task.bsfilter_flag = 1;
-	task.alpha_rop_flag = BIT(0) | BIT(3) | BIT(4) | BIT(9);
-	task.PD_mode = RK_RGA_ALPHA_BLEND_SRC_OVER;
-	task.feature.global_alpha_en = true;
-	task.fg_global_alpha = 0xff;
-	task.bg_global_alpha = 0xff;
-	job->import_count = 3;
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_engines(job, 0, &engines), 0);
+	/* It counts as soon as it has an import, also with address zero. */
+	req.pat.yrgb_addr = 0;
+	task->planes[RK_RGA_IMAGE_PAT][0] = &fixture[2];
+	rk_rga_task_use_import_identities(&req, task);
+	req.bsfilter_flag = 1;
+	req.alpha_rop_flag = BIT(0) | BIT(3) | BIT(4) | BIT(9);
+	req.PD_mode = RK_RGA_ALPHA_BLEND_SRC_OVER;
+	req.feature.global_alpha_en = true;
+	req.fg_global_alpha = 0xff;
+	req.bg_global_alpha = 0xff;
+	KUNIT_ASSERT_EQ(test, rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_TRUE(test, engines & RK_RGA_CORE_RGA3_MASK);
 }
 
@@ -695,45 +682,41 @@ static void rk_rga_task_import_alias_kunit(struct kunit *test)
 	struct rk_rga_import c = {
 		.type = RK_RGA_IMPORT_USERPTR,
 	};
-	struct rk_rga_task_imports imports = {
-		.src = {
-			.yrgb = &a,
-			.uv = &b,
-		},
-		.dst = {
-			.yrgb = &c,
-			.uv = &b,
-		},
-	};
-	struct rga_req task = {
+	struct rga_req req = {
 		.render_mode = RK_RGA_RENDER_BITBLT,
 	};
+	struct rk_rga_task task = {
+		.req = &req,
+		.planes = {
+			[RK_RGA_IMAGE_SRC] = { &a, &b },
+			[RK_RGA_IMAGE_DST] = { &c, &b },
+		},
+	};
+	struct rk_rga_import **src = task.planes[RK_RGA_IMAGE_SRC];
+	struct rk_rga_import **dst = task.planes[RK_RGA_IMAGE_DST];
+	struct rk_rga_import **pat = task.planes[RK_RGA_IMAGE_PAT];
 
 	object_a = kunit_kzalloc(test, sizeof(*object_a), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, object_a);
 	object_b = kunit_kzalloc(test, sizeof(*object_b), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, object_b);
 
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_task_import_aliases(&task, &imports),
+	KUNIT_EXPECT_EQ(test, rk_rga_validate_task_import_aliases(&task),
 			-EOPNOTSUPP);
 
-	imports.dst = imports.src;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_task_import_aliases(&task, &imports), 0);
+	dst[0] = &a;
+	KUNIT_EXPECT_EQ(test, rk_rga_validate_task_import_aliases(&task), 0);
 
-	imports.src.yrgb = &c;
-	imports.src.uv = NULL;
-	imports.pat.yrgb = &a;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_task_import_aliases(&task, &imports),
+	src[0] = &c;
+	src[1] = NULL;
+	pat[0] = &a;
+	KUNIT_EXPECT_EQ(test, rk_rga_validate_task_import_aliases(&task),
 			-EOPNOTSUPP);
 
-	imports.pat.yrgb = NULL;
-	imports.dst.yrgb = &c;
-	imports.dst.uv = &a;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_task_import_aliases(&task, &imports),
+	pat[0] = NULL;
+	dst[0] = &c;
+	dst[1] = &a;
+	KUNIT_EXPECT_EQ(test, rk_rga_validate_task_import_aliases(&task),
 			-EOPNOTSUPP);
 
 	/* Disjoint device bounces cannot prove distinct outputs won't alias. */
@@ -741,18 +724,16 @@ static void rk_rga_task_import_alias_kunit(struct kunit *test)
 	b.type = RK_RGA_IMPORT_DMABUF;
 	a.dmabuf = object_a;
 	b.dmabuf = object_b;
-	imports.src.yrgb = &c;
-	imports.src.uv = NULL;
-	imports.dst.yrgb = &a;
-	imports.dst.uv = &b;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_task_import_aliases(&task, &imports),
+	src[0] = &c;
+	src[1] = NULL;
+	dst[0] = &a;
+	dst[1] = &b;
+	KUNIT_EXPECT_EQ(test, rk_rga_validate_task_import_aliases(&task),
 			-EOPNOTSUPP);
 
 	/* Duplicated handles canonicalize to one import/copyback identity. */
-	imports.dst.uv = &a;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_task_import_aliases(&task, &imports), 0);
+	dst[1] = &a;
+	KUNIT_EXPECT_EQ(test, rk_rga_validate_task_import_aliases(&task), 0);
 }
 
 static void rk_rga_direct_import_reuse_kunit(struct kunit *test)
@@ -762,9 +743,8 @@ static void rk_rga_direct_import_reuse_kunit(struct kunit *test)
 		.size = 64 * 64 * 4,
 	};
 	struct rk_rga_import *imports[2] = {};
-	struct rk_rga_task_imports planes = {};
 	struct rk_rga_session session = {};
-	struct rga_req task = {
+	struct rga_req req = {
 		.render_mode = RK_RGA_RENDER_BITBLT,
 		.src = {
 			.yrgb_addr = 1,
@@ -784,6 +764,7 @@ static void rk_rga_direct_import_reuse_kunit(struct kunit *test)
 			.vir_h = 64,
 		},
 	};
+	struct rk_rga_task task = { .req = &req };
 	u32 import_count = 0;
 
 	refcount_set(&import.refs, 1);
@@ -793,27 +774,27 @@ static void rk_rga_direct_import_reuse_kunit(struct kunit *test)
 			1);
 	KUNIT_ASSERT_EQ(test,
 			rk_rga_resolve_img_handles_locked(&session,
-							  &task.src,
+							  &req.src,
 							  imports,
 							  &import_count,
-							  &planes.src),
+							  task.planes[RK_RGA_IMAGE_SRC]),
 			0);
 	KUNIT_ASSERT_EQ(test,
 			rk_rga_resolve_img_handles_locked(&session,
-							  &task.dst,
+							  &req.dst,
 							  imports,
 							  &import_count,
-							  &planes.dst),
+							  task.planes[RK_RGA_IMAGE_DST]),
 			0);
 	KUNIT_EXPECT_EQ(test, import_count, 2U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import.refs), 3);
-	KUNIT_EXPECT_PTR_EQ(test, planes.src.yrgb, &import);
-	KUNIT_EXPECT_PTR_EQ(test, planes.dst.yrgb, &import);
-	rk_rga_task_use_import_identities(&task, &planes);
-	KUNIT_EXPECT_FALSE(test, rk_rga_in_place_bitblt_allowed(&task));
+	KUNIT_EXPECT_PTR_EQ(test, task.planes[RK_RGA_IMAGE_SRC][0], &import);
+	KUNIT_EXPECT_PTR_EQ(test, task.planes[RK_RGA_IMAGE_DST][0], &import);
+	rk_rga_task_use_import_identities(&req, &task);
+	KUNIT_EXPECT_FALSE(test, rk_rga_in_place_bitblt_allowed(&req));
 
-	task.dst.x_offset = 32;
-	KUNIT_EXPECT_TRUE(test, rk_rga_in_place_bitblt_allowed(&task));
+	req.dst.x_offset = 32;
+	KUNIT_EXPECT_TRUE(test, rk_rga_in_place_bitblt_allowed(&req));
 
 	/* Drop both uses without freeing stack data. */
 	refcount_dec(&import.refs);
@@ -821,16 +802,16 @@ static void rk_rga_direct_import_reuse_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&import.refs), 1);
 
 	import.size--;
-	task.src.yrgb_addr = 1;
-	task.src.uv_addr = 0;
+	req.src.yrgb_addr = 1;
+	req.src.uv_addr = 0;
 	import_count = 0;
 	memset(imports, 0, sizeof(imports));
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_resolve_img_handles_locked(&session,
-							  &task.src,
+							  &req.src,
 							  imports,
 							  &import_count,
-							  &planes.src),
+							  task.planes[RK_RGA_IMAGE_SRC]),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, import_count, 0U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import.refs), 1);
@@ -908,7 +889,7 @@ static struct kunit_case rk_rga_resolve_test_cases[] = {
 	KUNIT_CASE(rk_rga_explicit_plane_dmabuf_alias_kunit),
 	KUNIT_CASE(rk_rga_explicit_plane_userptr_alias_kunit),
 	KUNIT_CASE(rk_rga_explicit_plane_distinct_kunit),
-	KUNIT_CASE(rk_rga_zero_iova_import_binding_kunit),
+	KUNIT_CASE(rk_rga_import_identity_kunit),
 	KUNIT_CASE(rk_rga_task_import_alias_kunit),
 	KUNIT_CASE(rk_rga_direct_import_reuse_kunit),
 	KUNIT_CASE(rk_rga_direct_rotate_preswapped_dst_kunit),

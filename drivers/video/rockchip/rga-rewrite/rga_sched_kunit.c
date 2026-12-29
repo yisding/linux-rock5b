@@ -230,7 +230,7 @@ static void rk_rga2_envelope_backend_mask_kunit(struct kunit *test)
 static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	struct kunit *test)
 {
-	struct rga_req task = {
+	struct rga_req req = {
 		.render_mode = RK_RGA_RENDER_BITBLT,
 		.src = rk_rga_kunit_img(0, RK_RGA_FORMAT_YCBCR_420_SP, 320, 240),
 		.dst = rk_rga_kunit_img(0, RK_RGA_FORMAT_YCBCR_420_SP, 320, 240),
@@ -242,14 +242,19 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	struct rk_rga_import dst = {
 		.type = RK_RGA_IMPORT_DMABUF,
 	};
-	struct rk_rga_task_imports task_imports = {
-		.src = { .yrgb = &src, .uv = &src },
-		.dst = { .yrgb = &dst, .uv = &dst },
-	};
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1, 2);
+	struct rk_rga_import **src_planes =
+		job->tasks[0].planes[RK_RGA_IMAGE_SRC];
+	struct rk_rga_import **dst_planes =
+		job->tasks[0].planes[RK_RGA_IMAGE_DST];
 	u32 engines;
 
-	job->task_imports = &task_imports;
+	src_planes[0] = &src;
+	src_planes[1] = &src;
+	dst_planes[0] = &dst;
+	dst_planes[1] = &dst;
+	rk_rga_task_use_import_identities(&req, &job->tasks[0]);
+
 	/* A 16-byte aligned USERPTR source may run on either engine. */
 	KUNIT_ASSERT_EQ(test,
 			rk_rga_kunit_task_engines(job, 0, &engines), 0);
@@ -286,10 +291,11 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	KUNIT_EXPECT_TRUE(test, engines & RK_RGA_CORE_RGA3_MASK);
 
 	/* RGBA on RGA2 needs a 4-byte aligned base. */
-	task.src.format = RK_RGA_FORMAT_RGBA_8888;
-	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
-	task_imports.src.uv = NULL;
-	task_imports.dst.uv = NULL;
+	req.src.format = RK_RGA_FORMAT_RGBA_8888;
+	req.dst.format = RK_RGA_FORMAT_RGBA_8888;
+	src_planes[1] = NULL;
+	dst_planes[1] = NULL;
+	rk_rga_task_use_import_identities(&req, &job->tasks[0]);
 	src.page_offset = 0x4c4;
 	KUNIT_ASSERT_EQ(test,
 			rk_rga_kunit_task_engines(job, 0, &engines), 0);
@@ -300,12 +306,13 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	KUNIT_EXPECT_TRUE(test, engines & RK_RGA_CORE_RGA3_MASK);
 
 	/* A task pinned to RGA3 keeps it and is refused at map time. */
-	task.src.format = RK_RGA_FORMAT_YCBCR_420_SP;
-	task.dst.format = RK_RGA_FORMAT_YCBCR_420_SP;
-	task_imports.src.uv = &src;
-	task_imports.dst.uv = &dst;
+	req.src.format = RK_RGA_FORMAT_YCBCR_420_SP;
+	req.dst.format = RK_RGA_FORMAT_YCBCR_420_SP;
+	src_planes[1] = &src;
+	dst_planes[1] = &dst;
+	rk_rga_task_use_import_identities(&req, &job->tasks[0]);
 	src.page_offset = 0x4c8;
-	task.core = RK_RGA_CORE_RGA3_MASK;
+	req.core = RK_RGA_CORE_RGA3_MASK;
 	KUNIT_ASSERT_EQ(test,
 			rk_rga_kunit_task_engines(job, 0, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, (u32)RK_RGA_CORE_RGA3_MASK);
@@ -560,22 +567,13 @@ static void rk_rga_pending_multitask_core_mask_kunit(struct kunit *test)
 					  RK_RGA_FORMAT_BGRA_8888),
 		rk_rga_fill_task(BIT(2)),
 	};
-	struct rk_rga_task_imports *task_imports;
 	struct rk_rga_job *job;
 
 	job = rk_rga_kunit_job(test, tasks, ARRAY_SIZE(tasks), 0);
-	task_imports = kunit_kcalloc(test, ARRAY_SIZE(tasks),
-				     sizeof(*task_imports), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, task_imports);
 
 	/* The first task can use RGA3/core0; the later fill still needs RGA2. */
 	tasks[0].core = BIT(0);
-	for (u32 i = 0; i < ARRAY_SIZE(tasks); i++)
-		KUNIT_ASSERT_EQ(test,
-				rk_rga_task_find_cores(job, i,
-						       &task_imports[i].core_mask),
-				0);
-	job->task_imports = task_imports;
+	KUNIT_ASSERT_EQ(test, rk_rga_job_validate_tasks(job), 0);
 	KUNIT_EXPECT_FALSE(test, rk_rga_job_can_finish_on(job, BIT(0)));
 	KUNIT_EXPECT_TRUE(test, rk_rga_job_can_finish_on(job, BIT(0) | BIT(2)));
 
@@ -584,14 +582,14 @@ static void rk_rga_pending_multitask_core_mask_kunit(struct kunit *test)
 
 	/* RGA2 could not map the fill, which RGA3 cannot run either. */
 	job->current_task = 1;
-	rk_rga_job_exclude_rga2(job);
-	KUNIT_EXPECT_EQ(test, task_imports[0].core_mask, BIT(0));
-	KUNIT_EXPECT_EQ(test, task_imports[1].core_mask, 0U);
+	rk_rga_run_exclude_rga2(job->run);
+	KUNIT_EXPECT_EQ(test, job->tasks[0].core_mask, BIT(0));
+	KUNIT_EXPECT_EQ(test, job->tasks[1].core_mask, 0U);
 
 	/* A bad later task keeps the first one from running, too. */
 	tasks[1].core = BIT(0);
 	KUNIT_EXPECT_EQ(test, rk_rga_job_validate_tasks(job), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, task_imports[0].core_mask, 0U);
+	KUNIT_EXPECT_EQ(test, job->tasks[0].core_mask, 0U);
 }
 
 static void rk_rga_mixed_task_engine_kunit(struct kunit *test)
@@ -644,8 +642,7 @@ static void rk_rga_mixed_task_core_handoff_kunit(struct kunit *test)
 	/* With the two requests it is too big for the stack. */
 	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job);
-	job->tasks = tasks;
-	job->task_count = ARRAY_SIZE(tasks);
+	rk_rga_kunit_set_tasks(test, job, tasks, ARRAY_SIZE(tasks));
 	job->import_count = 2;
 
 	rga3 = rk_rga_kunit_alloc_hw(test);

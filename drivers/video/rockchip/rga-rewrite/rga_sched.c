@@ -116,26 +116,25 @@ u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
 VISIBLE_IF_KUNIT int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,
 					    u32 *core_mask)
 {
+	const struct rk_rga_task *task = &job->tasks[task_index];
+	const struct rga_req *req = task->req;
 	union rk_rga_profile profile;
-	struct rga_req validation_task;
-	const struct rga_req *task;
 	int rga3_ret = -EOPNOTSUPP;
 	int rga2_ret = -EOPNOTSUPP;
 	u32 allowed;
 	int ret;
 
-	task = rk_rga_job_validation_task(job, task_index, &validation_task);
-	ret = rk_rga_task_validate_ignored_semantics(task);
+	ret = rk_rga_task_validate_ignored_semantics(req);
 	if (ret)
 		return ret;
-	if (task->core & ~RK_RGA_CORE_MASK)
+	if (req->core & ~RK_RGA_CORE_MASK)
 		return -EINVAL;
 
-	allowed = task->core ?: RK_RGA_CORE_MASK;
+	allowed = req->core ?: RK_RGA_CORE_MASK;
 	if (allowed & RK_RGA_CORE_RGA3_MASK)
-		rga3_ret = rk_rga3_engine.validate(task, &profile);
+		rga3_ret = rk_rga3_engine.validate(req, &profile);
 	if (allowed & RK_RGA_CORE_RGA2_MASK)
-		rga2_ret = rk_rga2_engine.validate(task, &profile);
+		rga2_ret = rk_rga2_engine.validate(req, &profile);
 	if (rga3_ret && rga2_ret) {
 		ret = rga3_ret != -EOPNOTSUPP ? rga3_ret : rga2_ret;
 		/*
@@ -158,8 +157,8 @@ VISIBLE_IF_KUNIT int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_ind
 	 * map time.
 	 */
 	if (!rga3_ret && !rga2_ret &&
-	    rk_rga_task_rga3_misaligned(job, task_index) &&
-	    rk_rga2_task_bases_aligned(job, task, task_index))
+	    rk_rga_task_rga3_misaligned(task) &&
+	    rk_rga2_task_bases_aligned(task))
 		rga3_ret = -EOPNOTSUPP;
 
 	if (rga3_ret)
@@ -176,11 +175,10 @@ int rk_rga_job_validate_tasks(struct rk_rga_job *job)
 	int ret;
 
 	for (u32 i = 0; i < job->task_count; i++) {
-		ret = rk_rga_task_find_cores(job, i,
-					     &job->task_imports[i].core_mask);
+		ret = rk_rga_task_find_cores(job, i, &job->tasks[i].core_mask);
 		if (ret) {
 			/* With no core for its first task, the job never starts. */
-			job->task_imports[0].core_mask = 0;
+			job->tasks[0].core_mask = 0;
 			return ret;
 		}
 	}
@@ -195,7 +193,7 @@ static struct rk_rga_hw *rk_rga_hw_get_for_job(struct rk_rga_job *job)
 
 	mutex_lock(&rga->hw_lock);
 	hw = rk_rga_find_best_hw(&rga->hw_list,
-				 job->task_imports[job->current_task].core_mask,
+				 job->tasks[job->current_task].core_mask,
 				 rga->core_select_seq);
 	if (hw) {
 		refcount_inc(&hw->refs);
@@ -272,7 +270,7 @@ void rk_rga_sched_dispatch(struct rk_rga_hw *hw)
 
 		/* The failed mapping took RGA2 out of the task's core mask. */
 		if (ret == -EIO &&
-		    !(job->task_imports[job->current_task].core_mask &
+		    !(job->tasks[job->current_task].core_mask &
 		      hw->core_mask)) {
 			dispatch_session = READ_ONCE(job->session);
 			if (dispatch_session &&

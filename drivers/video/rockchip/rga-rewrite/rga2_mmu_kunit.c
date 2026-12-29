@@ -92,10 +92,7 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 		{ .import = &uv, .sgt = &uv_sgt },
 	};
 	struct rk_rga_job *job;
-	struct rk_rga_img_imports imports = {
-		.yrgb = &y,
-		.uv = &uv,
-	};
+	struct rk_rga_import *planes[RK_RGA_PLANES] = { &y, &uv };
 	struct rk_rga_img_layout layout = {
 		.yrgb_size = PAGE_SIZE,
 		.uv_size = PAGE_SIZE / 2,
@@ -125,7 +122,7 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 	sg_dma_len(&uv_sg) = PAGE_SIZE / 2;
 
 	KUNIT_ASSERT_EQ(test,
-			rk_rga2_mmu_fill_img(job, &img, &imports, &layout,
+			rk_rga2_mmu_fill_img(job, &img, planes, &layout,
 					     hw, page_table,
 					     ARRAY_SIZE(page_table),
 					     &page_count),
