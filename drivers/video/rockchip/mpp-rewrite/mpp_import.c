@@ -3,7 +3,8 @@
  * dma-buf imports: file descriptor to device address, cached per session.
  *
  * Locking: session->lock protects the cache; explicit_map_lock the explicit mappings.
- * Does not: know which registers carry addresses.
+ * Does not: know which registers carry addresses.  rk_mpp_job_iova_at_offset()
+ * knows the one that may point just behind its buffer.
  */
 
 #include <kunit/visibility.h>

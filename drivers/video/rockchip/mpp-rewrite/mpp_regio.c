@@ -2,7 +2,8 @@
 /*
  * Moving a validated register image to the core, and results back.
  *
- * Locking: the caller holds run_lock and the core is powered.
+ * Locking: to reach registers the caller holds run_lock and the core is powered.
+ * The functions that only check a job or move its results need neither.
  * Does not: change the image, or start the core.
  */
 

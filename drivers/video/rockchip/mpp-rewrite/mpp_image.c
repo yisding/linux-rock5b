@@ -3,7 +3,8 @@
  * A job's private register image: copying it in, replacing file descriptors with
  * addresses, offsets and row buffers. Memory only.
  *
- * Locking: none; one task owns the image until the job is queued, then it is read-only.
+ * Locking: one task owns the image until the job is queued, then it is read-only.
+ * What the session keeps, row buffers and imports, is under session->lock.
  * Does not: touch registers (mpp_regio.c).
  */
 
