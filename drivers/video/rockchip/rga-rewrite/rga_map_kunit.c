@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
+#include <linux/dma-map-ops.h>
 #include <linux/swiotlb.h>
 
 /*
@@ -529,67 +530,159 @@ static void rk_rga_map_guard_kunit(struct kunit *test)
 	rk_rga_import_put(dst);
 }
 
+/* Where the engine finds byte @at of user memory. */
+static u8 *rk_rga_kunit_engine_byte(const struct rk_rga_mapping *map, size_t at)
+{
+	struct scatterlist *sg;
+	unsigned int i;
+
+	/* Without an IOMMU a DMA address is a physical one. */
+	for_each_sgtable_dma_sg(map->sgt, sg, i) {
+		if (at < sg_dma_len(sg))
+			return phys_to_virt(sg_dma_address(sg) + at);
+		at -= sg_dma_len(sg);
+	}
+
+	return NULL;
+}
+
+struct rk_rga_kunit_user_memory {
+	const char *name;
+	const struct rk_rga_engine *engine;
+	u32 size;
+	bool bounce;	/* the DMA API copies what the device cannot reach */
+};
+
 /*
  * What the engine writes reaches the user.  What the CPU wrote meanwhile into
- * the same cache lines, before the buffer and in a part of it that the engine
+ * the same cache lines, around the buffer and in a part of it that the engine
  * left alone, is not undone.
  */
-static void rk_rga_user_memory_kunit(struct kunit *test)
+static void rk_rga_kunit_user_memory(struct kunit *test,
+				     const struct rk_rga_kunit_user_memory *c)
 {
+	static struct io_tlb_mem bounce;
 	struct rk_rga_kunit_buf src_buf = {
 		.page = { RK_RGA_KUNIT_SRC, RK_RGA_KUNIT_SRC + PAGE_SIZE },
 	};
 	struct rga_req req = {
 		.render_mode = RK_RGA_RENDER_BITBLT,
 		.src = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 512, 1),
-		.dst = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 512, 1),
+		.dst = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, c->size / 4,
+					1),
 	};
-	struct rk_rga_hw *hw = rk_rga_kunit_map_hw(test, &rk_rga3_engine);
-	const u32 offset = 16, written = SZ_1K, size = SZ_2K;
+	struct rk_rga_hw *hw = rk_rga_kunit_map_hw(test, c->engine);
+	const u32 offset = 16, first = SZ_1K, last = 100, end = offset + c->size;
+	const size_t all = PAGE_ALIGN(end);
 	struct rk_rga_import *src, *dst;
+	struct rk_rga_mapping *map;
+	struct page *own[4] = {};
 	struct rk_rga_run *run;
+	struct scatterlist *sg;
 	u8 __user *user;
-	u8 *engine;
+	unsigned int n;
+	u32 wrong = 0;
 	u8 *seen;
+	u8 *want;
 
-	seen = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+	if (c->bounce) {
+		bounce = *hw->dev->dma_io_tlb_mem;
+		bounce.force_bounce = true;
+		hw->dev->dma_io_tlb_mem = &bounce;
+	}
+	seen = kunit_kmalloc(test, all, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, seen);
-	memset(seen, 0xa5, PAGE_SIZE);
+	want = kunit_kmalloc(test, all, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, want);
+	memset(want, 0xa5, all);
 	src = rk_rga_kunit_import_buf(test, hw->rga, &src_buf);
-	dst = rk_rga_kunit_import_user(test, hw->rga, offset, size, &user);
-	KUNIT_ASSERT_EQ(test, copy_to_user(user, seen, PAGE_SIZE), 0UL);
+	dst = rk_rga_kunit_import_user(test, hw->rga, offset, c->size, &user);
+	KUNIT_ASSERT_EQ(test, copy_to_user(user, want, all), 0UL);
 	run = rk_rga_kunit_map_run(test, hw, &req, src, dst);
+	map = &run->mem.maps[1];
 
 	mutex_lock(&hw->run_lock);
-	KUNIT_EXPECT_EQ(test, rk_rga_run_map(hw, run), 0);
+	/* Until the engine gets the pages, there is nothing to copy back. */
+	KUNIT_ASSERT_EQ(test, rk_rga_run_map(hw, run), 0);
+	memset(want + c->size / 2, 0x44, SZ_1K);
+	KUNIT_ASSERT_EQ(test, copy_to_user(user, want, all), 0UL);
+	rk_rga_run_unmap(hw, run);
+	KUNIT_ASSERT_EQ(test, copy_from_user(seen, user, all), 0UL);
+	KUNIT_EXPECT_EQ_MSG(test, memcmp(seen, want, all), 0, "%s", c->name);
+
+	rk_rga_run_init_plan(run);
+	KUNIT_ASSERT_EQ(test, rk_rga_run_map(hw, run), 0);
 	rk_rga_run_to_device(hw, run);
 	KUNIT_EXPECT_TRUE(test, run->mem.on_device);
-	/* Without an IOMMU this is where the engine would find it. */
-	engine = phys_to_virt(run->plan.req.dst.yrgb_addr);
-	KUNIT_EXPECT_EQ(test, offset_in_page(engine), (unsigned long)offset);
-	KUNIT_EXPECT_NULL(test, memchr_inv(engine, 0xa5, size));
-	/* It sees nothing of the rest of the page. */
-	KUNIT_EXPECT_NULL(test, memchr_inv(engine - offset, 0, offset));
-	memset(engine, 0x3c, written);
+	for (u32 i = 0; i < c->size; i++)
+		wrong += *rk_rga_kunit_engine_byte(map, i) != want[offset + i];
+	KUNIT_EXPECT_EQ_MSG(test, wrong, 0U, "%s", c->name);
+	if (!c->bounce) {
+		/* It sees nothing of the rest of the first and last page. */
+		KUNIT_EXPECT_NULL(test,
+				  memchr_inv(rk_rga_kunit_engine_byte(map, 0) -
+					     offset, 0, offset));
+		KUNIT_EXPECT_NULL(test,
+				  memchr_inv(rk_rga_kunit_engine_byte(map, c->size - 1) + 1,
+					     0, all - end));
+	}
+	for (u32 i = 0; i < c->size; i++) {
+		if (i >= first && i < c->size - last)
+			continue;
+		*rk_rga_kunit_engine_byte(map, i) = 0x3c;
+		want[offset + i] = 0x3c;
+	}
 	/* An engine writes to memory, not to a cache. */
-	dma_sync_single_for_device(hw->dev, run->plan.req.dst.yrgb_addr, size,
-				   DMA_TO_DEVICE);
+	for_each_sgtable_dma_sg(map->sgt, sg, n)
+		arch_sync_dma_for_device(sg_dma_address(sg), sg_dma_len(sg),
+					 DMA_TO_DEVICE);
+	want[offset - 1] = 0x11;
+	want[offset + first] = 0x22;
+	want[end] = 0x33;
 	KUNIT_EXPECT_EQ(test, put_user(0x11, user + offset - 1), 0);
-	KUNIT_EXPECT_EQ(test, put_user(0x22, user + offset + written), 0);
+	KUNIT_EXPECT_EQ(test, put_user(0x22, user + offset + first), 0);
+	KUNIT_EXPECT_EQ(test, put_user(0x33, user + end), 0);
+
+	/* Hold the driver's own pages to see that it lets go of them. */
+	n = 0;
+	for (u32 i = 0; i < map->view->shadow_count; i++) {
+		own[n++] = map->view->shadows[i].shadow;
+		own[n++] = map->view->shadows[i].before;
+	}
+	for (u32 i = 0; i < n; i++)
+		get_page(own[i]);
 	rk_rga_run_unmap(hw, run);
 	mutex_unlock(&hw->run_lock);
+	KUNIT_EXPECT_GE(test, n, 2U);
+	for (u32 i = 0; i < n; i++) {
+		KUNIT_EXPECT_EQ(test, page_ref_count(own[i]), 1);
+		put_page(own[i]);
+	}
 
 	KUNIT_EXPECT_FALSE(test, run->mem.on_device);
-	KUNIT_EXPECT_EQ(test, copy_from_user(seen, user, PAGE_SIZE), 0UL);
-	KUNIT_EXPECT_NULL(test, memchr_inv(seen, 0xa5, offset - 1));
-	KUNIT_EXPECT_EQ(test, seen[offset - 1], (u8)0x11);
-	KUNIT_EXPECT_NULL(test, memchr_inv(seen + offset, 0x3c, written));
-	KUNIT_EXPECT_EQ(test, seen[offset + written], (u8)0x22);
-	KUNIT_EXPECT_NULL(test, memchr_inv(seen + offset + written + 1, 0xa5,
-					   PAGE_SIZE - offset - written - 1));
+	KUNIT_EXPECT_EQ(test, copy_from_user(seen, user, all), 0UL);
+	KUNIT_EXPECT_EQ_MSG(test, memcmp(seen, want, all), 0, "%s", c->name);
 
 	rk_rga_import_put(src);
 	rk_rga_import_put(dst);
+}
+
+static void rk_rga_user_memory_kunit(struct kunit *test)
+{
+	static const struct rk_rga_kunit_user_memory cases[] = {
+		{ "one page", &rk_rga3_engine, SZ_2K },
+		{ "one page, bounced", &rk_rga3_engine, SZ_2K, true },
+		{ "three pages", &rk_rga2_engine, 2 * PAGE_SIZE + SZ_2K },
+		{ "three pages, bounced", &rk_rga2_engine,
+		  2 * PAGE_SIZE + SZ_2K, true },
+	};
+
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		/* A pool that can grow is a list, which has no simple copy. */
+		if (cases[i].bounce && IS_ENABLED(CONFIG_SWIOTLB_DYNAMIC))
+			continue;
+		rk_rga_kunit_user_memory(test, &cases[i]);
+	}
 }
 
 static struct kunit_case rk_rga_map_test_cases[] = {
