@@ -1258,6 +1258,37 @@ static void rk_mpp_hard_ccu_start_kunit(struct kunit *test)
 	}
 }
 
+/* A core that comes while a chain runs is not held, so that chain does not use it. */
+static void rk_mpp_hard_ccu_late_core_kunit(struct kunit *test)
+{
+	const struct rk_mpp_end timeout = {
+		.reason = RK_MPP_END_TIMEOUT, .result = -ETIMEDOUT,
+	};
+	const struct rk_mpp_end end = {
+		.reason = RK_MPP_END_SHUTDOWN, .result = -ESHUTDOWN,
+	};
+	struct rk_mpp_kunit_chain *chain = rk_mpp_kunit_alloc_chain(test);
+	struct rk_mpp_hw **cores = chain->cores;
+
+	cores[1]->admit.online = false;
+	rk_mpp_kunit_start_chain_job(test, chain, 0);
+	cores[1]->admit.online = true;
+	rk_mpp_kunit_start_chain_job(test, chain, 1);
+
+	/* The second job inherits what is held, and is sent again. */
+	scoped_guard(spinlock_irq, &cores[0]->slot->lock)
+		cores[0]->slot->deadline = jiffies;
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(cores[0], &timeout), 0);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(cores[1], chain->jobs[1]));
+	KUNIT_EXPECT_EQ(test, chain->jobs[1]->rkvdec2.hold.count, 1U);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_ccu_reg(chain, RK_MPP_RKVDEC_CCU_CORE_WORK_BASE),
+			0x10001U);
+
+	KUNIT_EXPECT_EQ(test, chain->ccu->group_ops->leave(chain->ccu, &end), 0);
+	KUNIT_EXPECT_EQ(test, chain->jobs[1]->result, -ESHUTDOWN);
+}
+
 /**
  * struct rk_mpp_kunit_chain_case - something ends the first job of a chain
  * @name: for the log
@@ -1599,6 +1630,7 @@ static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE(rk_mpp_cluster_reset_group_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_resend_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_start_kunit),
+	KUNIT_CASE(rk_mpp_hard_ccu_late_core_kunit),
 	KUNIT_CASE_PARAM(rk_mpp_hard_ccu_end_kunit, rk_mpp_kunit_chain_gen_params),
 	KUNIT_CASE(rk_mpp_hard_ccu_wiped_status_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_leave_kunit),

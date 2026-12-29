@@ -77,9 +77,6 @@ static int rk_mpp_hard_ccu_open_windows(struct rk_mpp_job *job)
 	u32 i;
 	int ret;
 
-	if (!hold->count)
-		return -ENODEV;
-
 	for (i = 0; i < hold->count; i++) {
 		ret = rk_mpp_hw_open_window(hold->cores[i], 0);
 		if (ret)
@@ -453,17 +450,13 @@ rk_mpp_rkvdec2_write_ccu_doorbell(struct rk_mpp_job *job,
 /* Choose which cores may decode @job. */
 VISIBLE_IF_KUNIT int rk_mpp_hard_ccu_pick_cores(struct rk_mpp_job *job)
 {
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
-	u32 core_work;
+	u32 *core_work = &job->rkvdec2.hard.core_work;
 	int ret;
 
 	ret = rk_mpp_rkvdec2_ccu_core_mask(job->session->srv, job->rkvdec2.ccu,
-					   hw, &core_work);
-	if (ret)
-		return ret;
-	job->rkvdec2.hard.core_work = core_work ?: hw->core_mask;
+					   rk_mpp_job_hw(job), core_work);
 
-	return job->rkvdec2.hard.core_work ? 0 : -ENODEV;
+	return ret ?: *core_work ? 0 : -ENODEV;
 }
 
 VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job)
@@ -508,8 +501,8 @@ static void rk_mpp_hard_ccu_configure_core(struct rk_mpp_hw *hw)
 /* @job is the first of a chain: turn on and set up all that may work for it. */
 static int rk_mpp_hard_ccu_configure_chain(struct rk_mpp_job *job)
 {
-	const struct rk_mpp_hard_ccu_job *hard = &job->rkvdec2.hard;
 	const struct rk_mpp_core_hold *hold = &job->rkvdec2.hold;
+	struct rk_mpp_hard_ccu_job *hard = &job->rkvdec2.hard;
 	void __iomem *regs = job->rkvdec2.ccu->regs[0];
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	u32 i;
@@ -520,9 +513,14 @@ static int rk_mpp_hard_ccu_configure_chain(struct rk_mpp_job *job)
 		if (ret)
 			return ret;
 	}
+	if (!hold->count)
+		return -ENODEV;
 
 	rk_mpp_hard_ccu_configure_core(hw);
+	/* Cores come and go.  The coordinator must not use one without power. */
+	hard->core_work = 0;
 	for (i = 0; i < hold->count; i++) {
+		hard->core_work |= hold->cores[i]->core_mask;
 		if (hold->cores[i] != hw)
 			rk_mpp_hard_ccu_configure_core(hold->cores[i]);
 	}
