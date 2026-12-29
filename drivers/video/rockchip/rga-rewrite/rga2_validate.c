@@ -27,17 +27,17 @@
 int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
 				 bool write)
 {
-	struct rk_rga2_format_info info;
+	struct rk_rga2_format fmt;
 	u32 align;
 
 	/* Unknown or refused formats are rejected by the format gates. */
-	if (rk_rga2_format_info(img->format, write, &info))
+	if (rk_rga2_find_format(img->format, write, &fmt))
 		return 0;
 
-	align = is_power_of_2(info.pixel_width) ? info.pixel_width : 1;
-	if (!IS_ALIGNED(img->yrgb_addr, align))
+	align = fmt.info->bits / 8;
+	if (is_power_of_2(align) && !IS_ALIGNED(img->yrgb_addr, align))
 		return -EINVAL;
-	if (info.plane_width && !IS_ALIGNED(img->uv_addr, info.plane_width))
+	if (fmt.info->chroma && !IS_ALIGNED(img->uv_addr, fmt.info->chroma))
 		return -EINVAL;
 
 	return 0;
@@ -72,19 +72,13 @@ static bool rk_rga2_transform_is_identity(const struct rga_req *task)
 	       !transform.turns && !transform.mirror;
 }
 
-static bool rk_rga2_task_uses_y4_lut_dst(const struct rga_req *task)
-{
-	return task->dst.format == RK_RGA_FORMAT_Y4 ||
-	       task->dst.format == RK_RGA_FORMAT_Y8;
-}
-
 VISIBLE_IF_KUNIT bool rk_rga2_dither_flags_allowed(const struct rga_req *task)
 {
 	u16 flags = task->alpha_rop_flag;
 
 	if (rk_rga_format_is_565(task->dst.format))
 		return !(flags & ~RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN);
-	if (!rk_rga2_task_uses_y4_lut_dst(task))
+	if (!rk_rga2_format_uses_lut(task->dst.format))
 		return !flags;
 	if (flags & ~(RK_RGA2_ALPHA_FLAG_ENABLE |
 		      RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN))
@@ -403,16 +397,16 @@ static int rk_rga2_validate_feature(const struct rga_req *task,
 }
 
 static int rk_rga2_validate_image(const struct rga_img_info_t *img,
-				  const struct rk_rga2_format_info *fmt,
+				  const struct rk_rga_format_info *info,
 				  bool write, struct rk_rga_img_layout *layout);
 
 static int
 rk_rga2_validate_fill_csc(const struct rga_req *task,
-			  const struct rk_rga2_format_info *dst_fmt)
+			  const struct rk_rga2_format *dst_fmt)
 {
 	u8 mode = task->yuv2rgb_mode;
 
-	if (!dst_fmt->yuv)
+	if (!(dst_fmt->info->flags & RK_RGA_FMT_YUV))
 		return mode || task->full_csc.flag ? -EOPNOTSUPP : 0;
 	if (!mode)
 		return task->full_csc.flag ? 0 : -EOPNOTSUPP;
@@ -454,16 +448,16 @@ static int rk_rga2_validate_color_fill(const struct rga_req *task,
 	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
 		return -EOPNOTSUPP;
 
-	ret = rk_rga2_format_info(task->dst.format, true, &profile->dst_fmt);
+	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst_fmt);
 	if (ret)
 		return ret;
-	if (profile->dst_fmt.y4_lut)
+	if (rk_rga2_format_uses_lut(task->dst.format))
 		return -EOPNOTSUPP;
 	ret = rk_rga2_validate_fill_csc(task, &profile->dst_fmt);
 	if (ret)
 		return ret;
 
-	return rk_rga2_validate_image(&task->dst, &profile->dst_fmt, true,
+	return rk_rga2_validate_image(&task->dst, profile->dst_fmt.info, true,
 				      &profile->dst_layout);
 }
 
@@ -535,21 +529,18 @@ static int rk_rga2_validate_color_palette(const struct rga_req *task,
 	     task->pat.vir_w < 16 || task->pat.vir_h < 16))
 		return -EOPNOTSUPP;
 
-	ret = rk_rga2_format_info(task->dst.format, true, &profile->dst_fmt);
+	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst_fmt);
 	if (ret)
 		return ret;
-	if (profile->dst_fmt.yuv || profile->dst_fmt.yuv400)
+	if (profile->dst_fmt.info->flags & (RK_RGA_FMT_YUV | RK_RGA_FMT_GREY))
 		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_image(&task->src, &(struct rk_rga2_format_info) {
-		.hw_format = 0xf,
-		.pixel_width = 1,
-		.x_div = 1,
-		.y_div = 1,
-	}, false, &profile->src_layout);
+	ret = rk_rga2_validate_image(&task->src,
+				     rk_rga_format_info(task->src.format),
+				     false, &profile->src_layout);
 	if (ret)
 		return ret;
 
-	return rk_rga2_validate_image(&task->dst, &profile->dst_fmt, true,
+	return rk_rga2_validate_image(&task->dst, profile->dst_fmt.info, true,
 				      &profile->dst_layout);
 }
 
@@ -585,7 +576,7 @@ static int rk_rga2_validate_update_palette(const struct rga_req *task)
 }
 
 static int rk_rga2_validate_image(const struct rga_img_info_t *img,
-				  const struct rk_rga2_format_info *fmt,
+				  const struct rk_rga_format_info *info,
 				  bool write, struct rk_rga_img_layout *layout)
 {
 	u32 width;
@@ -620,11 +611,11 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img,
 		      img->act_h > RK_RGA2_OUTPUT_MAX_SIZE))
 		return -EOPNOTSUPP;
 
-	if (fmt->y4_lut &&
+	if (rk_rga2_format_uses_lut(img->format) &&
 	    ((img->x_offset | img->y_offset | img->act_w | img->act_h |
 	      img->vir_w | img->vir_h) & 0x1))
 		return -EINVAL;
-	if (fmt->y4 && (img->vir_w & 0x7))
+	if (img->format == RK_RGA_FORMAT_Y4 && (img->vir_w & 0x7))
 		return -EINVAL;
 
 	ret = rk_rga_validate_virtual_row_strides(img);
@@ -636,19 +627,18 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img,
 	 * start on a multiple of four; rk_rga2_image_offsets() would round any
 	 * other start down and fetch shifted samples.
 	 */
-	if (fmt->yuv10 && (img->x_offset & 3))
+	if ((info->flags & RK_RGA_FMT_YUV10) && (img->x_offset & 3))
 		return -EINVAL;
 
-	if (fmt->plane_width) {
-		if ((img->x_offset % fmt->x_div) || (img->act_w % fmt->x_div) ||
-		    (img->vir_w % fmt->x_div))
-			return -EINVAL;
-		if ((img->y_offset % fmt->y_div) || (img->act_h % fmt->y_div) ||
-		    (img->vir_h % fmt->y_div))
-			return -EINVAL;
-	}
+	if ((img->x_offset % info->hsub) || (img->act_w % info->hsub) ||
+	    (img->vir_w % info->hsub))
+		return -EINVAL;
+	if ((img->y_offset % info->vsub) || (img->act_h % info->vsub) ||
+	    (img->vir_h % info->vsub))
+		return -EINVAL;
 	/* A packed 4:2:2 macropixel holds two pixels and one chroma pair. */
-	if (fmt->packed_yuv422 && ((img->x_offset | img->act_w) & 1))
+	if ((info->flags & RK_RGA_FMT_PACKED_422) &&
+	    ((img->x_offset | img->act_w) & 1))
 		return -EINVAL;
 
 	return rk_rga_raster_layout(img, 4, layout);
@@ -693,6 +683,39 @@ VISIBLE_IF_KUNIT int rk_rga2_check_scale(const struct rga_req *task)
 					task->interp.verti);
 }
 
+static bool rk_rga2_is_8888_alpha(const struct rk_rga2_format *fmt)
+{
+	return fmt->info->bits == 32 && (fmt->info->flags & RK_RGA_FMT_ALPHA);
+}
+
+/* What a feature, or a destination of grey levels, asks of the formats. */
+static int
+rk_rga2_check_feature_formats(const struct rga_req *task,
+			      const struct rk_rga2_bitblt_profile *profile)
+{
+	u16 src = profile->src_fmt.info->flags;
+	u16 dst = profile->dst_fmt.info->flags;
+
+	if (profile->feature != RK_RGA2_FEATURE_NONE &&
+	    ((src | dst) & RK_RGA_FMT_YUV))
+		return -EOPNOTSUPP;
+	if (profile->feature == RK_RGA2_FEATURE_COLOR_KEY &&
+	    !(src & dst & RK_RGA_FMT_ALPHA))
+		return -EOPNOTSUPP;
+	if (profile->feature == RK_RGA2_FEATURE_OSD &&
+	    (!rk_rga2_is_8888_alpha(&profile->src_fmt) ||
+	     !rk_rga2_is_8888_alpha(&profile->pat_fmt)))
+		return -EOPNOTSUPP;
+	/* No feature reaches a Y4/Y8 destination: none can read one. */
+	if (rk_rga2_format_uses_lut(task->dst.format) &&
+	    (task->dither_mode > 1 || !rk_rga2_transform_is_identity(task) ||
+	     task->src.act_w != task->dst.act_w ||
+	     task->src.act_h != task->dst.act_h))
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
 VISIBLE_IF_KUNIT int
 rk_rga2_validate_bitblt(const struct rga_req *task,
 			struct rk_rga2_bitblt_profile *profile)
@@ -732,28 +755,28 @@ rk_rga2_validate_bitblt(const struct rga_req *task,
 	    task->interp.verti > RK_RGA2_INTERP_AVERAGE)
 		return -EOPNOTSUPP;
 
-	ret = rk_rga2_format_info(task->src.format, false,
+	ret = rk_rga2_find_format(task->src.format, false,
 				  &profile->src_fmt);
 	if (ret)
 		return ret;
-	ret = rk_rga2_format_info(task->dst.format, true,
+	ret = rk_rga2_find_format(task->dst.format, true,
 				  &profile->dst_fmt);
 	if (ret)
 		return ret;
 	if (uses_pat) {
-		ret = rk_rga2_format_info(task->pat.format, false,
+		ret = rk_rga2_find_format(task->pat.format, false,
 					  &profile->pat_fmt);
 		if (ret)
 			return ret;
 	}
-	if (profile->src_fmt.yuv10 &&
+	if ((profile->src_fmt.info->flags & RK_RGA_FMT_YUV10) &&
 	    !rk_rga_img_yuv10_compact(&task->src))
 		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_image(&task->src, &profile->src_fmt, false,
+	ret = rk_rga2_validate_image(&task->src, profile->src_fmt.info, false,
 				     &profile->src_layout);
 	if (ret)
 		return ret;
-	ret = rk_rga2_validate_image(&dst, &profile->dst_fmt, true,
+	ret = rk_rga2_validate_image(&dst, profile->dst_fmt.info, true,
 				     &profile->dst_layout);
 	if (ret)
 		return ret;
@@ -761,30 +784,13 @@ rk_rga2_validate_bitblt(const struct rga_req *task,
 	if (ret)
 		return ret;
 	if (uses_pat) {
-		ret = rk_rga2_validate_image(&task->pat, &profile->pat_fmt,
+		ret = rk_rga2_validate_image(&task->pat, profile->pat_fmt.info,
 					     false, &profile->pat_layout);
 		if (ret)
 			return ret;
 	}
-	if (profile->feature != RK_RGA2_FEATURE_NONE &&
-	    (profile->src_fmt.yuv || profile->dst_fmt.yuv ||
-	     profile->pat_fmt.yuv))
-		return -EOPNOTSUPP;
-	if (profile->feature == RK_RGA2_FEATURE_COLOR_KEY &&
-	    (!profile->src_fmt.alpha || !profile->dst_fmt.alpha))
-		return -EOPNOTSUPP;
-	/* OSD blends 8888 formats with alpha only. */
-	if (profile->feature == RK_RGA2_FEATURE_OSD &&
-	    (!profile->src_fmt.alpha || profile->src_fmt.pixel_width != 4 ||
-	     !profile->pat_fmt.alpha || profile->pat_fmt.pixel_width != 4))
-		return -EOPNOTSUPP;
-	/* No feature reaches a Y4/Y8 destination: none can read one. */
-	if (profile->dst_fmt.y4_lut &&
-	    (task->dither_mode > 1 || !rk_rga2_transform_is_identity(task) ||
-	     task->src.act_w != dst.act_w || task->src.act_h != dst.act_h))
-		return -EOPNOTSUPP;
 
-	return 0;
+	return rk_rga2_check_feature_formats(task, profile);
 }
 
 /* Can RGA2 run @task, and with which profile? */

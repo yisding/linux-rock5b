@@ -10,35 +10,23 @@
 #include <kunit/visibility.h>
 #include "rga2_regs.h"
 
+/* Where in its planes the window of an image begins, in bytes. */
 static void rk_rga2_image_offsets(const struct rga_img_info_t *img,
-				  const struct rk_rga2_format_info *fmt,
+				  const struct rk_rga2_format *fmt,
 				  const struct rk_rga_img_layout *layout,
 				  u32 *y_offset, u32 *uv_offset)
 {
-	u32 x = (u32)img->x_offset * fmt->pixel_width;
-	u32 uv_x;
-
-	if (fmt->y4)
-		x /= 2;
+	const struct rk_rga_format_info *info = fmt->info;
 	/*
-	 * x_offset is a pixel count (ABI.rst) while the row stride is a byte
-	 * stride, so a compact 10-bit raster has to convert.  RGA2 rejects
-	 * incompact 10-bit sources, so yuv10 here always means 10 bits per
-	 * pixel -- the same x_offset * pixel_depth / 8 the BSP applies in
-	 * rga2_reg_info.c.
+	 * x_offset counts pixels even where vir_w counts bytes, and the only
+	 * 10-bit images that get here are compact.
 	 */
-	if (fmt->yuv10)
-		x = x * 10 / 8;
-	*y_offset = img->y_offset * layout->yrgb_stride + x;
+	u32 depth = info->flags & RK_RGA_FMT_YUV10 ? 10 : 8;
 
-	*uv_offset = 0;
-	if (fmt->plane_width) {
-		uv_x = img->x_offset / fmt->x_div * fmt->plane_width;
-		if (fmt->yuv10)
-			uv_x = uv_x * 10 / 8;
-		*uv_offset = img->y_offset / fmt->y_div * layout->uv_stride +
-			     uv_x;
-	}
+	*y_offset = img->y_offset * layout->yrgb_stride +
+		    img->x_offset * info->bits * depth / 64;
+	*uv_offset = img->y_offset / info->vsub * layout->uv_stride +
+		     img->x_offset / info->hsub * info->chroma * depth / 8;
 }
 
 /*
@@ -47,22 +35,21 @@ static void rk_rga2_image_offsets(const struct rga_img_info_t *img,
  */
 VISIBLE_IF_KUNIT void
 rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
-			     const struct rk_rga2_format_info *fmt,
+			     const struct rk_rga2_format *fmt,
 			     const struct rk_rga_transform *transform,
 			     u32 stride, u32 uv_stride,
 			     __u64 *y_addr, __u64 *u_addr, __u64 *v_addr)
 {
 	bool bottom = transform->y_mirror;
 	bool right = transform->x_mirror != transform->rot_90;
-	u32 row_end = (dst->act_w - 1) * fmt->pixel_width;
+	const struct rk_rga_format_info *info = fmt->info;
+	u32 row_end = (dst->act_w - 1) * info->bits / 8;
 	u64 uv = 0;
 
-	if (fmt->y4)
-		row_end = dst->act_w / 2 - 1;
-	else if (fmt->packed_yuv422 || fmt->packed_yuv420)
+	if (info->flags & (RK_RGA_FMT_PACKED_422 | RK_RGA_FMT_PACKED_420))
 		row_end = dst->act_w * 2 - 1;
 
-	if (bottom && fmt->packed_yuv420) {
+	if (bottom && (info->flags & RK_RGA_FMT_PACKED_420)) {
 		/* As in the vendor driver, the last row counts whole pixels. */
 		*y_addr = dst->yrgb_addr + dst->x_offset +
 			  (u64)(dst->y_offset + dst->act_h - 1) * stride;
@@ -73,12 +60,12 @@ rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
 	if (right)
 		*y_addr += row_end;
 
-	if (!fmt->plane_width)
+	if (!info->chroma)
 		return;
 	if (bottom)
-		uv += (u64)(dst->act_h / fmt->y_div - 1) * uv_stride;
+		uv += (u64)(dst->act_h / info->vsub - 1) * uv_stride;
 	if (right)
-		uv += dst->act_w / fmt->x_div * fmt->plane_width - 1;
+		uv += dst->act_w / info->hsub * info->chroma - 1;
 	*u_addr += uv;
 	*v_addr += uv;
 }
@@ -143,9 +130,10 @@ VISIBLE_IF_KUNIT void rk_rga2_scale_factor(u32 src, u32 dst, u8 interp, u32 *mod
 }
 
 /* 10-bit and 4:4:4 semiplanar images need the scaler in the path. */
-static bool rk_rga2_format_needs_force_tile(const struct rk_rga2_format_info *fmt)
+static bool rk_rga2_format_needs_force_tile(const struct rk_rga2_format *fmt)
 {
-	return fmt->yuv10 || (fmt->plane_width && fmt->x_div == 1);
+	return (fmt->info->flags & RK_RGA_FMT_YUV10) ||
+	       (fmt->info->chroma && fmt->info->hsub == 1);
 }
 
 static bool rk_rga2_plan_needs_force_tile(const struct rga_req *task,
@@ -166,7 +154,7 @@ static bool rk_rga2_plan_needs_force_tile(const struct rga_req *task,
 static void rk_rga2_emit_src(u32 *cmd, const struct rga_req *task,
 			     const struct rk_rga2_bitblt_profile *profile)
 {
-	const struct rk_rga2_format_info *src_fmt = &profile->src_fmt;
+	const struct rk_rga2_format *src_fmt = &profile->src_fmt;
 	const struct rk_rga_img_layout *layout = &profile->src_layout;
 	const struct rk_rga_transform *transform = &profile->transform;
 	bool color_key = profile->feature == RK_RGA2_FEATURE_COLOR_KEY;
@@ -243,7 +231,7 @@ static void rk_rga2_emit_src(u32 *cmd, const struct rga_req *task,
 		else if (v_mode == RK_RGA2_SCALE_DOWN)
 			src_info |= RK_RGA2_SRC_VSD_MODE_SEL;
 	}
-	if (src_fmt->yuv10)
+	if (src_fmt->info->flags & RK_RGA_FMT_YUV10)
 		src_info |= RK_RGA2_SRC_YUV10_EN |
 			    RK_RGA2_SRC_YUV10_ROUND_EN;
 	if (color_key)
@@ -252,12 +240,12 @@ static void rk_rga2_emit_src(u32 *cmd, const struct rga_req *task,
 			    FIELD_PREP(RK_RGA2_SRC_TRANS_ENABLE,
 				       task->src_trans_mode >> 1);
 
-	src_info |= FIELD_PREP(RK_RGA2_SRC_FORMAT, src_fmt->hw_format);
+	src_info |= FIELD_PREP(RK_RGA2_SRC_FORMAT, src_fmt->code);
 	y_addr = task->src.yrgb_addr + y_offset;
-	if (src_fmt->plane_width) {
+	if (src_fmt->info->chroma) {
 		u_addr = lower_32_bits(task->src.uv_addr + uv_offset);
 		v_addr = lower_32_bits(task->src.v_addr + uv_offset);
-	} else if (src_fmt->yuv400) {
+	} else if (src_fmt->info->flags & RK_RGA_FMT_GREY) {
 		u_addr = lower_32_bits(y_addr);
 		v_addr = u_addr;
 	}
@@ -283,9 +271,9 @@ static void rk_rga2_emit_src(u32 *cmd, const struct rga_req *task,
 }
 
 static void rk_rga2_emit_dst(u32 *cmd, const struct rga_req *task,
-			     const struct rk_rga2_format_info *dst_fmt,
+			     const struct rk_rga2_format *dst_fmt,
 			     const struct rk_rga_img_layout *layout,
-			     const struct rk_rga2_format_info *pat_fmt,
+			     const struct rk_rga2_format *pat_fmt,
 			     const struct rk_rga_img_layout *pat_layout,
 			     enum rk_rga2_feature feature,
 			     const struct rk_rga_transform *transform)
@@ -302,7 +290,7 @@ static void rk_rga2_emit_dst(u32 *cmd, const struct rga_req *task,
 	rk_rga2_image_offsets(dst, dst_fmt, layout, &y_offset, &uv_offset);
 
 	y_addr = dst->yrgb_addr + y_offset;
-	if (dst_fmt->plane_width) {
+	if (dst_fmt->info->chroma) {
 		u_addr = dst->uv_addr + uv_offset;
 		v_addr = dst->v_addr + uv_offset;
 	}
@@ -310,7 +298,7 @@ static void rk_rga2_emit_dst(u32 *cmd, const struct rga_req *task,
 				     layout->yrgb_stride, layout->uv_stride,
 				     &y_addr, &u_addr, &v_addr);
 
-	dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, dst_fmt->hw_format) |
+	dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, dst_fmt->code) |
 		   FIELD_PREP(RK_RGA2_DST_RB_SWAP, dst_fmt->rb_swap) |
 		   FIELD_PREP(RK_RGA2_DST_ALPHA_SWAP, dst_fmt->alpha_swap) |
 		   FIELD_PREP(RK_RGA2_DST_UV_SWAP, dst_fmt->uv_swap) |
@@ -320,11 +308,11 @@ static void rk_rga2_emit_dst(u32 *cmd, const struct rga_req *task,
 			      (task->yuv2rgb_mode >> 4) & 0x1);
 	if (task->full_csc.flag & RK_RGA_FULL_CSC_ENABLE)
 		dst_info |= RK_RGA2_DST_FULL_CSC_EN;
-	if (dst_fmt->yuv400)
+	if (dst_fmt->info->flags & RK_RGA_FMT_GREY)
 		dst_info |= RK_RGA2_DST_YUV400_EN;
-	if (dst_fmt->y4)
+	if (dst->format == RK_RGA_FORMAT_Y4)
 		dst_info |= RK_RGA2_DST_Y4_EN;
-	if (dst_fmt->y4_lut)
+	if (rk_rga2_format_uses_lut(dst->format))
 		dst_info |=
 			FIELD_PREP(RK_RGA2_DST_DITHER_DOWN_EN,
 				   task->alpha_rop_flag >> 5) |
@@ -338,7 +326,7 @@ static void rk_rga2_emit_dst(u32 *cmd, const struct rga_req *task,
 	if (pat_fmt) {
 		src1_stride = pat_layout->yrgb_stride;
 		dst_info |= FIELD_PREP(RK_RGA2_DST_SRC1_FORMAT,
-				       pat_fmt->hw_format) |
+				       pat_fmt->code) |
 			    FIELD_PREP(RK_RGA2_DST_SRC1_RB_SWAP,
 				       pat_fmt->rb_swap) |
 			    FIELD_PREP(RK_RGA2_DST_SRC1_ALPHA_SWAP,
@@ -349,7 +337,9 @@ static void rk_rga2_emit_dst(u32 *cmd, const struct rga_req *task,
 
 	rk_rga_cmd_write(cmd, RK_RGA2_DST_INFO_OFFSET, dst_info);
 	rk_rga_cmd_write(cmd, RK_RGA2_DST_BASE0_OFFSET, lower_32_bits(y_addr));
-	if (dst_fmt->planar_420 && !dst_fmt->uv_swap) {
+	/* Only planar 4:2:0 writes Cb and Cr where the swap bit says. */
+	if (dst_fmt->info->chroma == 1 && dst_fmt->info->vsub == 2 &&
+	    !dst_fmt->uv_swap) {
 		rk_rga_cmd_write(cmd, RK_RGA2_DST_BASE1_OFFSET,
 				 lower_32_bits(v_addr));
 		rk_rga_cmd_write(cmd, RK_RGA2_DST_BASE2_OFFSET,
@@ -365,7 +355,7 @@ static void rk_rga2_emit_dst(u32 *cmd, const struct rga_req *task,
 	rk_rga_cmd_write(cmd, RK_RGA2_DST_ACT_INFO_OFFSET,
 			 ((u32)dst->act_w - 1) |
 			 (((u32)dst->act_h - 1) << 16));
-	if (dst_fmt->y4_lut) {
+	if (rk_rga2_format_uses_lut(dst->format)) {
 		rk_rga_cmd_write(cmd, RK_RGA2_DST_Y4MAP_LUT0_OFFSET,
 				 (u16)task->gr_color.gr_x_r |
 				 ((u32)(u16)task->gr_color.gr_x_g << 16));
@@ -488,7 +478,7 @@ VISIBLE_IF_KUNIT u32 rk_rga2_osd_alpha_ctrl1(void)
 }
 
 static void rk_rga2_emit_src1_base(u32 *cmd, const struct rga_img_info_t *img,
-				   const struct rk_rga2_format_info *fmt,
+				   const struct rk_rga2_format *fmt,
 				   const struct rk_rga_img_layout *layout)
 {
 	u32 y_offset;
@@ -513,7 +503,7 @@ rk_rga2_emit_color_key(u32 *cmd, const struct rga_req *task)
 }
 
 static void rk_rga2_emit_alpha_bitmap(u32 *cmd, const struct rga_req *task,
-				      const struct rk_rga2_format_info *pat_fmt,
+				      const struct rk_rga2_format *pat_fmt,
 				      const struct rk_rga_img_layout *pat_layout)
 {
 	rk_rga2_emit_src1_base(cmd, &task->pat, pat_fmt, pat_layout);
@@ -529,7 +519,7 @@ static void rk_rga2_emit_alpha_bitmap(u32 *cmd, const struct rga_req *task,
 }
 
 static void rk_rga2_emit_osd(u32 *cmd, const struct rga_req *task,
-			     const struct rk_rga2_format_info *pat_fmt,
+			     const struct rk_rga2_format *pat_fmt,
 			     const struct rk_rga_img_layout *pat_layout)
 {
 	const struct rga_osd_mode_ctrl *mode = &task->osd_info.mode_ctrl;

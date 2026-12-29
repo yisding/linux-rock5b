@@ -1,298 +1,102 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* How RGA2 names each pixel format, and what it can do with it. */
+/* What RGA2 calls each pixel format, and which ones it reads and writes. */
 
 #include "rga_drv.h"
 
-int rk_rga2_format_info(u32 format, bool write,
-			struct rk_rga2_format_info *info)
-{
-	memset(info, 0, sizeof(*info));
-	info->pixel_width = 1;
-	info->x_div = 1;
-	info->y_div = 1;
-	info->yuv = rk_rga_format_has(format, RK_RGA_FMT_YUV);
-	info->alpha = rk_rga_format_has(format, RK_RGA_FMT_ALPHA);
+/* What a row says about a direction besides the code. */
+#define F_OK	BIT(0)	/* it exists; 0 is a code like any other */
+#define F_RB	BIT(1)	/* swap red and blue; packed 4:2:2 read: luma first */
+#define F_AL	BIT(2)	/* swap alpha, or what is in its place, to the front */
+#define F_UV	BIT(3)	/* swap Cb and Cr */
 
-	switch (format) {
-	case RK_RGA_FORMAT_RGBA_8888:
-		info->hw_format = 0x0;
-		info->pixel_width = 4;
-		return 0;
-	case RK_RGA_FORMAT_BGRA_8888:
-		info->hw_format = 0x0;
-		info->pixel_width = 4;
-		info->rb_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_RGBX_8888:
-		info->hw_format = 0x1;
-		info->pixel_width = 4;
-		return 0;
-	case RK_RGA_FORMAT_BGRX_8888:
-		info->hw_format = 0x1;
-		info->pixel_width = 4;
-		info->rb_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_RGB_888:
-		info->hw_format = 0x2;
-		info->pixel_width = 3;
-		return 0;
-	case RK_RGA_FORMAT_BGR_888:
-		info->hw_format = 0x2;
-		info->pixel_width = 3;
-		info->rb_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_RGB_565:
-		info->hw_format = 0x4;
-		info->pixel_width = 2;
-		return 0;
-	case RK_RGA_FORMAT_BGR_565:
-		info->hw_format = 0x4;
-		info->pixel_width = 2;
-		info->rb_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_RGBA_5551:
-		/* The read side only has the alpha-first layouts. */
-		if (!write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0x5;
-		info->pixel_width = 2;
-		return 0;
-	case RK_RGA_FORMAT_BGRA_5551:
-		if (!write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0x5;
-		info->pixel_width = 2;
-		info->rb_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_RGBA_4444:
-		if (!write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0x6;
-		info->pixel_width = 2;
-		return 0;
-	case RK_RGA_FORMAT_BGRA_4444:
-		if (!write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0x6;
-		info->pixel_width = 2;
-		info->rb_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_ARGB_8888:
-		info->hw_format = 0x0;
-		info->pixel_width = 4;
-		info->alpha_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_ABGR_8888:
-		info->hw_format = 0x0;
-		info->pixel_width = 4;
-		info->alpha_swap = true;
-		info->rb_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_XRGB_8888:
-		info->hw_format = 0x1;
-		info->pixel_width = 4;
-		info->alpha_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_XBGR_8888:
-		info->hw_format = 0x1;
-		info->pixel_width = 4;
-		info->alpha_swap = true;
-		info->rb_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_ARGB_5551:
-		info->hw_format = 0x5;
-		info->pixel_width = 2;
-		info->alpha_swap = write;
-		return 0;
-	case RK_RGA_FORMAT_ABGR_5551:
-		info->hw_format = 0x5;
-		info->pixel_width = 2;
-		info->alpha_swap = write;
-		info->rb_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_ARGB_4444:
-		info->hw_format = 0x6;
-		info->pixel_width = 2;
-		info->alpha_swap = write;
-		return 0;
-	case RK_RGA_FORMAT_ABGR_4444:
-		info->hw_format = 0x6;
-		info->pixel_width = 2;
-		info->alpha_swap = write;
-		info->rb_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_YVYU_422:
-		info->hw_format = write ? 0xe : 0x7;
-		info->pixel_width = 2;
-		info->uv_swap = !write;
-		info->rb_swap = !write;
-		info->packed_yuv422 = true;
-		return 0;
-	case RK_RGA_FORMAT_VYUY_422:
-		info->hw_format = write ? 0xc : 0x7;
-		info->pixel_width = 2;
-		info->uv_swap = !write;
-		info->packed_yuv422 = true;
-		return 0;
-	case RK_RGA_FORMAT_YUYV_422:
-		info->hw_format = write ? 0xe : 0x7;
-		info->pixel_width = 2;
-		info->uv_swap = write;
-		info->rb_swap = !write;
-		info->packed_yuv422 = true;
-		return 0;
-	case RK_RGA_FORMAT_UYVY_422:
-		info->hw_format = write ? 0xc : 0x7;
-		info->pixel_width = 2;
-		info->uv_swap = write;
-		info->packed_yuv422 = true;
-		return 0;
-	case RK_RGA_FORMAT_YVYU_420:
-		if (!write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0xf;
-		info->pixel_width = 2;
-		info->packed_yuv420 = true;
-		return 0;
-	case RK_RGA_FORMAT_VYUY_420:
-		if (!write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0xd;
-		info->pixel_width = 2;
-		info->packed_yuv420 = true;
-		return 0;
-	case RK_RGA_FORMAT_YUYV_420:
-		if (!write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0xf;
-		info->pixel_width = 2;
-		info->uv_swap = true;
-		info->packed_yuv420 = true;
-		return 0;
-	case RK_RGA_FORMAT_UYVY_420:
-		if (!write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0xd;
-		info->pixel_width = 2;
-		info->uv_swap = true;
-		info->packed_yuv420 = true;
-		return 0;
-	case RK_RGA_FORMAT_YCBCR_422_SP:
-		info->hw_format = 0x8;
-		info->plane_width = 2;
-		info->x_div = 2;
-		return 0;
-	case RK_RGA_FORMAT_YCRCB_422_SP:
-		info->hw_format = 0x8;
-		info->plane_width = 2;
-		info->x_div = 2;
-		info->uv_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_YCBCR_422_P:
-		info->hw_format = 0x9;
-		info->plane_width = 1;
-		info->x_div = 2;
-		return 0;
-	case RK_RGA_FORMAT_YCRCB_422_P:
-		info->hw_format = 0x9;
-		info->plane_width = 1;
-		info->x_div = 2;
-		info->uv_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_YCBCR_420_SP:
-		info->hw_format = 0xa;
-		info->plane_width = 2;
-		info->x_div = 2;
-		info->y_div = 2;
-		return 0;
-	case RK_RGA_FORMAT_YCRCB_420_SP:
-		info->hw_format = 0xa;
-		info->plane_width = 2;
-		info->x_div = 2;
-		info->y_div = 2;
-		info->uv_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_YCBCR_420_SP_10B:
-		if (write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0xa;
-		info->plane_width = 2;
-		info->x_div = 2;
-		info->y_div = 2;
-		info->yuv10 = true;
-		return 0;
-	case RK_RGA_FORMAT_YCRCB_420_SP_10B:
-		if (write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0xa;
-		info->plane_width = 2;
-		info->x_div = 2;
-		info->y_div = 2;
-		info->uv_swap = true;
-		info->yuv10 = true;
-		return 0;
-	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
-		if (write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0x8;
-		info->plane_width = 2;
-		info->x_div = 2;
-		info->yuv10 = true;
-		return 0;
-	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
-		if (write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0x8;
-		info->plane_width = 2;
-		info->x_div = 2;
-		info->uv_swap = true;
-		info->yuv10 = true;
-		return 0;
-	case RK_RGA_FORMAT_YCBCR_420_P:
-		info->hw_format = 0xb;
-		info->plane_width = 1;
-		info->x_div = 2;
-		info->y_div = 2;
-		info->uv_swap = write;
-		info->planar_420 = true;
-		return 0;
-	case RK_RGA_FORMAT_YCRCB_420_P:
-		info->hw_format = 0xb;
-		info->plane_width = 1;
-		info->x_div = 2;
-		info->y_div = 2;
-		info->uv_swap = !write;
-		info->planar_420 = true;
-		return 0;
-	case RK_RGA_FORMAT_YCBCR_444_SP:
-		info->hw_format = 0x3;
-		info->plane_width = 2;
-		return 0;
-	case RK_RGA_FORMAT_YCRCB_444_SP:
-		info->hw_format = 0x3;
-		info->plane_width = 2;
-		info->uv_swap = true;
-		return 0;
-	case RK_RGA_FORMAT_Y4:
-		if (!write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0x8;
-		info->yuv400 = true;
-		info->y4 = true;
-		info->y4_lut = true;
-		return 0;
-	case RK_RGA_FORMAT_YCBCR_400:
-		info->hw_format = 0x8;
-		info->yuv400 = true;
-		return 0;
-	case RK_RGA_FORMAT_Y8:
-		if (!write)
-			return -EOPNOTSUPP;
-		info->hw_format = 0x8;
-		info->yuv400 = true;
-		info->y4_lut = true;
-		return 0;
-	default:
+struct rk_rga2_format_dir {
+	u8 code;
+	u8 flags;
+};
+
+static const struct {
+	struct rk_rga2_format_dir read, write;
+} rk_rga2_formats[] = {
+	[RK_RGA_FORMAT_RGBA_8888] = { { 0x0, F_OK }, { 0x0, F_OK } },
+	[RK_RGA_FORMAT_BGRA_8888] = { { 0x0, F_OK | F_RB }, { 0x0, F_OK | F_RB } },
+	[RK_RGA_FORMAT_ARGB_8888] = { { 0x0, F_OK | F_AL }, { 0x0, F_OK | F_AL } },
+	[RK_RGA_FORMAT_ABGR_8888] = { { 0x0, F_OK | F_AL | F_RB }, { 0x0, F_OK | F_AL | F_RB } },
+	[RK_RGA_FORMAT_RGBX_8888] = { { 0x1, F_OK }, { 0x1, F_OK } },
+	[RK_RGA_FORMAT_BGRX_8888] = { { 0x1, F_OK | F_RB }, { 0x1, F_OK | F_RB } },
+	[RK_RGA_FORMAT_XRGB_8888] = { { 0x1, F_OK | F_AL }, { 0x1, F_OK | F_AL } },
+	[RK_RGA_FORMAT_XBGR_8888] = { { 0x1, F_OK | F_AL | F_RB }, { 0x1, F_OK | F_AL | F_RB } },
+	[RK_RGA_FORMAT_RGB_888] = { { 0x2, F_OK }, { 0x2, F_OK } },
+	[RK_RGA_FORMAT_BGR_888] = { { 0x2, F_OK | F_RB }, { 0x2, F_OK | F_RB } },
+	[RK_RGA_FORMAT_RGB_565] = { { 0x4, F_OK }, { 0x4, F_OK } },
+	[RK_RGA_FORMAT_BGR_565] = { { 0x4, F_OK | F_RB }, { 0x4, F_OK | F_RB } },
+
+	/* Reading, the 16-bit formats always have alpha in front. */
+	[RK_RGA_FORMAT_RGBA_5551] = { { }, { 0x5, F_OK } },
+	[RK_RGA_FORMAT_BGRA_5551] = { { }, { 0x5, F_OK | F_RB } },
+	[RK_RGA_FORMAT_ARGB_5551] = { { 0x5, F_OK }, { 0x5, F_OK | F_AL } },
+	[RK_RGA_FORMAT_ABGR_5551] = { { 0x5, F_OK | F_RB }, { 0x5, F_OK | F_AL | F_RB } },
+	[RK_RGA_FORMAT_RGBA_4444] = { { }, { 0x6, F_OK } },
+	[RK_RGA_FORMAT_BGRA_4444] = { { }, { 0x6, F_OK | F_RB } },
+	[RK_RGA_FORMAT_ARGB_4444] = { { 0x6, F_OK }, { 0x6, F_OK | F_AL } },
+	[RK_RGA_FORMAT_ABGR_4444] = { { 0x6, F_OK | F_RB }, { 0x6, F_OK | F_AL | F_RB } },
+
+	[RK_RGA_FORMAT_YCBCR_444_SP] = { { 0x3, F_OK }, { 0x3, F_OK } },
+	[RK_RGA_FORMAT_YCRCB_444_SP] = { { 0x3, F_OK | F_UV }, { 0x3, F_OK | F_UV } },
+	[RK_RGA_FORMAT_YCBCR_422_SP] = { { 0x8, F_OK }, { 0x8, F_OK } },
+	[RK_RGA_FORMAT_YCRCB_422_SP] = { { 0x8, F_OK | F_UV }, { 0x8, F_OK | F_UV } },
+	[RK_RGA_FORMAT_YCBCR_422_P] = { { 0x9, F_OK }, { 0x9, F_OK } },
+	[RK_RGA_FORMAT_YCRCB_422_P] = { { 0x9, F_OK | F_UV }, { 0x9, F_OK | F_UV } },
+	[RK_RGA_FORMAT_YCBCR_420_SP] = { { 0xa, F_OK }, { 0xa, F_OK } },
+	[RK_RGA_FORMAT_YCRCB_420_SP] = { { 0xa, F_OK | F_UV }, { 0xa, F_OK | F_UV } },
+	/* The one planar layout whose swap depends on the direction. */
+	[RK_RGA_FORMAT_YCBCR_420_P] = { { 0xb, F_OK }, { 0xb, F_OK | F_UV } },
+	[RK_RGA_FORMAT_YCRCB_420_P] = { { 0xb, F_OK | F_UV }, { 0xb, F_OK } },
+
+	[RK_RGA_FORMAT_YCBCR_422_SP_10B] = { { 0x8, F_OK } },
+	[RK_RGA_FORMAT_YCRCB_422_SP_10B] = { { 0x8, F_OK | F_UV } },
+	[RK_RGA_FORMAT_YCBCR_420_SP_10B] = { { 0xa, F_OK } },
+	[RK_RGA_FORMAT_YCRCB_420_SP_10B] = { { 0xa, F_OK | F_UV } },
+
+	/* Reading has one code for packed 4:2:2, writing two and no luma swap. */
+	[RK_RGA_FORMAT_YVYU_422] = { { 0x7, F_OK | F_RB | F_UV }, { 0xe, F_OK } },
+	[RK_RGA_FORMAT_YUYV_422] = { { 0x7, F_OK | F_RB }, { 0xe, F_OK | F_UV } },
+	[RK_RGA_FORMAT_VYUY_422] = { { 0x7, F_OK | F_UV }, { 0xc, F_OK } },
+	[RK_RGA_FORMAT_UYVY_422] = { { 0x7, F_OK }, { 0xc, F_OK | F_UV } },
+	[RK_RGA_FORMAT_YVYU_420] = { { }, { 0xf, F_OK } },
+	[RK_RGA_FORMAT_YUYV_420] = { { }, { 0xf, F_OK | F_UV } },
+	[RK_RGA_FORMAT_VYUY_420] = { { }, { 0xd, F_OK } },
+	[RK_RGA_FORMAT_UYVY_420] = { { }, { 0xd, F_OK | F_UV } },
+
+	[RK_RGA_FORMAT_YCBCR_400] = { { 0x8, F_OK }, { 0x8, F_OK } },
+	[RK_RGA_FORMAT_Y8] = { { }, { 0x8, F_OK } },
+	[RK_RGA_FORMAT_Y4] = { { }, { 0x8, F_OK } },
+};
+
+/* How RGA2 reads or writes a wire format, or -EOPNOTSUPP if it cannot. */
+int rk_rga2_find_format(u32 format, bool write, struct rk_rga2_format *fmt)
+{
+	const struct rk_rga2_format_dir *dir;
+
+	if (format >= ARRAY_SIZE(rk_rga2_formats))
 		return -EOPNOTSUPP;
-	}
+	dir = write ? &rk_rga2_formats[format].write :
+		      &rk_rga2_formats[format].read;
+	if (!(dir->flags & F_OK))
+		return -EOPNOTSUPP;
+
+	*fmt = (struct rk_rga2_format) {
+		.info = rk_rga_format_info(format),
+		.code = dir->code,
+		.rb_swap = dir->flags & F_RB,
+		.alpha_swap = dir->flags & F_AL,
+		.uv_swap = dir->flags & F_UV,
+	};
+
+	return 0;
+}
+
+/* Whether the format is written through the map of grey levels, 4 bits each. */
+bool rk_rga2_format_uses_lut(u32 format)
+{
+	return format == RK_RGA_FORMAT_Y4 || format == RK_RGA_FORMAT_Y8;
 }

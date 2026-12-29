@@ -10,10 +10,8 @@ static void rk_rga2_dst_corner_expect(struct kunit *test,
 		.act_w = 4,
 		.act_h = 3,
 	};
-	struct rk_rga2_format_info fmt = {
-		.pixel_width = 4,
-		.x_div = 1,
-		.y_div = 1,
+	struct rk_rga2_format fmt = {
+		.info = rk_rga_format_info(RK_RGA_FORMAT_RGBA_8888),
 	};
 	u64 y_addr = dst.yrgb_addr;
 	u64 u_addr = 0;
@@ -131,28 +129,9 @@ static void rk_rga2_fill_packed_yuv_emit_kunit(struct kunit *test)
 	struct rga_req task = rk_rga_fill_task(BIT(2));
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 1);
 	u32 *cmd = rk_rga_kunit_cmd(job);
-	struct rk_rga2_format_info info;
 	u32 stride_bytes;
 	u32 expected_base;
 	u32 expected_dst_info;
-
-	/* Reading swaps YVYU's chroma twice over; writing leaves it in order. */
-	KUNIT_ASSERT_EQ(test, rk_rga2_format_info(RK_RGA_FORMAT_YVYU_422,
-						  false, &info), 0);
-	KUNIT_EXPECT_TRUE(test, info.uv_swap);
-	KUNIT_EXPECT_TRUE(test, info.rb_swap);
-	KUNIT_ASSERT_EQ(test, rk_rga2_format_info(RK_RGA_FORMAT_YVYU_422,
-						  true, &info), 0);
-	KUNIT_EXPECT_FALSE(test, info.uv_swap);
-	KUNIT_EXPECT_FALSE(test, info.rb_swap);
-
-	/* The alpha-last 16-bit formats can be written but not read. */
-	KUNIT_EXPECT_EQ(test, rk_rga2_format_info(RK_RGA_FORMAT_RGBA_5551,
-						  true, &info), 0);
-	KUNIT_EXPECT_EQ(test, rk_rga2_format_info(RK_RGA_FORMAT_RGBA_5551,
-						  false, &info), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, rk_rga2_format_info(RK_RGA_FORMAT_ARGB_5551,
-						  false, &info), 0);
 
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YUYV_422,
 				    128, 64);

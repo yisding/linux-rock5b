@@ -43,24 +43,20 @@ enum rk_rga2_mmu_channel {
 	(RK_RGA2_MMU_CHANNEL_COUNT * RK_RGA2_MMU_SINK_SIDES)
 #define RK_RGA2_MMU_SINK_POISON		0x6b
 
-struct rk_rga2_format_info {
-	u8 hw_format;
-	u8 pixel_width;
-	u8 plane_width;
-	u8 x_div;
-	u8 y_div;
+/**
+ * struct rk_rga2_format - a pixel format as RGA2 reads or writes it
+ * @info: what does not depend on the engine
+ * @code: in the format field of an info word
+ * @rb_swap: the swap bits of the same word
+ * @alpha_swap: see @rb_swap
+ * @uv_swap: see @rb_swap
+ */
+struct rk_rga2_format {
+	const struct rk_rga_format_info *info;
+	u8 code;
 	bool rb_swap;
 	bool alpha_swap;
 	bool uv_swap;
-	bool yuv;
-	bool yuv400;
-	bool yuv10;
-	bool alpha;
-	bool y4;
-	bool y4_lut;
-	bool packed_yuv420;
-	bool packed_yuv422;
-	bool planar_420;
 };
 
 /* RGA2 runs at most one of these per task. */
@@ -76,9 +72,9 @@ enum rk_rga2_feature {
 };
 
 struct rk_rga2_bitblt_profile {
-	struct rk_rga2_format_info src_fmt;
-	struct rk_rga2_format_info pat_fmt;
-	struct rk_rga2_format_info dst_fmt;
+	struct rk_rga2_format src_fmt;
+	struct rk_rga2_format pat_fmt;
+	struct rk_rga2_format dst_fmt;
 	struct rk_rga_img_layout src_layout;
 	struct rk_rga_img_layout pat_layout;
 	struct rk_rga_img_layout dst_layout;
@@ -87,12 +83,12 @@ struct rk_rga2_bitblt_profile {
 };
 
 struct rk_rga2_fill_profile {
-	struct rk_rga2_format_info dst_fmt;
+	struct rk_rga2_format dst_fmt;
 	struct rk_rga_img_layout dst_layout;
 };
 
 struct rk_rga2_palette_profile {
-	struct rk_rga2_format_info dst_fmt;
+	struct rk_rga2_format dst_fmt;
 	struct rk_rga_img_layout src_layout;
 	struct rk_rga_img_layout dst_layout;
 };
@@ -102,8 +98,8 @@ int rk_rga2_map_image(struct rk_rga_hw *hw, struct rk_rga_run *run,
 		      const struct rk_rga_img_layout *layout,
 		      const struct rk_rga_mapping *const planes[RK_RGA_PLANES]);
 void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run);
-int rk_rga2_format_info(u32 format, bool write,
-			struct rk_rga2_format_info *info);
+int rk_rga2_find_format(u32 format, bool write, struct rk_rga2_format *fmt);
+bool rk_rga2_format_uses_lut(u32 format);
 int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
 				 bool write);
 u32 rk_rga2_rop_ctrl(u16 rop_code);
@@ -136,7 +132,7 @@ int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp);
 int rk_rga2_check_scale(const struct rga_req *task);
 void
 rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
-			     const struct rk_rga2_format_info *fmt,
+			     const struct rk_rga2_format *fmt,
 			     const struct rk_rga_transform *transform,
 			     u32 stride, u32 uv_stride,
 			     __u64 *y_addr, __u64 *u_addr, __u64 *v_addr);

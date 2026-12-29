@@ -260,7 +260,440 @@ static void rk_rga2_bilinear_downscale_gate_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active, 1279U);
 }
 
+struct rk_rga2_old_format {
+	u8 hw_format;
+	u8 pixel_width;
+	u8 plane_width;
+	u8 x_div;
+	u8 y_div;
+	bool rb_swap;
+	bool alpha_swap;
+	bool uv_swap;
+	bool yuv;
+	bool yuv400;
+	bool yuv10;
+	bool alpha;
+	bool y4;
+	bool y4_lut;
+	bool packed_yuv420;
+	bool packed_yuv422;
+	bool planar_420;
+};
+
+static int rk_rga2_old_format_info(u32 format, bool write,
+				   struct rk_rga2_old_format *info)
+{
+	memset(info, 0, sizeof(*info));
+	info->pixel_width = 1;
+	info->x_div = 1;
+	info->y_div = 1;
+	info->yuv = rk_rga_format_has(format, RK_RGA_FMT_YUV);
+	info->alpha = rk_rga_format_has(format, RK_RGA_FMT_ALPHA);
+
+	switch (format) {
+	case RK_RGA_FORMAT_RGBA_8888:
+		info->hw_format = 0x0;
+		info->pixel_width = 4;
+		return 0;
+	case RK_RGA_FORMAT_BGRA_8888:
+		info->hw_format = 0x0;
+		info->pixel_width = 4;
+		info->rb_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_RGBX_8888:
+		info->hw_format = 0x1;
+		info->pixel_width = 4;
+		return 0;
+	case RK_RGA_FORMAT_BGRX_8888:
+		info->hw_format = 0x1;
+		info->pixel_width = 4;
+		info->rb_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_RGB_888:
+		info->hw_format = 0x2;
+		info->pixel_width = 3;
+		return 0;
+	case RK_RGA_FORMAT_BGR_888:
+		info->hw_format = 0x2;
+		info->pixel_width = 3;
+		info->rb_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_RGB_565:
+		info->hw_format = 0x4;
+		info->pixel_width = 2;
+		return 0;
+	case RK_RGA_FORMAT_BGR_565:
+		info->hw_format = 0x4;
+		info->pixel_width = 2;
+		info->rb_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_RGBA_5551:
+		/* The read side only has the alpha-first layouts. */
+		if (!write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0x5;
+		info->pixel_width = 2;
+		return 0;
+	case RK_RGA_FORMAT_BGRA_5551:
+		if (!write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0x5;
+		info->pixel_width = 2;
+		info->rb_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_RGBA_4444:
+		if (!write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0x6;
+		info->pixel_width = 2;
+		return 0;
+	case RK_RGA_FORMAT_BGRA_4444:
+		if (!write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0x6;
+		info->pixel_width = 2;
+		info->rb_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_ARGB_8888:
+		info->hw_format = 0x0;
+		info->pixel_width = 4;
+		info->alpha_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_ABGR_8888:
+		info->hw_format = 0x0;
+		info->pixel_width = 4;
+		info->alpha_swap = true;
+		info->rb_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_XRGB_8888:
+		info->hw_format = 0x1;
+		info->pixel_width = 4;
+		info->alpha_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_XBGR_8888:
+		info->hw_format = 0x1;
+		info->pixel_width = 4;
+		info->alpha_swap = true;
+		info->rb_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_ARGB_5551:
+		info->hw_format = 0x5;
+		info->pixel_width = 2;
+		info->alpha_swap = write;
+		return 0;
+	case RK_RGA_FORMAT_ABGR_5551:
+		info->hw_format = 0x5;
+		info->pixel_width = 2;
+		info->alpha_swap = write;
+		info->rb_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_ARGB_4444:
+		info->hw_format = 0x6;
+		info->pixel_width = 2;
+		info->alpha_swap = write;
+		return 0;
+	case RK_RGA_FORMAT_ABGR_4444:
+		info->hw_format = 0x6;
+		info->pixel_width = 2;
+		info->alpha_swap = write;
+		info->rb_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_YVYU_422:
+		info->hw_format = write ? 0xe : 0x7;
+		info->pixel_width = 2;
+		info->uv_swap = !write;
+		info->rb_swap = !write;
+		info->packed_yuv422 = true;
+		return 0;
+	case RK_RGA_FORMAT_VYUY_422:
+		info->hw_format = write ? 0xc : 0x7;
+		info->pixel_width = 2;
+		info->uv_swap = !write;
+		info->packed_yuv422 = true;
+		return 0;
+	case RK_RGA_FORMAT_YUYV_422:
+		info->hw_format = write ? 0xe : 0x7;
+		info->pixel_width = 2;
+		info->uv_swap = write;
+		info->rb_swap = !write;
+		info->packed_yuv422 = true;
+		return 0;
+	case RK_RGA_FORMAT_UYVY_422:
+		info->hw_format = write ? 0xc : 0x7;
+		info->pixel_width = 2;
+		info->uv_swap = write;
+		info->packed_yuv422 = true;
+		return 0;
+	case RK_RGA_FORMAT_YVYU_420:
+		if (!write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0xf;
+		info->pixel_width = 2;
+		info->packed_yuv420 = true;
+		return 0;
+	case RK_RGA_FORMAT_VYUY_420:
+		if (!write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0xd;
+		info->pixel_width = 2;
+		info->packed_yuv420 = true;
+		return 0;
+	case RK_RGA_FORMAT_YUYV_420:
+		if (!write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0xf;
+		info->pixel_width = 2;
+		info->uv_swap = true;
+		info->packed_yuv420 = true;
+		return 0;
+	case RK_RGA_FORMAT_UYVY_420:
+		if (!write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0xd;
+		info->pixel_width = 2;
+		info->uv_swap = true;
+		info->packed_yuv420 = true;
+		return 0;
+	case RK_RGA_FORMAT_YCBCR_422_SP:
+		info->hw_format = 0x8;
+		info->plane_width = 2;
+		info->x_div = 2;
+		return 0;
+	case RK_RGA_FORMAT_YCRCB_422_SP:
+		info->hw_format = 0x8;
+		info->plane_width = 2;
+		info->x_div = 2;
+		info->uv_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_YCBCR_422_P:
+		info->hw_format = 0x9;
+		info->plane_width = 1;
+		info->x_div = 2;
+		return 0;
+	case RK_RGA_FORMAT_YCRCB_422_P:
+		info->hw_format = 0x9;
+		info->plane_width = 1;
+		info->x_div = 2;
+		info->uv_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_YCBCR_420_SP:
+		info->hw_format = 0xa;
+		info->plane_width = 2;
+		info->x_div = 2;
+		info->y_div = 2;
+		return 0;
+	case RK_RGA_FORMAT_YCRCB_420_SP:
+		info->hw_format = 0xa;
+		info->plane_width = 2;
+		info->x_div = 2;
+		info->y_div = 2;
+		info->uv_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_YCBCR_420_SP_10B:
+		if (write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0xa;
+		info->plane_width = 2;
+		info->x_div = 2;
+		info->y_div = 2;
+		info->yuv10 = true;
+		return 0;
+	case RK_RGA_FORMAT_YCRCB_420_SP_10B:
+		if (write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0xa;
+		info->plane_width = 2;
+		info->x_div = 2;
+		info->y_div = 2;
+		info->uv_swap = true;
+		info->yuv10 = true;
+		return 0;
+	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
+		if (write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0x8;
+		info->plane_width = 2;
+		info->x_div = 2;
+		info->yuv10 = true;
+		return 0;
+	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
+		if (write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0x8;
+		info->plane_width = 2;
+		info->x_div = 2;
+		info->uv_swap = true;
+		info->yuv10 = true;
+		return 0;
+	case RK_RGA_FORMAT_YCBCR_420_P:
+		info->hw_format = 0xb;
+		info->plane_width = 1;
+		info->x_div = 2;
+		info->y_div = 2;
+		info->uv_swap = write;
+		info->planar_420 = true;
+		return 0;
+	case RK_RGA_FORMAT_YCRCB_420_P:
+		info->hw_format = 0xb;
+		info->plane_width = 1;
+		info->x_div = 2;
+		info->y_div = 2;
+		info->uv_swap = !write;
+		info->planar_420 = true;
+		return 0;
+	case RK_RGA_FORMAT_YCBCR_444_SP:
+		info->hw_format = 0x3;
+		info->plane_width = 2;
+		return 0;
+	case RK_RGA_FORMAT_YCRCB_444_SP:
+		info->hw_format = 0x3;
+		info->plane_width = 2;
+		info->uv_swap = true;
+		return 0;
+	case RK_RGA_FORMAT_Y4:
+		if (!write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0x8;
+		info->yuv400 = true;
+		info->y4 = true;
+		info->y4_lut = true;
+		return 0;
+	case RK_RGA_FORMAT_YCBCR_400:
+		info->hw_format = 0x8;
+		info->yuv400 = true;
+		return 0;
+	case RK_RGA_FORMAT_Y8:
+		if (!write)
+			return -EOPNOTSUPP;
+		info->hw_format = 0x8;
+		info->yuv400 = true;
+		info->y4_lut = true;
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+/* Temporary: the switch that the table replaces, for every code. */
+static void rk_rga2_old_format_kunit(struct kunit *test)
+{
+	u32 supported = 0;
+
+	for (u32 i = 0; i < 512 * 2; i++) {
+		struct rk_rga2_old_format old;
+		struct rk_rga2_format new;
+		bool write = i & 1;
+		u32 format = i / 2;
+		u16 flags;
+
+		int ret = rk_rga2_old_format_info(format, write, &old);
+
+		KUNIT_ASSERT_EQ(test, rk_rga2_find_format(format, write, &new),
+				ret);
+		if (ret)
+			continue;
+		supported++;
+		KUNIT_ASSERT_NOT_NULL(test, new.info);
+		flags = new.info->flags;
+		KUNIT_ASSERT_EQ(test, new.code, old.hw_format);
+		KUNIT_ASSERT_EQ(test, new.rb_swap, old.rb_swap);
+		KUNIT_ASSERT_EQ(test, new.alpha_swap, old.alpha_swap);
+		KUNIT_ASSERT_EQ(test, new.uv_swap, old.uv_swap);
+		KUNIT_ASSERT_EQ(test, DIV_ROUND_UP(new.info->bits, 8),
+				old.pixel_width);
+		KUNIT_ASSERT_EQ(test, new.info->bits == 4, old.y4);
+		KUNIT_ASSERT_EQ(test, new.info->chroma, old.plane_width);
+		KUNIT_ASSERT_EQ(test, new.info->hsub, old.x_div);
+		KUNIT_ASSERT_EQ(test, new.info->vsub, old.y_div);
+		KUNIT_ASSERT_EQ(test, new.info->chroma == 1 &&
+				new.info->vsub == 2, old.planar_420);
+		KUNIT_ASSERT_EQ(test, !!(flags & RK_RGA_FMT_YUV), old.yuv);
+		KUNIT_ASSERT_EQ(test, !!(flags & RK_RGA_FMT_GREY), old.yuv400);
+		KUNIT_ASSERT_EQ(test, !!(flags & RK_RGA_FMT_YUV10), old.yuv10);
+		KUNIT_ASSERT_EQ(test, !!(flags & RK_RGA_FMT_ALPHA), old.alpha);
+		KUNIT_ASSERT_EQ(test, !!(flags & RK_RGA_FMT_PACKED_422),
+				old.packed_yuv422);
+		KUNIT_ASSERT_EQ(test, !!(flags & RK_RGA_FMT_PACKED_420),
+				old.packed_yuv420);
+		KUNIT_ASSERT_EQ(test, rk_rga2_format_uses_lut(format),
+				old.y4_lut);
+	}
+	kunit_info(test, "%u of 1024 formats and directions supported\n",
+		   supported);
+}
+
+struct rk_rga2_format_case {
+	u32 format;
+	int read;	/* the code, or -1 if RGA2 cannot */
+	int write;
+	const char *read_swaps;
+	const char *write_swaps;
+};
+
+/* The rows of the format table whose two directions differ. */
+static void rk_rga2_format_table_kunit(struct kunit *test)
+{
+	static const struct rk_rga2_format_case cases[] = {
+		{ RK_RGA_FORMAT_ABGR_8888, 0x0, 0x0, "ra", "ra" },
+		{ RK_RGA_FORMAT_RGBA_5551, -1, 0x5, "", "" },
+		{ RK_RGA_FORMAT_BGRA_4444, -1, 0x6, "", "r" },
+		{ RK_RGA_FORMAT_ARGB_5551, 0x5, 0x5, "", "a" },
+		{ RK_RGA_FORMAT_ABGR_4444, 0x6, 0x6, "r", "ra" },
+		{ RK_RGA_FORMAT_YVYU_422, 0x7, 0xe, "ru", "" },
+		{ RK_RGA_FORMAT_YUYV_422, 0x7, 0xe, "r", "u" },
+		{ RK_RGA_FORMAT_VYUY_422, 0x7, 0xc, "u", "" },
+		{ RK_RGA_FORMAT_UYVY_422, 0x7, 0xc, "", "u" },
+		{ RK_RGA_FORMAT_YUYV_420, -1, 0xf, "", "u" },
+		{ RK_RGA_FORMAT_VYUY_420, -1, 0xd, "", "" },
+		{ RK_RGA_FORMAT_YCBCR_420_P, 0xb, 0xb, "", "u" },
+		{ RK_RGA_FORMAT_YCRCB_420_P, 0xb, 0xb, "u", "" },
+		{ RK_RGA_FORMAT_YCRCB_422_P, 0x9, 0x9, "u", "u" },
+		{ RK_RGA_FORMAT_YCRCB_420_SP_10B, 0xa, -1, "u", "" },
+		{ RK_RGA_FORMAT_YCBCR_400, 0x8, 0x8, "", "" },
+		{ RK_RGA_FORMAT_Y4, -1, 0x8, "", "" },
+		{ RK_RGA_FORMAT_A8, -1, -1, "", "" },
+		{ RK_RGA_FORMAT_BPP8, -1, -1, "", "" },
+		{ 0x17, -1, -1, "", "" },
+		{ 0x35, -1, -1, "", "" },
+		{ U32_MAX, -1, -1, "", "" },
+	};
+
+	for (u32 i = 0; i < ARRAY_SIZE(cases) * 2; i++) {
+		const struct rk_rga2_format_case *c = &cases[i / 2];
+		bool write = i & 1;
+		const char *swaps = write ? c->write_swaps : c->read_swaps;
+		int code = write ? c->write : c->read;
+		struct rk_rga2_format fmt;
+
+		KUNIT_ASSERT_EQ_MSG(test,
+				    rk_rga2_find_format(c->format, write, &fmt),
+				    code < 0 ? -EOPNOTSUPP : 0,
+				    "format %#x write %d", c->format, write);
+		if (code < 0)
+			continue;
+		KUNIT_EXPECT_EQ_MSG(test, fmt.code, code,
+				    "format %#x write %d", c->format, write);
+		KUNIT_EXPECT_EQ_MSG(test, fmt.rb_swap, !!strchr(swaps, 'r'),
+				    "format %#x write %d", c->format, write);
+		KUNIT_EXPECT_EQ_MSG(test, fmt.alpha_swap, !!strchr(swaps, 'a'),
+				    "format %#x write %d", c->format, write);
+		KUNIT_EXPECT_EQ_MSG(test, fmt.uv_swap, !!strchr(swaps, 'u'),
+				    "format %#x write %d", c->format, write);
+	}
+
+	/* A format that RGA2 knows has a layout. */
+	for (u32 i = 0; i < 512; i++) {
+		struct rk_rga2_format fmt = { .info = NULL };
+
+		if (!rk_rga2_find_format(i / 2, i & 1, &fmt))
+			KUNIT_EXPECT_NOT_NULL_MSG(test, fmt.info,
+						  "format %#x", i / 2);
+	}
+}
+
 static struct kunit_case rk_rga_rga2_validate_test_cases[] = {
+	KUNIT_CASE(rk_rga2_old_format_kunit),
+	KUNIT_CASE(rk_rga2_format_table_kunit),
 	KUNIT_CASE(rk_rga2_validator_chain_exclusions_kunit),
 	KUNIT_CASE(rk_rga2_img_base_align_kunit),
 	KUNIT_CASE(rk_rga2_compact_10bit_profile_kunit),
