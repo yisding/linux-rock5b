@@ -279,6 +279,125 @@ static void rk_rga_report_error_kunit(struct kunit *test)
 			(int)RK_RGA2_PARSE_SRC1_ODD_VIOLATION);
 }
 
+enum rk_rga_kunit_end {
+	RK_RGA_KUNIT_END_IRQ,
+	RK_RGA_KUNIT_END_DEADLINE,
+	RK_RGA_KUNIT_END_FAULT,
+	RK_RGA_KUNIT_END_COUNT,
+};
+
+/* Latch @intr in an engine that has a run, and let @end be who notices. */
+static void rk_rga_kunit_end_run(struct kunit *test,
+				 const struct rk_rga_engine *engine, u32 offset,
+				 u32 intr, enum rk_rga_kunit_end end, int result)
+{
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
+	u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	struct rk_rga_stats *stats;
+	struct rk_rga_run *run;
+	struct rk_rga_job *job;
+	bool config_error;
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	hw->rga = rk_rga_kunit_alloc_service(test);
+	KUNIT_ASSERT_NOT_NULL(test, hw->rga);
+	stats = &hw->rga->stats;
+	hw->engine = engine;
+	hw->index = 1;
+	hw->regs = (void __iomem *)regs;
+	hw->regs_live_count = 1;
+	/* Without this RGA3's reset would time out. */
+	regs[RK_RGA3_RO_SRST / 4] = RK_RGA3_RO_SRST_RST_DONE;
+
+	run = rk_rga_kunit_run(test, hw);
+	job = run->job;
+	job->rga = hw->rga;
+	refcount_inc(&hw->refs);
+	run->hw = hw;
+	run->start_ns = 1;
+	/* The end drops the reference that queueing took.  Outlive it. */
+	rk_rga_job_get(job);
+
+	regs[offset / 4] = intr;
+	switch (end) {
+	case RK_RGA_KUNIT_END_IRQ:
+		KUNIT_EXPECT_EQ(test, rk_rga_irq_handler(0, hw), IRQ_WAKE_THREAD);
+		KUNIT_EXPECT_EQ(test, rk_rga_irq_thread(0, hw), IRQ_HANDLED);
+		break;
+	case RK_RGA_KUNIT_END_DEADLINE:
+		KUNIT_ASSERT_EQ(test, rk_rga_hw_schedule_timeout(hw, run), 0);
+		cancel_delayed_work_sync(&hw->timeout_work);
+		rk_rga_hw_timeout_work(&hw->timeout_work.work);
+		break;
+	default:
+		KUNIT_EXPECT_TRUE(test, rk_rga_hw_mark_iommu_fault(hw));
+		rk_rga_hw_iommu_fault_work(&hw->iommu_fault_work);
+	}
+
+	KUNIT_EXPECT_TRUE(test, job->done);
+	KUNIT_EXPECT_EQ_MSG(test, job->result, result, "%s intr %#x end %d",
+			    engine->name, intr, end);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.run, NULL);
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
+
+	KUNIT_EXPECT_NE(test, atomic64_read(&stats->hw_total_ns), 0LL);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&stats->hw_total_core_ns[1]),
+			atomic64_read(&stats->hw_total_ns));
+	KUNIT_EXPECT_EQ(test, atomic64_read(&stats->hw_max_core_ns[1]),
+			atomic64_read(&stats->hw_max_ns));
+	/* Only the interrupt thread asks the parser what it did not like. */
+	config_error = engine == &rk_rga2_engine && end == RK_RGA_KUNIT_END_IRQ &&
+		       (intr & RK_RGA2_INT_CONFIG_ERR);
+	KUNIT_EXPECT_EQ(test, atomic_read(&stats->rga2_config_error_count),
+			(int)config_error);
+
+	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_runs(job));
+}
+
+/*
+ * The result of a job depends on who ends its run.  An interrupt reports what
+ * the engine said.  The deadline does so only if the engine is done, else the
+ * engine hangs.  After an IOMMU fault nothing the engine says counts.
+ */
+static void rk_rga_run_result_kunit(struct kunit *test)
+{
+	static const struct {
+		const struct rk_rga_engine *engine;
+		u32 offset;
+		u32 intr;
+		int irq;
+		int deadline;
+	} cases[] = {
+		{ &rk_rga3_engine, RK_RGA3_INT_RAW, RK_RGA3_INT_FRM_DONE, 0, 0 },
+		{ &rk_rga3_engine, RK_RGA3_INT_RAW,
+		  RK_RGA3_INT_RGA_MI_RD_BUS_ERR, -EFAULT, -EBUSY },
+		{ &rk_rga3_engine, RK_RGA3_INT_RAW,
+		  RK_RGA3_INT_FRM_DONE | RK_RGA3_INT_RGA_MMU_INTR,
+		  -EACCES, -EACCES },
+		{ &rk_rga2_engine, RK_RGA2_INT,
+		  RK_RGA2_INT_ALL_CMD_DONE_INT_FLAG, 0, 0 },
+		{ &rk_rga2_engine, RK_RGA2_INT, RK_RGA2_INT_CONFIG_ERR,
+		  -EACCES, -EBUSY },
+		{ &rk_rga2_engine, RK_RGA2_INT,
+		  RK_RGA2_INT_ALL_CMD_DONE_INT_FLAG | RK_RGA2_INT_CONFIG_ERR,
+		  -EACCES, -EACCES },
+	};
+
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		const int results[RK_RGA_KUNIT_END_COUNT] = {
+			[RK_RGA_KUNIT_END_IRQ] = cases[i].irq,
+			[RK_RGA_KUNIT_END_DEADLINE] = cases[i].deadline,
+			[RK_RGA_KUNIT_END_FAULT] = -EIO,
+		};
+
+		for (u32 end = 0; end < RK_RGA_KUNIT_END_COUNT; end++)
+			rk_rga_kunit_end_run(test, cases[i].engine,
+					     cases[i].offset, cases[i].intr,
+					     end, results[end]);
+	}
+}
+
 static void rk_rga_iommu_fault_generation_kunit(struct kunit *test)
 {
 	struct rk_rga_run_ref claim = {};
@@ -523,6 +642,7 @@ static struct kunit_case rk_rga_run_test_cases[] = {
 	KUNIT_CASE(rk_rga_read_irq_kunit),
 	KUNIT_CASE(rk_rga_hw_irq_kunit),
 	KUNIT_CASE(rk_rga_report_error_kunit),
+	KUNIT_CASE(rk_rga_run_result_kunit),
 	KUNIT_CASE(rk_rga_iommu_fault_generation_kunit),
 	KUNIT_CASE(rk_rga_reset_failure_retains_active_kunit),
 	KUNIT_CASE(rk_rga_abort_reset_failure_retains_dma_kunit),
