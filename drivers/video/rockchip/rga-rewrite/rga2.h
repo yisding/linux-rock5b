@@ -59,6 +59,12 @@ struct rk_rga2_format {
 	bool uv_swap;
 };
 
+/* An image of a task.  @fmt has no info if the task does not have the image. */
+struct rk_rga2_image {
+	struct rk_rga2_format fmt;
+	struct rk_rga_img_layout layout;
+};
+
 /**
  * struct rk_rga2_axis - what one axis of the scaler has to do
  * @mode: RK_RGA2_SCALE_*
@@ -86,12 +92,9 @@ enum rk_rga2_feature {
 };
 
 struct rk_rga2_bitblt_profile {
-	struct rk_rga2_format src_fmt;
-	struct rk_rga2_format pat_fmt;
-	struct rk_rga2_format dst_fmt;
-	struct rk_rga_img_layout src_layout;
-	struct rk_rga_img_layout pat_layout;
-	struct rk_rga_img_layout dst_layout;
+	struct rk_rga2_image src;
+	struct rk_rga2_image pat;
+	struct rk_rga2_image dst;
 	struct rk_rga_transform transform;
 	struct rk_rga2_axis x;
 	struct rk_rga2_axis y;
@@ -101,14 +104,12 @@ struct rk_rga2_bitblt_profile {
 };
 
 struct rk_rga2_fill_profile {
-	struct rk_rga2_format dst_fmt;
-	struct rk_rga_img_layout dst_layout;
+	struct rk_rga2_image dst;
 };
 
 struct rk_rga2_palette_profile {
-	struct rk_rga2_format dst_fmt;
-	struct rk_rga_img_layout src_layout;
-	struct rk_rga_img_layout dst_layout;
+	struct rk_rga2_image src;
+	struct rk_rga2_image dst;
 };
 
 int rk_rga2_map_image(struct rk_rga_hw *hw, struct rk_rga_run *run,
@@ -148,15 +149,6 @@ int rk_rga2_validate_quantize(const struct rga_req *task);
 int rk_rga2_plan_axis(u32 src, u32 dst, u8 interp, struct rk_rga2_axis *axis);
 int rk_rga2_plan_scaler(const struct rga_req *task,
 			struct rk_rga2_bitblt_profile *profile);
-void
-rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
-			     const struct rk_rga2_format *fmt,
-			     const struct rk_rga_transform *transform,
-			     u32 stride, u32 uv_stride,
-			     __u64 *y_addr, __u64 *u_addr, __u64 *v_addr);
-u32 rk_rga2_pack_nn_quantize(__s16 r, __s16 g, __s16 b);
-u32 rk_rga2_alpha_bitmap_ctrl1(void);
-u32 rk_rga2_osd_alpha_ctrl1(void);
 #endif
 
 #endif /* __RGA2_H__ */

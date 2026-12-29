@@ -414,17 +414,16 @@ static int rk_rga2_validate_feature(const struct rga_req *task,
 	       !task->feature.global_alpha_en ? 0 : -EOPNOTSUPP;
 }
 
-static int rk_rga2_validate_image(const struct rga_img_info_t *img,
-				  const struct rk_rga_format_info *info,
-				  bool write, struct rk_rga_img_layout *layout);
+static int rk_rga2_validate_image(const struct rga_img_info_t *img, bool write,
+				  struct rk_rga2_image *image);
 
 static int
 rk_rga2_validate_fill_csc(const struct rga_req *task,
-			  const struct rk_rga2_format *dst_fmt)
+			  const struct rk_rga2_format *fmt)
 {
 	u8 mode = task->yuv2rgb_mode;
 
-	if (!(dst_fmt->info->flags & RK_RGA_FMT_YUV))
+	if (!(fmt->info->flags & RK_RGA_FMT_YUV))
 		return mode || task->full_csc.flag ? -EOPNOTSUPP : 0;
 	if (!mode)
 		return task->full_csc.flag ? 0 : -EOPNOTSUPP;
@@ -466,17 +465,16 @@ static int rk_rga2_validate_color_fill(const struct rga_req *task,
 	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
 		return -EOPNOTSUPP;
 
-	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst_fmt);
+	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst.fmt);
 	if (ret)
 		return ret;
 	if (rk_rga2_format_uses_lut(task->dst.format))
 		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_fill_csc(task, &profile->dst_fmt);
+	ret = rk_rga2_validate_fill_csc(task, &profile->dst.fmt);
 	if (ret)
 		return ret;
 
-	return rk_rga2_validate_image(&task->dst, profile->dst_fmt.info, true,
-				      &profile->dst_layout);
+	return rk_rga2_validate_image(&task->dst, true, &profile->dst);
 }
 
 static int rk_rga2_palette_source_mode(const struct rga_req *task)
@@ -547,19 +545,17 @@ static int rk_rga2_validate_color_palette(const struct rga_req *task,
 	     task->pat.vir_w < 16 || task->pat.vir_h < 16))
 		return -EOPNOTSUPP;
 
-	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst_fmt);
+	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst.fmt);
 	if (ret)
 		return ret;
-	if (profile->dst_fmt.info->flags & (RK_RGA_FMT_YUV | RK_RGA_FMT_GREY))
+	if (profile->dst.fmt.info->flags & (RK_RGA_FMT_YUV | RK_RGA_FMT_GREY))
 		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_image(&task->src,
-				     rk_rga_format_info(task->src.format),
-				     false, &profile->src_layout);
+	profile->src.fmt.info = rk_rga_format_info(task->src.format);
+	ret = rk_rga2_validate_image(&task->src, false, &profile->src);
 	if (ret)
 		return ret;
 
-	return rk_rga2_validate_image(&task->dst, profile->dst_fmt.info, true,
-				      &profile->dst_layout);
+	return rk_rga2_validate_image(&task->dst, true, &profile->dst);
 }
 
 static int rk_rga2_validate_update_palette(const struct rga_req *task)
@@ -593,10 +589,11 @@ static int rk_rga2_validate_update_palette(const struct rga_req *task)
 	return 0;
 }
 
-static int rk_rga2_validate_image(const struct rga_img_info_t *img,
-				  const struct rk_rga_format_info *info,
-				  bool write, struct rk_rga_img_layout *layout)
+/* Fills in the layout.  The format has been found before. */
+static int rk_rga2_validate_image(const struct rga_img_info_t *img, bool write,
+				  struct rk_rga2_image *image)
 {
+	const struct rk_rga_format_info *info = image->fmt.info;
 	u32 width;
 	u32 height;
 	int ret;
@@ -659,7 +656,7 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img,
 	    ((img->x_offset | img->act_w) & 1))
 		return -EINVAL;
 
-	return rk_rga_raster_layout(img, 4, layout);
+	return rk_rga_raster_layout(img, 4, &image->layout);
 }
 
 /* A bilinear step has 4.12 bits, so there is none for 16x and beyond. */
@@ -753,8 +750,8 @@ VISIBLE_IF_KUNIT int rk_rga2_plan_scaler(const struct rga_req *task,
 	if (x->mode == RK_RGA2_SCALE_BYPASS &&
 	    y->mode == RK_RGA2_SCALE_BYPASS &&
 	    !profile->transform.turns && !profile->transform.mirror &&
-	    (rk_rga2_format_needs_tile(&profile->src_fmt) ||
-	     rk_rga2_format_needs_tile(&profile->dst_fmt))) {
+	    (rk_rga2_format_needs_tile(&profile->src.fmt) ||
+	     rk_rga2_format_needs_tile(&profile->dst.fmt))) {
 		x->mode = RK_RGA2_SCALE_FORCE_TILE;
 		y->mode = RK_RGA2_SCALE_FORCE_TILE;
 	}
@@ -783,8 +780,8 @@ static int
 rk_rga2_check_feature_formats(const struct rga_req *task,
 			      const struct rk_rga2_bitblt_profile *profile)
 {
-	u16 src = profile->src_fmt.info->flags;
-	u16 dst = profile->dst_fmt.info->flags;
+	u16 src = profile->src.fmt.info->flags;
+	u16 dst = profile->dst.fmt.info->flags;
 
 	if (profile->feature != RK_RGA2_FEATURE_NONE &&
 	    ((src | dst) & RK_RGA_FMT_YUV))
@@ -793,8 +790,8 @@ rk_rga2_check_feature_formats(const struct rga_req *task,
 	    !(src & dst & RK_RGA_FMT_ALPHA))
 		return -EOPNOTSUPP;
 	if (profile->feature == RK_RGA2_FEATURE_OSD &&
-	    (!rk_rga2_is_8888_alpha(&profile->src_fmt) ||
-	     !rk_rga2_is_8888_alpha(&profile->pat_fmt)))
+	    (!rk_rga2_is_8888_alpha(&profile->src.fmt) ||
+	     !rk_rga2_is_8888_alpha(&profile->pat.fmt)))
 		return -EOPNOTSUPP;
 	/* No feature reaches a Y4/Y8 destination: none can read one. */
 	if (rk_rga2_format_uses_lut(task->dst.format) &&
@@ -846,37 +843,32 @@ rk_rga2_validate_bitblt(const struct rga_req *task,
 	    task->interp.verti > RK_RGA2_INTERP_AVERAGE)
 		return -EOPNOTSUPP;
 
-	ret = rk_rga2_find_format(task->src.format, false,
-				  &profile->src_fmt);
+	ret = rk_rga2_find_format(task->src.format, false, &profile->src.fmt);
 	if (ret)
 		return ret;
-	ret = rk_rga2_find_format(task->dst.format, true,
-				  &profile->dst_fmt);
+	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst.fmt);
 	if (ret)
 		return ret;
 	if (uses_pat) {
 		ret = rk_rga2_find_format(task->pat.format, false,
-					  &profile->pat_fmt);
+					  &profile->pat.fmt);
 		if (ret)
 			return ret;
 	}
-	if ((profile->src_fmt.info->flags & RK_RGA_FMT_YUV10) &&
+	if ((profile->src.fmt.info->flags & RK_RGA_FMT_YUV10) &&
 	    !rk_rga_img_yuv10_compact(&task->src))
 		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_image(&task->src, profile->src_fmt.info, false,
-				     &profile->src_layout);
+	ret = rk_rga2_validate_image(&task->src, false, &profile->src);
 	if (ret)
 		return ret;
-	ret = rk_rga2_validate_image(&dst, profile->dst_fmt.info, true,
-				     &profile->dst_layout);
+	ret = rk_rga2_validate_image(&dst, true, &profile->dst);
 	if (ret)
 		return ret;
 	ret = rk_rga2_plan_scaler(task, profile);
 	if (ret)
 		return ret;
 	if (uses_pat) {
-		ret = rk_rga2_validate_image(&task->pat, profile->pat_fmt.info,
-					     false, &profile->pat_layout);
+		ret = rk_rga2_validate_image(&task->pat, false, &profile->pat);
 		if (ret)
 			return ret;
 	}

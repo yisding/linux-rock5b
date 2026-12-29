@@ -1,62 +1,76 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
 
-static void rk_rga2_dst_corner_expect(struct kunit *test,
-				      const struct rk_rga_transform *transform,
-				      u64 expected)
-{
-	struct rga_img_info_t dst = {
-		.yrgb_addr = 0x1000,
-		.act_w = 4,
-		.act_h = 3,
-	};
-	struct rk_rga2_format fmt = {
-		.info = rk_rga_format_info(RK_RGA_FORMAT_RGBA_8888),
-	};
-	u64 y_addr = dst.yrgb_addr;
-	u64 u_addr = 0;
-	u64 v_addr = 0;
-
-	rk_rga2_select_dst_addresses(&dst, &fmt, transform, 32, 0, &y_addr,
-				     &u_addr, &v_addr);
-	KUNIT_EXPECT_EQ(test, y_addr, expected);
-	KUNIT_EXPECT_EQ(test, u_addr, 0);
-	KUNIT_EXPECT_EQ(test, v_addr, 0);
-}
-
+/*
+ * Where the engine begins to write a window of 64x32 at 16,0.  It mirrors
+ * before it turns, so a quarter turn begins at the other end of a row.
+ */
 static void rk_rga2_dst_corner_kunit(struct kunit *test)
 {
-	struct rk_rga_transform identity = { };
-	struct rk_rga_transform x_mirror = {
-		.mirror = 1,
-		.x_mirror = true,
+	enum {
+		Y = 0x20000000,
+		U = 0x21000000,
+		V = 0x22000000,
 	};
-	struct rk_rga_transform y_mirror = {
-		.mirror = 2,
-		.y_mirror = true,
+	static const struct {
+		u32 format;
+		u16 rotate_mode;
+		s32 sina;
+		s32 cosa;
+		u32 base[3];
+	} cases[] = {
+		{ RK_RGA_FORMAT_RGBA_8888, 0, 0, 0, { Y + 64 } },
+		{ RK_RGA_FORMAT_RGBA_8888, 2, 0, 0, { Y + 64 + 63 * 4 } },
+		{ RK_RGA_FORMAT_RGBA_8888, 3, 0, 0, { Y + 64 + 31 * 512 } },
+		{ RK_RGA_FORMAT_RGBA_8888, 1, 0, -65536,
+		  { Y + 64 + 31 * 512 + 63 * 4 } },
+		{ RK_RGA_FORMAT_RGBA_8888, 1, 65536, 0, { Y + 64 + 63 * 4 } },
+		{ RK_RGA_FORMAT_RGBA_8888, 1, -65536, 0, { Y + 64 + 31 * 512 } },
+		{ RK_RGA_FORMAT_YCBCR_420_SP, 1, 0, -65536,
+		  { Y + 16 + 31 * 128 + 63, U + 16 + 15 * 128 + 63,
+		    V + 16 + 15 * 128 + 63 } },
+		/* One changes its planes in the registers, one by a swap bit. */
+		{ RK_RGA_FORMAT_YCBCR_420_P, 3, 0, 0,
+		  { Y + 16 + 31 * 128, U + 8 + 15 * 64, V + 8 + 15 * 64 } },
+		{ RK_RGA_FORMAT_YCRCB_420_P, 3, 0, 0,
+		  { Y + 16 + 31 * 128, V + 8 + 15 * 64, U + 8 + 15 * 64 } },
+		{ RK_RGA_FORMAT_YUYV_422, 1, 0, -65536,
+		  { Y + 32 + 31 * 256 + 127 } },
+		/* The vendor driver counts pixels as bytes in the last row. */
+		{ RK_RGA_FORMAT_YUYV_420, 1, 0, -65536,
+		  { Y + 16 + 31 * 256 + 63 } },
+		{ RK_RGA_FORMAT_YUYV_420, 2, 0, 0, { Y + 32 + 127 } },
 	};
-	struct rk_rga_transform rot_180 = {
-		.turns = 2,
-		.x_mirror = true,
-		.y_mirror = true,
-	};
-	struct rk_rga_transform rot_90 = {
-		.turns = 1,
-		.rot_90 = true,
-	};
-	struct rk_rga_transform rot_270 = {
-		.turns = 3,
-		.rot_90 = true,
-		.x_mirror = true,
-		.y_mirror = true,
-	};
+	struct rga_req task = { };
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	u32 *cmd = rk_rga_kunit_cmd(job);
 
-	rk_rga2_dst_corner_expect(test, &identity, 0x1000);
-	rk_rga2_dst_corner_expect(test, &x_mirror, 0x100c);
-	rk_rga2_dst_corner_expect(test, &y_mirror, 0x1040);
-	rk_rga2_dst_corner_expect(test, &rot_180, 0x104c);
-	rk_rga2_dst_corner_expect(test, &rot_90, 0x100c);
-	rk_rga2_dst_corner_expect(test, &rot_270, 0x1040);
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		bool quarter_turn = cases[i].sina;
+
+		task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
+						 cases[i].format);
+		task.dst.uv_addr = U;
+		task.dst.v_addr = V;
+		task.dst.x_offset = 16;
+		task.dst.vir_w = 128;
+		task.dst.vir_h = 64;
+		/* The wire has the window as it is before the turn. */
+		task.dst.act_w = quarter_turn ? 32 : 64;
+		task.dst.act_h = quarter_turn ? 64 : 32;
+		task.src.act_w = 64;
+		task.src.act_h = 64;
+		task.rotate_mode = cases[i].rotate_mode;
+		task.sina = cases[i].sina;
+		task.cosa = cases[i].cosa;
+
+		KUNIT_EXPECT_EQ_MSG(test,
+				    rk_rga_kunit_emit_on(job, &rk_rga2_engine),
+				    0, "case %u", i);
+		KUNIT_EXPECT_MEMEQ_MSG(test, &cmd[RK_RGA2_DST_BASE0_OFFSET / 4],
+				       cases[i].base, sizeof(cases[i].base),
+				       "case %u", i);
+	}
 }
 
 static void rk_rga2_fill_yuv_emit_kunit(struct kunit *test)
@@ -622,8 +636,8 @@ static void rk_rga2_quantize_emit_kunit(struct kunit *test)
 	task.gr_color.gr_y_r = -1;
 	task.gr_color.gr_y_g = 0x020;
 	task.gr_color.gr_y_b = 0x100;
-	expected_scale = rk_rga2_pack_nn_quantize(0x100, 0x080, 0x3ff);
-	expected_offset = rk_rga2_pack_nn_quantize(-1, 0x020, 0x100);
+	expected_scale = 0x100 | (0x080 << 10) | (0x3ff << 20);
+	expected_offset = 0x3ff | (0x020 << 10) | (0x100 << 20);
 
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA2_MASK);
 	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4] &
@@ -716,7 +730,7 @@ static void rk_rga2_alpha_bitmap_emit_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_ALPHA_CTRL0_OFFSET / 4],
 			expected_ctrl0);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_ALPHA_CTRL1_OFFSET / 4],
-			rk_rga2_alpha_bitmap_ctrl1());
+			0x05191467U);
 
 	task.pat.format = RK_RGA_FORMAT_RGB_565;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), -EOPNOTSUPP);
@@ -808,7 +822,7 @@ static void rk_rga2_osd_emit_kunit(struct kunit *test)
 			RK_RGA2_ALPHA_ROP_0 |
 			FIELD_PREP(RK_RGA2_ALPHA_ROP_MODE, 1));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_ALPHA_CTRL1_OFFSET / 4],
-			rk_rga2_osd_alpha_ctrl1());
+			0x05191465U);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_OSD_CTRL0_OFFSET / 4],
 			expected_ctrl0);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_OSD_CTRL1_OFFSET / 4],
