@@ -48,49 +48,32 @@ VISIBLE_IF_KUNIT u32 rk_rga2_pre_intr_sys_ctrl(const struct rga_pre_intr_info *i
 	return RK_RGA2_SYS_CTRL_HOLD_MODE_EN;
 }
 
-static u32 rk_rga2_csc_coeff(__s16 coeff)
-{
-	return (u32)(__u16)coeff;
-}
-
+/* The first two words of the matrix hold the limits of Y and UV as well. */
 static void rk_rga2_write_full_csc(struct rk_rga_hw *hw,
-				   const struct rga_full_csc *csc,
-				   bool clip_enabled,
-				   const struct rga_csc_clip *full_clip)
+				   const struct rga_req *req)
 {
-	struct rga_csc_clip clip = {
-		.y = { .max = 0xff, .min = 0 },
-		.uv = { .max = 0xff, .min = 0 },
+	const struct rga_csc_coe *rows[] = {
+		&req->full_csc.coe_y, &req->full_csc.coe_u, &req->full_csc.coe_v,
 	};
+	const struct rga_csc_clip *clip = &req->full_csc_clip;
+	u32 y_limits = 0xff << 16;
+	u32 uv_limits = 0xff << 16;
 
-	if (clip_enabled)
-		clip = *full_clip;
+	if (req->feature.full_csc_clip_en) {
+		y_limits = clip->y.max << 16 | (u32)clip->y.min << 24;
+		uv_limits = clip->uv.max << 16 | (u32)clip->uv.min << 24;
+	}
 
-	rk_rga_write(hw, rk_rga2_csc_coeff(csc->coe_y.r_v) |
-		     ((u32)clip.y.max << 16) | ((u32)clip.y.min << 24),
-		     RK_RGA2_DST_CSC_00_OFFSET);
-	rk_rga_write(hw, rk_rga2_csc_coeff(csc->coe_y.g_y) |
-		     ((u32)clip.uv.max << 16) | ((u32)clip.uv.min << 24),
-		     RK_RGA2_DST_CSC_01_OFFSET);
-	rk_rga_write(hw, rk_rga2_csc_coeff(csc->coe_y.b_u),
-		     RK_RGA2_DST_CSC_02_OFFSET);
-	rk_rga_write(hw, (__u32)csc->coe_y.off, RK_RGA2_DST_CSC_OFF0_OFFSET);
+	for (u32 i = 0; i < ARRAY_SIZE(rows); i++) {
+		u32 reg = RK_RGA2_DST_CSC_OFFSET + i * RK_RGA2_DST_CSC_ROW_SIZE;
 
-	rk_rga_write(hw, rk_rga2_csc_coeff(csc->coe_u.r_v),
-		     RK_RGA2_DST_CSC_10_OFFSET);
-	rk_rga_write(hw, rk_rga2_csc_coeff(csc->coe_u.g_y),
-		     RK_RGA2_DST_CSC_11_OFFSET);
-	rk_rga_write(hw, rk_rga2_csc_coeff(csc->coe_u.b_u),
-		     RK_RGA2_DST_CSC_12_OFFSET);
-	rk_rga_write(hw, (__u32)csc->coe_u.off, RK_RGA2_DST_CSC_OFF1_OFFSET);
-
-	rk_rga_write(hw, rk_rga2_csc_coeff(csc->coe_v.r_v),
-		     RK_RGA2_DST_CSC_20_OFFSET);
-	rk_rga_write(hw, rk_rga2_csc_coeff(csc->coe_v.g_y),
-		     RK_RGA2_DST_CSC_21_OFFSET);
-	rk_rga_write(hw, rk_rga2_csc_coeff(csc->coe_v.b_u),
-		     RK_RGA2_DST_CSC_22_OFFSET);
-	rk_rga_write(hw, (__u32)csc->coe_v.off, RK_RGA2_DST_CSC_OFF2_OFFSET);
+		rk_rga_write(hw, (u16)rows[i]->r_v | y_limits, reg);
+		rk_rga_write(hw, (u16)rows[i]->g_y | uv_limits, reg + 4);
+		rk_rga_write(hw, (u16)rows[i]->b_u, reg + 8);
+		rk_rga_write(hw, rows[i]->off, reg + 12);
+		y_limits = 0;
+		uv_limits = 0;
+	}
 }
 
 static int rk_rga2_irq_error(u32 intr)
@@ -178,9 +161,7 @@ static void rk_rga2_start(struct rk_rga_hw *hw, const struct rk_rga_run *run)
 	u32 sys_ctrl = RK_RGA2_SYS_CTRL_AUTO_CKG | RK_RGA2_SYS_CTRL_CMD_MODE;
 
 	if (req->full_csc.flag & RK_RGA_FULL_CSC_ENABLE)
-		rk_rga2_write_full_csc(hw, &req->full_csc,
-				       req->feature.full_csc_clip_en,
-				       &req->full_csc_clip);
+		rk_rga2_write_full_csc(hw, req);
 	if (intr->enable) {
 		if (intr->read_intr_en)
 			rk_rga_write(hw, rk_rga2_pre_intr_read_line(intr),
