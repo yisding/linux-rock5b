@@ -729,16 +729,6 @@ bool rk_mpp_hw_abort_job(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
 	return !ret || ret == -ENOENT;
 }
 
-/* End whatever runs on @hw.  Return: 0 if nothing does any more */
-int rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,
-			   enum rk_mpp_end_reason reason)
-{
-	const struct rk_mpp_end end = { .reason = reason, .result = result };
-	int ret = rk_mpp_hw_end_job(hw, &end);
-
-	return ret == -ENOENT ? 0 : ret;
-}
-
 VISIBLE_IF_KUNIT bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_slot *slot = hw->slot;

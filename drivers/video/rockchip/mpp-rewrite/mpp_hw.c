@@ -547,59 +547,89 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	return 0;
 }
 
-/* End the jobs of the cores below the coordinator @ccu, the queued ones too. */
-VISIBLE_IF_KUNIT int rk_mpp_hw_end_members(struct rk_mpp_hw *ccu,
-					   const struct rk_mpp_end *end)
+/*
+ * One try to end what runs on @hw, which is offline, and if it is a coordinator, on
+ * its cores.  Return: 0 if nothing does any more, or why a core did not stop
+ */
+static int rk_mpp_hw_end_running(struct rk_mpp_hw *hw,
+				 const struct rk_mpp_end *end)
 {
-	struct rk_mpp_hw *members[RK_MPP_CORE_COUNTER_COUNT];
-	struct rk_mpp_service *srv = ccu->srv;
-	struct rk_mpp_hw *hw;
-	u32 count = 0;
-	int error = 0;
+	struct rk_mpp_hw *cores[RK_MPP_CORE_COUNTER_COUNT + 1] = { hw };
+	struct rk_mpp_service *srv = hw->srv;
+	struct rk_mpp_hw *core;
+	u32 count = 1;
+	int error;
 	int ret;
 	u32 i;
 
-	rk_mpp_hw_abort_ccu_queued(ccu, end->result, end->reason);
+	error = hw->group_ops ? hw->group_ops->leave(hw, end) : 0;
+	if (error)
+		return error;
+
 	/* Ending a job can take hw_lock, so note first whose jobs to end. */
+	rk_mpp_hw_get(hw);
 	mutex_lock(&srv->hw_lock);
-	list_for_each_entry(hw, &srv->hw_list, admit.link) {
-		if (!hw->admit.online || hw->ccu_node != ccu->dev->of_node)
+	list_for_each_entry(core, &srv->hw_list, admit.link) {
+		if (!core->admit.online || !rk_mpp_hw_depends_on(core, hw))
 			continue;
-		if (WARN_ON_ONCE(count == ARRAY_SIZE(members)))
+		if (WARN_ON_ONCE(count == ARRAY_SIZE(cores)))
 			break;
-		rk_mpp_hw_get(hw);
-		members[count++] = hw;
+		rk_mpp_hw_get(core);
+		cores[count++] = core;
 	}
 	mutex_unlock(&srv->hw_lock);
 
 	for (i = 0; i < count; i++) {
-		ret = rk_mpp_hw_abort_active(members[i], end->result, end->reason);
-		if (ret && !error)
+		ret = rk_mpp_hw_end_job(cores[i], end);
+		if (ret && ret != -ENOENT && !error)
 			error = ret;
-		rk_mpp_hw_put(members[i]);
+		rk_mpp_hw_put(cores[i]);
 	}
 
 	return error;
 }
 
-/* One try to get @hw to stand still.  Return: 0, or what does not stop */
-static int rk_mpp_hw_end_running(struct rk_mpp_hw *hw,
-				 const struct rk_mpp_end *end)
+/*
+ * End everything that needs @hw, which is offline.  Returns once nothing on it can
+ * write to memory.  It retries forever: returning earlier would free registers and
+ * buffers under a running engine.
+ */
+static void rk_mpp_hw_stop_until_quiet(struct rk_mpp_hw *hw,
+				       const struct rk_mpp_end *end)
 {
-	int ret = 0;
+	unsigned int tries = 0;
+	int ret;
 
-	if (hw->group_ops)
-		ret = hw->group_ops->leave(hw, end);
-	if (!ret)
-		ret = rk_mpp_hw_abort_active(hw, end->result, end->reason);
+	rk_mpp_hw_abort_queued(hw, end);
+	while ((ret = rk_mpp_hw_end_running(hw, end))) {
+		if (!(tries++ % 10))
+			dev_crit(hw->dev,
+				 "retrying until active DMA is stopped or isolated: %d\n",
+				 ret);
+		msleep(1000);
+	}
 	/*
 	 * The watchdog may have come too late for the job and still be running,
-	 * and the slot goes away with the device.  Nothing arms it again: with
-	 * @online false no job starts.
+	 * and the slot goes away with the device.  Nothing arms it again.
 	 */
 	rk_mpp_hw_disarm_watchdog_sync(hw);
+}
 
-	return ret;
+static void rk_mpp_hw_free_irqs(struct rk_mpp_hw *hw)
+{
+	struct rk_mpp_aux_irq *aux;
+
+	if (hw->irq.registered) {
+		/* The core has no job, so its handler does nothing now. */
+		rk_mpp_hw_restore_irq_depth(hw);
+		devm_free_irq(hw->dev, hw->irq.line, hw);
+		hw->irq.registered = false;
+	}
+	for (aux = hw->irq.aux; aux < hw->irq.aux + hw->irq.aux_count; aux++) {
+		if (aux->registered)
+			devm_free_irq(hw->dev, aux->irq, aux);
+		aux->registered = false;
+	}
 }
 
 static void rk_mpp_hw_remove(struct platform_device *pdev)
@@ -610,61 +640,39 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 		.reason = RK_MPP_END_REMOVE,
 		.result = -ENODEV,
 	};
-	unsigned int stop_attempt = 0;
-	int stop_ret;
 
-	mutex_lock(&srv->hw_lock);
-	WRITE_ONCE(hw->admit.online, false);
-	list_del_init(&hw->admit.link);
-	rk_mpp_refresh_hw_support_locked(srv);
-	mutex_unlock(&srv->hw_lock);
-
-	rk_mpp_hw_abort_queued(hw, end.result, end.reason);
-retry_stop:
-	stop_ret = rk_mpp_hw_end_running(hw, &end);
-	if (!stop_ret && rk_mpp_hw_is_coordinator(hw))
-		stop_ret = rk_mpp_hw_end_members(hw, &end);
-	if (stop_ret) {
-		if (!(stop_attempt++ % 10))
-			dev_crit(hw->dev,
-				 "unbind retrying: active DMA is not yet stopped or isolated\n");
-		/*
-		 * Keep the initial hardware reference and provider callback
-		 * alive while retrying. Returning would let devres free
-		 * MMIO/IRQs below a DMA master whose quiescence was not proved.
-		 */
-		msleep(1000);
-		goto retry_stop;
+	scoped_guard(mutex, &srv->hw_lock) {
+		WRITE_ONCE(hw->admit.online, false);
+		list_del_init(&hw->admit.link);
+		rk_mpp_refresh_hw_support_locked(srv);
 	}
+	rk_mpp_hw_stop_until_quiet(hw, &end);
 	rk_mpp_hw_unregister_fault_handler(hw);
 	rk_mpp_hw_put(hw);
 	wait_for_completion(&hw->admit.released);
-	if (hw->irq.registered) {
-		/* The fail-fast handler makes balancing safe before IRQ teardown. */
-		rk_mpp_hw_restore_irq_depth(hw);
-		devm_free_irq(&pdev->dev, hw->irq.line, hw);
-		hw->irq.registered = false;
-	}
-	for (u32 i = 0; i < hw->irq.aux_count; i++) {
-		struct rk_mpp_aux_irq *aux = &hw->irq.aux[i];
-
-		if (!aux->registered)
-			continue;
-		devm_free_irq(&pdev->dev, aux->irq, aux);
-		aux->registered = false;
-	}
+	rk_mpp_hw_free_irqs(hw);
 	rk_mpp_dma_group_unregister(hw);
 }
 
-static void rk_mpp_hw_set_suspend_online(struct rk_mpp_hw *hw, bool online)
+static void rk_mpp_hw_set_online(struct rk_mpp_hw *hw, bool online)
 {
-	struct rk_mpp_service *srv = hw->srv;
+	guard(mutex)(&hw->srv->hw_lock);
+	WRITE_ONCE(hw->admit.online, online);
+	rk_mpp_refresh_hw_support_locked(hw->srv);
+}
 
-	mutex_lock(&srv->hw_lock);
-	if (!list_empty(&hw->admit.link))
-		WRITE_ONCE(hw->admit.online, online);
-	rk_mpp_refresh_hw_support_locked(srv);
-	mutex_unlock(&srv->hw_lock);
+static void rk_mpp_hw_shutdown(struct platform_device *pdev)
+{
+	struct rk_mpp_hw *hw = platform_get_drvdata(pdev);
+	const struct rk_mpp_end end = {
+		.reason = RK_MPP_END_SHUTDOWN,
+		.result = -ESHUTDOWN,
+	};
+
+	rk_mpp_hw_set_online(hw, false);
+	rk_mpp_hw_stop_until_quiet(hw, &end);
+	rk_mpp_hw_pause_irq(hw);
+	rk_mpp_hw_unregister_fault_handler(hw);
 }
 
 /* Is a job on @hw or on its way there? */
@@ -683,7 +691,7 @@ static int rk_mpp_hw_suspend(struct device *dev)
 	int ret;
 
 	hw->sleep.was_online = READ_ONCE(hw->admit.online);
-	rk_mpp_hw_set_suspend_online(hw, false);
+	rk_mpp_hw_set_online(hw, false);
 
 	if (rk_mpp_hw_has_work(hw)) {
 		ret = -EBUSY;
@@ -739,7 +747,7 @@ static int rk_mpp_hw_suspend(struct device *dev)
 restore_online:
 	if (hw->sleep.was_online && !READ_ONCE(hw->admit.failed) &&
 	    !READ_ONCE(hw->power.terminally_stopped)) {
-		rk_mpp_hw_set_suspend_online(hw, true);
+		rk_mpp_hw_set_online(hw, true);
 		schedule_work(&hw->srv->sched_work);
 	}
 	return ret;
@@ -763,38 +771,11 @@ static int rk_mpp_hw_resume(struct device *dev)
 
 	if (hw->sleep.was_online && !READ_ONCE(hw->admit.failed) &&
 	    !READ_ONCE(hw->power.terminally_stopped)) {
-		rk_mpp_hw_set_suspend_online(hw, true);
+		rk_mpp_hw_set_online(hw, true);
 		schedule_work(&hw->srv->sched_work);
 	}
 
 	return 0;
-}
-
-static void rk_mpp_hw_shutdown(struct platform_device *pdev)
-{
-	struct rk_mpp_hw *hw = platform_get_drvdata(pdev);
-	const struct rk_mpp_end end = {
-		.reason = RK_MPP_END_SHUTDOWN,
-		.result = -ESHUTDOWN,
-	};
-	unsigned int stop_attempt = 0;
-	int stop_ret;
-
-	rk_mpp_hw_set_suspend_online(hw, false);
-	rk_mpp_hw_abort_queued(hw, end.result, end.reason);
-retry_stop:
-	stop_ret = rk_mpp_hw_end_running(hw, &end);
-	if (stop_ret) {
-		if (!(stop_attempt++ % 10))
-			dev_crit(hw->dev,
-				 "shutdown retrying until active DMA is stopped or isolated: %d\n",
-				 stop_ret);
-		msleep(1000);
-		goto retry_stop;
-	}
-
-	rk_mpp_hw_pause_irq(hw);
-	rk_mpp_hw_unregister_fault_handler(hw);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(rk_mpp_hw_pm_ops,

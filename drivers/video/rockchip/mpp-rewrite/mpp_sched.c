@@ -172,19 +172,21 @@ bool rk_mpp_job_dequeue(struct rk_mpp_job *job)
 	return removed;
 }
 
-static void rk_mpp_hw_abort_queued_matching(struct rk_mpp_hw *target,
-					    bool ccu_dependents, int result,
-					    enum rk_mpp_end_reason reason)
+/**
+ * rk_mpp_hw_abort_queued - end the jobs that wait for a core which goes away
+ * @hw: the core, or a coordinator: then this is about all of its cores.  It is
+ *	offline, so no job joins them.
+ * @end: the reason and the result
+ */
+void rk_mpp_hw_abort_queued(struct rk_mpp_hw *hw, const struct rk_mpp_end *end)
 {
-	struct rk_mpp_service *srv = target->srv;
+	struct rk_mpp_service *srv = hw->srv;
 	struct rk_mpp_job *job, *tmp;
 	LIST_HEAD(aborted);
 
 	mutex_lock(&srv->sched_lock);
 	list_for_each_entry_safe(job, tmp, &srv->queued_jobs, sched_link) {
-		if (ccu_dependents ?
-		    rk_mpp_job_hw(job)->ccu_node != target->dev->of_node :
-		    rk_mpp_job_hw(job) != target)
+		if (!rk_mpp_hw_depends_on(rk_mpp_job_hw(job), hw))
 			continue;
 
 		WRITE_ONCE(job->canceled, true);
@@ -201,24 +203,9 @@ static void rk_mpp_hw_abort_queued_matching(struct rk_mpp_hw *target,
 	 */
 	list_for_each_entry_safe(job, tmp, &aborted, abort_link) {
 		list_del_init(&job->abort_link);
-		mutex_lock(&job->session->lock);
-		WARN_ON_ONCE(!rk_mpp_job_note_end_locked(job, reason, result));
-		mutex_unlock(&job->session->lock);
-		rk_mpp_job_complete(job, reason, result);
+		rk_mpp_job_complete(job, end->reason, end->result);
 		rk_mpp_job_put(job);
 	}
-}
-
-void rk_mpp_hw_abort_queued(struct rk_mpp_hw *hw, int result,
-			    enum rk_mpp_end_reason reason)
-{
-	rk_mpp_hw_abort_queued_matching(hw, false, result, reason);
-}
-
-void rk_mpp_hw_abort_ccu_queued(struct rk_mpp_hw *ccu, int result,
-				enum rk_mpp_end_reason reason)
-{
-	rk_mpp_hw_abort_queued_matching(ccu, true, result, reason);
 }
 
 VISIBLE_IF_KUNIT struct rk_mpp_job *

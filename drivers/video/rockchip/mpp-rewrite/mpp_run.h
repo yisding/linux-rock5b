@@ -60,8 +60,6 @@ int rk_mpp_hw_end_job(struct rk_mpp_hw *hw, const struct rk_mpp_end *end);
 int rk_mpp_hw_end_job_nosync(struct rk_mpp_hw *hw, const struct rk_mpp_end *end);
 bool rk_mpp_hw_abort_job(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
 			 int result, bool queue_owner);
-int rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,
-			   enum rk_mpp_end_reason reason);
 void rk_mpp_hw_report_iommu_fault(struct rk_mpp_hw *hw);
 void rk_mpp_hw_flush_iommu_fault(struct rk_mpp_hw *hw);
 

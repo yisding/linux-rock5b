@@ -196,43 +196,49 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 0);
 }
 
-static int rk_mpp_kunit_stop_ret;
-
-static int rk_mpp_kunit_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
+static int rk_mpp_kunit_stop_from_third_on(struct rk_mpp_hw *hw,
+					   struct rk_mpp_job *job)
 {
-	return rk_mpp_kunit_stop_ret;
+	return rk_mpp_kunit_stops++ < 2 ? -EIO : 0;
 }
 
 /* Without its coordinator no core can work.  Other cores do not care. */
-static void rk_mpp_hw_end_members_kunit(struct kunit *test)
+static void rk_mpp_hw_coordinator_going_away_kunit(struct kunit *test)
 {
 	static const struct rk_mpp_backend_ops ops = {
-		.stop = rk_mpp_kunit_stop,
+		.stop = rk_mpp_kunit_stop_from_third_on,
 	};
 	static const char * const names[] = {
-		"mpp-member-0", "mpp-member-1", "mpp-offline", "mpp-other",
+		"mpp-core-0", "mpp-core-1", "mpp-offline", "mpp-other",
 	};
-	const struct rk_mpp_end remove = {
-		.reason = RK_MPP_END_REMOVE, .result = -ENODEV,
+	const struct rk_mpp_end end = {
+		.reason = RK_MPP_END_REMOVE, .result = -EIO,
 	};
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
 	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
 	struct rk_mpp_hw *ccu = rk_mpp_kunit_alloc_hw(test, true);
 	struct rk_mpp_hw *hws[ARRAY_SIZE(names)];
 	struct rk_mpp_job *jobs[ARRAY_SIZE(names)];
-	struct rk_mpp_job *queued;
+	struct platform_device *pdev;
 	struct device_node *nodes;
+	struct rk_mpp_job *queued;
+	int result;
+	u32 pass;
 	u32 i;
 
 	nodes = kunit_kcalloc(test, 2, sizeof(*nodes), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, nodes);
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	platform_set_drvdata(pdev, ccu);
 	/* Unregistering the device prints its node, so make it a complete one. */
 	of_node_init(&nodes[0]);
 	nodes[0].full_name = "ccu";
 	ccu->srv = srv;
 	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvenc2_ccu);
-	ccu->dev = rk_mpp_kunit_device(test, "mpp-members-ccu");
+	ccu->dev = rk_mpp_kunit_device(test, "mpp-coordinator");
 	ccu->dev->of_node = &nodes[0];
+	list_add_tail(&ccu->admit.link, &srv->hw_list);
 	for (i = 0; i < ARRAY_SIZE(hws); i++) {
 		hws[i] = rk_mpp_kunit_alloc_hw(test, false);
 		hws[i]->srv = srv;
@@ -242,38 +248,47 @@ static void rk_mpp_hw_end_members_kunit(struct kunit *test)
 		hws[i]->admit.online = i != 2;
 		rk_mpp_kunit_add_power(test, hws[i], names[i]);
 		list_add_tail(&hws[i]->admit.link, &srv->hw_list);
-		KUNIT_ASSERT_EQ(test, rk_mpp_hw_power_on(hws[i]), 0);
-		rk_mpp_hw_get(hws[i]);
-		jobs[i] = rk_mpp_kunit_alloc_job(test, session, hws[i]);
-		rk_mpp_kunit_run_job(test, hws[i], jobs[i]);
 	}
-	queued = rk_mpp_kunit_queue_job(test, session, hws[0]);
 
-	/* The jobs of cores that do not stop stay where they are. */
-	rk_mpp_kunit_stop_ret = -EIO;
-	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_members(ccu, &remove), -EIO);
-	for (i = 0; i < ARRAY_SIZE(hws); i++)
-		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hws[i], jobs[i]));
-	KUNIT_EXPECT_EQ(test, queued->state,
-			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
-	KUNIT_EXPECT_EQ(test, queued->result, -ENODEV);
-	KUNIT_EXPECT_EQ(test, refcount_read(&queued->refs), 1);
-	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
-	KUNIT_EXPECT_EQ(test, atomic_read(&hws[0]->admit.queued), 0);
+	for (pass = 0; pass < 2; pass++) {
+		ccu->admit.online = true;
+		rk_mpp_kunit_stops = 0;
+		for (i = 0; i < ARRAY_SIZE(hws); i++) {
+			hws[i]->admit.failed = false;
+			if (!rk_mpp_hw_is_idle(hws[i]))
+				continue;
+			KUNIT_ASSERT_EQ(test, rk_mpp_hw_power_on(hws[i]), 0);
+			rk_mpp_hw_get(hws[i]);
+			jobs[i] = rk_mpp_kunit_alloc_job(test, session, hws[i]);
+			rk_mpp_kunit_run_job(test, hws[i], jobs[i]);
+		}
+		queued = rk_mpp_kunit_queue_job(test, session, hws[0]);
 
-	rk_mpp_kunit_stop_ret = 0;
-	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_members(ccu, &remove), 0);
-	for (i = 0; i < ARRAY_SIZE(hws); i++) {
-		KUNIT_EXPECT_EQ(test, rk_mpp_hw_is_idle(hws[i]), i < 2);
-		if (i < 2) {
-			KUNIT_EXPECT_EQ(test, jobs[i]->result, -ENODEV);
+		if (pass)
+			rk_mpp_hw_driver.remove(pdev);
+		else
+			rk_mpp_hw_driver.shutdown(pdev);
+		/* One core that does not stop is no reason to spare the other. */
+		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_stops, 4U);
+		result = pass ? -ENODEV : -ESHUTDOWN;
+		KUNIT_EXPECT_EQ(test, queued->state,
+				(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
+		KUNIT_EXPECT_EQ(test, queued->result, result);
+		KUNIT_EXPECT_EQ(test, refcount_read(&queued->refs), 1);
+		KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
+		KUNIT_EXPECT_EQ(test, atomic_read(&hws[0]->admit.queued), 0);
+		for (i = 0; i < 2; i++) {
+			KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hws[i]));
+			KUNIT_EXPECT_EQ(test, jobs[i]->result, result);
 			KUNIT_EXPECT_EQ(test, hws[i]->io.count, 0U);
 			KUNIT_EXPECT_EQ(test, refcount_read(&hws[i]->admit.refs), 1);
-			continue;
 		}
-		KUNIT_EXPECT_EQ(test, rk_mpp_hw_abort_active(hws[i], -ENODEV,
-							     RK_MPP_END_REMOVE), 0);
+		for (; i < ARRAY_SIZE(hws); i++)
+			KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hws[i], jobs[i]));
 	}
+	KUNIT_EXPECT_EQ(test, refcount_read(&ccu->admit.refs), 0);
+	for (i = 2; i < ARRAY_SIZE(hws); i++)
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hws[i], &end), 0);
 }
 
 static struct kunit_case rk_mpp_hw_test_cases[] = {
@@ -282,7 +297,7 @@ static struct kunit_case rk_mpp_hw_test_cases[] = {
 	KUNIT_CASE(rk_mpp_hw_id_kunit),
 	KUNIT_CASE(rk_mpp_core_topology_kunit),
 	KUNIT_CASE_SLOW(rk_mpp_hw_going_away_kunit),
-	KUNIT_CASE(rk_mpp_hw_end_members_kunit),
+	KUNIT_CASE_SLOW(rk_mpp_hw_coordinator_going_away_kunit),
 	{}
 };
 

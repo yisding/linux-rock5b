@@ -33,6 +33,13 @@ bool rk_mpp_hw_same_ccu(const struct rk_mpp_hw *a, const struct rk_mpp_hw *b)
 	return node && node == rk_mpp_hw_ccu_node(b);
 }
 
+/* Is @core of no use without @hw?  @hw is that core itself or its coordinator. */
+bool rk_mpp_hw_depends_on(const struct rk_mpp_hw *core, const struct rk_mpp_hw *hw)
+{
+	return core == hw || (rk_mpp_hw_is_coordinator(hw) &&
+			      rk_mpp_hw_same_ccu(core, hw));
+}
+
 static bool rk_mpp_hw_ccu_online_locked(struct rk_mpp_service *srv,
 					struct rk_mpp_hw *core)
 {
@@ -323,8 +330,7 @@ void rk_mpp_hw_fail(struct rk_mpp_hw *hw, int error)
 		/* It need not be on the list: remove takes it off, then stops it. */
 		rk_mpp_hw_mark_failed_locked(hw);
 		list_for_each_entry(core, &srv->hw_list, admit.link) {
-			if (rk_mpp_hw_is_coordinator(hw) &&
-			    core->ccu_node == hw->dev->of_node)
+			if (rk_mpp_hw_depends_on(core, hw))
 				rk_mpp_hw_mark_failed_locked(core);
 		}
 		rk_mpp_refresh_hw_support_locked(srv);

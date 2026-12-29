@@ -809,10 +809,6 @@ static void rk_mpp_hw_abort_job_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_abort_job(running, RK_MPP_END_REMOVE,
 						    -ENODEV, false));
 	KUNIT_EXPECT_EQ(test, running->result, -ENODEV);
-
-	/* Remove tries until this is 0. */
-	KUNIT_EXPECT_EQ(test, rk_mpp_hw_abort_active(hw, -ENODEV,
-						     RK_MPP_END_REMOVE), 0);
 }
 
 static atomic_t rk_mpp_kunit_kicks;

@@ -248,6 +248,9 @@ static void rk_mpp_av1_failed_start_kunit(struct kunit *test)
 	struct rk_mpp_job *next = rk_mpp_kunit_alloc_job(test, job->session, hw);
 	/* As if switching the group to its empty domain had just worked. */
 	struct rk_mpp_dma_group group = { .isolated = true };
+	const struct rk_mpp_end remove = {
+		.reason = RK_MPP_END_REMOVE, .result = -ENODEV,
+	};
 	struct dma_buf dmabuf = { .size = SZ_8M };
 	struct rk_mpp_import import = { .dmabuf = &dmabuf, .iova = 0x80000000 };
 	struct rk_mpp_reg_binding binding = {
@@ -311,8 +314,7 @@ static void rk_mpp_av1_failed_start_kunit(struct kunit *test)
 
 	/* Remove tries again, and now it works. */
 	hw->iommu.group = &group;
-	KUNIT_EXPECT_EQ(test, rk_mpp_hw_abort_active(hw, -ENODEV,
-						     RK_MPP_END_REMOVE), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &remove), 0);
 	KUNIT_EXPECT_EQ(test, job->result, -ENODEV);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 
