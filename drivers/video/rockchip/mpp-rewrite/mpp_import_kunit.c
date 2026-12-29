@@ -4,6 +4,8 @@
 #include "mpp.h"
 #include "mpp_fixtures_kunit.h"
 #include "mpp_import.h"
+#include "mpp_ioctl.h"
+#include "mpp_rkvenc2.h"
 #include "mpp_rkvenc2_regs.h"
 #include "mpp_session.h"
 
@@ -209,11 +211,13 @@ enum rk_mpp_kunit_map_step {
 	RK_MPP_KUNIT_MAP_HAS_GAP,
 	RK_MPP_KUNIT_SESSION_RESET,
 	RK_MPP_KUNIT_MAPPED_BY_OTHER,
+	RK_MPP_KUNIT_CORE_GOES,
 };
 
 struct rk_mpp_kunit_exporter {
 	enum rk_mpp_kunit_map_step step;
 	struct rk_mpp_session *session;
+	struct rk_mpp_hw *hw;
 	struct rk_mpp_import *other;
 	struct sg_table sgt;
 	int mapped;
@@ -246,6 +250,8 @@ rk_mpp_kunit_exporter_map(struct dma_buf_attachment *attach,
 		sg_dma_address(sg_next(sgt->sgl)) += PAGE_SIZE;
 	exporter->mapped++;
 
+	if (exporter->step == RK_MPP_KUNIT_CORE_GOES)
+		exporter->hw->admit.online = false;
 	mutex_lock(&exporter->session->lock);
 	if (exporter->step == RK_MPP_KUNIT_SESSION_RESET)
 		exporter->session->state_seq++;
@@ -278,6 +284,26 @@ static const struct dma_buf_ops rk_mpp_kunit_exporter_ops = {
 	.release = rk_mpp_kunit_exporter_release,
 };
 
+/* A buffer of two pages; dmabuf->priv is its struct rk_mpp_kunit_exporter. */
+static int rk_mpp_kunit_export(struct kunit *test,
+			       struct rk_mpp_session *session,
+			       struct rk_mpp_hw *hw, struct dma_buf **dmabuf)
+{
+	struct rk_mpp_kunit_exporter *exporter;
+	int fd = rk_mpp_kunit_dmabuf_fd(test, 2 * PAGE_SIZE, dmabuf);
+
+	KUNIT_ASSERT_GT(test, fd, 0);
+	exporter = kunit_kzalloc(test, sizeof(*exporter), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, exporter);
+	exporter->session = session;
+	exporter->hw = hw;
+	kfree((*dmabuf)->priv);
+	(*dmabuf)->priv = exporter;
+	(*dmabuf)->ops = &rk_mpp_kunit_exporter_ops;
+
+	return fd;
+}
+
 /* Whatever goes wrong on the way, the buffer is left as it was found. */
 static void rk_mpp_import_fd_unwind_kunit(struct kunit *test)
 {
@@ -302,14 +328,8 @@ static void rk_mpp_import_fd_unwind_kunit(struct kunit *test)
 	u32 i;
 
 	hw->dev = rk_mpp_kunit_device(test, "kunit-importer");
-	fd = rk_mpp_kunit_dmabuf_fd(test, 2 * PAGE_SIZE, &dmabuf);
-	KUNIT_ASSERT_GT(test, fd, 0);
-	exporter = kunit_kzalloc(test, sizeof(*exporter), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, exporter);
-	exporter->session = session;
-	kfree(dmabuf->priv);
-	dmabuf->priv = exporter;
-	dmabuf->ops = &rk_mpp_kunit_exporter_ops;
+	fd = rk_mpp_kunit_export(test, session, hw, &dmabuf);
+	exporter = dmabuf->priv;
 	users = file_count(dmabuf->file);
 
 	for (i = 0; i < ARRAY_SIZE(steps); i++) {
@@ -355,6 +375,130 @@ static void rk_mpp_import_fd_unwind_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, exporter->mapped, 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.import_count), 0);
 	KUNIT_EXPECT_EQ(test, file_count(dmabuf->file), users);
+}
+
+/* Userspace closed a buffer, and the next one got the same number. */
+static void rk_mpp_import_fd_reused_kunit(struct kunit *test)
+{
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_kunit_exporter *exporters[2];
+	struct dma_buf *dmabufs[2] = {};
+	struct rk_mpp_import *import;
+	int fds[2];
+	u32 i;
+
+	hw->dev = rk_mpp_kunit_device(test, "kunit-importer");
+	for (i = 0; i < ARRAY_SIZE(fds); i++) {
+		fds[i] = rk_mpp_kunit_export(test, session, hw, &dmabufs[i]);
+		exporters[i] = dmabufs[i]->priv;
+	}
+
+	import = rk_mpp_import_fd(session, fds[0], hw, session->state_seq);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(import));
+	import->fd = fds[1];
+	rk_mpp_import_put(import);
+	KUNIT_EXPECT_EQ(test, exporters[0]->mapped, 1);
+
+	import = rk_mpp_import_fd(session, fds[1], hw, session->state_seq);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(import));
+	KUNIT_EXPECT_PTR_EQ(test, import->dmabuf, dmabufs[1]);
+	KUNIT_EXPECT_EQ(test, exporters[0]->mapped, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.import_count), 1);
+	rk_mpp_import_put(import);
+	rk_mpp_session_release_imports(session);
+	KUNIT_EXPECT_EQ(test, exporters[1]->mapped, 0);
+}
+
+/* MPP_CMD_TRANS_FD_TO_IOVA and MPP_CMD_RELEASE_FD, as userspace calls them. */
+static void rk_mpp_trans_fd_to_iova_kunit(struct kunit *test)
+{
+	static const struct {
+		enum rk_mpp_kunit_map_step step;
+		int ret;
+	} failures[] = {
+		{ RK_MPP_KUNIT_MAP_FAILS, -EINVAL },
+		{ RK_MPP_KUNIT_SESSION_RESET, -ECANCELED },
+		{ RK_MPP_KUNIT_CORE_GOES, -ENODEV },
+	};
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_batch_state batch = {
+		.jobs = LIST_HEAD_INIT(batch.jobs),
+	};
+	struct rk_mpp_request req = {
+		.cmd = MPP_CMD_TRANS_FD_TO_IOVA,
+		.size = sizeof(u32),
+	};
+	struct rk_mpp_kunit_exporter *exporter;
+	struct dma_buf *dmabuf = NULL;
+	struct rk_mpp_import *import;
+	struct rk_mpp_hw *hws[2];
+	u32 data;
+	u32 fd;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		hws[i] = rk_mpp_kunit_alloc_hw(test, false);
+		rk_mpp_kunit_set_match(hws[i], &rk_mpp_rkvenc2_core);
+		hws[i]->dev = rk_mpp_kunit_device(test, i ? "kunit-core1" :
+							    "kunit-core0");
+		hws[i]->admit.online = true;
+	}
+	list_add(&hws[0]->admit.link, &srv->hw_list);
+	fd = rk_mpp_kunit_export(test, session, hws[0], &dmabuf);
+	exporter = dmabuf->priv;
+	req.data = rk_mpp_kunit_user_payload(test, &fd, sizeof(fd));
+	KUNIT_ASSERT_NOT_NULL(test, req.data);
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(session, &req, &batch),
+			-EINVAL);
+	session->client_type = RK_MPP_DEVICE_RKVENC;
+	session->initialized = true;
+
+	/* After a failure userspace still has its fds, and no core is set. */
+	for (i = 0; i < ARRAY_SIZE(failures); i++) {
+		exporter->step = failures[i].step;
+		KUNIT_EXPECT_EQ(test,
+				rk_mpp_process_request(session, &req, &batch),
+				failures[i].ret);
+		KUNIT_ASSERT_EQ(test, get_user(data, (u32 __user *)req.data), 0);
+		KUNIT_EXPECT_EQ(test, data, fd);
+		KUNIT_EXPECT_PTR_EQ(test, session->explicit_map_dev, NULL);
+		KUNIT_EXPECT_FALSE(test, batch.restart_unsafe);
+		KUNIT_EXPECT_EQ(test, refcount_read(&hws[0]->admit.refs), 1);
+	}
+	hws[0]->admit.online = true;
+	exporter->step = RK_MPP_KUNIT_MAP_OK;
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(session, &req, &batch), 0);
+	KUNIT_ASSERT_EQ(test, get_user(data, (u32 __user *)req.data), 0);
+	KUNIT_EXPECT_EQ(test, data, 0x10000U);
+	KUNIT_EXPECT_PTR_EQ(test, session->explicit_map_dev, hws[0]->dev);
+	KUNIT_EXPECT_TRUE(test, batch.restart_unsafe);
+	KUNIT_EXPECT_EQ(test, exporter->mapped, 1);
+	import = list_first_entry(&session->imports, struct rk_mpp_import, link);
+	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 1);
+
+	/* Its addresses are good for that core only, so no other will do. */
+	list_add(&hws[1]->admit.link, &srv->hw_list);
+	KUNIT_ASSERT_EQ(test, put_user(fd, (u32 __user *)req.data), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(session, &req, &batch), 0);
+	KUNIT_EXPECT_EQ(test, exporter->mapped, 1);
+	hws[0]->admit.online = false;
+	KUNIT_ASSERT_EQ(test, put_user(fd, (u32 __user *)req.data), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(session, &req, &batch),
+			-ENODEV);
+
+	batch.restart_unsafe = false;
+	req.cmd = MPP_CMD_RELEASE_FD;
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(session, &req, &batch), 0);
+	KUNIT_EXPECT_TRUE(test, batch.restart_unsafe);
+	KUNIT_EXPECT_EQ(test, exporter->mapped, 0);
+	KUNIT_EXPECT_PTR_EQ(test, session->explicit_map_dev, NULL);
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(session, &req, &batch),
+			-EINVAL);
 }
 
 static void rk_mpp_import_cache_identity_kunit(struct kunit *test)
@@ -542,6 +686,8 @@ static struct kunit_case rk_mpp_import_test_cases[] = {
 	KUNIT_CASE(rk_mpp_dma_contiguous_span_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_reference_iova_kunit),
 	KUNIT_CASE(rk_mpp_import_fd_unwind_kunit),
+	KUNIT_CASE(rk_mpp_import_fd_reused_kunit),
+	KUNIT_CASE(rk_mpp_trans_fd_to_iova_kunit),
 	KUNIT_CASE(rk_mpp_import_cache_identity_kunit),
 	KUNIT_CASE(rk_mpp_release_fd_all_devices_kunit),
 	{}
