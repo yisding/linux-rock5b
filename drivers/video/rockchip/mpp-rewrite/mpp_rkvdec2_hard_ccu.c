@@ -361,13 +361,8 @@ static void rk_mpp_rkvdec2_leave_chain(struct rk_mpp_job *job,
 		return;
 	}
 	/*
-	 * A terminally isolated coordinator has already had its clocks and
-	 * runtime-PM references drained, so its register window is no longer
-	 * accessible -- and it is already stopped, which is exactly what this
-	 * write would assert.  Mirror the guard rk_mpp_rkvdec2_force_stop_ccu()
-	 * applies before its own MMIO.  The power check is defence in depth: every
-	 * job that sets rkvdec2.hard.started holds a coordinator power reference
-	 * until after this point.
+	 * A coordinator that was cut off for good has stopped already, and its
+	 * clocks are off.  Any other one still has the power that the job holds.
 	 */
 	if (!READ_ONCE(ccu->power.terminally_stopped) &&
 	    !READ_ONCE(ccu->power.terminally_drained) &&
@@ -572,13 +567,10 @@ static int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 		       regs + RK_MPP_RKVDEC_CCU_LINK_MODE_BASE);
 
 	/*
-	 * Match rkvdec2_hard_ccu_enqueue(): invalidate the IOTLB before every
-	 * CFG_DONE, in add mode too, so the descriptor the CCU is about to
-	 * fetch and the task's buffers cannot be resolved through stale
-	 * translations left over from a previous job's mappings.  Admission
-	 * (rk_mpp_rkvdec2_hard_ccu_can_serve) has proved every sibling
-	 * core shares this domain, so one flush covers whichever core the CCU
-	 * dispatches the descriptor to.
+	 * As in rkvdec2_hard_ccu_enqueue(), before every CFG_DONE: the coordinator
+	 * must not find the descriptor or the buffers through a translation that an
+	 * earlier job has left behind.  One flush is enough for all its cores, see
+	 * rk_mpp_rkvdec2_hard_ccu_can_serve().
 	 */
 	rk_mpp_iommu_flush(hw);
 	if (!running) {

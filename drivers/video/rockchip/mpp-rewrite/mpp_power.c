@@ -97,16 +97,9 @@ bool rk_mpp_hw_powered(const struct rk_mpp_hw *hw)
 }
 
 /*
- * Debug-build contract guard for the wedge class where a store to a
- * clock-gated register file stalls the AXI/AHB interconnect and the CPU hangs
- * mid-write — the 2026-07-29 soft-CCU arm/start split and the 2026-07-30
- * group-power/autosuspend races both ended this way, silently, with no panic
- * or trace. io.count is nonzero exactly while a block's clocks are enabled
- * (rk_mpp_hw_power_on/off bracket it), so MMIO with a zero count is the
- * precondition of that stall. Assert it loudly at the point of the write
- * instead of hanging one store later. One read; WARN_ONCE keeps a
- * regressed hot path from flooding. Compiled only where the rewrite KUnit or
- * lockdep debug config is on, so production builds carry no overhead.
+ * Writing to a register of a block whose clocks are off stalls the interconnect:
+ * the CPU hangs in that instruction, without a panic or a trace.  Debug builds say
+ * so before it happens.
  */
 void rk_mpp_hw_assert_powered(const struct rk_mpp_hw *hw)
 {

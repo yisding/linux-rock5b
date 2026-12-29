@@ -196,21 +196,13 @@ static int rk_mpp_rkvenc2_validate(struct rk_mpp_job *job)
 }
 
 /*
- * Drain any interrupt status the encoder latched after the top half sampled
- * it, while the clocks are still running.
+ * Clear what the encoder has raised since its hard interrupt handler looked.
  *
- * INT_CLR is write-1-to-clear (BSP mpp_rkvenc2.c writes 0xffffffff to it on
- * reset), so the top half's writel(status, INT_CLR) clears exactly the bits it
- * read and nothing else. A bit the hardware raises between that read and that
- * write therefore survives, and holds the level line asserted. With
- * IRQF_ONESHOT the redelivery lands after this thread has returned -- i.e.
- * after rk_mpp_hw_power_off() -- so the line is asserted against a core whose
- * clocks are gated. The register window is closed by then, so that does not
- * become MMIO, but an asserted level line nobody handles still ends in
- * "irq NN: nobody cared" and a dead encoder IRQ for the rest of the boot.
- *
- * Clearing what is actually latched, here, is the only place both facts hold:
- * the clocks are on, and the top half cannot run again until we return.
+ * INT_CLR clears the bits that are written as 1, so a bit that came between the
+ * read and the write of that handler still holds the line.  When the thread
+ * returns, the line is unmasked but the clocks are off, so nobody can handle that
+ * interrupt any more, and after a while the kernel disables the line for good.
+ * Here the clocks are on and IRQF_ONESHOT keeps the hard handler out.
  */
 static void rk_mpp_rkvenc2_drain_int_status(struct rk_mpp_hw *hw)
 {
@@ -274,17 +266,11 @@ static int rk_mpp_rkvenc2_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	writel_relaxed(0x0, hw->regs[0] + RK_MPP_RKVENC_CLR_BASE);
 
 	/*
-	 * This job owns the active slot from here on, but the core is not
-	 * running yet, so any interrupt status still asserted belongs to the
-	 * previous frame and would be serviced against this job -- pushing its
-	 * trailing slice records into this job's fifo and shifting every
-	 * subsequent record, which userspace sees as frame-framing corruption.
-	 * A trailing status can survive its own frame: read_slice_len() merges
-	 * and clears a late status only when it carries INT_DONE, and the
-	 * ONESHOT line stays masked until that frame's threaded handler has
-	 * already completed.  Drop it now, while the core is held clear and
-	 * cannot re-raise; a delivery that still arrives before the start
-	 * write then reads an empty status and is ignored as IRQ_NONE.
+	 * The job is in the slot, but the core does not run yet: what is raised now
+	 * belongs to the frame before.  The handler would put the last slices of
+	 * that frame into the fifo of this job, and userspace would count every
+	 * later slice to the wrong frame.  Drop it while the core is held clear and
+	 * cannot raise anything new.
 	 */
 	rk_mpp_rkvenc2_drain_int_status(hw);
 	writel_relaxed(0x2, hw->regs[0] + RK_MPP_RKVENC_COUNTER_CLR_BASE);

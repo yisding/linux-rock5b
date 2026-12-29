@@ -180,11 +180,11 @@ void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw)
 }
 
 /*
- * Permanently switch the complete IOMMU group to a preallocated empty domain.
- * Reset failure is a fatal hardware event, so this driver intentionally never
- * restores a poisoned group: doing so could reopen DMA from a coordinator or
- * sibling core whose stop was never proved. A later probe detects the
- * non-default domain and fails; reboot is the recovery boundary.
+ * Cut the whole IOMMU group of @hw off from memory by attaching an empty domain.
+ *
+ * This is for good: nobody has proved that the cores of the group have stopped, and
+ * going back would let them write to memory again.  A later probe finds a domain
+ * that is not the usual one and fails, until the next reboot.
  */
 static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
 {
@@ -207,9 +207,8 @@ static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
 		return -EBUSY;
 
 	/*
-	 * Bar admission on every bound client before changing the group-wide
-	 * translation. Existing jobs retain their resources until the empty
-	 * domain is attached; their timeout/removal paths can then finish them.
+	 * From here on no core of the group gets a job.  One that runs keeps what
+	 * it holds until the empty domain is attached; then it can be ended.
 	 */
 	list_for_each_entry(member, &dma_group->members, iommu.group_link)
 		rk_mpp_hw_fail(member, error);
@@ -241,10 +240,9 @@ void rk_mpp_dma_groups_destroy(struct rk_mpp_service *srv)
 		WARN_ON_ONCE(dma_group->member_count);
 		if (dma_group->isolated) {
 			/*
-			 * The group still references this domain. Leaking the
-			 * domain and group reference is deliberate: freeing or
-			 * detaching either would reopen DMA after an unproved
-			 * hardware stop.
+			 * On purpose this leaks the domain, which is still
+			 * attached, and the reference of the group.  Without them
+			 * a core that never stopped could reach memory again.
 			 */
 			pr_crit("leaving terminally isolated DMA group wedged until reboot\n");
 			kfree(dma_group);

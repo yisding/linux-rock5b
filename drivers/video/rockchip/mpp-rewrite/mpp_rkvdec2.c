@@ -273,20 +273,8 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_hw *hw,
 }
 
 /*
- * Tell the coordinator which core starts next.
- *
- * BSP contract (rkvdec2_soft_ccu_enqueue): CORE_STA is the last CCU word
- * before the start doorbell, written back-to-back with it, and the whole
- * arm -> core cache/task-register setup -> CORE_STA -> START sequence is
- * one critical section. The BSP gets both from its single taskqueue
- * worker; the start path's continuous ccu->run_lock hold is this
- * driver's substitute. The coordinator gates core clocks in CCU work
- * mode: leaving a core registered across a sibling transition lets the
- * CCU re-gate it, and any later write to the gated register file stalls
- * the interconnect (silent dual-core mpi_dec_mt START wedge, 2026-07-29;
- * mpi_dec_h265 first-submit wedge through the then-unlocked cache and
- * task-register window, 2026-07-30). The caller holds ccu->run_lock from
- * before rk_mpp_rkvdec2_soft_ccu_arm() until the doorbell has rung.
+ * Tell the coordinator which core starts next.  As in the BSP, CORE_STA is the
+ * last word that it gets before START.
  */
 static int rk_mpp_rkvdec2_soft_ccu_announce(struct rk_mpp_hw *hw,
 					    struct rk_mpp_job *job)
@@ -343,16 +331,12 @@ static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_hw *hw,
 		return -ENODEV;
 
 	/*
-	 * BSP contract (rkvdec2_ccu_power_on/off): while the coordinator is
-	 * in work mode, every core it may schedule stays powered; cores and
-	 * coordinator power off together only when the queue idles. Without
-	 * the group hold, a sibling left registered in CORE_WORK by the
-	 * previous session autosuspends ~200 ms after that session closes —
-	 * inside the next session's first-frame window — and the coordinator
-	 * poke at the gated register file stalls the interconnect
-	 * (mpi_dec_mt_h264 -> mpi_dec_h265 first-submit wedge, 2026-07-30;
-	 * mpi_dec_h265 alone passes on a fresh boot). So every job holds all of
-	 * them until rk_mpp_rkvdec2_release().
+	 * BSP contract (rkvdec2_ccu_power_on/off): while the coordinator is in
+	 * work mode, every core that it may schedule stays powered.  CORE_WORK can
+	 * still name a core of an earlier job.  If that one had suspended since,
+	 * the coordinator would touch registers without a clock and stall the
+	 * interconnect.  So every job holds all of the cores until
+	 * rk_mpp_rkvdec2_release().
 	 */
 	ret = rk_mpp_rkvdec2_ccu_core_mask(hw, &ccu_cores);
 	if (ret)
@@ -382,14 +366,11 @@ int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_hw *core, u32 *mask)
 /*
  * Stop a core that its coordinator knows about.
  *
- * Resetting a soft-CCU core behind its coordinator's back leaves the
- * coordinator holding the core registered as work-pending, with whatever
- * CORE_ERR the reset latched.  Releasing the job does no coordinator MMIO, so
- * if a sibling job keeps the coordinator powered that state outlives the job,
- * and the next one on this core stalls until its watchdog.  Such a core
- * therefore gets the disconnect / reset / clear-error / reconnect bracket the
- * vendor applies to every soft-CCU core reset.  The job must still own its
- * coordinator power reference.
+ * The coordinator would go on to list a core that is reset behind its back as
+ * busy, with the CORE_ERR that the reset raised.  While a job of the sibling keeps
+ * the coordinator powered, the next job on this core would then stall until its
+ * watchdog expires.  So disconnect the core, reset it, clear the error and connect
+ * it again, as the BSP does.  The job must still hold the coordinator's power.
  */
 static int rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
 {
@@ -423,15 +404,11 @@ static int rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
 }
 
 /*
- * Ready status only proves the core finished consuming the task; its write
- * channel can still hold reconstruction data on the bus.  Poll the BUS_IDLE
- * flag before a completion is acted on, so completing a job also proves its
- * writeback drained -- the same proof the recovery path demands before it
- * reuses a core.  A timeout is counted and reported but does not fail the
- * job: the data race it indicates is already the caller's status quo.
+ * Wait until the core has written everything to memory: its ready status only says
+ * that it is done with its task.  A timeout is counted and logged, but does not
+ * fail the job.
  *
- * Callers hold the core's run_lock with the completing job still accounted
- * as in flight, so the register window is provably powered.
+ * The caller holds run_lock and the job has not ended, so the core is powered.
  */
 int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw)
 {
@@ -540,16 +517,13 @@ static int rk_mpp_rkvdec2_program_and_start(struct rk_mpp_hw *hw,
 }
 
 /*
- * An armed core did not start: deregister it, so that the coordinator is idle in
- * the way the BSP knows.
+ * An armed core did not start: disconnect it from the coordinator and connect it
+ * again, as rk_mpp_rkvdec2_stop() does around a reset.  The upper half of CORE_IDLE
+ * says which bits of the lower half are written: the first write sets the bit of
+ * the core, the second one clears it.
  *
- * CORE_IDLE is a hiword-masked pair: writing core_mask sets the bit, which
- * force-idles the core and disconnects it from the coordinator, and writing only
- * the write-enable half clears it again to reconnect.  Both halves are required,
- * exactly as rk_mpp_rkvdec2_stop() brackets a core it resets.  Leaving the core
- * disconnected in a coordinator that a sibling job keeps powered would make the
- * next job on this core program and start a clock-gated register file -- a silent
- * AXI stall or, at best, a watchdog timeout per frame until something resets it.
+ * If it stayed disconnected while a job of the sibling keeps the coordinator
+ * powered, the next job would program and start a core without a clock.
  */
 static void rk_mpp_rkvdec2_soft_ccu_disarm(struct rk_mpp_hw *hw,
 					   struct rk_mpp_hw *ccu)
@@ -562,15 +536,12 @@ static void rk_mpp_rkvdec2_soft_ccu_disarm(struct rk_mpp_hw *hw,
 }
 
 /*
- * BSP contract (rkvdec2_soft_ccu_enqueue): coordinator arming, core cache and
- * task-register setup, CORE_STA, and the START doorbell form one serialized
- * sequence -- the BSP's single taskqueue worker guarantees no sibling completion
- * or teardown re-gates an armed core mid-setup.  Holding ccu->run_lock across the
- * whole sequence is this driver's equivalent.  The 2026-07-29 fix serialized only
- * the arm and the CORE_STA/START pair; the core-side MMIO between them ran
- * unlocked, and a sibling transition in that window re-gated the armed core and
- * stalled the interconnect on the next write (silent mpi_dec_h265 first-submit
- * wedge, 2026-07-30).
+ * BSP contract (rkvdec2_soft_ccu_enqueue): arming the coordinator, setting up the
+ * cache and the registers of the core, CORE_STA and START are one sequence.  In
+ * work mode the coordinator gates the clocks of its cores, and if a job of the
+ * sibling started or ended in between, it could gate this core again.  The next
+ * write to the core would then stall the interconnect: the machine hangs silently.
+ * The BSP does all of this in a single worker, here ccu->run_lock is held.
  */
 static int rk_mpp_rkvdec2_soft_ccu_start(struct rk_mpp_hw *hw,
 					 struct rk_mpp_job *job)

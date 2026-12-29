@@ -666,16 +666,11 @@ int rk_mpp_hw_end_job_nosync(struct rk_mpp_hw *hw, const struct rk_mpp_end *end)
 }
 
 /*
- * Session close and RESET_SESSION cancel a healthy frame for administrative
- * reasons.  Preempting it means pulsing the reset lines of an engine that is
- * still issuing bus transactions: this driver runs no engine-level stop in
- * front of the pulse (the vendor has one for RKVENC2 and RKVDEC2), and nothing
- * idles the core's bus port around it.  On a core whose pulse cannot be proven
- * to retire DMA the reset also ends in terminal isolation, which costs every
- * user that engine until reboot.  Such an abort therefore lets the frame retire
- * by itself first, on every core, so that only a frame which is already overdue
- * is ever reset.  A core that is already offline or has failed has nothing left to
- * preserve.
+ * A frame that merely is not wanted any more gets the time to finish.  Nothing
+ * stops a core before its reset, so the reset would hit it while it uses the bus.
+ * And where a reset cannot prove that DMA has ended, the core is cut off from memory
+ * for all of its users until the next reboot.  So only a frame that is overdue is
+ * reset, or one on a core that is offline or has failed, where nothing can be lost.
  */
 VISIBLE_IF_KUNIT bool
 rk_mpp_hw_abort_defers_to_frame(const struct rk_mpp_hw *hw,

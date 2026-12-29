@@ -70,23 +70,13 @@ rk_mpp_av1_afbc_required_span(u32 width, u32 height, u32 bits_per_pixel,
 	block_count = div_u64(pixels, RK_MPP_AV1_AFBC_BLOCK_PIXELS);
 
 	/*
-	 * The caller's header_size follows the BSP formula, which uses the
-	 * unaligned width and (height + 28) where the payload model below uses
-	 * the 16-aligned block grid. The two disagree whenever
-	 * vir_top + vir_bottom exceeds 28 or the padded width is not
-	 * 16-aligned, and they disagree in the unsafe direction: 3840x2160
-	 * with vir_left 1 and vir_top = vir_bottom = 15 gives 525,248 against
-	 * a grid header of 528,352, so the payload would be placed 3 KB inside
-	 * a region the extent check believed it had covered.
-	 *
-	 * Which model the silicon follows is a hardware question that source
-	 * reading cannot settle -- two reviewers reached opposite conclusions.
-	 * Size the check by whichever is larger, which can only reject buffers
-	 * a smaller estimate would have accepted, and note once when they
-	 * differ so a board run says which one is right. The note is not a
-	 * WARN: this runs under the validation ioctl, so userspace geometry
-	 * alone reaches it. The value programmed to hardware is unaffected:
-	 * this only widens the extent demanded of the imported buffer.
+	 * The BSP computes @header_size from the unaligned width and height + 28;
+	 * the payload below needs whole blocks of 16x16.  The BSP's can be the
+	 * smaller one: for 3840x2160 with vir_left 1 and vir_top = vir_bottom = 15
+	 * it is 3 KB short.  Which of them the hardware follows is not known, so
+	 * ask for room for the larger one, and note it once, so that a run on a
+	 * board can tell.  It is not a WARN(), because userspace chooses the
+	 * geometry.  The value for the hardware stays the BSP's.
 	 */
 	grid_header_size = ALIGN(div_u64(pixels, 16),
 				 RK_MPP_AV1_AFBC_HEADER_ALIGN);

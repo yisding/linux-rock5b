@@ -120,16 +120,10 @@ irqreturn_t rk_mpp_hw_irq(int irq, void *data)
 		return IRQ_NONE;
 
 	/*
-	 * An unpowered core cannot own the interrupt, and reading its
-	 * registers with the clocks gated stalls the bus. Two paths deliver
-	 * one here anyway: the threaded handler calls rk_mpp_hw_power_off()
-	 * before it returns, so IRQF_ONESHOT unmasks a still-asserted line
-	 * afterwards; and every recovery path disables, resets, powers off and
-	 * only then re-enables, where __enable_irq()'s IRQ_RESEND replays
-	 * whatever was latched while the line was lazily disabled.
-	 *
-	 * One check here covers all backends, and every place that enables the
-	 * line.
+	 * A core without power cannot own the interrupt, and reading a register
+	 * without a clock stalls the bus.  It can still get here: the line is
+	 * unmasked after the threaded handler has turned the power off, and
+	 * enable_irq() replays what came while the line was disabled.
 	 */
 	guard(raw_spinlock_irqsave)(&hw->io.lock);
 	if (unlikely(!rk_mpp_hw_window_current_locked(hw)))

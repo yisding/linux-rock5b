@@ -53,16 +53,12 @@ bool rk_mpp_job_rkvenc_slice_done(struct rk_mpp_job *job)
 }
 
 /*
- * Returns 0 with a dequeued record, -ENODATA when the fifo is empty and the
- * last slice has already been queued (the stream is complete), or -EAGAIN when
- * more slices are still expected.  The stream-complete decision must be made
- * under the same lock as the emptiness observation: a caller that saw the fifo
- * empty and then checked slice_done separately would race with the IRQ
- * pushing the remaining slices in between, and conclude the stream ended while
- * undelivered records sit in the fifo.
+ * Take the next record of @job.  Return: 0; -ENODATA if the last one is out;
+ * -EAGAIN if more will come, or with @hold_last if the next is the last one, which
+ * then stays.
  *
- * With @hold_last a final record at the head of the fifo is left queued and
- * reported as -EAGAIN, for a caller that may not take it yet.
+ * That the fifo is empty and that the last record has been queued must be seen
+ * under one lock: in between, the interrupt handler could queue all the rest.
  */
 VISIBLE_IF_KUNIT int rk_mpp_job_take_rkvenc_slice(struct rk_mpp_job *job, u32 *value,
 						  bool hold_last)
@@ -80,10 +76,9 @@ VISIBLE_IF_KUNIT int rk_mpp_job_take_rkvenc_slice(struct rk_mpp_job *job, u32 *v
 }
 
 /*
- * Publish a poll-visible state change. The increment must follow the state
- * update and precede the wakeup: a poller that sampled the old sequence then
- * missed the update under session->lock is guaranteed to see the sequence
- * move rather than sleeping across the change.
+ * Tell the pollers of @session about a change, after it was made.  One that read
+ * poll_seq before and did not see the change yet finds that poll_seq has moved,
+ * and does not go to sleep.
  */
 void rk_mpp_session_poll_notify(struct rk_mpp_session *session)
 {
@@ -216,33 +211,20 @@ static int rk_mpp_slice_poll_step(struct rk_mpp_slice_poll *poll,
 	}
 
 	/*
-	 * Sample completion before draining the fifo.  Every path that
-	 * completes a job the poller can still reach quiesces the hard IRQ
-	 * first -- the line is IRQF_ONESHOT so the handler that pushes records
-	 * cannot run alongside the threaded handler that completes, and the
-	 * timeout, fault and abort paths all synchronize_hardirq() before
-	 * completing -- so once the job is observed done the fifo can no longer
-	 * grow and a subsequent empty pop is conclusive.
-	 * (rk_mpp_session_abort_jobs() marks jobs done before draining the IRQ,
-	 * but it empties session->active_jobs in the same critical section, so
-	 * a poller gets -EIO rather than a truncated stream.)  Sampling after
-	 * the pop instead would let the IRQ push the remaining slices and
-	 * complete the job inside the window, and the stale empty result would
-	 * end the stream with undelivered slices still queued -- userspace
-	 * never sees the last flag, keeps polling, and consumes the next job's
-	 * slices as this frame's.
+	 * Look at the job before the fifo.  Whoever ends a job that a poll can
+	 * still find has stopped its interrupt handler first, so no record can
+	 * follow after "done", and an empty fifo is the end.  The other way round,
+	 * the handler could queue the last records and the job could end in
+	 * between.  The poll would then end without them, and userspace would take
+	 * the slices of the next frame for those of this one.
 	 */
 	done = rk_mpp_job_is_done(job);
 
 	/*
-	 * The final record and the completion go to the caller in one call:
-	 * success with bit 31 set means the job was reaped and its readback
-	 * copied.  A blocking caller gets that by waiting for the completion.
-	 * A non-blocking caller with a result buffer cannot wait, and the final
-	 * record is queued before the job is marked done, so until then leave
-	 * that record in the fifo rather than copy it out and fail the
-	 * completion poll with -EAGAIN.  Discarding callers have no record to
-	 * lose.
+	 * The last record and the end of the job go to userspace in one call.  A
+	 * caller that may sleep waits for the end of the job.  For one that may
+	 * not, the last record stays in the fifo until the job has ended.
+	 * Without a buffer there is no record to lose.
 	 */
 	hold_last = poll->count_max && !done &&
 		    poll->flags & MPP_FLAGS_POLL_NON_BLOCK;
