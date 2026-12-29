@@ -96,6 +96,8 @@ struct rk_rga2_bitblt_profile {
 	struct rk_rga2_axis x;
 	struct rk_rga2_axis y;
 	enum rk_rga2_feature feature;
+	u32 rop_ctrl;	/* of RK_RGA2_FEATURE_ROP */
+	u32 dither;	/* bits of DST_INFO */
 };
 
 struct rk_rga2_fill_profile {
@@ -118,7 +120,6 @@ int rk_rga2_find_format(u32 format, bool write, struct rk_rga2_format *fmt);
 bool rk_rga2_format_uses_lut(u32 format);
 int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
 				 bool write);
-u32 rk_rga2_rop_ctrl(u16 rop_code);
 int rk_rga2_validate(const struct rga_req *task, union rk_rga_profile *profile);
 void rk_rga2_emit(const struct rk_rga_plan *plan, u32 *cmd);
 
@@ -139,7 +140,7 @@ u32 rk_rga2_line_irq_ack(u32 intr);
 bool rk_rga2_dither_flags_allowed(const struct rga_req *task);
 bool rk_rga2_task_uses_rop(const struct rga_req *task);
 bool rk_rga2_rop_bitblt_allowed(const struct rga_req *task);
-int rk_rga2_validate_rop(const struct rga_req *task);
+int rk_rga2_validate_rop(const struct rga_req *task, u32 *rop_ctrl);
 int rk_rga2_validate_bitblt(const struct rga_req *task,
 			    struct rk_rga2_bitblt_profile *profile);
 void rk_rga2_emit_mmu(const struct rk_rga_plan *plan, u32 *cmd);

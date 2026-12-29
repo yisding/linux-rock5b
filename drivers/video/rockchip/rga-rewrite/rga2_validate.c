@@ -88,6 +88,19 @@ VISIBLE_IF_KUNIT bool rk_rga2_dither_flags_allowed(const struct rga_req *task)
 	       (flags & RK_RGA2_ALPHA_FLAG_ENABLE);
 }
 
+/* The dither bits of DST_INFO.  565 has one method, a map of grey levels two. */
+static u32 rk_rga2_dither(const struct rga_req *task)
+{
+	u32 down = FIELD_PREP(RK_RGA2_DST_DITHER_DOWN_EN,
+			      task->alpha_rop_flag >> 5);
+
+	if (rk_rga2_format_uses_lut(task->dst.format))
+		return down | FIELD_PREP(RK_RGA2_DST_DITHER_MODE,
+					 task->dither_mode);
+
+	return rk_rga_format_is_565(task->dst.format) ? down : 0;
+}
+
 VISIBLE_IF_KUNIT bool rk_rga2_task_uses_rop(const struct rga_req *task)
 {
 	return task->rop_code ||
@@ -111,7 +124,7 @@ VISIBLE_IF_KUNIT bool rk_rga2_rop_bitblt_allowed(const struct rga_req *task)
 }
 
 /* Zero for a code the engine does not have. */
-u32 rk_rga2_rop_ctrl(u16 rop_code)
+static u32 rk_rga2_rop_ctrl(u16 rop_code)
 {
 	switch (rop_code) {
 	case RK_RGA_ROP_AND:
@@ -191,7 +204,8 @@ static int rk_rga2_validate_mosaic(const struct rga_req *task)
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int rk_rga2_validate_rop(const struct rga_req *task)
+VISIBLE_IF_KUNIT int rk_rga2_validate_rop(const struct rga_req *task,
+					  u32 *rop_ctrl)
 {
 	if (rk_rga_feature_flags(task) != (BIT(0) | BIT(1)) ||
 	    task->alpha_rop_mode != 0x1 || task->PD_mode ||
@@ -204,7 +218,9 @@ VISIBLE_IF_KUNIT int rk_rga2_validate_rop(const struct rga_req *task)
 	if (!rk_rga2_same_format_and_size(task))
 		return -EOPNOTSUPP;
 
-	return rk_rga2_rop_ctrl(task->rop_code) ? 0 : -EOPNOTSUPP;
+	*rop_ctrl = rk_rga2_rop_ctrl(task->rop_code);
+
+	return *rop_ctrl ? 0 : -EOPNOTSUPP;
 }
 
 static int rk_rga2_validate_color_key(const struct rga_req *task)
@@ -366,8 +382,10 @@ static int rk_rga2_validate_gauss(const struct rga_req *task)
 }
 
 static int rk_rga2_validate_feature(const struct rga_req *task,
-				    enum rk_rga2_feature feature)
+				    struct rk_rga2_bitblt_profile *profile)
 {
+	enum rk_rga2_feature feature = profile->feature;
+
 	switch (feature) {
 	case RK_RGA2_FEATURE_MOSAIC:
 		return rk_rga2_validate_mosaic(task);
@@ -378,7 +396,7 @@ static int rk_rga2_validate_feature(const struct rga_req *task,
 	case RK_RGA2_FEATURE_ROP:
 		if (!rk_rga2_rop_bitblt_allowed(task))
 			return -EOPNOTSUPP;
-		return rk_rga2_validate_rop(task);
+		return rk_rga2_validate_rop(task, &profile->rop_ctrl);
 	default:
 		break;
 	}
@@ -810,9 +828,10 @@ rk_rga2_validate_bitblt(const struct rga_req *task,
 	if (!uses_pat &&
 	    (task->bsfilter_flag || rk_rga_img_has_addr(&task->pat)))
 		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_feature(task, profile->feature);
+	ret = rk_rga2_validate_feature(task, profile);
 	if (ret)
 		return ret;
+	profile->dither = rk_rga2_dither(task);
 	ret = rk_rga_decode_transform(task, RK_RGA_MIRROR_ONCE, &profile->transform);
 	if (ret)
 		return ret;

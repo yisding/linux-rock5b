@@ -149,7 +149,7 @@ static void rk_rga2_emit_dst(u32 *cmd, const struct rga_req *task,
 			     const struct rk_rga_img_layout *layout,
 			     const struct rk_rga2_format *pat_fmt,
 			     const struct rk_rga_img_layout *pat_layout,
-			     enum rk_rga2_feature feature,
+			     enum rk_rga2_feature feature, u32 dither,
 			     const struct rk_rga_transform *transform)
 {
 	const struct rga_img_info_t *dst = &task->dst;
@@ -179,22 +179,14 @@ static void rk_rga2_emit_dst(u32 *cmd, const struct rga_req *task,
 		   FIELD_PREP(RK_RGA2_DST_CSC_MODE,
 			      (task->yuv2rgb_mode >> 2) & 0x3) |
 		   FIELD_PREP(RK_RGA2_DST_CSC_CLIP,
-			      (task->yuv2rgb_mode >> 4) & 0x1);
+			      (task->yuv2rgb_mode >> 4) & 0x1) |
+		   dither;
 	if (task->full_csc.flag & RK_RGA_FULL_CSC_ENABLE)
 		dst_info |= RK_RGA2_DST_FULL_CSC_EN;
 	if (dst_fmt->info->flags & RK_RGA_FMT_GREY)
 		dst_info |= RK_RGA2_DST_YUV400_EN;
 	if (dst->format == RK_RGA_FORMAT_Y4)
 		dst_info |= RK_RGA2_DST_Y4_EN;
-	if (rk_rga2_format_uses_lut(dst->format))
-		dst_info |=
-			FIELD_PREP(RK_RGA2_DST_DITHER_DOWN_EN,
-				   task->alpha_rop_flag >> 5) |
-			FIELD_PREP(RK_RGA2_DST_DITHER_MODE,
-				   task->dither_mode);
-	else if (rk_rga_format_is_565(task->dst.format) &&
-		 (task->alpha_rop_flag & RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN))
-		dst_info |= RK_RGA2_DST_DITHER_DOWN_EN;
 	if (feature == RK_RGA2_FEATURE_QUANTIZE)
 		dst_info |= RK_RGA2_DST_NN_QUANTIZE_EN;
 	if (pat_fmt) {
@@ -280,7 +272,7 @@ static void rk_rga2_emit_color_palette(const struct rk_rga_plan *plan, u32 *cmd)
 	rk_rga_cmd_write(cmd, RK_RGA2_SRC_BG_COLOR_OFFSET, task->bg_color);
 
 	rk_rga2_emit_dst(cmd, task, &profile->dst_fmt, &profile->dst_layout,
-			 NULL, NULL, RK_RGA2_FEATURE_NONE, &no_transform);
+			 NULL, NULL, RK_RGA2_FEATURE_NONE, 0, &no_transform);
 }
 
 static void rk_rga2_emit_update_palette(const struct rk_rga_plan *plan, u32 *cmd)
@@ -496,7 +488,7 @@ static void rk_rga2_emit_simple_bitblt(const struct rk_rga_plan *plan, u32 *cmd)
 	rk_rga2_emit_dst(cmd, task, &profile->dst_fmt, &profile->dst_layout,
 			 uses_pat ? &profile->pat_fmt : NULL,
 			 &profile->pat_layout, profile->feature,
-			 &profile->transform);
+			 profile->dither, &profile->transform);
 
 	switch (profile->feature) {
 	case RK_RGA2_FEATURE_ALPHA_BITMAP:
@@ -517,7 +509,7 @@ static void rk_rga2_emit_simple_bitblt(const struct rk_rga_plan *plan, u32 *cmd)
 					    (task->endian_mode >> 1) & 0x1));
 		rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);
 		rk_rga_cmd_write(cmd, RK_RGA2_ROP_CTRL0_OFFSET,
-				 rk_rga2_rop_ctrl(task->rop_code));
+				 profile->rop_ctrl);
 		rk_rga_cmd_write(cmd, RK_RGA2_ROP_CTRL1_OFFSET, 0);
 		break;
 	case RK_RGA2_FEATURE_GAUSS:
@@ -585,7 +577,7 @@ static void rk_rga2_emit_color_fill(const struct rk_rga_plan *plan, u32 *cmd)
 					 task->gr_color.gr_y_r));
 
 	rk_rga2_emit_dst(cmd, task, &profile->dst_fmt, &profile->dst_layout,
-			 NULL, NULL, RK_RGA2_FEATURE_NONE, &no_transform);
+			 NULL, NULL, RK_RGA2_FEATURE_NONE, 0, &no_transform);
 
 	rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL0_OFFSET, 0);
 	rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);

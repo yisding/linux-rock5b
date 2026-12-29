@@ -160,19 +160,23 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 		.alpha_rop_mode = 0x1,
 		.rop_code = RK_RGA_ROP_AND,
 	};
+	u32 rop_ctrl;
 
 	/* librga's imrop word plus the dither bit it sets for 565 output. */
 	KUNIT_EXPECT_TRUE(test, rk_rga2_task_uses_rop(&task));
-	KUNIT_EXPECT_EQ(test, rk_rga2_validate_rop(&task), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_rop(&task, &rop_ctrl), 0);
+	KUNIT_EXPECT_EQ(test, rop_ctrl, 0x70U);
 	task.alpha_rop_flag |= BIT(7);
-	KUNIT_EXPECT_EQ(test, rk_rga2_validate_rop(&task), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_rop(&task, &rop_ctrl),
+			-EOPNOTSUPP);
 
 	/* The bit stays significant for a 32-bit destination. */
 	task.alpha_rop_flag = BIT(0) | BIT(1) |
 			      RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
 	task.src.format = RK_RGA_FORMAT_RGBA_8888;
 	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
-	KUNIT_EXPECT_EQ(test, rk_rga2_validate_rop(&task), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_rop(&task, &rop_ctrl),
+			-EOPNOTSUPP);
 
 	/* Quantize on 565 with the bit: not mistaken for ROP, and accepted. */
 	task.src.format = RK_RGA_FORMAT_RGB_565;
