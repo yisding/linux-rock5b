@@ -796,9 +796,9 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 	if (WARN_ON_ONCE(!ccu || ccu == hw))
 		goto unlock_session;
 	/*
-	 * Coordinator list walkers resolve the job's current activation while
-	 * holding the chain's lock.  Hold that lock across the resource/current handoff
-	 * so they observe either the complete predecessor or successor record.
+	 * Whoever walks the chain reads job->activation under the chain's lock.
+	 * Replace the attempt under that lock, so that a walker sees either the
+	 * complete old one or the complete new one.
 	 */
 	spin_lock_irqsave(&ccu->hard->lock, ccu_flags);
 	spin_lock(&hw->slot->lock);
