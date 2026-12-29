@@ -53,11 +53,10 @@ rk_mpp_kunit_start_on(struct kunit *test, struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, hw->srv);
 	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session, hw);
-	u64 generation;
 
 	rk_mpp_hw_get(hw);
 	guard(mutex)(&hw->run_lock);
-	KUNIT_ASSERT_EQ(test, rk_mpp_hw_install_job(hw, job, &generation), 0);
+	KUNIT_ASSERT_EQ(test, rk_mpp_hw_install_job(hw, job), 0);
 	KUNIT_ASSERT_EQ(test, rk_mpp_hw_power_on(hw), 0);
 	rk_mpp_hw_arm_watchdog(hw);
 
@@ -158,7 +157,7 @@ static void rk_mpp_slot_claim_kunit(struct kunit *test)
 		rk_mpp_hw_put(ccu);
 		/* Nor does the core look idle, or take another job. */
 		KUNIT_EXPECT_FALSE(test, rk_mpp_hw_is_idle(hw));
-		KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, other, &generation),
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, other),
 				-EBUSY);
 
 		/* The core did not stop, so everything is as before. */
@@ -169,7 +168,7 @@ static void rk_mpp_slot_claim_kunit(struct kunit *test)
 				claim->reason == RK_MPP_END_IOMMU_FAULT);
 	}
 	slot->fault_pending = false;
-	rk_mpp_hw_forget_job(hw);
+	rk_mpp_kunit_drop_job_locked(hw);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
@@ -240,7 +239,7 @@ static void rk_mpp_iommu_fault_generation_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, fault_pending);
 
 	/* Somebody else ended the job.  The fault still keeps the core. */
-	rk_mpp_hw_forget_job(hw);
+	rk_mpp_kunit_drop_job_locked(hw);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_is_idle(hw));
 	KUNIT_EXPECT_EQ(test, PTR_ERR(rk_mpp_slot_claim(hw, &fault)), -ENOENT);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
@@ -311,7 +310,7 @@ static void rk_mpp_hw_renew_job_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
 	KUNIT_EXPECT_EQ(test, slot->fault_generation, generation + 1);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_slot_claim(hw, &fault), job);
-	rk_mpp_hw_forget_job(hw);
+	rk_mpp_kunit_drop_job_locked(hw);
 	mutex_unlock(&hw->run_lock);
 
 	/* A cancellation from before the resend still counts. */
@@ -346,6 +345,143 @@ static void rk_mpp_old_timer_new_job_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job->result, -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.timeout_count), 1);
+}
+
+/* A core whose start fails, and how far it gets before that. */
+struct rk_mpp_kunit_bad_start {
+	const char *name;
+	bool install;
+	bool power;
+	bool arm;
+	bool maybe_started;
+	int stop_ret;
+};
+
+static const struct rk_mpp_kunit_bad_start rk_mpp_kunit_bad_starts[] = {
+	{ .name = "at once" },
+	{ .name = "installed", .install = true },
+	{ .name = "powered", .power = true },
+	{ .name = "installed and powered", .install = true, .power = true },
+	{ .name = "armed", .install = true, .power = true, .arm = true },
+	{ .name = "maybe started", .install = true, .power = true, .arm = true,
+	  .maybe_started = true },
+	{ .name = "maybe started, does not stop", .install = true, .power = true,
+	  .arm = true, .maybe_started = true, .stop_ret = -EIO },
+};
+
+static const struct rk_mpp_kunit_bad_start *rk_mpp_kunit_bad_start;
+
+static int rk_mpp_kunit_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+			      struct rk_mpp_hw *group)
+{
+	const struct rk_mpp_kunit_bad_start *bad = rk_mpp_kunit_bad_start;
+	int ret;
+
+	ret = bad->install ? rk_mpp_hw_install_job(hw, job) : 0;
+	if (!ret && bad->power)
+		ret = rk_mpp_job_power_on(hw, job);
+	if (ret)
+		return ret;
+	if (bad->arm)
+		rk_mpp_hw_arm_watchdog(hw);
+	job->maybe_started = bad->maybe_started;
+
+	return -EPROTO;
+}
+
+static const struct rk_mpp_backend_ops rk_mpp_kunit_start_ops = {
+	.start = rk_mpp_kunit_start,
+	.stop = rk_mpp_kunit_stop,
+	.release = rk_mpp_kunit_release,
+};
+
+/* Give the scheduler a new job for @hw.  The caller holds one reference. */
+static struct rk_mpp_job *
+rk_mpp_kunit_schedule_on(struct kunit *test, struct rk_mpp_hw *hw)
+{
+	struct rk_mpp_service *srv = hw->srv;
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test,
+				rk_mpp_kunit_alloc_session(test, srv), hw);
+
+	rk_mpp_hw_get(hw);
+	rk_mpp_job_get(job);
+	scoped_guard(mutex, &srv->sched_lock) {
+		list_add_tail(&job->sched_link, &srv->queued_jobs);
+		atomic_inc(&hw->admit.queued);
+	}
+	schedule_work(&srv->sched_work);
+	flush_work(&srv->sched_work);
+
+	return job;
+}
+
+/* Wherever a start fails, everything is given back once, but nothing of others. */
+static void rk_mpp_hw_start_undo_kunit(struct kunit *test)
+{
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_core(test, srv, "mpp-undo");
+	const struct rk_mpp_end remove = {
+		.reason = RK_MPP_END_REMOVE, .result = -ENODEV,
+	};
+	struct delayed_work *timer = &hw->slot->timeout_work;
+	struct rk_mpp_job *running;
+	struct rk_mpp_job *job;
+	u32 i;
+
+	hw->ops = &rk_mpp_kunit_start_ops;
+	/* The hold of a job that runs on a sibling. */
+	KUNIT_ASSERT_EQ(test, rk_mpp_hw_power_on(hw), 0);
+	for (i = 0; i < ARRAY_SIZE(rk_mpp_kunit_bad_starts); i++) {
+		rk_mpp_kunit_bad_start = &rk_mpp_kunit_bad_starts[i];
+		kunit_info(test, "%s\n", rk_mpp_kunit_bad_start->name);
+		rk_mpp_kunit_stop_ret = rk_mpp_kunit_bad_start->stop_ret;
+		job = rk_mpp_kunit_schedule_on(test, hw);
+		if (rk_mpp_kunit_stop_ret) {
+			/* As if it had started, on a core that is out of use. */
+			KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
+			KUNIT_EXPECT_EQ(test, hw->io.count, 2U);
+			KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
+			KUNIT_EXPECT_EQ(test, rk_mpp_kunit_releases, i);
+			KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
+			rk_mpp_kunit_stop_ret = 0;
+			KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &remove), 0);
+			KUNIT_EXPECT_EQ(test, job->result, -ENODEV);
+			hw->admit.failed = false;
+		} else {
+			KUNIT_EXPECT_EQ(test, job->result, -EPROTO);
+		}
+		KUNIT_EXPECT_EQ(test, job->state,
+				(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
+		KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_releases, i + 1);
+		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_usable(hw));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(timer));
+		KUNIT_EXPECT_EQ(test, hw->io.count, 1U);
+		KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 1);
+	}
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.started_job_count), 0);
+
+	/* A job that is canceled does not get as far as the backend. */
+	rk_mpp_kunit_bad_start = &rk_mpp_kunit_bad_starts[0];
+	job = rk_mpp_kunit_alloc_job(test, job->session, hw);
+	job->canceled = true;
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_start_job(hw, job), -ECANCELED);
+
+	/* The slot belongs to somebody else. */
+	rk_mpp_kunit_bad_start = &rk_mpp_kunit_bad_starts[4];
+	job->canceled = false;
+	running = rk_mpp_kunit_start_on(test, hw);
+	hw->io.irq_status = 0x1234;
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_start_job(hw, job), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, running));
+	KUNIT_EXPECT_EQ(test, refcount_read(&running->refs), 2);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(timer));
+	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0x1234U);
+	KUNIT_EXPECT_EQ(test, hw->io.count, 2U);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &remove), 0);
+	rk_mpp_hw_power_off(hw);
+	KUNIT_EXPECT_EQ(test, hw->io.count, 0U);
 }
 
 static const struct rk_mpp_end rk_mpp_kunit_ends[] = {
@@ -480,7 +616,6 @@ static void rk_mpp_hw_failed_core_isolated_kunit(struct kunit *test)
 	struct rk_mpp_dma_group group = { .isolated = true };
 	struct rk_mpp_job *next;
 	struct rk_mpp_job *job;
-	u64 generation;
 
 	hw->ops = &(const struct rk_mpp_backend_ops) {};
 	hw->iommu.group = &group;
@@ -497,7 +632,7 @@ static void rk_mpp_hw_failed_core_isolated_kunit(struct kunit *test)
 
 	next = rk_mpp_kunit_alloc_job(test, job->session, hw);
 	mutex_lock(&hw->run_lock);
-	KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, next, &generation),
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, next),
 			-ENODEV);
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_power_on(hw), -EIO);
 	mutex_unlock(&hw->run_lock);
@@ -635,7 +770,6 @@ static void rk_mpp_hw_fault_without_job_kunit(struct kunit *test)
 	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_core(test, srv, "mpp-fault");
 	atomic_t *refreshes = &srv->counters.iommu_refresh_count;
 	struct rk_mpp_job *job;
-	u64 generation;
 
 	atomic_set(&rk_mpp_kunit_kicks, 0);
 	INIT_WORK(&srv->sched_work, rk_mpp_kunit_count_kick);
@@ -650,9 +784,9 @@ static void rk_mpp_hw_fault_without_job_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
 	mutex_lock(&hw->run_lock);
 	rk_mpp_hw_power_off(hw);
-	rk_mpp_hw_forget_job(hw);
+	rk_mpp_kunit_drop_job_locked(hw);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->slot->timeout_work));
-	KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, job, &generation),
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, job),
 			-EBUSY);
 	mutex_unlock(&hw->run_lock);
 
@@ -711,7 +845,6 @@ static void rk_mpp_hw_start_order_kunit(struct kunit *test)
 	struct rk_mpp_job *job;
 	struct rk_mpp_hw *hw;
 	void __iomem *start;
-	u64 generation;
 	u32 *regs;
 	int round;
 	int ret;
@@ -723,11 +856,11 @@ static void rk_mpp_hw_start_order_kunit(struct kunit *test)
 	hw->regs[0] = (void __iomem *)regs;
 	start = hw->regs[0] + watch.reg;
 	watch.hw = hw;
-	generation = rk_mpp_kunit_run_job(test, hw, job);
+	rk_mpp_kunit_run_job(test, hw, job);
 
 	/* The core has no power, so the window cannot open: nothing happens. */
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_hw_start(hw, generation, 1, watch.reg);
+	ret = rk_mpp_hw_start(hw, 1, watch.reg);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
 	KUNIT_EXPECT_EQ(test, readl(start), 0U);
@@ -742,7 +875,7 @@ static void rk_mpp_hw_start_order_kunit(struct kunit *test)
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
 		wait_for_completion(&watch.ready);
 		mutex_lock(&hw->run_lock);
-		ret = rk_mpp_hw_start(hw, generation, 1, watch.reg);
+		ret = rk_mpp_hw_start(hw, 1, watch.reg);
 		mutex_unlock(&hw->run_lock);
 		kthread_stop(task);
 		KUNIT_EXPECT_EQ(test, ret, 0);
@@ -762,6 +895,7 @@ static struct kunit_case rk_mpp_run_test_cases[] = {
 	KUNIT_CASE(rk_mpp_iommu_fault_generation_kunit),
 	KUNIT_CASE(rk_mpp_hw_renew_job_kunit),
 	KUNIT_CASE(rk_mpp_old_timer_new_job_kunit),
+	KUNIT_CASE(rk_mpp_hw_start_undo_kunit),
 	KUNIT_CASE(rk_mpp_hw_end_job_kunit),
 	KUNIT_CASE(rk_mpp_hw_end_at_the_pulse_kunit),
 	KUNIT_CASE(rk_mpp_hw_failed_core_isolated_kunit),

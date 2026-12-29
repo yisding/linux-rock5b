@@ -20,13 +20,14 @@ static void rk_mpp_av1_afbc_config_kunit(struct kunit *test)
 		.dmabuf = &dmabuf,
 		.iova = 0x80000000,
 	};
-	struct rk_mpp_av1_afbc_config config;
+	struct rk_mpp_av1_afbc_config *config;
 	struct rk_mpp_job *job;
 	u64 required_span;
 	u32 *regs;
 	int ret;
 
 	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	config = &job->av1.afbc;
 	regs = kunit_kcalloc(test, 512, sizeof(*regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 	job->client_type = RK_MPP_DEVICE_AV1DEC;
@@ -44,89 +45,70 @@ static void rk_mpp_av1_afbc_config_kunit(struct kunit *test)
 		(1U << 16) | (2U << 20) | (3U << 24) | (4U << 28);
 	regs[RK_MPP_AV1_AFBC_OUTPUT_WORD] = lower_32_bits(import.iova);
 
-	KUNIT_ASSERT_EQ(test,
-			rk_mpp_av1_build_afbc_config(
-				job, &job->reg_image, &config), 0);
-	KUNIT_EXPECT_TRUE(test, config.enabled);
-	KUNIT_EXPECT_EQ(test, config.format, 9U);
-	KUNIT_EXPECT_EQ(test, config.header_base, 0x80000000U);
-	KUNIT_EXPECT_EQ(test, config.payload_base, 0x80020900U);
-	KUNIT_EXPECT_EQ(test, config.input_base, 0x80000000U);
-	KUNIT_EXPECT_EQ(test, config.input_stride, 1926U);
-	KUNIT_EXPECT_EQ(test, config.input_size, (1084U << 15) | 1926U);
+	KUNIT_ASSERT_EQ(test, rk_mpp_av1_build_afbc_config(job), 0);
+	KUNIT_EXPECT_TRUE(test, config->enabled);
+	KUNIT_EXPECT_EQ(test, config->format, 9U);
+	KUNIT_EXPECT_EQ(test, config->header_base, 0x80000000U);
+	KUNIT_EXPECT_EQ(test, config->payload_base, 0x80020900U);
+	KUNIT_EXPECT_EQ(test, config->input_base, 0x80000000U);
+	KUNIT_EXPECT_EQ(test, config->input_stride, 1926U);
+	KUNIT_EXPECT_EQ(test, config->input_size, (1084U << 15) | 1926U);
 
 	ret = rk_mpp_av1_afbc_required_span(1926, 1084,
 					    RK_MPP_AV1_AFBC_8BIT_BPP,
 					    0x20900, &required_span);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	dmabuf.size = required_span - 1;
-	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job, &job->reg_image, &config),
-			-ERANGE);
+	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job), -ERANGE);
 	dmabuf.size = required_span;
-	KUNIT_ASSERT_EQ(test,
-			rk_mpp_av1_build_afbc_config(
-				job, &job->reg_image, &config), 0);
+	KUNIT_ASSERT_EQ(test, rk_mpp_av1_build_afbc_config(job), 0);
 
 	binding.offset = 0x100;
 	regs[RK_MPP_AV1_AFBC_OUTPUT_WORD] =
 		lower_32_bits(import.iova + binding.offset);
 	dmabuf.size = binding.offset + required_span;
-	KUNIT_ASSERT_EQ(test,
-			rk_mpp_av1_build_afbc_config(
-				job, &job->reg_image, &config), 0);
-	KUNIT_EXPECT_EQ(test, config.header_base, 0x80000100U);
-	KUNIT_EXPECT_EQ(test, config.payload_base, 0x80020a00U);
+	KUNIT_ASSERT_EQ(test, rk_mpp_av1_build_afbc_config(job), 0);
+	KUNIT_EXPECT_EQ(test, config->header_base, 0x80000100U);
+	KUNIT_EXPECT_EQ(test, config->payload_base, 0x80020a00U);
 	binding.offset = 0;
 	regs[RK_MPP_AV1_AFBC_OUTPUT_WORD] = lower_32_bits(import.iova);
 
 	regs[RK_MPP_AV1_BIT_DEPTH_WORD] = BIT(4);
 	dmabuf.size = SZ_8M;
-	KUNIT_ASSERT_EQ(test,
-			rk_mpp_av1_build_afbc_config(
-				job, &job->reg_image, &config), 0);
-	KUNIT_EXPECT_EQ(test, config.format, 3U);
-	KUNIT_EXPECT_EQ(test, config.input_stride, 3852U);
+	KUNIT_ASSERT_EQ(test, rk_mpp_av1_build_afbc_config(job), 0);
+	KUNIT_EXPECT_EQ(test, config->format, 3U);
+	KUNIT_EXPECT_EQ(test, config->input_stride, 3852U);
 	ret = rk_mpp_av1_afbc_required_span(1926, 1084,
 					    RK_MPP_AV1_AFBC_10BIT_BPP,
 					    0x20900, &required_span);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	dmabuf.size = required_span - 1;
-	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job, &job->reg_image, &config),
-			-ERANGE);
+	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job), -ERANGE);
 	dmabuf.size = required_span;
-	KUNIT_ASSERT_EQ(test,
-			rk_mpp_av1_build_afbc_config(
-				job, &job->reg_image, &config), 0);
+	KUNIT_ASSERT_EQ(test, rk_mpp_av1_build_afbc_config(job), 0);
 
 	job->reg_image.binding_count = 0;
-	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job, &job->reg_image, &config),
-			-ERANGE);
+	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job), -ERANGE);
 	job->reg_image.binding_count = 1;
 
 	dmabuf.size = 0x20900;
-	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job, &job->reg_image, &config),
-			-ERANGE);
+	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job), -ERANGE);
 	dmabuf.size = SZ_8M;
 
 	regs[RK_MPP_AV1_AFBC_OUTPUT_WORD]++;
-	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job, &job->reg_image, &config),
-			-EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_mpp_av1_build_afbc_config(job), -EINVAL);
 	regs[RK_MPP_AV1_AFBC_OUTPUT_WORD]--;
 
 	/* Floor-before-align must remain distinguishable from DIV_ROUND_UP. */
 	regs[RK_MPP_AV1_DIMENSIONS_WORD] = (4U << 19) | (1U << 6);
 	regs[RK_MPP_AV1_BIT_DEPTH_WORD] = 0;
 	regs[RK_MPP_AV1_PADDING_WORD] = (12U << 20) | (13U << 28);
-	KUNIT_ASSERT_EQ(test,
-			rk_mpp_av1_build_afbc_config(
-				job, &job->reg_image, &config), 0);
-	KUNIT_EXPECT_EQ(test, config.payload_base, 0x80000080U);
+	KUNIT_ASSERT_EQ(test, rk_mpp_av1_build_afbc_config(job), 0);
+	KUNIT_EXPECT_EQ(test, config->payload_base, 0x80000080U);
 
 	regs[RK_MPP_AV1_PP_CONFIG_WORD] = 0;
-	KUNIT_ASSERT_EQ(test,
-			rk_mpp_av1_build_afbc_config(
-				job, &job->reg_image, &config), 0);
-	KUNIT_EXPECT_FALSE(test, config.enabled);
+	KUNIT_ASSERT_EQ(test, rk_mpp_av1_build_afbc_config(job), 0);
+	KUNIT_EXPECT_FALSE(test, config->enabled);
 
 	/* Re-arm the tile bit so the truncated image below is disabled by
 	 * the reg-word bounds gate alone, not by the zeroed PP config left
@@ -135,10 +117,8 @@ static void rk_mpp_av1_afbc_config_kunit(struct kunit *test)
 	regs[RK_MPP_AV1_PP_CONFIG_WORD] = RK_MPP_AV1_PP_TILE_16X16;
 	job->reg_image.reg_words = 320;
 	job->reg_image.reg_bytes = 320 * sizeof(*regs);
-	KUNIT_ASSERT_EQ(test,
-			rk_mpp_av1_build_afbc_config(
-				job, &job->reg_image, &config), 0);
-	KUNIT_EXPECT_FALSE(test, config.enabled);
+	KUNIT_ASSERT_EQ(test, rk_mpp_av1_build_afbc_config(job), 0);
+	KUNIT_EXPECT_FALSE(test, config->enabled);
 }
 
 static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
@@ -216,7 +196,7 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 				     hw);
 	generation = rk_mpp_kunit_run_job(test, hw, job);
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_av1_start_afbc(hw, generation, 0x1234);
+	ret = rk_mpp_av1_start_afbc(hw, 0x1234);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, hw->av1->armed_generation, generation);
@@ -236,7 +216,7 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	writel(0, vcd + RK_MPP_AV1_IRQ_BASE);
 	writel(BIT(0), afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_av1_start_afbc(hw, 7, 0x5678);
+	ret = rk_mpp_av1_start_afbc(hw, 0x5678);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, readl(vcd + RK_MPP_AV1_IRQ_BASE), 0U);
@@ -299,13 +279,24 @@ static void rk_mpp_av1_failed_start_kunit(struct kunit *test)
 	job->reg_image.binding_count = 1;
 	next->client_type = job->client_type;
 	next->reg_image = job->reg_image;
+	KUNIT_ASSERT_EQ(test, rk_mpp_av1_build_afbc_config(job), 0);
+	KUNIT_ASSERT_EQ(test, rk_mpp_av1_build_afbc_config(next), 0);
+
+	/* The IOMMU does not want new DMA, so the job never gets to the core. */
+	hw->iommu.provider = RK_MPP_IOMMU_VSI;
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_start_job(hw, job), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+	KUNIT_EXPECT_EQ(test, hw->io.count, 0U);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+	hw->iommu.provider = RK_MPP_IOMMU_NONE;
 
 	/*
 	 * The core cannot be cut off from memory.  So the job is as good as
 	 * started: it stays, and nobody may complete it.
 	 */
 	rk_mpp_hw_get(hw);
-	KUNIT_EXPECT_EQ(test, hw->ops->submit(job), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_start_job(hw, job), 0);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
@@ -322,7 +313,7 @@ static void rk_mpp_av1_failed_start_kunit(struct kunit *test)
 	hw->power.terminally_stopped = false;
 	hw->power.terminally_drained = false;
 	rk_mpp_kunit_restart_trace(trace, U32_MAX);
-	KUNIT_EXPECT_EQ(test, hw->ops->submit(next), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_start_job(hw, next), -ETIMEDOUT);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
 	KUNIT_EXPECT_TRUE(test, hw->power.terminally_stopped);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));

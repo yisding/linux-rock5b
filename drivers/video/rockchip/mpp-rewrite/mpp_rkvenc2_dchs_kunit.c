@@ -292,7 +292,7 @@ static void rk_mpp_rkvenc2_start_failure_kunit(struct kunit *test)
 	 * stays taken would turn the second error into -EBUSY.
 	 */
 	for (i = 0; i < 2; i++) {
-		KUNIT_EXPECT_EQ(test, hw->ops->submit(job), -ENODEV);
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_start_job(hw, job), -ENODEV);
 		KUNIT_EXPECT_FALSE(test, job->rkvenc2.dchs_active);
 		KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[0].job, NULL);
 		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));

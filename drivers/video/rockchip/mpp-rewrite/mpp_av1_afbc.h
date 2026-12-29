@@ -3,6 +3,7 @@
 #define __MPP_AV1_AFBC_H__
 
 #include "mpp.h"
+#include "mpp_av1.h"
 
 /**
  * struct rk_mpp_av1_hw - when the AFBC block of an AV1 core reported a frame
@@ -20,25 +21,11 @@ struct rk_mpp_av1_hw {
 	u64 vcd_irq_ns;
 };
 
-struct rk_mpp_av1_afbc_config {
-	u32 format;
-	u32 header_base;
-	u32 payload_base;
-	u32 input_size;
-	u32 input_base;
-	u32 input_stride;
-	bool enabled;
-};
-
 int rk_mpp_av1_required_word(
 	const struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
 	u32 index, u32 *value);
-int
-rk_mpp_av1_build_afbc_config(struct rk_mpp_job *job,
-			     const struct rk_mpp_reg_image *image,
-			     struct rk_mpp_av1_afbc_config *config);
-bool
-rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw);
+int rk_mpp_av1_build_afbc_config(struct rk_mpp_job *job);
+bool rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw);
 bool rk_mpp_av1_afbc_ack(struct rk_mpp_hw *hw);
 void rk_mpp_av1_quiesce_aux_irqs(struct rk_mpp_hw *hw);
 irqreturn_t rk_mpp_av1_afbc_irq(struct rk_mpp_hw *hw);

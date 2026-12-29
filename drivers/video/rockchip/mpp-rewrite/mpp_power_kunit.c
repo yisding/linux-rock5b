@@ -74,7 +74,8 @@ static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, rk_mpp_kunit_interrupt(hw, 0x1));
 	/* Nor may the next job, which is not started yet, get its status. */
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_hw_install_job(hw, job1, &generation);
+	ret = rk_mpp_hw_install_job(hw, job1);
+	generation = rk_mpp_hw_generation(hw);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0U);

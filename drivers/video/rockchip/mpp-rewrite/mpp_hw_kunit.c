@@ -134,7 +134,6 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
 	struct platform_device *pdev;
 	struct rk_mpp_job *job;
-	u64 generation;
 	u32 i;
 
 	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
@@ -154,7 +153,7 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 		rk_mpp_hw_get(hw);
 		scoped_guard(mutex, &hw->run_lock) {
 			KUNIT_ASSERT_EQ(test,
-					rk_mpp_hw_install_job(hw, job, &generation), 0);
+					rk_mpp_hw_install_job(hw, job), 0);
 			KUNIT_ASSERT_EQ(test, rk_mpp_hw_power_on(hw), 0);
 			rk_mpp_hw_arm_watchdog(hw);
 		}

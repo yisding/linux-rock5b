@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * The job a core is running: installing it, the watchdog, and every way it can end.
+ * The job a core is running: its start, the watchdog, and every way it can end.
  *
  * Locking: run_lock serialises start and end; slot->lock covers what interrupts read.
  * Whoever claims a job also takes its interrupt status, so io.lock comes first.
@@ -64,7 +64,7 @@ VISIBLE_IF_KUNIT u64 rk_mpp_slot_install_locked(struct rk_mpp_slot *slot,
  * @hw is done with its job.  Return: the job, with the reference that the slot
  * had, or NULL
  */
-static struct rk_mpp_job *rk_mpp_slot_clear(struct rk_mpp_hw *hw)
+VISIBLE_IF_KUNIT struct rk_mpp_job *rk_mpp_slot_clear(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_slot *slot = hw->slot;
 	struct rk_mpp_job *job;
@@ -142,20 +142,37 @@ struct rk_mpp_hw *rk_mpp_hw_get_active_ccu(struct rk_mpp_hw *hw)
 }
 
 /**
+ * rk_mpp_job_may_start - has nothing come up that forbids to start a job?
+ * @hw: its core
+ * @job: the job
+ *
+ * Nobody waits for the answer: what cancels a job or takes a core away goes on to
+ * end the job that runs.  Asking again after every long wait only saves work.
+ *
+ * Return: 0, or why the job must not start
+ */
+int rk_mpp_job_may_start(const struct rk_mpp_hw *hw, const struct rk_mpp_job *job)
+{
+	if (READ_ONCE(job->canceled))
+		return -ECANCELED;
+
+	return rk_mpp_hw_usable(hw) ? 0 : -ENODEV;
+}
+
+/**
  * rk_mpp_hw_install_job - put a job into the slot of its core
  * @hw: the core; its run_lock is held
  * @job: the job
- * @generation: gets the number of this run
  *
  * Do this before the hardware can work on the job: from here on, every way for
  * a job to end finds it.
  *
  * Return: 0, or a negative error if the job must not start
  */
-int rk_mpp_hw_install_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
-			  u64 *generation)
+int rk_mpp_hw_install_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
 {
 	struct rk_mpp_slot *slot = hw->slot;
+	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
 	if (!rk_mpp_hw_ccu_online(job->session->srv, hw))
@@ -163,10 +180,9 @@ int rk_mpp_hw_install_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 
 	guard(raw_spinlock_irqsave)(&hw->io.lock);
 	guard(spinlock)(&slot->lock);
-	if (!rk_mpp_hw_usable(hw))
-		return -ENODEV;
-	if (READ_ONCE(job->canceled))
-		return -ECANCELED;
+	ret = rk_mpp_job_may_start(hw, job);
+	if (ret)
+		return ret;
 	/*
 	 * A provider fault worker owns the idle-looking slot until it has reset
 	 * the engine and refreshed the IOMMU.  Admitting a replacement here could
@@ -175,7 +191,7 @@ int rk_mpp_hw_install_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	if (slot->job || slot->fault_pending)
 		return -EBUSY;
 
-	*generation = rk_mpp_slot_install_locked(slot, job);
+	rk_mpp_slot_install_locked(slot, job);
 	slot->fault_generation = 0;
 	hw->io.irq_status = 0;
 
@@ -183,14 +199,22 @@ int rk_mpp_hw_install_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 }
 
 /**
- * rk_mpp_hw_forget_job - take a job out of the slot that did not start
- * @hw: the core; its run_lock is held, and it does not work on the job
+ * rk_mpp_job_power_on - power a core for the job that is about to start on it
+ * @hw: the core; its run_lock is held
+ * @job: the job
+ *
+ * Return: 0, or a negative error if the job must not start
  */
-void rk_mpp_hw_forget_job(struct rk_mpp_hw *hw)
+int rk_mpp_job_power_on(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
 {
-	lockdep_assert_held(&hw->run_lock);
-	rk_mpp_hw_disarm_watchdog(hw);
-	rk_mpp_job_put(rk_mpp_slot_clear(hw));
+	int ret;
+
+	ret = rk_mpp_hw_power_on(hw);
+	if (ret)
+		return ret;
+	job->powered = true;
+
+	return rk_mpp_job_may_start(hw, job);
 }
 
 /**
@@ -243,10 +267,17 @@ void rk_mpp_hw_disarm_watchdog_sync(struct rk_mpp_hw *hw)
 	cancel_delayed_work_sync(&hw->slot->timeout_work);
 }
 
+/* The number of the run that is installed on @hw; run_lock held. */
+u64 rk_mpp_hw_generation(struct rk_mpp_hw *hw)
+{
+	lockdep_assert_held(&hw->run_lock);
+
+	return hw->slot->generation;
+}
+
 /**
  * rk_mpp_hw_start - start the job that is installed on a core
  * @hw: the core; its run_lock is held and its registers are written
- * @generation: the number the job got when it was installed
  * @value: what to write
  * @reg: the START register, as an offset into the first register block
  *
@@ -255,13 +286,13 @@ void rk_mpp_hw_disarm_watchdog_sync(struct rk_mpp_hw *hw)
  *
  * Return: 0, or a negative error; then nothing was written and nothing is armed.
  */
-int rk_mpp_hw_start(struct rk_mpp_hw *hw, u64 generation, u32 value, u32 reg)
+int rk_mpp_hw_start(struct rk_mpp_hw *hw, u32 value, u32 reg)
 {
 	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
 	rk_mpp_hw_arm_watchdog(hw);
-	ret = rk_mpp_hw_open_window(hw, generation);
+	ret = rk_mpp_hw_open_window(hw, rk_mpp_hw_generation(hw));
 	if (ret) {
 		rk_mpp_hw_disarm_watchdog(hw);
 		return ret;
@@ -420,6 +451,83 @@ static int rk_mpp_hw_stop_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
 		return hw->ops->stop(hw, job);
 
 	return rk_mpp_hw_stop_and_recover(hw);
+}
+
+/*
+ * @job did not start.  Take back what its core has done for it; what else it got
+ * goes when the scheduler completes it.  If somebody else's job is in the slot,
+ * that one is left alone.
+ *
+ * Return: @err.  Or 0, if the core may be at work and cannot be stopped: it then
+ * keeps the job, as if that had started.  Remove and shutdown try again.
+ */
+static int rk_mpp_hw_undo_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+				int err)
+{
+	/* The interrupt thread takes run_lock, so this cannot wait for it. */
+	bool paused = rk_mpp_hw_pause_irq_nosync(hw);
+	int ret;
+
+	if (job->maybe_started) {
+		ret = rk_mpp_hw_stop_job(hw, job);
+		if (ret) {
+			rk_mpp_hw_fail(hw, ret);
+			return 0;
+		}
+	}
+	if (job->powered)
+		rk_mpp_hw_power_off(hw);
+	job->powered = false;
+	if (rk_mpp_hw_runs_job(hw, job)) {
+		rk_mpp_hw_disarm_watchdog(hw);
+		rk_mpp_job_put(rk_mpp_slot_clear(hw));
+	}
+	rk_mpp_hw_resume_irq(hw, paused);
+
+	return err;
+}
+
+static int rk_mpp_hw_start_job_locked(struct rk_mpp_hw *hw,
+				      struct rk_mpp_hw *group,
+				      struct rk_mpp_job *job)
+{
+	int ret;
+
+	lockdep_assert_held(&hw->run_lock);
+	ret = rk_mpp_job_may_start(hw, job);
+	if (ret)
+		return ret;
+	ret = hw->ops->start(hw, job, group);
+	if (ret)
+		return rk_mpp_hw_undo_start(hw, job, ret);
+	rk_mpp_count_started_core(job);
+
+	return 0;
+}
+
+/**
+ * rk_mpp_hw_start_job - the one way for a job to get onto its core
+ * @hw: the core it was given to
+ * @job: a job that the scheduler took off the queue
+ *
+ * Return: 0 if the core has the job now, and whoever ends it there completes it;
+ * otherwise a negative error, and the caller completes it
+ */
+int rk_mpp_hw_start_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
+{
+	const struct rk_mpp_group_ops *group_ops = hw->group_ops;
+	struct rk_mpp_hw *group = NULL;
+	int ret;
+
+	if (group_ops)
+		group = group_ops->lock(hw);
+	mutex_lock(&hw->run_lock);
+	ret = rk_mpp_hw_start_job_locked(hw, group, job);
+	mutex_unlock(&hw->run_lock);
+	if (group)
+		group_ops->unlock(group);
+
+	return ret;
 }
 
 /**

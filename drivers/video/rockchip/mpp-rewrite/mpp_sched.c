@@ -108,7 +108,7 @@ int rk_mpp_job_submit(struct rk_mpp_job *job)
 		return -ENODEV;
 
 	ops = rk_mpp_job_hw(job)->ops;
-	if (!ops->submit)
+	if (!ops->start)
 		return -EOPNOTSUPP;
 	if (ops->prepare)
 		ops->prepare(job);
@@ -266,31 +266,24 @@ void rk_mpp_scheduler_work(struct work_struct *work)
 	struct rk_mpp_job *job;
 
 	while ((job = rk_mpp_scheduler_take_job(srv))) {
+		/* It may be over, and the core gone, as soon as it has started. */
 		struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
 		int ret;
 
 		rk_mpp_count_dispatched_core(job);
 		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_DISPATCH, 0, 0, 0);
-		if (READ_ONCE(job->canceled))
-			ret = -ECANCELED;
-		else if (!hw)
-			ret = -ENODEV;
-		else if (!hw->ops->submit)
-			ret = -EOPNOTSUPP;
-		else {
-			/*
-			 * An IOMMU fault that arrived after the core's last job
-			 * would refuse this one.  Let the worker clear it first.
-			 */
-			rk_mpp_hw_flush_iommu_fault(hw);
-			ret = hw->ops->submit(job);
-		}
+		/*
+		 * An IOMMU fault that arrived after the core's last job would
+		 * refuse this one.  Let the worker clear it first.
+		 */
+		rk_mpp_hw_flush_iommu_fault(hw);
+		ret = rk_mpp_hw_start_job(hw, job);
 
 		/*
 		 * Having unqueued the job, this worker is its only completer
-		 * until a submit succeeds and hands it to the active slot.  A
-		 * racing session abort only marks the job canceled, which
-		 * fails the submit, and leaves the completion to this call.
+		 * until it has started.  A racing session abort only marks the
+		 * job canceled, which fails the start, and leaves the completion
+		 * to this call.
 		 */
 		if (ret) {
 			if (ret == -EOPNOTSUPP)

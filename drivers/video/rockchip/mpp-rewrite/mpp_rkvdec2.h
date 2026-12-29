@@ -33,14 +33,12 @@ struct rk_mpp_core_hold {
  * @ccu: the coordinator, if the core has one; holds a reference
  * @ccu_powered: the job holds a power reference on @ccu
  * @hold: power for all cores of the coordinator
- * @stream_addr: address of the bitstream, to tell how much was decoded
  * @hard: only under hard CCU
  */
 struct rk_mpp_rkvdec2_job {
 	struct rk_mpp_hw *ccu;
 	bool ccu_powered;
 	struct rk_mpp_core_hold hold;
-	u32 stream_addr;
 	struct rk_mpp_hard_ccu_job hard;
 };
 
@@ -62,12 +60,13 @@ int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_service *srv,
 				 struct rk_mpp_hw *ccu,
 				 struct rk_mpp_hw *core,
 				 u32 *mask);
+int rk_mpp_rkvdec2_may_start(const struct rk_mpp_hw *hw,
+			     const struct rk_mpp_job *job);
 int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw);
 
 /* The hooks that soft and hard CCU have in common. */
 void rk_mpp_rkvdec2_prepare(struct rk_mpp_job *job);
 int rk_mpp_rkvdec2_validate(struct rk_mpp_job *job);
-int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job);
 void rk_mpp_rkvdec2_release(struct rk_mpp_job *job);
 irqreturn_t rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw);
 
@@ -77,9 +76,9 @@ int rk_mpp_rkvdec2_init(struct rk_mpp_hw *hw);
 int rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job);
 u32 rk_mpp_rkvdec2_ccu_timeout_threshold(u32 width, u32 height,
 					 u32 bitdepth);
-int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_job *job);
-int rk_mpp_rkvdec2_publish_and_start_core(struct rk_mpp_job *job,
-					  u64 generation,
+int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_hw *hw, struct rk_mpp_job *job);
+int rk_mpp_rkvdec2_publish_and_start_core(struct rk_mpp_hw *hw,
+					  struct rk_mpp_job *job,
 					  u32 start_value);
 u32 rk_mpp_rkvdec2_decoded_length(u32 dec_get, u32 stream_addr);
 #endif

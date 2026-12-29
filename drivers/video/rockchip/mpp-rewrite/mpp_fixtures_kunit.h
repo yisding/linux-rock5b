@@ -71,6 +71,8 @@ u64 rk_mpp_kunit_run_job(struct kunit *test, struct rk_mpp_hw *hw,
 			 struct rk_mpp_job *job);
 void rk_mpp_kunit_drop_job(struct kunit *test, struct rk_mpp_hw *hw,
 			   struct rk_mpp_job *job);
+/* The same if the caller has the run_lock of @hw, whatever is on it. */
+void rk_mpp_kunit_drop_job_locked(struct rk_mpp_hw *hw);
 struct device *rk_mpp_kunit_device(struct kunit *test, const char *name);
 /* Give @hw a device, so that rk_mpp_hw_power_on() works.  It is off now. */
 void rk_mpp_kunit_add_power(struct kunit *test, struct rk_mpp_hw *hw,

@@ -239,16 +239,34 @@ rk_mpp_rkvdec2_link_regs_ready(struct rk_mpp_hw *hw,
 					 info->irq_base, sizeof(u32));
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_job *job)
+/* Like rk_mpp_job_may_start(), for a job that has a coordinator. */
+int rk_mpp_rkvdec2_may_start(const struct rk_mpp_hw *hw,
+			     const struct rk_mpp_job *job)
+{
+	int ret = rk_mpp_job_may_start(hw, job);
+
+	if (!ret && !rk_mpp_hw_usable(job->rkvdec2.ccu))
+		ret = -ENODEV;
+
+	return ret;
+}
+
+/*
+ * Register the core with its coordinator: work mode, WORK_EN, CORE_WORK.  BSP
+ * order: this comes before any setup of the core itself, so that the cache and
+ * task registers are written on a core that the coordinator already tracks as
+ * work-pending.
+ */
+VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_hw *hw,
+						 struct rk_mpp_job *job)
 {
 	const struct rk_mpp_rkvdec2_link_info *link_info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
 	void __iomem *ccu_regs;
 	void __iomem *link;
 
-	if (!hw || !ccu || !rk_mpp_rkvdec2_link_regs_ready(hw, link_info))
+	if (!rk_mpp_rkvdec2_link_regs_ready(hw, link_info))
 		return -EOPNOTSUPP;
 	if (!hw->core_mask)
 		return -EINVAL;
@@ -280,7 +298,7 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_job *job)
  * before the start doorbell, written back-to-back with it, and the whole
  * arm -> core cache/task-register setup -> CORE_STA -> START sequence is
  * one critical section. The BSP gets both from its single taskqueue
- * worker; the submit path's continuous ccu->run_lock hold is this
+ * worker; the start path's continuous ccu->run_lock hold is this
  * driver's substitute. The coordinator gates core clocks in CCU work
  * mode: leaving a core registered across a sibling transition lets the
  * CCU re-gate it, and any later write to the gated register file stalls
@@ -289,17 +307,17 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_job *job)
  * task-register window, 2026-07-30). The caller holds ccu->run_lock from
  * before rk_mpp_rkvdec2_soft_ccu_arm() until the doorbell has rung.
  */
-static int rk_mpp_rkvdec2_soft_ccu_announce(struct rk_mpp_job *job)
+static int rk_mpp_rkvdec2_soft_ccu_announce(struct rk_mpp_hw *hw,
+					    struct rk_mpp_job *job)
 {
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
+	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
 	lockdep_assert_held(&ccu->run_lock);
-	if (READ_ONCE(job->canceled))
-		return -ECANCELED;
-	if (!rk_mpp_hw_usable(ccu) || !rk_mpp_hw_usable(hw))
-		return -ENODEV;
+	ret = rk_mpp_rkvdec2_may_start(hw, job);
+	if (ret)
+		return ret;
 	rk_mpp_hw_assert_powered(ccu);
 	writel_relaxed(hw->core_mask,
 		       ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_STA_BASE);
@@ -307,41 +325,36 @@ static int rk_mpp_rkvdec2_soft_ccu_announce(struct rk_mpp_job *job)
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_publish_and_start_core(struct rk_mpp_job *job,
-							   u64 generation,
+VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_publish_and_start_core(struct rk_mpp_hw *hw,
+							   struct rk_mpp_job *job,
 							   u32 start_value)
 {
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	int ret;
 
 	rk_mpp_hw_assert_powered(hw);
 	if (job->rkvdec2.ccu) {
-		ret = rk_mpp_rkvdec2_soft_ccu_announce(job);
+		ret = rk_mpp_rkvdec2_soft_ccu_announce(hw, job);
 		if (ret)
 			return ret;
 	}
 
-	return rk_mpp_hw_start(hw, generation,
-			       start_value | RK_MPP_RKVDEC_START_EN,
+	return rk_mpp_hw_start(hw, start_value | RK_MPP_RKVDEC_START_EN,
 			       RK_MPP_RKVDEC_START_BASE);
 }
 
-static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_job *job)
+/* Whatever @job gets here, rk_mpp_rkvdec2_release() gives back. */
+static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_hw *hw,
+					   struct rk_mpp_job *job)
 {
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
+	struct rk_mpp_service *srv = job->session->srv;
 	struct rk_mpp_hw *ccu;
+	u32 ccu_cores = 0;
 	int ret;
 
-	if (!hw->ccu_node)
-		return 0;
-
-	if (!job->rkvdec2.ccu) {
-		job->rkvdec2.ccu =
-			rk_mpp_hw_get_ccu_for_core(job->session->srv, hw);
-		if (!job->rkvdec2.ccu)
-			return -ENODEV;
-	}
-	ccu = job->rkvdec2.ccu;
+	ccu = rk_mpp_hw_get_ccu_for_core(srv, hw);
+	if (!ccu)
+		return -ENODEV;
+	job->rkvdec2.ccu = ccu;
 	ret = rk_mpp_rkvdec2_acquire_ccu_power(job, ccu, NULL);
 	if (ret)
 		return ret;
@@ -360,19 +373,11 @@ static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_job *job)
 	 * mpi_dec_h265 alone passes on a fresh boot). So every job holds all of
 	 * them until rk_mpp_rkvdec2_release().
 	 */
-	if (!job->rkvdec2.hold.count) {
-		u32 ccu_cores = 0;
+	ret = rk_mpp_rkvdec2_ccu_core_mask(srv, ccu, hw, &ccu_cores);
+	if (ret)
+		return ret;
 
-		ret = rk_mpp_rkvdec2_ccu_core_mask(job->session->srv, ccu,
-						   hw, &ccu_cores);
-		if (ret)
-			return ret;
-		ret = rk_mpp_core_hold_acquire(job, ccu_cores);
-		if (ret)
-			return ret;
-	}
-
-	return 0;
+	return rk_mpp_core_hold_acquire(job, ccu_cores);
 }
 
 int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_service *srv,
@@ -546,181 +551,100 @@ void rk_mpp_rkvdec2_release(struct rk_mpp_job *job)
 	rk_mpp_hw_put(ccu);
 }
 
-int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job)
+static int rk_mpp_rkvdec2_program_and_start(struct rk_mpp_hw *hw,
+					    struct rk_mpp_job *job)
 {
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
-	struct rk_mpp_hw *ccu = NULL;
-	struct rk_mpp_hw *soft_ccu = NULL;
 	u32 start_value = 0;
-	bool hard_ccu;
-	u64 generation;
 	int ret;
 
-	if (!hw)
-		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-
-	hard_ccu = !!hw->group_ops;
-
-	if (image->reg_words > RK_MPP_RKVDEC_RLC_WORD)
-		job->rkvdec2.stream_addr =
-			image->regs[RK_MPP_RKVDEC_RLC_WORD];
-
-	if (hard_ccu) {
-		ccu = rk_mpp_hw_get_ccu_for_core(job->session->srv, hw);
-		if (!ccu) {
-			ret = -ENODEV;
-			goto out_put_hw;
-		}
-		mutex_lock(&ccu->ccu_recovery_lock);
-	}
-
-	mutex_lock(&hw->run_lock);
-	if (rk_mpp_job_hw(job) != hw ||
-	    READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_unlock;
-	}
-	if (hard_ccu) {
-		/*
-		 * Keep one coordinator reference in the job and one in this
-		 * submit transaction.  Install the job only after it has its
-		 * coordinator, so that nobody finds a hard-CCU job without the
-		 * lock that ending it needs.
-		 */
-		rk_mpp_hw_get(ccu);
-		job->rkvdec2.ccu = ccu;
-	}
-	ret = rk_mpp_hw_install_job(hw, job, &generation);
-	if (ret)
-		goto err_unlock;
-
-	ret = rk_mpp_hw_power_on(hw);
-	if (ret)
-		goto err_forget;
-	if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_power_off;
-	}
-
-	if (hard_ccu) {
-		if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
-			ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-			goto err_power_off;
-		}
-		ret = rk_mpp_rkvdec2_stage_link_table(job);
-		if (ret)
-			goto err_power_off;
-		ret = rk_mpp_hard_ccu_start_job(job);
-		if (ret)
-			goto err_power_off;
-		mutex_unlock(&hw->run_lock);
-		mutex_unlock(&ccu->ccu_recovery_lock);
-		rk_mpp_hw_put(ccu);
-		rk_mpp_hw_put(hw);
-		return 0;
-	}
-
-	ret = rk_mpp_rkvdec2_acquire_soft_ccu(job);
-	if (ret)
-		goto err_power_off;
-	soft_ccu = job->rkvdec2.ccu;
-
-	/*
-	 * BSP contract (rkvdec2_soft_ccu_enqueue): coordinator arming, core
-	 * cache and task-register setup, CORE_STA, and the START doorbell
-	 * form one serialized sequence — the BSP's single taskqueue worker
-	 * guarantees no sibling completion or teardown re-gates an armed
-	 * core mid-setup. Holding ccu->run_lock across the whole sequence
-	 * is this driver's equivalent. The 2026-07-29 fix serialized only
-	 * the arm and the CORE_STA/START pair; the core-side MMIO between
-	 * them ran unlocked, and a sibling transition in that window
-	 * re-gated the armed core and stalled the interconnect on the next
-	 * write (silent mpi_dec_h265 first-submit wedge, 2026-07-30).
-	 */
-	if (soft_ccu) {
-		mutex_lock(&soft_ccu->run_lock);
-		if (!rk_mpp_hw_usable(soft_ccu) || !rk_mpp_hw_usable(hw) ||
-		    READ_ONCE(job->canceled)) {
-			ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-			goto err_unlock_soft_ccu;
-		}
-		/*
-		 * BSP order: register the core with the coordinator (work
-		 * mode, WORK_EN, CORE_WORK) before any core-side setup, so
-		 * cache and task-register writes land on a core the CCU
-		 * already tracks as work-pending.
-		 */
-		ret = rk_mpp_rkvdec2_soft_ccu_arm(job);
-		if (ret)
-			goto err_unlock_soft_ccu;
-	} else if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_power_off;
-	}
 	rk_mpp_rkvdec2_configure_cache(hw);
 	/*
 	 * Match rkvdec2_soft_ccu_enqueue(): invalidate the shared IOTLB after
 	 * cache setup and before the task-register writes, CORE_STA, and START.
 	 */
-	if (soft_ccu)
+	if (job->rkvdec2.ccu)
 		rk_mpp_iommu_flush(hw);
-	ret = rk_mpp_job_write_regs(job, image, RK_MPP_RKVDEC_START_BASE,
-				    &start_value);
+	ret = rk_mpp_job_write_regs(job, &job->reg_image,
+				    RK_MPP_RKVDEC_START_BASE, &start_value);
 	if (ret)
-		goto err_deregister_soft_ccu;
+		return ret;
 
-	ret = rk_mpp_rkvdec2_publish_and_start_core(job, generation, start_value);
+	return rk_mpp_rkvdec2_publish_and_start_core(hw, job, start_value);
+}
+
+/*
+ * An armed core did not start: deregister it, so that the coordinator is idle in
+ * the way the BSP knows.
+ *
+ * CORE_IDLE is a hiword-masked pair: writing core_mask sets the bit, which
+ * force-idles the core and disconnects it from the coordinator, and writing only
+ * the write-enable half clears it again to reconnect.  Both halves are required,
+ * exactly as rk_mpp_rkvdec2_stop() brackets a core it resets.  Leaving the core
+ * disconnected in a coordinator that a sibling job keeps powered would make the
+ * next job on this core program and start a clock-gated register file -- a silent
+ * AXI stall or, at best, a watchdog timeout per frame until something resets it.
+ */
+static void rk_mpp_rkvdec2_soft_ccu_disarm(struct rk_mpp_hw *hw,
+					   struct rk_mpp_hw *ccu)
+{
+	void __iomem *core_idle = ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE;
+
+	lockdep_assert_held(&ccu->run_lock);
+	writel(hw->core_mask, core_idle);
+	writel(hw->core_mask & RK_MPP_RKVDEC_CCU_CORE_RW_MASK, core_idle);
+}
+
+/*
+ * BSP contract (rkvdec2_soft_ccu_enqueue): coordinator arming, core cache and
+ * task-register setup, CORE_STA, and the START doorbell form one serialized
+ * sequence -- the BSP's single taskqueue worker guarantees no sibling completion
+ * or teardown re-gates an armed core mid-setup.  Holding ccu->run_lock across the
+ * whole sequence is this driver's equivalent.  The 2026-07-29 fix serialized only
+ * the arm and the CORE_STA/START pair; the core-side MMIO between them ran
+ * unlocked, and a sibling transition in that window re-gated the armed core and
+ * stalled the interconnect on the next write (silent mpi_dec_h265 first-submit
+ * wedge, 2026-07-30).
+ */
+static int rk_mpp_rkvdec2_soft_ccu_start(struct rk_mpp_hw *hw,
+					 struct rk_mpp_job *job)
+{
+	struct rk_mpp_hw *ccu;
+	int ret;
+
+	ret = rk_mpp_rkvdec2_acquire_soft_ccu(hw, job);
 	if (ret)
-		goto err_deregister_soft_ccu;
-	if (soft_ccu)
-		mutex_unlock(&soft_ccu->run_lock);
-	rk_mpp_count_started_core(job);
-	mutex_unlock(&hw->run_lock);
-	rk_mpp_hw_put(hw);
+		return ret;
+	ccu = job->rkvdec2.ccu;
 
-	return 0;
+	guard(mutex)(&ccu->run_lock);
+	ret = rk_mpp_rkvdec2_may_start(hw, job);
+	if (ret)
+		return ret;
+	ret = rk_mpp_rkvdec2_soft_ccu_arm(hw, job);
+	if (ret)
+		return ret;
+	ret = rk_mpp_rkvdec2_program_and_start(hw, job);
+	if (ret)
+		rk_mpp_rkvdec2_soft_ccu_disarm(hw, ccu);
 
-err_deregister_soft_ccu:
-	/*
-	 * Deregister the armed-but-unstarted core so the coordinator
-	 * returns to BSP-provable idle state (the soft-path error unwind
-	 * deferred from the 2026-07-29 review).
-	 *
-	 * CORE_IDLE is a hiword-masked pair: writing core_mask sets the bit,
-	 * which force-idles the core and disconnects it from the coordinator,
-	 * and writing only the write-enable half clears it again to reconnect.
-	 * Both halves are required here, exactly as the reset path brackets a
-	 * core it stops.  Leaving the core disconnected in a coordinator that
-	 * a sibling job keeps powered would make the next job on this core
-	 * program and start a clock-gated register file -- a silent AXI stall
-	 * or, at best, a watchdog timeout per frame until something resets it.
-	 */
-	if (soft_ccu) {
-		writel(hw->core_mask,
-		       soft_ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE);
-		writel(hw->core_mask & RK_MPP_RKVDEC_CCU_CORE_RW_MASK,
-		       soft_ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE);
-	}
-err_unlock_soft_ccu:
-	if (soft_ccu)
-		mutex_unlock(&soft_ccu->run_lock);
-err_power_off:
-	rk_mpp_hw_power_off(hw);
-err_forget:
-	/* Before the coordinator goes: who finds the job here also needs that. */
-	rk_mpp_hw_forget_job(hw);
-err_unlock:
-	hw->ops->release(job);
-	mutex_unlock(&hw->run_lock);
-	if (ccu)
-		mutex_unlock(&ccu->ccu_recovery_lock);
-	rk_mpp_hw_put(ccu);
-	rk_mpp_hw_put(hw);
 	return ret;
-out_put_hw:
-	rk_mpp_hw_put(hw);
-	return ret;
+}
+
+static int rk_mpp_rkvdec2_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+				struct rk_mpp_hw *group)
+{
+	int ret;
+
+	ret = rk_mpp_hw_install_job(hw, job);
+	if (ret)
+		return ret;
+	ret = rk_mpp_job_power_on(hw, job);
+	if (ret)
+		return ret;
+	if (hw->ccu_node)
+		return rk_mpp_rkvdec2_soft_ccu_start(hw, job);
+
+	return rk_mpp_rkvdec2_program_and_start(hw, job);
 }
 
 int rk_mpp_rkvdec2_validate(struct rk_mpp_job *job)
@@ -787,7 +711,7 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 	if (!end.result &&
 	    job->reg_result.regions[0].reg_words > RK_MPP_RKVDEC_RLC_WORD) {
 		u32 dec_get = readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_RLC_BASE);
-		u32 stream_addr = job->rkvdec2.stream_addr;
+		u32 stream_addr = job->reg_image.regs[RK_MPP_RKVDEC_RLC_WORD];
 		u32 dec_length;
 
 		dec_length = rk_mpp_rkvdec2_decoded_length(dec_get, stream_addr);
@@ -836,7 +760,7 @@ static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_backend_ops = {
 	.init = rk_mpp_rkvdec2_init,
 	.prepare = rk_mpp_rkvdec2_prepare,
 	.validate = rk_mpp_rkvdec2_validate,
-	.submit = rk_mpp_rkvdec2_submit,
+	.start = rk_mpp_rkvdec2_start,
 	.stop = rk_mpp_rkvdec2_stop,
 	.release = rk_mpp_rkvdec2_release,
 	.irq = rk_mpp_rkvdec2_irq,

@@ -153,12 +153,18 @@ u64 rk_mpp_kunit_run_job(struct kunit *test, struct rk_mpp_hw *hw,
 	return rk_mpp_slot_install_locked(hw->slot, job);
 }
 
+void rk_mpp_kunit_drop_job_locked(struct rk_mpp_hw *hw)
+{
+	rk_mpp_hw_disarm_watchdog(hw);
+	rk_mpp_job_put(rk_mpp_slot_clear(hw));
+}
+
 void rk_mpp_kunit_drop_job(struct kunit *test, struct rk_mpp_hw *hw,
 			   struct rk_mpp_job *job)
 {
 	guard(mutex)(&hw->run_lock);
 	KUNIT_ASSERT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
-	rk_mpp_hw_forget_job(hw);
+	rk_mpp_kunit_drop_job_locked(hw);
 }
 
 struct device *rk_mpp_kunit_device(struct kunit *test, const char *name)

@@ -14,6 +14,7 @@
 #include "mpp_debug.h"
 #include "mpp_image.h"
 #include "mpp_import.h"
+#include "mpp_job.h"
 
 int rk_mpp_av1_required_word(
 	const struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
@@ -90,11 +91,14 @@ rk_mpp_av1_afbc_required_span(u32 width, u32 height, u32 bits_per_pixel,
 	return 0;
 }
 
-int
-rk_mpp_av1_build_afbc_config(struct rk_mpp_job *job,
-			     const struct rk_mpp_reg_image *image,
-			     struct rk_mpp_av1_afbc_config *config)
+/*
+ * Work out what the compressor needs to know about the picture of @job, and check
+ * that its buffer is large enough.  Return: 0, or why the job must be refused
+ */
+int rk_mpp_av1_build_afbc_config(struct rk_mpp_job *job)
 {
+	const struct rk_mpp_reg_image *image = &job->reg_image;
+	struct rk_mpp_av1_afbc_config *config = &job->av1.afbc;
 	const struct rk_mpp_reg_binding *binding = NULL;
 	dma_addr_t header_iova;
 	dma_addr_t payload_iova;

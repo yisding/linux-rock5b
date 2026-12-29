@@ -113,9 +113,9 @@ static int rk_mpp_av1_init(struct rk_mpp_hw *hw)
  * observation, and a real status cannot be cleared as pre-start.  That is why
  * this does not use rk_mpp_hw_start().
  */
-VISIBLE_IF_KUNIT int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u64 generation,
-					   u32 start_value)
+VISIBLE_IF_KUNIT int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u32 start_value)
 {
+	const u64 generation = rk_mpp_hw_generation(hw);
 	void __iomem *afbc = hw->regs[2];
 	unsigned long flags;
 	u32 status;
@@ -181,7 +181,6 @@ static void rk_mpp_av1_clear_cache(struct rk_mpp_hw *hw)
 static int rk_mpp_av1_validate(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_av1_afbc_config config;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	int ret;
 
@@ -193,125 +192,60 @@ static int rk_mpp_av1_validate(struct rk_mpp_job *job)
 	if (ret)
 		return ret;
 
-	return rk_mpp_av1_build_afbc_config(job, image, &config);
+	return rk_mpp_av1_build_afbc_config(job);
 }
 
-static int rk_mpp_av1_submit(struct rk_mpp_job *job)
+/* The registers are written, and an IOMMU of this core is ready for its DMA. */
+static int rk_mpp_av1_install_and_start(struct rk_mpp_hw *hw,
+					struct rk_mpp_job *job, u32 start_value)
 {
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_av1_afbc_config config;
-	struct rk_mpp_hw *hw;
-	u32 start_value = 0;
-	bool installed = false;
-	bool iommu_reserved = false;
-	bool irq_paused;
-	bool start_failed_untrusted = false;
-	u64 generation = 0;
-	int stop_ret;
 	int ret;
 
-	ret = rk_mpp_av1_build_afbc_config(job, image, &config);
+	ret = rk_mpp_hw_install_job(hw, job);
 	if (ret)
 		return ret;
-	job->av1.afbc_enabled = config.enabled;
-	hw = rk_mpp_job_get_hw(job);
-	if (!hw)
-		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
+	if (!job->av1.afbc.enabled)
+		return rk_mpp_hw_start(hw, start_value, RK_MPP_AV1_IRQ_BASE);
 
-	mutex_lock(&hw->run_lock);
-	if (rk_mpp_job_hw(job) != hw ||
-	    !rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_unlock;
-	}
+	ret = rk_mpp_av1_start_afbc(hw, start_value);
+	/* A compressor that does not do what it is told may be at work. */
+	job->maybe_started = ret;
 
-	ret = rk_mpp_hw_power_on(hw);
+	return ret;
+}
+
+static int rk_mpp_av1_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+			    struct rk_mpp_hw *group)
+{
+	bool vsi = hw->iommu.provider == RK_MPP_IOMMU_VSI;
+	u32 start_value = 0;
+	int ret;
+
+	ret = rk_mpp_job_power_on(hw, job);
 	if (ret)
-		goto err_unlock;
+		return ret;
 	rk_mpp_hw_deactivate_aux_irqs(hw);
 	rk_mpp_av1_disarm_afbc(hw);
-	if (hw->iommu.provider == RK_MPP_IOMMU_VSI) {
+	if (vsi) {
 		ret = vsi_iommu_prepare_dma(hw->dev);
 		if (ret)
-			goto err_power_off;
-	}
-	if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_power_off;
+			return ret;
 	}
 
-	ret = rk_mpp_job_write_regs(job, image, RK_MPP_AV1_IRQ_BASE,
+	ret = rk_mpp_job_write_regs(job, &job->reg_image, RK_MPP_AV1_IRQ_BASE,
 				    &start_value);
 	if (ret)
-		goto err_power_off;
-	rk_mpp_av1_program_afbc(hw, &config);
-	if (hw->iommu.provider == RK_MPP_IOMMU_VSI) {
+		return ret;
+	rk_mpp_av1_program_afbc(hw, &job->av1.afbc);
+	if (vsi) {
 		ret = vsi_iommu_reserve_dma(hw->dev);
 		if (ret)
-			goto err_power_off;
-		iommu_reserved = true;
+			return ret;
 	}
-	if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_power_off;
-	}
-	ret = rk_mpp_hw_install_job(hw, job, &generation);
-	if (ret)
-		goto err_power_off;
-	installed = true;
-	if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_power_off;
-	}
-
-	if (config.enabled)
-		ret = rk_mpp_av1_start_afbc(hw, generation, start_value);
-	else
-		ret = rk_mpp_hw_start(hw, generation, start_value,
-				      RK_MPP_AV1_IRQ_BASE);
-	if (iommu_reserved) {
+	ret = rk_mpp_av1_install_and_start(hw, job, start_value);
+	if (vsi)
 		vsi_iommu_release_dma(hw->dev);
-		iommu_reserved = false;
-	}
-	if (ret) {
-		start_failed_untrusted = config.enabled;
-		goto err_power_off;
-	}
-	rk_mpp_count_started_core(job);
-	mutex_unlock(&hw->run_lock);
-	rk_mpp_hw_put(hw);
 
-	return 0;
-
-err_power_off:
-	if (iommu_reserved)
-		vsi_iommu_release_dma(hw->dev);
-	irq_paused = rk_mpp_hw_pause_irq_nosync(hw);
-	if (start_failed_untrusted) {
-		stop_ret = rk_mpp_hw_stop_and_recover(hw);
-		if (stop_ret) {
-			rk_mpp_hw_fail(hw, stop_ret);
-			/*
-			 * The job stays in the slot, because the hardware may
-			 * still work on it.  Say that it was started, or the
-			 * scheduler completes it.  Remove and shutdown try to
-			 * end it again.
-			 */
-			mutex_unlock(&hw->run_lock);
-			rk_mpp_hw_put(hw);
-			return 0;
-		}
-	}
-	rk_mpp_hw_power_off(hw);
-	if (installed)
-		rk_mpp_hw_forget_job(hw);
-	rk_mpp_hw_resume_irq(hw, irq_paused);
-	mutex_unlock(&hw->run_lock);
-	rk_mpp_hw_put(hw);
-	return ret;
-err_unlock:
-	mutex_unlock(&hw->run_lock);
-	rk_mpp_hw_put(hw);
 	return ret;
 }
 
@@ -346,7 +280,7 @@ static irqreturn_t rk_mpp_av1_thread(struct rk_mpp_hw *hw)
 	mutex_lock(&hw->run_lock);
 	job = rk_mpp_hw_peek_irq_job(hw, &irq_status,
 				     &generation, &fault_pending);
-	if (job && job->av1.afbc_enabled &&
+	if (job && job->av1.afbc.enabled &&
 	    !(irq_status & RK_MPP_AV1_ERR_MASK))
 		rk_mpp_av1_observe_afbc_at_vcd(hw, generation);
 	job = rk_mpp_hw_take_irq_job(hw, &irq_status, &fault_pending);
@@ -389,7 +323,7 @@ static irqreturn_t rk_mpp_av1_thread(struct rk_mpp_hw *hw)
 static const struct rk_mpp_backend_ops rk_mpp_av1_backend_ops = {
 	.init = rk_mpp_av1_init,
 	.validate = rk_mpp_av1_validate,
-	.submit = rk_mpp_av1_submit,
+	.start = rk_mpp_av1_start,
 	.irq = rk_mpp_av1_irq,
 	.thread = rk_mpp_av1_thread,
 	.quiesce_aux_irqs = rk_mpp_av1_quiesce_aux_irqs,

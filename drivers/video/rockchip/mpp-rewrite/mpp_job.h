@@ -79,6 +79,9 @@ struct rk_mpp_job_req {
  * @result: 0 or an errno, valid in state RK_MPP_JOB_DONE; under session->lock
  * @poll_irq: the poll is MPP_CMD_POLL_HW_IRQ
  * @canceled: must not start any more
+ * @powered: its start has powered @hw.  Like the next one only for undoing a
+ *	     start that failed.
+ * @maybe_started: @hw may work on it all the same
  * @session_initialized: the session had a client type when the job was built
  * @queued_ns: when it was queued
  * @hw_start_ns: when it started; 0 while it is not on a core
@@ -115,6 +118,8 @@ struct rk_mpp_job {
 	int result;
 	bool poll_irq;
 	bool canceled;
+	bool powered;
+	bool maybe_started;
 	bool session_initialized;
 	u64 queued_ns;
 	u64 hw_start_ns;

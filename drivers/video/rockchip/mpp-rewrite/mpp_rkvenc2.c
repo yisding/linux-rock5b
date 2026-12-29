@@ -244,9 +244,9 @@ static int rk_mpp_rkvenc2_init(struct rk_mpp_hw *hw)
  * pair_lock is held: that frame must not give up its channel, be reset or lose
  * its power between the moment this job copies its transmit number and START.
  */
-static int rk_mpp_rkvenc2_pair_and_start(struct rk_mpp_job *job, u64 generation)
+static int rk_mpp_rkvenc2_pair_and_start(struct rk_mpp_hw *hw,
+					 struct rk_mpp_job *job)
 {
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	u32 start_value = 0;
 	int ret;
 
@@ -257,46 +257,27 @@ static int rk_mpp_rkvenc2_pair_and_start(struct rk_mpp_job *job, u64 generation)
 					    &start_value);
 	if (!ret)
 		ret = rk_mpp_rkvenc2_program_watchdog(hw);
-	if (!ret && READ_ONCE(job->canceled))
-		ret = -ECANCELED;
-	if (!ret && !rk_mpp_hw_usable(hw))
-		ret = -ENODEV;
 	if (!ret)
-		ret = rk_mpp_hw_start(hw, generation, start_value,
-				      RK_MPP_RKVENC_START_BASE);
+		ret = rk_mpp_job_may_start(hw, job);
+	if (!ret)
+		ret = rk_mpp_hw_start(hw, start_value, RK_MPP_RKVENC_START_BASE);
 	if (ret)
 		rk_mpp_rkvenc2_dchs_release(job);
 
 	return ret;
 }
 
-static int rk_mpp_rkvenc2_submit(struct rk_mpp_job *job)
+static int rk_mpp_rkvenc2_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+				struct rk_mpp_hw *group)
 {
-	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
-	bool irq_paused;
-	u64 generation;
 	int ret;
 
-	if (!hw)
-		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-
-	mutex_lock(&hw->run_lock);
-	if (rk_mpp_job_hw(job) != hw ||
-	    READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_unlock;
-	}
-	ret = rk_mpp_hw_install_job(hw, job, &generation);
+	ret = rk_mpp_hw_install_job(hw, job);
 	if (ret)
-		goto err_unlock;
-
-	ret = rk_mpp_hw_power_on(hw);
+		return ret;
+	ret = rk_mpp_job_power_on(hw, job);
 	if (ret)
-		goto err_forget;
-	if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_power_off;
-	}
+		return ret;
 
 	writel_relaxed(0x2, hw->regs[0] + RK_MPP_RKVENC_CLR_BASE);
 	udelay(5);
@@ -320,34 +301,10 @@ static int rk_mpp_rkvenc2_submit(struct rk_mpp_job *job)
 
 	if (hw->pair_lock)
 		mutex_lock(hw->pair_lock);
-	ret = rk_mpp_rkvenc2_pair_and_start(job, generation);
+	ret = rk_mpp_rkvenc2_pair_and_start(hw, job);
 	if (hw->pair_lock)
 		mutex_unlock(hw->pair_lock);
-	if (ret)
-		goto err_power_off;
-	rk_mpp_count_started_core(job);
-	mutex_unlock(&hw->run_lock);
-	rk_mpp_hw_put(hw);
 
-	return 0;
-
-err_power_off:
-	/*
-	 * No interrupt may be handled between these two.  The threaded handler
-	 * takes run_lock, so this cannot wait for it.
-	 */
-	irq_paused = rk_mpp_hw_pause_irq_nosync(hw);
-	rk_mpp_hw_power_off(hw);
-	rk_mpp_hw_forget_job(hw);
-	rk_mpp_hw_resume_irq(hw, irq_paused);
-	goto err_unlock;
-err_forget:
-	irq_paused = rk_mpp_hw_pause_irq_nosync(hw);
-	rk_mpp_hw_forget_job(hw);
-	rk_mpp_hw_resume_irq(hw, irq_paused);
-err_unlock:
-	mutex_unlock(&hw->run_lock);
-	rk_mpp_hw_put(hw);
 	return ret;
 }
 
@@ -569,7 +526,7 @@ static const struct rk_mpp_backend_ops rk_mpp_rkvenc2_backend_ops = {
 	.init = rk_mpp_rkvenc2_init,
 	.prepare = rk_mpp_rkvenc2_prepare,
 	.validate = rk_mpp_rkvenc2_validate,
-	.submit = rk_mpp_rkvenc2_submit,
+	.start = rk_mpp_rkvenc2_start,
 	.release = rk_mpp_rkvenc2_dchs_release,
 	.irq = rk_mpp_rkvenc2_irq,
 	.thread = rk_mpp_rkvenc2_thread,

@@ -526,7 +526,7 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_prepare_ccu_descriptor(struct rk_mpp_job *jo
 	return rk_mpp_rkvdec2_fill_ccu_descriptor(job, core_work);
 }
 
-int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job)
+VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	dma_addr_t next_iova;
@@ -593,7 +593,7 @@ static bool rk_mpp_rkvdec2_ccu_regs_ready(struct rk_mpp_hw *ccu)
 					 sizeof(u32));
 }
 
-int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
+static int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_rkvdec2_link_info *link_info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
@@ -692,7 +692,6 @@ int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 	rk_mpp_hard_ccu_add_job(job);
 	rk_mpp_hw_arm_watchdog(hw);
 	rk_mpp_rkvdec2_write_ccu_doorbell(job, ccu_regs);
-	rk_mpp_count_started_core(job);
 	mutex_unlock(&ccu->run_lock);
 
 	return 0;
@@ -705,6 +704,33 @@ err_power_off:
 	if (ccu_powered_now)
 		rk_mpp_rkvdec2_release_ccu_power(job, ccu);
 	return ret;
+}
+
+static int rk_mpp_rkvdec2_hard_ccu_start(struct rk_mpp_hw *hw,
+					 struct rk_mpp_job *job,
+					 struct rk_mpp_hw *ccu)
+{
+	int ret;
+
+	if (!ccu)
+		return -ENODEV;
+	/*
+	 * Before the job is in the slot: whoever finds it there needs the lock of
+	 * its coordinator to end it.
+	 */
+	rk_mpp_hw_get(ccu);
+	job->rkvdec2.ccu = ccu;
+	ret = rk_mpp_hw_install_job(hw, job);
+	if (ret)
+		return ret;
+	ret = rk_mpp_job_power_on(hw, job);
+	if (ret)
+		return ret;
+	ret = rk_mpp_rkvdec2_stage_link_table(job);
+	if (ret)
+		return ret;
+
+	return rk_mpp_hard_ccu_start_job(job);
 }
 
 /* Is @job on @hw, with a descriptor that the hardware knew? */
@@ -754,6 +780,8 @@ static int rk_mpp_hard_ccu_restart_job(struct rk_mpp_job *job)
 	mutex_lock(&hw->run_lock);
 	if (rk_mpp_hard_ccu_job_was_started(hw, job))
 		ret = rk_mpp_hard_ccu_start_job(job);
+	if (!ret)
+		rk_mpp_count_started_core(job);
 	mutex_unlock(&hw->run_lock);
 	rk_mpp_hw_put(hw);
 
@@ -1478,7 +1506,7 @@ static irqreturn_t rk_mpp_rkvdec2_hard_ccu_thread(struct rk_mpp_hw *hw)
 VISIBLE_IF_KUNIT const struct rk_mpp_backend_ops rk_mpp_rkvdec2_hard_ccu_ops = {
 	.prepare = rk_mpp_rkvdec2_prepare,
 	.validate = rk_mpp_rkvdec2_validate,
-	.submit = rk_mpp_rkvdec2_submit,
+	.start = rk_mpp_rkvdec2_hard_ccu_start,
 	.release = rk_mpp_rkvdec2_hard_ccu_release,
 	.irq = rk_mpp_rkvdec2_hard_ccu_irq,
 	.thread = rk_mpp_rkvdec2_hard_ccu_thread,

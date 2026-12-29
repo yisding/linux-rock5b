@@ -6,6 +6,7 @@
 #include "mpp_rkvdec2.h"
 #include "mpp_rkvdec2_link.h"
 #include "mpp_rkvdec2_regs.h"
+#include "mpp_run.h"
 
 static void rk_mpp_rkvdec2_ccu_timeout_threshold_kunit(struct kunit *test)
 {
@@ -121,7 +122,7 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	/* The submit path holds both run locks across arm -> start. */
 	mutex_lock(&hw->run_lock);
 	mutex_lock(&ccu->run_lock);
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_soft_ccu_arm(job), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_soft_ccu_arm(hw, job), 0);
 	KUNIT_EXPECT_EQ(test,
 			link[info->irq_base / sizeof(*link)] &
 			(RK_MPP_RKVDEC_LINK_CORE_WORK_MODE |
@@ -150,7 +151,7 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	hw->admit.online = true;
 	ccu->admit.online = true;
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_rkvdec2_publish_and_start_core(job, 1, 0x100), 0);
+			rk_mpp_rkvdec2_publish_and_start_core(hw, job, 0x100), 0);
 	KUNIT_EXPECT_EQ(test,
 			ccu_regs[RK_MPP_RKVDEC_CCU_CORE_STA_BASE / sizeof(*ccu_regs)],
 			hw->core_mask);
@@ -175,8 +176,111 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 
 	hw->core_mask = 0;
 	mutex_lock(&ccu->run_lock);
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_soft_ccu_arm(job), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_soft_ccu_arm(hw, job), -EINVAL);
 	mutex_unlock(&ccu->run_lock);
+}
+
+/* Give @hw power and @size bytes of registers. */
+static u32 *rk_mpp_kunit_add_regs(struct kunit *test, struct rk_mpp_hw *hw,
+				  const char *name, size_t size)
+{
+	u32 *regs = kunit_kzalloc(test, size, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	hw->regs[0] = (void __iomem *)regs;
+	hw->reg_size[0] = size;
+	hw->admit.online = true;
+	rk_mpp_kunit_add_power(test, hw, name);
+	list_add_tail(&hw->admit.link, &hw->srv->hw_list);
+
+	return regs;
+}
+
+/*
+ * Each step of a soft-CCU start can fail.  What a job of the sibling holds stays,
+ * and the core is not left disconnected from the coordinator.
+ */
+static void rk_mpp_rkvdec2_soft_ccu_start_failure_kunit(struct kunit *test)
+{
+	static const struct {
+		const char *step;
+		int ret;
+	} cases[] = {
+		{ "coordinator", -ENODEV },
+		{ "coordinator power", -EIO },
+		{ "sibling power", -EIO },
+		{ "arm", -EOPNOTSUPP },
+		{ "registers", -EINVAL },
+	};
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_hw *hws[3];
+	struct rk_mpp_hw *hw;
+	struct rk_mpp_hw *ccu;
+	struct rk_mpp_job *job;
+	struct device_node *node;
+	u32 *core_idle;
+	u32 *link;
+	u32 i, j;
+
+	node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	/* Unregistering the device prints its node, so make it a complete one. */
+	of_node_init(node);
+	node->full_name = "ccu";
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		hws[i] = rk_mpp_kunit_alloc_hw(test, i == 2);
+		hws[i]->srv = srv;
+	}
+	ccu = hws[2];
+	core_idle = rk_mpp_kunit_add_regs(test, ccu, "mpp-dec-ccu",
+					  RK_MPP_RKVDEC2_CCU_MIN_REG_SIZE);
+	core_idle += RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE / sizeof(u32);
+	ccu->dev->of_node = node;
+	for (i = 0; i < 2; i++) {
+		rk_mpp_kunit_set_match(hws[i], &rk_mpp_rkvdec2_core);
+		hws[i]->ccu_node = node;
+		hws[i]->core_mask = 0x00010001 << i;
+	}
+	rk_mpp_kunit_add_regs(test, hws[1], "mpp-dec-1", RK_MPP_RKVDEC2_MIN_REG_SIZE);
+	rk_mpp_kunit_add_regs(test, hws[0], "mpp-dec-0", RK_MPP_RKVDEC2_MIN_REG_SIZE);
+	hw = hws[0];
+	link = kunit_kzalloc(test, 0x60, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, link);
+	hw->regs[RK_MPP_RKVDEC_LINK_REGION] = (void __iomem *)link;
+
+	/* What a job that runs on the sibling holds. */
+	for (i = 0; i < ARRAY_SIZE(hws); i++)
+		KUNIT_ASSERT_EQ(test, rk_mpp_hw_power_on(hws[i]), 0);
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		kunit_info(test, "%s\n", cases[i].step);
+		ccu->admit.online = i != 0;
+		ccu->power.terminally_stopped = i == 1;
+		hws[1]->power.terminally_stopped = i == 2;
+		hw->reg_size[RK_MPP_RKVDEC_LINK_REGION] = i == 3 ? 0 : 0x60;
+		*core_idle = 0;
+		job = rk_mpp_kunit_alloc_job(test, session, hw);
+		rk_mpp_hw_get(hw);
+
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_start_job(hw, job), cases[i].ret);
+		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+		/* Both halves: disconnected, and connected again. */
+		KUNIT_EXPECT_EQ(test, *core_idle,
+				i == 4 ? hw->core_mask &
+					 RK_MPP_RKVDEC_CCU_CORE_RW_MASK : 0);
+		KUNIT_EXPECT_EQ(test, readl(hw->regs[0] + RK_MPP_RKVDEC_START_BASE),
+				0U);
+
+		rk_mpp_job_complete(job, RK_MPP_END_START_FAILURE, cases[i].ret);
+		KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+		for (j = 0; j < ARRAY_SIZE(hws); j++) {
+			KUNIT_EXPECT_EQ(test, hws[j]->io.count, 1U);
+			KUNIT_EXPECT_EQ(test, refcount_read(&hws[j]->admit.refs), 1);
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(hws); i++)
+		rk_mpp_hw_power_off(hws[i]);
 }
 
 static void rk_mpp_rkvdec2_cache_config_kunit(struct kunit *test)
@@ -253,6 +357,7 @@ static struct kunit_case rk_mpp_rkvdec2_test_cases[] = {
 	KUNIT_CASE(rk_mpp_rkvdec2_ccu_timeout_threshold_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_ccu_mode_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_soft_ccu_program_kunit),
+	KUNIT_CASE(rk_mpp_rkvdec2_soft_ccu_start_failure_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_cache_config_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_wait_bus_idle_kunit),
 	{}

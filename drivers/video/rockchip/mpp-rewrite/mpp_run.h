@@ -45,14 +45,16 @@ void rk_mpp_hw_get_activity(struct rk_mpp_hw *hw,
 			    struct rk_mpp_hw_activity *activity);
 struct rk_mpp_hw *rk_mpp_hw_get_active_ccu(struct rk_mpp_hw *hw);
 
-int rk_mpp_hw_install_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
-			  u64 *generation);
-void rk_mpp_hw_forget_job(struct rk_mpp_hw *hw);
+int rk_mpp_hw_start_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job);
+int rk_mpp_job_may_start(const struct rk_mpp_hw *hw, const struct rk_mpp_job *job);
+int rk_mpp_hw_install_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job);
+int rk_mpp_job_power_on(struct rk_mpp_hw *hw, struct rk_mpp_job *job);
 void rk_mpp_hw_renew_job(struct rk_mpp_hw *hw);
 void rk_mpp_hw_arm_watchdog(struct rk_mpp_hw *hw);
 void rk_mpp_hw_disarm_watchdog(struct rk_mpp_hw *hw);
 void rk_mpp_hw_disarm_watchdog_sync(struct rk_mpp_hw *hw);
-int rk_mpp_hw_start(struct rk_mpp_hw *hw, u64 generation, u32 value, u32 reg);
+u64 rk_mpp_hw_generation(struct rk_mpp_hw *hw);
+int rk_mpp_hw_start(struct rk_mpp_hw *hw, u32 value, u32 reg);
 
 struct rk_mpp_job *
 rk_mpp_hw_peek_irq_job(struct rk_mpp_hw *hw, u32 *irq_status,
@@ -78,6 +80,7 @@ void rk_mpp_hw_flush_iommu_fault(struct rk_mpp_hw *hw);
 struct rk_mpp_slot;
 void rk_mpp_slot_init(struct rk_mpp_hw *hw, struct rk_mpp_slot *slot);
 u64 rk_mpp_slot_install_locked(struct rk_mpp_slot *slot, struct rk_mpp_job *job);
+struct rk_mpp_job *rk_mpp_slot_clear(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_abort_defers_to_frame(const struct rk_mpp_hw *hw,
 				     enum rk_mpp_end_reason reason);

@@ -166,13 +166,17 @@ struct rk_mpp_hw_match {
  *	  @group_ops.  May be NULL.
  * @prepare: complete a job's register image, before it is checked and queued.
  *	     May be NULL.
- * @validate: refuse a register image that must not reach the hardware
- * @submit: start a job
+ * @validate: refuse a register image that must not reach the hardware.  May keep
+ *	      what it worked out in the job.
+ * @start: start @job, on a core that is locked like @group, the engine that it is
+ *	   a part of; NULL if there is none.  Calls rk_mpp_hw_install_job() before
+ *	   the hardware can work on the job, and rk_mpp_job_power_on() before it
+ *	   touches a register.  Both are undone after an error, so just return it.
  * @stop: stop the core under a running job and make it usable again, returning
  *	  0 or an error like rk_mpp_hw_stop_and_recover(); run_lock held.  NULL:
  *	  that function is enough.
  * @release: give back what the job holds besides its core.  Also runs for a job
- *	     that never started, and may run twice.  May be NULL.
+ *	     that never started.  May be NULL.
  * @irq: hard interrupt; io.lock held.  It leaves the status for @thread in
  *	 io.irq_status.
  * @thread: threaded half of @irq
@@ -182,7 +186,8 @@ struct rk_mpp_backend_ops {
 	int (*init)(struct rk_mpp_hw *hw);
 	void (*prepare)(struct rk_mpp_job *job);
 	int (*validate)(struct rk_mpp_job *job);
-	int (*submit)(struct rk_mpp_job *job);
+	int (*start)(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+		     struct rk_mpp_hw *group);
 	int (*stop)(struct rk_mpp_hw *hw, struct rk_mpp_job *job);
 	void (*release)(struct rk_mpp_job *job);
 	irqreturn_t (*irq)(struct rk_mpp_hw *hw);

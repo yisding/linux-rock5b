@@ -74,8 +74,6 @@ rk_mpp_rkvdec2_ccu_job_error(const struct rk_mpp_job *job,
 bool
 rk_mpp_rkvdec2_ccu_job_done(const struct rk_mpp_job *job,
 			    const struct rk_mpp_rkvdec2_link_info *info);
-int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job);
-int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job);
 struct rk_mpp_hw *rk_mpp_hard_ccu_get(struct rk_mpp_hw *hw);
 int rk_mpp_hard_ccu_end_all(struct rk_mpp_hw *ccu, struct rk_mpp_hw *hw,
 			    const struct rk_mpp_end *end);
@@ -110,6 +108,7 @@ void
 rk_mpp_rkvdec2_write_ccu_doorbell(struct rk_mpp_job *job,
 				  void __iomem *regs);
 int rk_mpp_rkvdec2_prepare_ccu_descriptor(struct rk_mpp_job *job);
+int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job);
 u32 rk_mpp_rkvdec2_stop_command(u32 core_work);
 #endif
 
