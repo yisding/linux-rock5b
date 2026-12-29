@@ -77,12 +77,15 @@ void rk_mpp_session_release_imports(struct rk_mpp_session *session)
 /*
  * Does @import's IOVA name the same memory on @hw?
  *
- * Cores that share an IOMMU domain must share the mapping too, not only be able
- * to.  Two decoder cores working on consecutive frames of one stream keep the
+ * Cores in one IOMMU group must share the mapping too, not only be able to.
+ * Two decoder cores working on consecutive frames of one stream keep the
  * second from reading reference rows the first has not written yet, and the
  * hardware pairs the two by the reference's address.  Mapped once per core, the
  * frame would be written at one IOVA and read at another, the pair would never
  * match, and the reader would run ahead of the writer.
+ *
+ * An import can outlive the core that mapped it, so it remembers the group by a
+ * number.  A pointer could match a new group that took the old one's place.
  */
 static bool rk_mpp_import_visible_to(const struct rk_mpp_import *import,
 				     const struct rk_mpp_hw *hw)
@@ -90,7 +93,7 @@ static bool rk_mpp_import_visible_to(const struct rk_mpp_import *import,
 	if (import->dev == hw->dev)
 		return true;
 
-	return hw->iommu_domain && import->iommu_domain == hw->iommu_domain;
+	return hw->dma_group && import->dma_group_id == hw->dma_group->id;
 }
 
 VISIBLE_IF_KUNIT struct rk_mpp_import *
@@ -231,7 +234,7 @@ rk_mpp_find_iova_import_locked(struct rk_mpp_session *session,
 	return NULL;
 }
 
-/* Map @fd for @map_hw, or reuse a mapping made for a core sharing its domain. */
+/* Map @fd for @map_hw, or reuse a mapping made for a core in its IOMMU group. */
 struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 				       int fd, struct rk_mpp_hw *map_hw,
 				       u64 state_seq)
@@ -316,7 +319,7 @@ struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 
 	import->fd = fd;
 	import->dev = dev;
-	import->iommu_domain = map_hw->iommu_domain;
+	import->dma_group_id = map_hw->dma_group ? map_hw->dma_group->id : 0;
 	import->dmabuf = dmabuf;
 	import->attach = attach;
 	import->sgt = sgt;

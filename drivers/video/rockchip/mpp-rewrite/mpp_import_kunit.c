@@ -155,16 +155,14 @@ static void rk_mpp_rkvdec2_reference_iova_kunit(struct kunit *test)
 	struct rk_mpp_hw *reader = rk_mpp_kunit_alloc_hw(test, false);
 	struct rk_mpp_import *written;
 	struct rk_mpp_import *read;
-	struct iommu_domain *domain;
+	struct rk_mpp_dma_group group = { .id = 1 };
 	struct dma_buf *dmabuf = NULL;
 	int fd;
 
-	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, domain);
 	writer->dev = rk_mpp_kunit_device(test, "kunit-writer");
-	writer->iommu_domain = domain;
+	writer->dma_group = &group;
 	reader->dev = rk_mpp_kunit_device(test, "kunit-reader");
-	reader->iommu_domain = domain;
+	reader->dma_group = &group;
 	fd = rk_mpp_kunit_dmabuf_fd(test, PAGE_SIZE, &dmabuf);
 	KUNIT_ASSERT_GT(test, fd, 0);
 	KUNIT_ASSERT_NOT_NULL(test, dmabuf);
@@ -175,7 +173,7 @@ static void rk_mpp_rkvdec2_reference_iova_kunit(struct kunit *test)
 	written->fd = fd;
 	written->srv = srv;
 	written->dev = get_device(writer->dev);
-	written->iommu_domain = domain;
+	written->dma_group_id = group.id;
 	written->dmabuf = dmabuf;
 	written->iova = 0x80000000;
 	refcount_set(&written->refs, 1);
@@ -188,8 +186,14 @@ static void rk_mpp_rkvdec2_reference_iova_kunit(struct kunit *test)
 	if (!IS_ERR(read))
 		rk_mpp_import_put(read);
 
-	/* A core in another domain cannot use that address. */
-	reader->iommu_domain = NULL;
+	/* A core in another group, or in none, cannot use that address. */
+	reader->dma_group = NULL;
+	read = rk_mpp_import_fd(session, fd, reader, session->state_seq);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(read));
+
+	/* The group went away and a new one was allocated in its place. */
+	group.id = 2;
+	reader->dma_group = &group;
 	read = rk_mpp_import_fd(session, fd, reader, session->state_seq);
 	KUNIT_EXPECT_TRUE(test, IS_ERR(read));
 
@@ -211,8 +215,8 @@ static void rk_mpp_import_cache_identity_kunit(struct kunit *test)
 		struct rk_mpp_import import2;
 		struct rk_mpp_import import3;
 		struct rk_mpp_import import4;
-		struct iommu_domain domain;
-		struct iommu_domain other_domain;
+		struct rk_mpp_dma_group group;
+		struct rk_mpp_dma_group other_group;
 	} *fixture;
 	struct rk_mpp_import *found;
 	struct rk_mpp_hw *hw0;
@@ -265,16 +269,18 @@ static void rk_mpp_import_cache_identity_kunit(struct kunit *test)
 					  &fixture->dmabuf2);
 	KUNIT_EXPECT_PTR_EQ(test, found, NULL);
 
-	/* Cores in one IOMMU domain share a mapping; others have their own. */
+	/* Cores in one IOMMU group share a mapping; others have their own. */
 	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
 					  &fixture->dmabuf0);
 	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import4);
-	fixture->import0.iommu_domain = &fixture->domain;
-	hw1->iommu_domain = &fixture->domain;
+	fixture->group.id = 1;
+	fixture->other_group.id = 2;
+	fixture->import0.dma_group_id = 1;
+	hw1->dma_group = &fixture->group;
 	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
 					  &fixture->dmabuf0);
 	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import0);
-	hw1->iommu_domain = &fixture->other_domain;
+	hw1->dma_group = &fixture->other_group;
 	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
 					  &fixture->dmabuf0);
 	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import4);

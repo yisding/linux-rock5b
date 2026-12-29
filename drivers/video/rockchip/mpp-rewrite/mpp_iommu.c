@@ -104,6 +104,7 @@ int rk_mpp_dma_group_register(struct rk_mpp_hw *hw)
 	INIT_LIST_HEAD(&dma_group->members);
 	dma_group->group = group;
 	dma_group->dma_domain = attached_domain;
+	dma_group->id = ++rk_mpp_srv.dma_group_seq;
 	dma_group->member_count = 1;
 	hw->dma_group = dma_group;
 	list_add_tail(&hw->dma_group_link, &dma_group->members);

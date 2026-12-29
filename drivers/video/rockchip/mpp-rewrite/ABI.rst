@@ -207,9 +207,8 @@ Explicit-IOVA jobs
   Rebinding the same platform device restores selection without invalidating
   its cached mappings.
 
-The import cache is keyed by fd, IOMMU domain, and DMA-BUF object.  Cores that
-share a domain share the mapping, so a buffer has one IOVA whichever of them runs
-the job.  The RKVDEC2 cores depend on it: they pair a reference with the frame
+The import cache is keyed by fd, IOMMU group, and DMA-BUF object.  Cores in one
+group share the mapping, so a buffer has one IOVA whichever of them runs the job.  The RKVDEC2 cores depend on it: they pair a reference with the frame
 still producing it by address.  Without an IOMMU the key is the DMA device.
 Reusing an integer fd for a different object cannot return the old mapping.
 ``RELEASE_FD`` is serialized with translation and cannot invalidate an IOVA

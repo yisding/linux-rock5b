@@ -157,8 +157,7 @@ struct rk_mpp_import {
 	struct rk_mpp_service *srv;
 	int fd;
 	struct device *dev;
-	/* Where @iova is valid; only compared, @dev keeps it alive. */
-	struct iommu_domain *iommu_domain;
+	u64 dma_group_id;	/* the group @iova is valid in, 0 without one */
 	struct dma_buf *dmabuf;
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;
@@ -342,6 +341,7 @@ struct rk_mpp_dma_group {
 	struct iommu_group *group;
 	struct iommu_domain *dma_domain;
 	struct iommu_domain *isolate_domain;
+	u64 id;			/* never reused, unlike this object's address */
 	u32 member_count;
 	bool isolated;
 };
@@ -693,6 +693,7 @@ struct rk_mpp_service {
 	struct rk_mpp_cluster clusters[RK_MPP_MAX_CLUSTERS];
 	u32 cluster_count;
 	struct mutex dma_group_lock;
+	u64 dma_group_seq; /* last dma_group id handed out; dma_group_lock */
 	struct mutex sched_lock; /* protects queued_jobs and dispatch stamps */
 	struct mutex quarantine_lock; /* protects quarantined_activations */
 	/*
