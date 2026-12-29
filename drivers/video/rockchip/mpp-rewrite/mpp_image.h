@@ -176,6 +176,8 @@ int rk_mpp_job_materialize_request(struct rk_mpp_job *job,
 int rk_mpp_reg_image_word(const struct rk_mpp_job *job,
 			  const struct rk_mpp_reg_image *image,
 			  u32 index, const u32 **word);
+struct rk_mpp_reg_binding *
+rk_mpp_job_find_reg_binding(struct rk_mpp_job *job, u32 index);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 int
@@ -183,8 +185,6 @@ rk_mpp_reg_region_for_span(const struct rk_mpp_reg_layout *layout,
 			   u32 offset, u32 size, u32 *region_index,
 			   u32 *region_offset);
 int rk_mpp_request_check_rkvdec_perf_span(const struct rk_mpp_request *req);
-struct rk_mpp_reg_binding *
-rk_mpp_job_find_reg_binding(struct rk_mpp_job *job, u32 index);
 int rk_mpp_job_bind_reg(struct rk_mpp_job *job, u32 index,
 			struct rk_mpp_import *import, u32 offset,
 			dma_addr_t iova);

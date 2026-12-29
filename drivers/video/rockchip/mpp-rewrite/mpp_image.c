@@ -256,7 +256,7 @@ static int rk_mpp_job_store_rcb_info(struct rk_mpp_job *job,
 	return 0;
 }
 
-VISIBLE_IF_KUNIT struct rk_mpp_reg_binding *
+struct rk_mpp_reg_binding *
 rk_mpp_job_find_reg_binding(struct rk_mpp_job *job, u32 index)
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;

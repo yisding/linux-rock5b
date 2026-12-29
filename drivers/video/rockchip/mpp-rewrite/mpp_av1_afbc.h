@@ -21,9 +21,6 @@ struct rk_mpp_av1_hw {
 	u64 vcd_irq_ns;
 };
 
-int rk_mpp_av1_required_word(
-	const struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
-	u32 index, u32 *value);
 int rk_mpp_av1_build_afbc_config(struct rk_mpp_job *job);
 bool rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw);
 bool rk_mpp_av1_afbc_ack(struct rk_mpp_hw *hw);

@@ -17,16 +17,30 @@
 #include "mpp_job.h"
 #include "mpp_run.h"
 
-int rk_mpp_av1_required_word(
-	const struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
-	u32 index, u32 *value)
+/**
+ * struct rk_mpp_av1_picture - the picture that the AFBC block compresses
+ * @output: what the register for its address says
+ * @width: with the padding
+ * @height: with the padding
+ * @header_size: bytes in front of the compressed pixels
+ * @deep: more than 8 bits per sample
+ */
+struct rk_mpp_av1_picture {
+	u32 output;
+	u32 width;
+	u32 height;
+	u32 header_size;
+	bool deep;
+};
+
+/* A register that userspace must have set. */
+static int rk_mpp_av1_required_word(const struct rk_mpp_job *job, u32 index,
+				    u32 *value)
 {
 	const u32 *word;
 	int ret;
 
-	if (IS_ERR_OR_NULL(image))
-		return image ? PTR_ERR(image) : -EINVAL;
-	ret = rk_mpp_reg_image_word(job, image, index, &word);
+	ret = rk_mpp_reg_image_word(job, &job->reg_image, index, &word);
 	if (ret)
 		return ret;
 	if (!word)
@@ -92,142 +106,121 @@ rk_mpp_av1_afbc_required_span(u32 width, u32 height, u32 bits_per_pixel,
 	return 0;
 }
 
-/*
- * Work out what the compressor needs to know about the picture of @job, and check
- * that its buffer is large enough.  Return: 0, or why the job must be refused
- */
-int rk_mpp_av1_build_afbc_config(struct rk_mpp_job *job)
+static int rk_mpp_av1_read_picture(const struct rk_mpp_job *job,
+				   struct rk_mpp_av1_picture *picture)
 {
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_av1_afbc_config *config = &job->av1.afbc;
-	const struct rk_mpp_reg_binding *binding = NULL;
-	dma_addr_t header_iova;
-	dma_addr_t payload_iova;
-	u64 header_size;
-	u64 pixels;
-	u64 required_span;
-	u32 bits_per_pixel;
 	u32 dimensions;
 	u32 bit_depth;
-	u32 pp_config;
 	u32 padding;
-	u32 output;
 	u32 width;
 	u32 height;
-	u32 padded_width;
-	u32 padded_height;
-	u32 payload_offset;
-	u32 stride;
-	const u32 *word;
 	int ret;
 
-	memset(config, 0, sizeof(*config));
-	ret = rk_mpp_reg_image_word(job, image, RK_MPP_AV1_PP_CONFIG_WORD,
-				    &word);
-	if (ret)
-		return ret;
-	if (!word)
-		return 0;
-	pp_config = *word;
-	if ((pp_config & RK_MPP_AV1_PP_TILE_MASK) !=
-	    RK_MPP_AV1_PP_TILE_16X16)
-		return 0;
-
-	ret = rk_mpp_av1_required_word(job, image,
-				       RK_MPP_AV1_DIMENSIONS_WORD,
+	ret = rk_mpp_av1_required_word(job, RK_MPP_AV1_DIMENSIONS_WORD,
 				       &dimensions);
 	if (ret)
 		return ret;
-	ret = rk_mpp_av1_required_word(job, image,
-				       RK_MPP_AV1_BIT_DEPTH_WORD,
-				       &bit_depth);
+	ret = rk_mpp_av1_required_word(job, RK_MPP_AV1_BIT_DEPTH_WORD, &bit_depth);
 	if (ret)
 		return ret;
-	ret = rk_mpp_av1_required_word(job, image, RK_MPP_AV1_PADDING_WORD,
-				       &padding);
+	ret = rk_mpp_av1_required_word(job, RK_MPP_AV1_PADDING_WORD, &padding);
 	if (ret)
 		return ret;
-	ret = rk_mpp_av1_required_word(job, image,
-				       RK_MPP_AV1_AFBC_OUTPUT_WORD,
-				       &output);
+	ret = rk_mpp_av1_required_word(job, RK_MPP_AV1_AFBC_OUTPUT_WORD,
+				       &picture->output);
 	if (ret)
 		return ret;
 
+	/* 13 bits each, in units of 8 pixels: nothing below can overflow. */
 	width = (dimensions >> 19) * 8;
 	height = ((dimensions >> 6) & 0x1fff) * 8;
 	if (!width || !height)
 		return -EINVAL;
-	if (check_add_overflow(width, (padding >> 20) & 0xf,
-			       &padded_width) ||
-	    check_add_overflow(padded_width, (padding >> 28) & 0xf,
-			       &padded_width) ||
-	    check_add_overflow(height, (padding >> 16) & 0xf,
-			       &padded_height) ||
-	    check_add_overflow(padded_height, (padding >> 24) & 0xf,
-			       &padded_height))
-		return -EOVERFLOW;
-	if (padded_width > GENMASK(14, 0) ||
-	    padded_height > GENMASK(16, 0))
+	picture->width = width + ((padding >> 20) & 0xf) + ((padding >> 28) & 0xf);
+	picture->height = height + ((padding >> 16) & 0xf) + ((padding >> 24) & 0xf);
+	if (picture->width > GENMASK(14, 0) || picture->height > GENMASK(16, 0))
 		return -ERANGE;
 
-	if ((((bit_depth >> 6) & 0x3) + 8) == 8 &&
-	    (((bit_depth >> 4) & 0x3) + 8) == 8) {
-		config->format = 9;
-		stride = padded_width;
-		bits_per_pixel = RK_MPP_AV1_AFBC_8BIT_BPP;
-	} else {
-		config->format = 3;
-		if (check_mul_overflow(padded_width, 2U, &stride))
-			return -EOVERFLOW;
-		bits_per_pixel = RK_MPP_AV1_AFBC_10BIT_BPP;
-	}
-
-	if (check_add_overflow(height, 28U, &height))
-		return -EOVERFLOW;
-	pixels = (u64)padded_width * height;
 	/* Preserve the BSP's integer division before the 64-byte alignment. */
-	header_size = div_u64(pixels, 16);
-	header_size = ALIGN(header_size, RK_MPP_AV1_AFBC_HEADER_ALIGN);
-	if (header_size > U32_MAX)
-		return -EOVERFLOW;
+	picture->header_size = ALIGN(picture->width * (height + 28) / 16,
+				     RK_MPP_AV1_AFBC_HEADER_ALIGN);
+	/* Bits above 8 of luma and of chroma. */
+	picture->deep = bit_depth & GENMASK(7, 4);
 
-	for (u32 i = 0; i < image->binding_count; i++) {
-		if (image->bindings[i].index == RK_MPP_AV1_AFBC_OUTPUT_WORD) {
-			binding = &image->bindings[i];
-			break;
-		}
-	}
+	return 0;
+}
+
+/* Check that the buffer of @picture is large enough, and find its pixels. */
+static int rk_mpp_av1_check_buffer(struct rk_mpp_job *job,
+				   const struct rk_mpp_av1_picture *picture,
+				   dma_addr_t *payload_iova)
+{
+	const struct rk_mpp_reg_binding *binding =
+		rk_mpp_job_find_reg_binding(job, RK_MPP_AV1_AFBC_OUTPUT_WORD);
+	dma_addr_t header_iova;
+	u32 payload_offset;
+	u64 span;
+	int ret;
+
 	if (!binding || !binding->import)
 		return -ERANGE;
 	ret = rk_mpp_import_iova_at_offset(binding->import, binding->offset,
 					   &header_iova);
 	if (ret)
 		return ret;
-	if (output != lower_32_bits(header_iova))
+	if (picture->output != lower_32_bits(header_iova))
 		return -EINVAL;
-	ret = rk_mpp_av1_afbc_required_span(padded_width, padded_height,
-					    bits_per_pixel, header_size,
-					    &required_span);
+	ret = rk_mpp_av1_afbc_required_span(picture->width, picture->height,
+					    picture->deep ?
+					    RK_MPP_AV1_AFBC_10BIT_BPP :
+					    RK_MPP_AV1_AFBC_8BIT_BPP,
+					    picture->header_size, &span);
 	if (ret)
 		return ret;
-	if (!binding->import->dmabuf ||
-	    binding->offset > binding->import->dmabuf->size ||
-	    required_span >
-	    binding->import->dmabuf->size - binding->offset)
+	if (span > binding->import->dmabuf->size - binding->offset)
 		return -ERANGE;
-	if (check_add_overflow(binding->offset, (u32)header_size,
+	if (check_add_overflow(binding->offset, picture->header_size,
 			       &payload_offset))
 		return -EOVERFLOW;
-	ret = rk_mpp_import_iova_at_offset(binding->import, payload_offset,
-					   &payload_iova);
+
+	return rk_mpp_import_iova_at_offset(binding->import, payload_offset,
+					    payload_iova);
+}
+
+/*
+ * Work out what the compressor needs to know about the picture of @job, and check
+ * that its buffer is large enough.  Return: 0, or why the job must be refused
+ */
+int rk_mpp_av1_build_afbc_config(struct rk_mpp_job *job)
+{
+	struct rk_mpp_av1_afbc_config *config = &job->av1.afbc;
+	struct rk_mpp_av1_picture picture;
+	dma_addr_t payload_iova;
+	const u32 *pp_config;
+	int ret;
+
+	memset(config, 0, sizeof(*config));
+	ret = rk_mpp_reg_image_word(job, &job->reg_image,
+				    RK_MPP_AV1_PP_CONFIG_WORD, &pp_config);
+	if (ret)
+		return ret;
+	if (!pp_config || (*pp_config & RK_MPP_AV1_PP_TILE_MASK) !=
+			  RK_MPP_AV1_PP_TILE_16X16)
+		return 0;
+
+	ret = rk_mpp_av1_read_picture(job, &picture);
+	if (ret)
+		return ret;
+	ret = rk_mpp_av1_check_buffer(job, &picture, &payload_iova);
 	if (ret)
 		return ret;
 
-	config->header_base = output;
+	config->format = picture.deep ? 3 : 9;
+	config->header_base = picture.output;
 	config->payload_base = lower_32_bits(payload_iova);
-	config->input_base = output;
-	config->input_stride = stride;
-	config->input_size = (padded_height << 15) | padded_width;
+	config->input_base = picture.output;
+	config->input_stride = picture.deep ? 2 * picture.width : picture.width;
+	config->input_size = (picture.height << 15) | picture.width;
 	config->enabled = true;
 
 	return 0;
