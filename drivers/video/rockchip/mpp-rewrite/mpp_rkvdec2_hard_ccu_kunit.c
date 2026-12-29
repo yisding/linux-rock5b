@@ -537,25 +537,22 @@ static void rk_mpp_rkvdec2_ccu_descriptor_kunit(struct kunit *test)
 
 static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
 {
-	struct rk_mpp_session *session;
 	struct device_node *ccu_node;
 	struct rk_mpp_service *srv;
 	struct rk_mpp_hw *core0;
 	struct rk_mpp_hw *core1;
 	struct device *ccu_dev;
 	struct rk_mpp_hw *ccu;
-	struct rk_mpp_job *job;
+	u32 mask;
 
 	ccu_node = kunit_kzalloc(test, sizeof(*ccu_node), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_node);
 	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_dev);
 	srv = rk_mpp_kunit_alloc_service(test);
-	session = rk_mpp_kunit_alloc_session(test, srv);
 	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
 	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
-	job = rk_mpp_kunit_alloc_job(test, session, core0);
 
 	ccu_dev->of_node = ccu_node;
 	ccu->dev = ccu_dev;
@@ -572,25 +569,23 @@ static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
 	list_add_tail(&core0->admit.link, &srv->hw_list);
 	list_add_tail(&core1->admit.link, &srv->hw_list);
 
-	job->rkvdec2.ccu = ccu;
-	job->rkvdec2.hard.desc_iova = 0x12345000;
-	job->rkvdec2.hard.has_desc = true;
-
-	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_pick_cores(job), 0);
-	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.core_work, 0x00030003U);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_rkvdec2_ccu_core_mask(srv, ccu, core0, &mask), 0);
+	KUNIT_EXPECT_EQ(test, mask, 0x00030003U);
 
 	core1->admit.online = false;
-	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_pick_cores(job), 0);
-	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.core_work, 0x00010001U);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_rkvdec2_ccu_core_mask(srv, ccu, core0, &mask), 0);
+	KUNIT_EXPECT_EQ(test, mask, 0x00010001U);
 
 	core1->admit.online = true;
 	rk_mpp_kunit_set_hard_ccu(core1);
 	core1->iommu.domain = kunit_kzalloc(test, 1, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, core1->iommu.domain);
 	rk_mpp_kunit_set_hard_ccu(core0);
-	job->rkvdec2.hard.core_work = 0;
-	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_pick_cores(job), -EXDEV);
-	KUNIT_EXPECT_EQ(test, job->rkvdec2.hard.core_work, 0U);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_rkvdec2_ccu_core_mask(srv, ccu, core0, &mask),
+			-EXDEV);
 }
 
 static void rk_mpp_rkvdec2_ccu_stop_command_kunit(struct kunit *test)
@@ -919,7 +914,7 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	/* The job runs on one core and only keeps the other one powered. */
 	job = rk_mpp_kunit_alloc_job(test, NULL, cores[0]);
 	job->rkvdec2.ccu = ccu;
-	job->rkvdec2.hard.core_work = cores[0]->core_mask;
+	ccu->hard->core_work = cores[0]->core_mask;
 	memcpy(job->rkvdec2.hold.cores, cores, sizeof(cores));
 	job->rkvdec2.hold.count = ARRAY_SIZE(cores);
 	list_add_tail(&job->rkvdec2.hard.node, &ccu->hard->jobs);
@@ -1068,7 +1063,7 @@ static void rk_mpp_hard_ccu_resend_kunit(struct kunit *test)
 			      sizeof(u32), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job->rkvdec2.hard.desc);
 	job->rkvdec2.hard.desc_iova = 0x12345000;
-	job->rkvdec2.hard.core_work = 0x30003;
+	ccu->hard->core_work = 0x30003;
 	job->rkvdec2.hard.started = true;
 	rk_mpp_hard_ccu_add_job(job);
 	generation = rk_mpp_kunit_run_job(test, cores[1], job);
@@ -1315,7 +1310,7 @@ static void rk_mpp_hard_ccu_stop_kunit(struct kunit *test)
 	u32 i;
 
 	job->rkvdec2.ccu = chain->ccu;
-	job->rkvdec2.hard.core_work = 0x30003;
+	chain->ccu->hard->core_work = 0x30003;
 	job->rkvdec2.hold.count = param->not_held ? 1 : 2;
 	memcpy(job->rkvdec2.hold.cores, chain->cores, sizeof(chain->cores));
 	rk_mpp_hard_ccu_add_job(job);
@@ -1356,6 +1351,7 @@ static void rk_mpp_hard_ccu_late_core_kunit(struct kunit *test)
 	};
 	struct rk_mpp_kunit_chain *chain = rk_mpp_kunit_alloc_chain(test);
 	struct rk_mpp_hw **cores = chain->cores;
+	u32 *table;
 
 	cores[1]->admit.online = false;
 	rk_mpp_kunit_start_chain_job(test, chain, 0);
@@ -1378,8 +1374,18 @@ static void rk_mpp_hard_ccu_late_core_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hard_ccu_usable(chain->ccu));
 	cores[1]->admit.failed = false;
 
+	/* When it has no job any more, stopping the chain does not take it. */
+	rk_mpp_kunit_start_chain_job(test, chain, 0);
+	table = chain->jobs[1]->rkvdec2.hard.desc;
+	table[rk_mpp_rkvdec2_vdpu381_link_info.irq_status_word] =
+		RK_MPP_KUNIT_FRAME_DONE;
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_irq_thread(0, cores[1]), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, chain->jobs[1]->result, 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_force_stop(chain->ccu), 0);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hard_ccu_usable(chain->ccu));
+
 	KUNIT_EXPECT_EQ(test, chain->ccu->group_ops->leave(chain->ccu, &end), 0);
-	KUNIT_EXPECT_EQ(test, chain->jobs[1]->result, -ESHUTDOWN);
+	KUNIT_EXPECT_EQ(test, chain->jobs[0]->result, -ESHUTDOWN);
 }
 
 /**

@@ -14,6 +14,8 @@
  * @lock: guards @jobs and @nodes_used.  A core's io.lock and slot lock may be
  *	  taken inside.
  * @jobs: coordinator: the chain of jobs, in the order the hardware runs them
+ * @core_work: coordinator: the cores that it was told to use for the chain, as in
+ *	       rk_mpp_hw.core_mask.  Under @chain_lock
  * @peer_result: coordinator: set while the chain is stopped to end one job; what
  *		 the other jobs get if they cannot go on.  Under @chain_lock
  * @nodes: core: memory for descriptors
@@ -29,6 +31,7 @@ struct rk_mpp_hard_ccu_hw {
 	struct mutex chain_lock; /* starting and stopping the chain */
 	spinlock_t lock; /* jobs, nodes_used */
 	struct list_head jobs;
+	u32 core_work;
 	int peer_result;
 	void *nodes;
 	dma_addr_t nodes_iova;
@@ -47,7 +50,6 @@ struct rk_mpp_hard_ccu_hw {
  * @desc_index: number of the descriptor in the core's pool
  * @desc: the descriptor
  * @desc_iova: where the hardware sees it
- * @core_work: the cores that may run the job
  */
 struct rk_mpp_hard_ccu_job {
 	struct list_head node;
@@ -57,7 +59,6 @@ struct rk_mpp_hard_ccu_job {
 	u32 desc_index;
 	void *desc;
 	dma_addr_t desc_iova;
-	u32 core_work;
 };
 
 int rk_mpp_rkvdec2_hard_ccu_init(struct rk_mpp_hw *hw);
@@ -83,7 +84,6 @@ struct rk_mpp_job *rk_mpp_hard_ccu_first_done(struct rk_mpp_hw *ccu);
 void
 rk_mpp_rkvdec2_write_ccu_doorbell(struct rk_mpp_job *job,
 				  void __iomem *regs);
-int rk_mpp_hard_ccu_pick_cores(struct rk_mpp_job *job);
 int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job);
 u32 rk_mpp_rkvdec2_stop_command(u32 core_work);
 #endif

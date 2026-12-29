@@ -447,18 +447,6 @@ rk_mpp_rkvdec2_write_ccu_doorbell(struct rk_mpp_job *job,
 	writel(RK_MPP_RKVDEC_CCU_CFG_DONE, regs + RK_MPP_RKVDEC_CCU_CFG_DONE_BASE);
 }
 
-/* Choose which cores may decode @job. */
-VISIBLE_IF_KUNIT int rk_mpp_hard_ccu_pick_cores(struct rk_mpp_job *job)
-{
-	u32 *core_work = &job->rkvdec2.hard.core_work;
-	int ret;
-
-	ret = rk_mpp_rkvdec2_ccu_core_mask(job->session->srv, job->rkvdec2.ccu,
-					   rk_mpp_job_hw(job), core_work);
-
-	return ret ?: *core_work ? 0 : -ENODEV;
-}
-
 VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
@@ -498,18 +486,19 @@ static void rk_mpp_hard_ccu_configure_core(struct rk_mpp_hw *hw)
 	rk_mpp_rkvdec2_prepare_core_for_ccu(hw);
 }
 
-/* @job is the first of a chain: turn on and set up all that may work for it. */
-static int rk_mpp_hard_ccu_configure_chain(struct rk_mpp_job *job)
+/* @job is the first of a chain: turn on and set up all of @cores for it. */
+static int rk_mpp_hard_ccu_configure_chain(struct rk_mpp_job *job, u32 cores)
 {
 	const struct rk_mpp_core_hold *hold = &job->rkvdec2.hold;
-	struct rk_mpp_hard_ccu_job *hard = &job->rkvdec2.hard;
-	void __iomem *regs = job->rkvdec2.ccu->regs[0];
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
+	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
+	void __iomem *regs = ccu->regs[0];
+	u32 core_work = 0;
 	u32 i;
 	int ret;
 
 	if (!hold->count) {
-		ret = rk_mpp_core_hold_acquire(job, hard->core_work);
+		ret = rk_mpp_core_hold_acquire(job, cores);
 		if (ret)
 			return ret;
 	}
@@ -518,17 +507,17 @@ static int rk_mpp_hard_ccu_configure_chain(struct rk_mpp_job *job)
 
 	rk_mpp_hard_ccu_configure_core(hw);
 	/* Cores come and go.  The coordinator must not use one without power. */
-	hard->core_work = 0;
 	for (i = 0; i < hold->count; i++) {
-		hard->core_work |= hold->cores[i]->core_mask;
+		core_work |= hold->cores[i]->core_mask;
 		if (hold->cores[i] != hw)
 			rk_mpp_hard_ccu_configure_core(hold->cores[i]);
 	}
 
-	writel_relaxed(hard->core_work, regs + RK_MPP_RKVDEC_CCU_CORE_WORK_BASE);
+	ccu->hard->core_work = core_work;
+	writel_relaxed(core_work, regs + RK_MPP_RKVDEC_CCU_CORE_WORK_BASE);
 	writel_relaxed(RK_MPP_RKVDEC_CCU_AUTOGATE,
 		       regs + RK_MPP_RKVDEC_CCU_CTRL_BASE);
-	writel_relaxed(lower_32_bits(hard->desc_iova),
+	writel_relaxed(lower_32_bits(job->rkvdec2.hard.desc_iova),
 		       regs + RK_MPP_RKVDEC_CCU_CFG_ADDR_BASE);
 	writel_relaxed(RK_MPP_RKVDEC_CCU_WORK_EN,
 		       regs + RK_MPP_RKVDEC_CCU_WORK_BASE);
@@ -542,22 +531,25 @@ static int rk_mpp_hard_ccu_configure_chain(struct rk_mpp_job *job)
  */
 static int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 {
-	const struct rk_mpp_hard_ccu_job *hard = &job->rkvdec2.hard;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
 	void __iomem *regs = ccu->regs[0];
 	bool running;
+	u32 cores;
 	int ret;
 
 	lockdep_assert_held(&ccu->hard->chain_lock);
 	lockdep_assert_held(&hw->run_lock);
 
-	if (!hard->has_desc || !hard->core_work)
+	if (!job->rkvdec2.hard.has_desc)
 		return -EINVAL;
 	if (!rk_mpp_rkvdec2_link_regs_ready(hw, &rk_mpp_rkvdec2_vdpu381_link_info) ||
 	    !rk_mpp_rkvdec2_ccu_regs_ready(ccu))
 		return -EOPNOTSUPP;
 
+	ret = rk_mpp_rkvdec2_ccu_core_mask(hw->srv, ccu, hw, &cores);
+	if (ret)
+		return ret;
 	ret = rk_mpp_rkvdec2_acquire_ccu_power(job);
 	if (ret)
 		return ret;
@@ -572,7 +564,7 @@ static int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 	if (running && !rk_mpp_hard_ccu_has_jobs(ccu))
 		return -EBUSY;
 	if (!running) {
-		ret = rk_mpp_hard_ccu_configure_chain(job);
+		ret = rk_mpp_hard_ccu_configure_chain(job, cores);
 		if (ret)
 			return ret;
 	}
@@ -624,9 +616,6 @@ static int rk_mpp_rkvdec2_hard_ccu_start(struct rk_mpp_hw *hw,
 	if (ret)
 		return ret;
 	ret = rk_mpp_rkvdec2_stage_link_table(job);
-	if (ret)
-		return ret;
-	ret = rk_mpp_hard_ccu_pick_cores(job);
 	if (ret)
 		return ret;
 
@@ -830,7 +819,7 @@ static void rk_mpp_ccu_stop_collect(struct rk_mpp_ccu_stop *stop,
 {
 	const struct rk_mpp_core_hold *hold;
 	struct rk_mpp_job *job;
-	u32 core_work = 0;
+	u32 core_work;
 	u32 i;
 
 	stop->hws[0] = ccu;
@@ -838,14 +827,13 @@ static void rk_mpp_ccu_stop_collect(struct rk_mpp_ccu_stop *stop,
 
 	guard(spinlock_irqsave)(&ccu->hard->lock);
 	list_for_each_entry(job, &ccu->hard->jobs, rkvdec2.hard.node) {
-		core_work |= job->rkvdec2.hard.core_work &
-			     RK_MPP_RKVDEC_CCU_CORE_LOW_MASK;
 		rk_mpp_ccu_stop_add_core(stop, rk_mpp_job_hw(job));
 		hold = &job->rkvdec2.hold;
 		for (i = 0; i < hold->count; i++)
 			rk_mpp_ccu_stop_add_core(stop, hold->cores[i]);
 	}
 	/* The coordinator may use one that nobody holds. */
+	core_work = ccu->hard->core_work & RK_MPP_RKVDEC_CCU_CORE_LOW_MASK;
 	if (core_work & ~stop->cores)
 		stop->incomplete = true;
 	stop->cores |= core_work;
