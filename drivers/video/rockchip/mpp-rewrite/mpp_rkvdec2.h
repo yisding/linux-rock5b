@@ -45,13 +45,8 @@ struct rk_mpp_rkvdec2_job {
 extern const struct rk_mpp_hw_match rk_mpp_rkvdec2_core;
 extern const struct rk_mpp_hw_match rk_mpp_rkvdec2_ccu;
 extern const struct rk_mpp_codec rk_mpp_rkvdec2_codec;
-int rk_mpp_rkvdec2_acquire_ccu_power(struct rk_mpp_job *job,
-				     struct rk_mpp_hw *ccu,
-				     bool *acquired_now);
-void rk_mpp_rkvdec2_release_ccu_power(struct rk_mpp_job *job,
-				      struct rk_mpp_hw *ccu);
+int rk_mpp_rkvdec2_acquire_ccu_power(struct rk_mpp_job *job);
 int rk_mpp_core_hold_acquire(struct rk_mpp_job *job, u32 core_mask);
-void rk_mpp_core_hold_release(struct rk_mpp_job *job);
 void rk_mpp_rkvdec2_configure_cache(struct rk_mpp_hw *hw);
 bool
 rk_mpp_rkvdec2_link_regs_ready(struct rk_mpp_hw *hw,

@@ -110,35 +110,19 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_ccu_timeout_threshold(u32 width, u32 height,
 	return RK_MPP_RKVDEC_CCU_TIMEOUT_100MS;
 }
 
-int rk_mpp_rkvdec2_acquire_ccu_power(struct rk_mpp_job *job,
-				     struct rk_mpp_hw *ccu,
-				     bool *acquired_now)
+/* Turn the coordinator of @job on, until rk_mpp_rkvdec2_release(). */
+int rk_mpp_rkvdec2_acquire_ccu_power(struct rk_mpp_job *job)
 {
 	int ret;
 
-	if (acquired_now)
-		*acquired_now = false;
 	if (job->rkvdec2.ccu_powered)
 		return 0;
 
-	ret = rk_mpp_hw_power_on(ccu);
-	if (ret)
-		return ret;
-	job->rkvdec2.ccu_powered = true;
-	if (acquired_now)
-		*acquired_now = true;
+	ret = rk_mpp_hw_power_on(job->rkvdec2.ccu);
+	if (!ret)
+		job->rkvdec2.ccu_powered = true;
 
-	return 0;
-}
-
-void rk_mpp_rkvdec2_release_ccu_power(struct rk_mpp_job *job,
-				      struct rk_mpp_hw *ccu)
-{
-	if (!job->rkvdec2.ccu_powered)
-		return;
-	if (ccu)
-		rk_mpp_hw_power_off(ccu);
-	job->rkvdec2.ccu_powered = false;
+	return ret;
 }
 
 /*
@@ -192,7 +176,7 @@ err_put:
 	return ret;
 }
 
-void rk_mpp_core_hold_release(struct rk_mpp_job *job)
+static void rk_mpp_core_hold_release(struct rk_mpp_job *job)
 {
 	struct rk_mpp_core_hold *hold = &job->rkvdec2.hold;
 	u32 i;
@@ -352,7 +336,7 @@ static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_hw *hw,
 	if (!ccu)
 		return -ENODEV;
 	job->rkvdec2.ccu = ccu;
-	ret = rk_mpp_rkvdec2_acquire_ccu_power(job, ccu, NULL);
+	ret = rk_mpp_rkvdec2_acquire_ccu_power(job);
 	if (ret)
 		return ret;
 	if (!rk_mpp_hw_usable(ccu))
@@ -543,7 +527,9 @@ void rk_mpp_rkvdec2_release(struct rk_mpp_job *job)
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
 
 	job->rkvdec2.ccu = NULL;
-	rk_mpp_rkvdec2_release_ccu_power(job, ccu);
+	if (job->rkvdec2.ccu_powered)
+		rk_mpp_hw_power_off(ccu);
+	job->rkvdec2.ccu_powered = false;
 	rk_mpp_core_hold_release(job);
 	rk_mpp_hw_put(ccu);
 }

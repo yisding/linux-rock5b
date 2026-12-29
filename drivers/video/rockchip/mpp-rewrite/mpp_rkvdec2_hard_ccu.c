@@ -460,10 +460,8 @@ static int rk_mpp_rkvdec2_reserve_link_table(struct rk_mpp_job *job)
 		index = pool->node_count;
 	spin_unlock_irqrestore(&pool->lock, flags);
 
-	if (index >= pool->node_count) {
-		rk_mpp_rkvdec2_hard_ccu_release(job);
+	if (index >= pool->node_count)
 		return -ENOSPC;
-	}
 
 	hard->desc_index = index;
 	hard->desc = (u8 *)pool->nodes + index * pool->node_size;
@@ -562,100 +560,95 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job)
 					     next_iova);
 	if (ret) {
 		dev_dbg(hw->dev, "failed to stage rkvdec link table: %d\n", ret);
-		rk_mpp_rkvdec2_hard_ccu_release(job);
 		return ret;
 	}
 
 	ret = rk_mpp_rkvdec2_prepare_ccu_descriptor(job);
-	if (ret) {
+	if (ret)
 		dev_dbg(hw->dev, "failed to prepare rkvdec ccu descriptor: %d\n",
 			ret);
-		rk_mpp_rkvdec2_hard_ccu_release(job);
-		return ret;
+
+	return ret;
+}
+
+static void rk_mpp_hard_ccu_configure_core(struct rk_mpp_hw *hw)
+{
+	rk_mpp_rkvdec2_configure_cache(hw);
+	rk_mpp_rkvdec2_prepare_core_for_ccu(hw);
+}
+
+/* @job is the first of a chain: turn on and set up all that may work for it. */
+static int rk_mpp_hard_ccu_configure_chain(struct rk_mpp_job *job)
+{
+	const struct rk_mpp_hard_ccu_job *hard = &job->rkvdec2.hard;
+	const struct rk_mpp_core_hold *hold = &job->rkvdec2.hold;
+	void __iomem *regs = job->rkvdec2.ccu->regs[0];
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
+	u32 i;
+	int ret;
+
+	if (!hold->count) {
+		ret = rk_mpp_core_hold_acquire(job, hard->core_work);
+		if (ret)
+			return ret;
 	}
+
+	rk_mpp_hard_ccu_configure_core(hw);
+	for (i = 0; i < hold->count; i++) {
+		if (hold->cores[i] != hw)
+			rk_mpp_hard_ccu_configure_core(hold->cores[i]);
+	}
+
+	writel_relaxed(hard->core_work, regs + RK_MPP_RKVDEC_CCU_CORE_WORK_BASE);
+	writel_relaxed(hard->ctrl, regs + RK_MPP_RKVDEC_CCU_CTRL_BASE);
+	writel_relaxed(hard->cfg_addr, regs + RK_MPP_RKVDEC_CCU_CFG_ADDR_BASE);
+	writel_relaxed(hard->work, regs + RK_MPP_RKVDEC_CCU_WORK_BASE);
 
 	return 0;
 }
 
+/*
+ * Give the descriptor of @job to the coordinator, behind the ones that it is
+ * working on.  Whatever @job got when this fails, its release gives back.
+ */
 static int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 {
-	const struct rk_mpp_rkvdec2_link_info *link_info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
+	const struct rk_mpp_hard_ccu_job *hard = &job->rkvdec2.hard;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
-	const struct rk_mpp_core_hold *hold = &job->rkvdec2.hold;
-	void __iomem *ccu_regs;
-	u32 ccu_en;
-	u32 i;
-	bool add_mode;
-	bool ccu_powered_now = false;
-	bool cores_powered_now = false;
+	void __iomem *regs = ccu->regs[0];
+	bool running;
 	int ret;
-
-	if (!job->rkvdec2.hard.desc_valid || !job->rkvdec2.hard.has_desc)
-		return -EOPNOTSUPP;
-	if (!rk_mpp_rkvdec2_link_regs_ready(hw, link_info) ||
-	    !rk_mpp_rkvdec2_ccu_regs_ready(ccu))
-		return -EOPNOTSUPP;
-	if (!job->rkvdec2.hard.core_work)
-		return -EINVAL;
 
 	lockdep_assert_held(&ccu->hard->chain_lock);
 	lockdep_assert_held(&hw->run_lock);
 
-	ret = rk_mpp_rkvdec2_acquire_ccu_power(job, ccu, &ccu_powered_now);
+	if (!hard->desc_valid || !hard->has_desc)
+		return -EOPNOTSUPP;
+	if (!rk_mpp_rkvdec2_link_regs_ready(hw, &rk_mpp_rkvdec2_vdpu381_link_info) ||
+	    !rk_mpp_rkvdec2_ccu_regs_ready(ccu))
+		return -EOPNOTSUPP;
+
+	ret = rk_mpp_rkvdec2_acquire_ccu_power(job);
 	if (ret)
 		return ret;
 
-	if (!rk_mpp_hw_usable(ccu) || !rk_mpp_hw_usable(hw) ||
-	    READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_power_off;
-	}
+	guard(mutex)(&ccu->run_lock);
+	if (READ_ONCE(job->canceled))
+		return -ECANCELED;
+	if (!rk_mpp_hw_usable(ccu) || !rk_mpp_hw_usable(hw))
+		return -ENODEV;
 
-	ccu_regs = ccu->regs[0];
-	mutex_lock(&ccu->run_lock);
-	if (!rk_mpp_hw_usable(ccu) || !rk_mpp_hw_usable(hw) ||
-	    READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_unlock_ccu;
+	running = readl_relaxed(regs + RK_MPP_RKVDEC_CCU_WORK_BASE);
+	if (running && !rk_mpp_hard_ccu_has_jobs(ccu))
+		return -EBUSY;
+	if (!running) {
+		ret = rk_mpp_hard_ccu_configure_chain(job);
+		if (ret)
+			return ret;
 	}
-	ccu_en = readl_relaxed(ccu_regs + RK_MPP_RKVDEC_CCU_WORK_BASE);
-	add_mode = ccu_en && rk_mpp_hard_ccu_has_jobs(ccu);
-	if (ccu_en && !add_mode) {
-		ret = -EBUSY;
-		goto err_unlock_ccu;
-	}
-
-	if (!add_mode) {
-		if (!hold->count) {
-			ret = rk_mpp_core_hold_acquire(job,
-						       job->rkvdec2.hard.core_work);
-			if (ret)
-				goto err_unlock_ccu;
-			cores_powered_now = true;
-		}
-
-		rk_mpp_rkvdec2_configure_cache(hw);
-		rk_mpp_rkvdec2_prepare_core_for_ccu(hw);
-		for (i = 0; i < hold->count; i++) {
-			if (hold->cores[i] == hw)
-				continue;
-			rk_mpp_rkvdec2_configure_cache(hold->cores[i]);
-			rk_mpp_rkvdec2_prepare_core_for_ccu(hold->cores[i]);
-		}
-
-		writel_relaxed(job->rkvdec2.hard.core_work,
-			       ccu_regs + RK_MPP_RKVDEC_CCU_CORE_WORK_BASE);
-		writel_relaxed(job->rkvdec2.hard.ctrl,
-			       ccu_regs + RK_MPP_RKVDEC_CCU_CTRL_BASE);
-		writel_relaxed(job->rkvdec2.hard.cfg_addr,
-			       ccu_regs + RK_MPP_RKVDEC_CCU_CFG_ADDR_BASE);
-		writel_relaxed(job->rkvdec2.hard.work,
-			       ccu_regs + RK_MPP_RKVDEC_CCU_WORK_BASE);
-	}
-	writel_relaxed(rk_mpp_rkvdec2_ccu_link_mode(job, add_mode),
-		       ccu_regs + RK_MPP_RKVDEC_CCU_LINK_MODE_BASE);
+	writel_relaxed(rk_mpp_rkvdec2_ccu_link_mode(job, running),
+		       regs + RK_MPP_RKVDEC_CCU_LINK_MODE_BASE);
 
 	/*
 	 * Match rkvdec2_hard_ccu_enqueue(): invalidate the IOTLB before every
@@ -667,27 +660,17 @@ static int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 	 * dispatches the descriptor to.
 	 */
 	rk_mpp_iommu_flush(hw);
-	if (!add_mode) {
+	if (!running) {
 		ret = rk_mpp_hard_ccu_open_windows(job);
 		if (ret)
-			goto err_unlock_ccu;
+			return ret;
 	}
 
 	rk_mpp_hard_ccu_add_job(job);
 	rk_mpp_hw_arm_watchdog(hw);
-	rk_mpp_rkvdec2_write_ccu_doorbell(job, ccu_regs);
-	mutex_unlock(&ccu->run_lock);
+	rk_mpp_rkvdec2_write_ccu_doorbell(job, regs);
 
 	return 0;
-
-err_unlock_ccu:
-	mutex_unlock(&ccu->run_lock);
-err_power_off:
-	if (cores_powered_now)
-		rk_mpp_core_hold_release(job);
-	if (ccu_powered_now)
-		rk_mpp_rkvdec2_release_ccu_power(job, ccu);
-	return ret;
 }
 
 static int rk_mpp_rkvdec2_hard_ccu_start(struct rk_mpp_hw *hw,
@@ -871,51 +854,68 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_stop_command(u32 core_work)
 	return low | (low << 16);
 }
 
-static bool rk_mpp_rkvdec2_add_stop_core(struct rk_mpp_hw **cores, u32 *count,
-					 struct rk_mpp_hw *hw)
+/**
+ * struct rk_mpp_ccu_stop - stopping a chain
+ * @hws: the coordinator, and then every core that can be working for the chain
+ * @count: how many of them
+ * @cores: which cores to stop, as in rk_mpp_hw.core_mask
+ * @incomplete: a core that can be working is not in @hws
+ * @work_ret: 0 if the coordinator says that it has stopped
+ * @status_ret: 0 if it says that the cores have stopped
+ */
+struct rk_mpp_ccu_stop {
+	struct rk_mpp_hw *hws[RK_MPP_RKVDEC_MAX_CCU_CORES + 1];
+	u32 count;
+	u32 cores;
+	bool incomplete;
+	int work_ret;
+	int status_ret;
+};
+
+static void rk_mpp_ccu_stop_add_core(struct rk_mpp_ccu_stop *stop,
+				     struct rk_mpp_hw *hw)
 {
 	u32 i;
 
-	if (!hw)
-		return true;
-	for (i = 0; i < *count; i++) {
-		if (cores[i] == hw)
-			return true;
+	for (i = 1; i < stop->count; i++) {
+		if (stop->hws[i] == hw)
+			return;
 	}
-	if (WARN_ON_ONCE(*count >= RK_MPP_RKVDEC_MAX_CCU_CORES))
-		return false;
+	if (WARN_ON_ONCE(stop->count == ARRAY_SIZE(stop->hws))) {
+		stop->incomplete = true;
+		return;
+	}
 
 	rk_mpp_hw_get(hw);
-	cores[(*count)++] = hw;
-	return true;
+	stop->hws[stop->count++] = hw;
+	stop->cores |= hw->core_mask & RK_MPP_RKVDEC_CCU_CORE_LOW_MASK;
 }
 
-static bool
-rk_mpp_hard_ccu_collect_stop_cores(struct rk_mpp_hw *ccu,
-				   struct rk_mpp_hw **cores,
-				   u32 *count, u32 *core_work)
+/* Find out who has to stop.  The caller puts the cores. */
+static void rk_mpp_ccu_stop_collect(struct rk_mpp_ccu_stop *stop,
+				    struct rk_mpp_hw *ccu)
 {
 	const struct rk_mpp_core_hold *hold;
 	struct rk_mpp_job *job;
-	unsigned long flags;
-	bool complete = true;
+	u32 core_work = 0;
 	u32 i;
 
-	*count = 0;
-	*core_work = 0;
-	spin_lock_irqsave(&ccu->hard->lock, flags);
+	stop->hws[0] = ccu;
+	stop->count = 1;
+
+	guard(spinlock_irqsave)(&ccu->hard->lock);
 	list_for_each_entry(job, &ccu->hard->jobs, rkvdec2.hard.node) {
-		*core_work |= job->rkvdec2.hard.core_work;
-		complete &= rk_mpp_rkvdec2_add_stop_core(cores, count,
-							 rk_mpp_job_hw(job));
+		core_work |= job->rkvdec2.hard.core_work &
+			     RK_MPP_RKVDEC_CCU_CORE_LOW_MASK;
+		rk_mpp_ccu_stop_add_core(stop, rk_mpp_job_hw(job));
 		hold = &job->rkvdec2.hold;
 		for (i = 0; i < hold->count; i++)
-			complete &= rk_mpp_rkvdec2_add_stop_core(cores, count,
-								 hold->cores[i]);
+			rk_mpp_ccu_stop_add_core(stop, hold->cores[i]);
 	}
-	spin_unlock_irqrestore(&ccu->hard->lock, flags);
-
-	return complete;
+	/* The coordinator may use one that nobody holds. */
+	if (core_work & ~stop->cores)
+		stop->incomplete = true;
+	stop->cores |= core_work;
 }
 
 static int rk_mpp_rkvdec2_poll_reset_bus_idle(struct rk_mpp_hw *hw)
@@ -942,21 +942,141 @@ static int rk_mpp_rkvdec2_poll_reset_bus_idle(struct rk_mpp_hw *hw)
  *
  * Return: 0 if that is proved for every one of them, or the first error.
  */
-static int rk_mpp_hard_ccu_isolate(struct rk_mpp_hw *ccu,
-				   struct rk_mpp_hw **cores, u32 count)
+static int rk_mpp_ccu_stop_isolate(const struct rk_mpp_ccu_stop *stop)
 {
 	int first_error = 0;
 	int ret;
 	u32 i;
 
-	for (i = 0; i < count; i++) {
-		ret = rk_mpp_hw_terminal_isolate(cores[i]);
+	for (i = 1; i < stop->count; i++) {
+		ret = rk_mpp_hw_terminal_isolate(stop->hws[i]);
 		if (ret && !first_error)
 			first_error = ret;
 	}
-	ret = rk_mpp_hw_terminal_isolate(ccu);
+	ret = rk_mpp_hw_terminal_isolate(stop->hws[0]);
 
 	return first_error ?: ret;
+}
+
+/* Tell the coordinator to stop itself and its cores, and wait for that. */
+static void rk_mpp_ccu_stop_command(struct rk_mpp_ccu_stop *stop)
+{
+	struct rk_mpp_hw *ccu = stop->hws[0];
+	void __iomem *regs = ccu->regs[0];
+	/*
+	 * Core masks are hiword-update pairs. CORE_IDLE needs both the low
+	 * values and their high write enables, while CORE_STA reports the low
+	 * status bits. A sibling that is only kept powered is stopped as well.
+	 */
+	u32 command = rk_mpp_rkvdec2_stop_command(stop->cores);
+	u32 value;
+
+	stop->work_ret = -ENODEV;
+	stop->status_ret = -ENODEV;
+	if (!command || !rk_mpp_rkvdec2_ccu_regs_ready(ccu))
+		return;
+
+	writel(command, regs + RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE);
+	writel(0, regs + RK_MPP_RKVDEC_CCU_WORK_BASE);
+	stop->work_ret = readl_poll_timeout(regs + RK_MPP_RKVDEC_CCU_WORK_BASE,
+					    value,
+					    !(value & RK_MPP_RKVDEC_CCU_WORK_EN),
+					    1, RK_MPP_CCU_STOP_TIMEOUT_US);
+	stop->status_ret = readl_poll_timeout(regs + RK_MPP_RKVDEC_CCU_CORE_STA_BASE,
+					      value, !(value & stop->cores),
+					      1, RK_MPP_CCU_STOP_TIMEOUT_US);
+}
+
+/*
+ * Reset the cores and the coordinator with one pulse.  @ccu_line tells how that
+ * went for the coordinator.  Whoever was not reset cannot be used again.
+ *
+ * Return: 0 if all of them were reset, or an error
+ */
+static int rk_mpp_ccu_stop_reset(const struct rk_mpp_ccu_stop *stop,
+				 struct rk_mpp_reset_line *ccu_line)
+{
+	struct rk_mpp_reset_line lines[ARRAY_SIZE(stop->hws)];
+	int idle_ret[ARRAY_SIZE(lines)];
+	u32 num_lines = 0;
+	int error = 0;
+	int ret;
+	u32 i;
+
+	/*
+	 * The coordinator's reset does not reset the decoder cores, so each core
+	 * is reset as well.  An idle bus is one more proof that a core stands
+	 * still, not a substitute: only a reset makes it usable again.  Look at
+	 * all of them before the one pulse for all.
+	 */
+	for (i = 1; i < stop->count; i++) {
+		if (READ_ONCE(stop->hws[i]->power.terminally_stopped))
+			continue;
+		idle_ret[num_lines] =
+			rk_mpp_rkvdec2_poll_reset_bus_idle(stop->hws[i]);
+		lines[num_lines++].hw = stop->hws[i];
+	}
+	idle_ret[num_lines] = stop->work_ret ?: stop->status_ret;
+	lines[num_lines++].hw = stop->hws[0];
+
+	rk_mpp_reset_pulse(stop->hws[0]->srv, lines, num_lines);
+	for (i = 0; i < num_lines; i++) {
+		ret = lines[i].assert_ret;
+		if (!ret)
+			continue;
+		/*
+		 * It may stand still, but it was not reset.  Isolating it is what
+		 * proves that its DMA stopped.
+		 */
+		error = ret != -ENODEV ? ret : idle_ret[i] ?: -EOPNOTSUPP;
+		rk_mpp_hw_fail(lines[i].hw, error);
+	}
+	for (i = 0; i < num_lines; i++) {
+		if (!lines[i].deassert_ret)
+			continue;
+		error = lines[i].deassert_ret;
+		rk_mpp_hw_fail(lines[i].hw, error);
+	}
+	*ccu_line = lines[num_lines - 1];
+
+	return error;
+}
+
+/* The coordinator has power and is locked.  Return: as for the function below */
+static int rk_mpp_ccu_stop_locked(struct rk_mpp_ccu_stop *stop)
+{
+	struct rk_mpp_hw *ccu = stop->hws[0];
+	struct rk_mpp_reset_line ccu_line;
+	struct rk_mpp_hw *failed;
+	int error = -EIO;
+	int reset_ret;
+	int ret;
+
+	rk_mpp_ccu_stop_command(stop);
+	reset_ret = rk_mpp_ccu_stop_reset(stop, &ccu_line);
+	if (reset_ret) {
+		error = reset_ret;
+	} else if (!stop->incomplete) {
+		error = rk_mpp_iommu_refresh_group(stop->hws, stop->count, &failed);
+		if (!error)
+			return 0;
+		rk_mpp_hw_fail(failed, error);
+	}
+
+	/* Only after this may the descriptors be freed. */
+	if (!READ_ONCE(ccu->admit.failed))
+		rk_mpp_hw_fail(ccu, error);
+	ret = rk_mpp_ccu_stop_isolate(stop);
+	if (!ret && stop->incomplete && (stop->work_ret || stop->status_ret))
+		ret = -ENODEV;
+	dev_err_ratelimited(
+		ccu->dev,
+		"CCU recovery used terminal isolation (work %d status %d assert %d deassert %d isolate %d)\n",
+		stop->work_ret, stop->status_ret, ccu_line.assert_ret,
+		ccu_line.deassert_ret, ret);
+
+	/* Cores that were all reset have stopped, isolated or not. */
+	return stop->incomplete || reset_ret ? ret : 0;
 }
 
 /*
@@ -967,49 +1087,16 @@ static int rk_mpp_hard_ccu_isolate(struct rk_mpp_hw *ccu,
  */
 VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu)
 {
-	struct rk_mpp_hw *hws[RK_MPP_RKVDEC_MAX_CCU_CORES + 1] = { ccu };
-	struct rk_mpp_reset_line lines[ARRAY_SIZE(hws)];
-	bool irq_paused[RK_MPP_RKVDEC_MAX_CCU_CORES];
-	struct rk_mpp_hw **cores = &hws[1];
-	struct rk_mpp_hw *failed;
-	void __iomem *regs;
-	u32 core_command;
-	u32 covered = 0;
-	u32 core_work;
-	u32 uncovered_work;
-	u32 count;
-	u32 num_lines = 0;
-	u32 value;
-	u32 i;
-	bool collection_complete;
-	bool coverage_failed;
-	bool register_quiesced = false;
-	bool reset_failed = false;
-	bool terminal = false;
-	int idle_ret[ARRAY_SIZE(lines)];
-	int status_ret = -ENODEV;
-	int terminal_ret = 0;
-	int work_ret = -ENODEV;
-	int error = -EIO;
+	bool irq_paused[RK_MPP_RKVDEC_MAX_CCU_CORES + 1];
+	struct rk_mpp_ccu_stop stop = {};
 	int ret;
+	u32 i;
 
 	lockdep_assert_held(&ccu->hard->chain_lock);
 
 	if (!rk_mpp_hard_ccu_has_jobs(ccu))
 		return 0;
-
-	collection_complete =
-		rk_mpp_hard_ccu_collect_stop_cores(ccu, cores, &count,
-						   &core_work);
-	if (!collection_complete)
-		terminal = true;
-	for (i = 0; i < count; i++)
-		covered |= cores[i]->core_mask & RK_MPP_RKVDEC_CCU_CORE_LOW_MASK;
-	uncovered_work = (core_work & RK_MPP_RKVDEC_CCU_CORE_LOW_MASK) &
-			 ~covered;
-	if (uncovered_work)
-		terminal = true;
-	coverage_failed = !collection_complete || uncovered_work;
+	rk_mpp_ccu_stop_collect(&stop, ccu);
 
 	/*
 	 * Once a previous terminal attempt drained coordinator power, MMIO is
@@ -1019,111 +1106,21 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu)
 	 */
 	if (READ_ONCE(ccu->power.terminally_drained) ||
 	    READ_ONCE(ccu->power.terminally_stopped)) {
-		terminal_ret = rk_mpp_hard_ccu_isolate(ccu, cores, count);
-		if (coverage_failed)
-			terminal_ret = -ENODEV;
-		for (i = 0; i < count; i++)
-			rk_mpp_hw_put(cores[i]);
-
-		return terminal_ret;
+		ret = rk_mpp_ccu_stop_isolate(&stop);
+		if (stop.incomplete)
+			ret = -ENODEV;
+	} else {
+		for (i = 1; i < stop.count; i++)
+			irq_paused[i] = rk_mpp_hw_pause_irq_nosync(stop.hws[i]);
+		scoped_guard(mutex, &ccu->run_lock)
+			ret = rk_mpp_ccu_stop_locked(&stop);
+		for (i = 1; i < stop.count; i++)
+			rk_mpp_hw_resume_irq(stop.hws[i], irq_paused[i]);
 	}
+	for (i = 1; i < stop.count; i++)
+		rk_mpp_hw_put(stop.hws[i]);
 
-	for (i = 0; i < count; i++)
-		irq_paused[i] = rk_mpp_hw_pause_irq_nosync(cores[i]);
-
-	/*
-	 * Core masks are hiword-update pairs. CORE_IDLE needs both the low
-	 * values and their high write enables, while CORE_STA reports the low
-	 * status bits. A sibling that is only kept powered is stopped as well.
-	 */
-	core_command = rk_mpp_rkvdec2_stop_command(core_work | covered);
-
-	mutex_lock(&ccu->run_lock);
-	if (rk_mpp_rkvdec2_ccu_regs_ready(ccu) && core_command) {
-		regs = ccu->regs[0];
-		writel(core_command,
-		       regs + RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE);
-		writel(0, regs + RK_MPP_RKVDEC_CCU_WORK_BASE);
-		work_ret = readl_poll_timeout(
-			regs + RK_MPP_RKVDEC_CCU_WORK_BASE, value,
-			!(value & RK_MPP_RKVDEC_CCU_WORK_EN), 1,
-			RK_MPP_CCU_STOP_TIMEOUT_US);
-		status_ret = readl_poll_timeout(
-			regs + RK_MPP_RKVDEC_CCU_CORE_STA_BASE, value,
-			!(value & (core_command &
-				   RK_MPP_RKVDEC_CCU_CORE_LOW_MASK)),
-			1, RK_MPP_CCU_STOP_TIMEOUT_US);
-		register_quiesced = !work_ret && !status_ret;
-	}
-
-	/*
-	 * The coordinator's reset does not reset the decoder cores, so each core
-	 * is reset as well.  An idle bus is one more proof that a core stands
-	 * still, not a substitute: only a reset makes it usable again.  Look at
-	 * all of them before the one pulse for all.
-	 */
-	for (i = 0; i < count; i++) {
-		if (READ_ONCE(cores[i]->power.terminally_stopped))
-			continue;
-		idle_ret[num_lines] = rk_mpp_rkvdec2_poll_reset_bus_idle(cores[i]);
-		lines[num_lines++].hw = cores[i];
-	}
-	idle_ret[num_lines] = work_ret ?: status_ret;
-	lines[num_lines++].hw = ccu;
-
-	rk_mpp_reset_pulse(ccu->srv, lines, num_lines);
-	for (i = 0; i < num_lines; i++) {
-		ret = lines[i].assert_ret;
-		if (!ret)
-			continue;
-		/*
-		 * It may stand still, but it was not reset, so it cannot be used
-		 * again.  The isolation below is what proves that its DMA stopped.
-		 */
-		error = ret != -ENODEV ? ret : idle_ret[i] ?: -EOPNOTSUPP;
-		rk_mpp_hw_fail(lines[i].hw, error);
-		reset_failed = true;
-	}
-	for (i = 0; i < num_lines; i++) {
-		if (!lines[i].deassert_ret)
-			continue;
-		error = lines[i].deassert_ret;
-		rk_mpp_hw_fail(lines[i].hw, error);
-		reset_failed = true;
-	}
-	terminal |= reset_failed;
-
-	if (!terminal) {
-		ret = rk_mpp_iommu_refresh_group(hws, count + 1, &failed);
-		if (ret) {
-			error = ret;
-			rk_mpp_hw_fail(failed, ret);
-			terminal = true;
-		}
-	}
-
-	if (terminal) {
-		/* Only after this may the descriptors be freed. */
-		if (!READ_ONCE(ccu->admit.failed))
-			rk_mpp_hw_fail(ccu, error);
-		terminal_ret = rk_mpp_hard_ccu_isolate(ccu, cores, count);
-		if (uncovered_work && !register_quiesced && !terminal_ret)
-			terminal_ret = -ENODEV;
-		dev_err_ratelimited(
-			ccu->dev,
-			"CCU recovery used terminal isolation (work %d status %d assert %d deassert %d isolate %d)\n",
-			work_ret, status_ret, lines[num_lines - 1].assert_ret,
-			lines[num_lines - 1].deassert_ret, terminal_ret);
-	}
-	mutex_unlock(&ccu->run_lock);
-
-	for (i = 0; i < count; i++) {
-		rk_mpp_hw_resume_irq(cores[i], irq_paused[i]);
-		rk_mpp_hw_put(cores[i]);
-	}
-
-	/* Cores that were all reset have stopped, isolated or not. */
-	return coverage_failed || reset_failed ? terminal_ret : 0;
+	return ret;
 }
 
 /*
