@@ -104,11 +104,11 @@ int rk_rga_kunit_emit_on(struct rk_rga_job *job,
 			 const struct rk_rga_engine *engine)
 {
 	struct rk_rga_run *run = rk_rga_job_run(job);
-	int ret = rk_rga_task_plan_build(job, engine);
+	int ret = rk_rga_run_build_plan(run, engine);
 
 	if (ret)
 		return ret;
-	rk_rga_job_emit_cmd(job, engine);
+	rk_rga_run_emit(run, engine);
 	kfree(run->plan);
 	run->plan = NULL;
 

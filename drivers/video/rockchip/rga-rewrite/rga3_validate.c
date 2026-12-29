@@ -472,8 +472,7 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 }
 
 /* Can RGA3 run @task, and with which profile?  It only knows bitblt. */
-int rk_rga3_validate(const struct rga_req *task,
-		     union rk_rga_task_profile *profile)
+int rk_rga3_validate(const struct rga_req *task, union rk_rga_profile *profile)
 {
 	return rk_rga3_validate_bitblt(task, &profile->rga3_bitblt);
 }
@@ -483,7 +482,7 @@ int rk_rga3_validate(const struct rga_req *task,
  * they belong to the layers, not the images, in the vendor driver, and ffmpeg's
  * overlay relies on the source's value fading the image that ends up on top.
  */
-static void rk_rga3_swap_blend_layers(struct rk_rga_task_plan *plan)
+static void rk_rga3_swap_blend_layers(struct rk_rga_plan *plan)
 {
 	struct rk_rga3_bitblt_profile *profile = &plan->profile.rga3_bitblt;
 
@@ -496,7 +495,7 @@ static void rk_rga3_swap_blend_layers(struct rk_rga_task_plan *plan)
 		plan->req.PD_mode = ((plan->req.PD_mode - 1) ^ 1) + 1;
 }
 
-void rk_rga3_finish_plan(struct rk_rga_task_plan *plan)
+void rk_rga3_finish_plan(struct rk_rga_plan *plan)
 {
 	if (plan->profile.rga3_bitblt.swap_layers)
 		rk_rga3_swap_blend_layers(plan);

@@ -12,9 +12,9 @@ struct rk_rga_engine;
 struct rk_rga_hw;
 struct rk_rga_job;
 struct rk_rga_run;
-struct rk_rga_task_plan;
+struct rk_rga_plan;
 struct rk_rga_transform;
-union rk_rga_task_profile;
+union rk_rga_profile;
 
 extern const struct rk_rga_engine rk_rga3_engine;
 
@@ -65,10 +65,9 @@ int rk_rga3_format_info(u32 format, bool write,
 			struct rk_rga3_format_info *info);
 extern const struct rk_rga3_alpha_factor
 rk_rga3_alpha_factors[RK_RGA_ALPHA_BLEND_CLEAR + 1];
-int rk_rga3_validate(const struct rga_req *task,
-		     union rk_rga_task_profile *profile);
-void rk_rga3_finish_plan(struct rk_rga_task_plan *plan);
-void rk_rga3_emit(struct rk_rga_job *job, const struct rk_rga_task_plan *plan);
+int rk_rga3_validate(const struct rga_req *task, union rk_rga_profile *profile);
+void rk_rga3_finish_plan(struct rk_rga_plan *plan);
+void rk_rga3_emit(struct rk_rga_job *job, const struct rk_rga_plan *plan);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 int rk_rga3_hw_rd_mode(u32 user_mode, u32 *hw_mode);

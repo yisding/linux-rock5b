@@ -104,7 +104,7 @@ u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
 VISIBLE_IF_KUNIT int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,
 					    u32 *core_mask)
 {
-	union rk_rga_task_profile profile;
+	union rk_rga_profile profile;
 	struct rga_req validation_task;
 	const struct rga_req *task;
 	int rga3_ret = -EOPNOTSUPP;
@@ -237,7 +237,7 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 
 		atomic_inc(&rga->stats.dispatched_job_count);
 		atomic_inc(&rga->stats.dispatched_core_count[hw->index]);
-		ret = rk_rga_backend_start(hw, job);
+		ret = rk_rga_run_start(hw, job);
 		if (!ret) {
 			mutex_unlock(&hw->run_lock);
 			return;
@@ -275,8 +275,7 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 							    ret, 0, ret);
 					atomic_inc(&rga->stats.dmabuf_rga2_reroute_count);
 					rk_rga_job_release_hw(job);
-					replace_ret = rk_rga_job_replace_run(
-						job, job->current_task);
+					replace_ret = rk_rga_job_replace_run(job);
 					if (replace_ret) {
 						rk_rga_hw_put(fallback_hw);
 						rk_rga_session_end_job_dispatch(

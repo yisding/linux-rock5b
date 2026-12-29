@@ -1003,7 +1003,7 @@ static void rk_rga2_mmu_emit_kunit(struct kunit *test)
 			.dma = 0x20000,
 		},
 	};
-	struct rk_rga_task_plan *plan;
+	struct rk_rga_plan *plan;
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 0);
 	u32 *cmd = job->first_run.cmd_vaddr;
 

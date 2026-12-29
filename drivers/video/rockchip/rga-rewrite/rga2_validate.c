@@ -778,8 +778,7 @@ rk_rga2_validate_bitblt(const struct rga_req *task,
 }
 
 /* Can RGA2 run @task, and with which profile? */
-int rk_rga2_validate(const struct rga_req *task,
-		     union rk_rga_task_profile *profile)
+int rk_rga2_validate(const struct rga_req *task, union rk_rga_profile *profile)
 {
 	switch (task->render_mode) {
 	case RK_RGA_RENDER_BITBLT:

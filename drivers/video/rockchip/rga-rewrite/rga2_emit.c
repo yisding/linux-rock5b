@@ -378,7 +378,7 @@ VISIBLE_IF_KUNIT u32 rk_rga2_pack_nn_quantize(__s16 r, __s16 g, __s16 b)
 }
 
 static void rk_rga2_emit_color_palette(struct rk_rga_job *job,
-				       const struct rk_rga_task_plan *plan)
+				       const struct rk_rga_plan *plan)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga2_palette_profile *profile =
@@ -416,7 +416,7 @@ static void rk_rga2_emit_color_palette(struct rk_rga_job *job,
 }
 
 static void rk_rga2_emit_update_palette(struct rk_rga_job *job,
-					const struct rk_rga_task_plan *plan)
+					const struct rk_rga_plan *plan)
 {
 	const struct rga_req *task = &plan->req;
 
@@ -598,7 +598,7 @@ static void rk_rga2_emit_osd(struct rk_rga_job *job,
 }
 
 static void rk_rga2_emit_simple_bitblt(struct rk_rga_job *job,
-				       const struct rk_rga_task_plan *plan)
+				       const struct rk_rga_plan *plan)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga2_bitblt_profile *profile =
@@ -696,7 +696,7 @@ static u32 rk_rga2_pack_gr(__s16 x, __s16 y)
 }
 
 static void rk_rga2_emit_color_fill(struct rk_rga_job *job,
-				    const struct rk_rga_task_plan *plan)
+				    const struct rk_rga_plan *plan)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga2_fill_profile *profile =
@@ -731,7 +731,7 @@ static void rk_rga2_emit_color_fill(struct rk_rga_job *job,
 }
 
 VISIBLE_IF_KUNIT void rk_rga2_emit_mmu(struct rk_rga_job *job,
-				       const struct rk_rga_task_plan *plan)
+				       const struct rk_rga_plan *plan)
 {
 	struct rk_rga_run *run = rk_rga_job_run(job);
 	struct rk_rga2_mmu_table *src0;
@@ -774,7 +774,7 @@ VISIBLE_IF_KUNIT void rk_rga2_emit_mmu(struct rk_rga_job *job,
 			 els->vaddr ? lower_32_bits(els->dma) >> 4 : 0);
 }
 
-void rk_rga2_emit(struct rk_rga_job *job, const struct rk_rga_task_plan *plan)
+void rk_rga2_emit(struct rk_rga_job *job, const struct rk_rga_plan *plan)
 {
 	switch (plan->req.render_mode) {
 	case RK_RGA_RENDER_BITBLT:

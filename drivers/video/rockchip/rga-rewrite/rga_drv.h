@@ -95,7 +95,7 @@ struct rk_rga_acquire_fd {
 	bool kernel_close;
 };
 
-struct rk_rga_task_plan;
+struct rk_rga_plan;
 
 enum rk_rga_run_state {
 	RK_RGA_RUN_UNINSTALLED,
@@ -122,7 +122,7 @@ struct rk_rga_run {
 	struct rk_rga_hw *hw;
 	struct rk_rga_run_mem mem;
 	struct rk_rga_hw *cmd_hw;
-	struct rk_rga_task_plan *plan;
+	struct rk_rga_plan *plan;
 	struct device *cmd_dev;
 	void *cmd_vaddr;
 	dma_addr_t cmd_dma;
@@ -130,7 +130,6 @@ struct rk_rga_run {
 	refcount_t refs;
 	u64 generation;
 	u64 start_ns;
-	u32 task_index;
 	struct rk_rga_irq irq;	/* the first error, or the last DONE */
 	enum rk_rga_run_state state;
 	bool irq_seen;
@@ -284,7 +283,7 @@ static inline void rk_rga_write(struct rk_rga_hw *hw, u32 value, u32 offset)
 	writel(value, hw->regs + offset);
 }
 
-union rk_rga_task_profile {
+union rk_rga_profile {
 	struct rk_rga3_bitblt_profile rga3_bitblt;
 	struct rk_rga2_bitblt_profile rga2_bitblt;
 	struct rk_rga2_fill_profile rga2_fill;
@@ -292,13 +291,12 @@ union rk_rga_task_profile {
 };
 
 /*
- * Immutable semantic command plan.  The userspace ABI request remains the
- * parser/validator input; emitters consume only this normalized, execution-
- * owned representation and the backend profile selected during planning.
+ * All that an emitter reads: the task with device addresses and the
+ * destination as it lies in memory, and what the validator found out about it.
  */
-struct rk_rga_task_plan {
+struct rk_rga_plan {
 	struct rga_req req;
-	union rk_rga_task_profile profile;
+	union rk_rga_profile profile;
 };
 
 /**
@@ -357,10 +355,10 @@ struct rk_rga_engine {
 	int (*init)(struct rk_rga_hw *hw);
 	u32 (*read_version)(struct rk_rga_hw *hw, struct rga_version_t *version);
 	int (*validate)(const struct rga_req *task,
-			union rk_rga_task_profile *profile);
+			union rk_rga_profile *profile);
 	int (*check_bases)(const struct rga_img_info_t *img, bool write);
-	void (*finish_plan)(struct rk_rga_task_plan *plan);
-	void (*emit)(struct rk_rga_job *job, const struct rk_rga_task_plan *plan);
+	void (*finish_plan)(struct rk_rga_plan *plan);
+	void (*emit)(struct rk_rga_job *job, const struct rk_rga_plan *plan);
 	int (*map_image)(struct rk_rga_job *job, struct rga_img_info_t *img,
 			 const struct rk_rga_img_imports *imports,
 			 const struct rk_rga_img_layout *layout,
@@ -385,7 +383,7 @@ static inline void rk_rga_cmd_write(struct rk_rga_job *job, u32 offset, u32 valu
 }
 
 void rk_rga_job_init_first_run(struct rk_rga_job *job);
-struct rk_rga_run *rk_rga_run_alloc(struct rk_rga_job *job, u32 task_index);
+struct rk_rga_run *rk_rga_run_alloc(struct rk_rga_job *job);
 const struct rga_req *
 rk_rga_job_validation_task(const struct rk_rga_job *job, u32 task_index,
 			   struct rga_req *validation_task);
@@ -445,7 +443,7 @@ rk_rga_abort_incompatible_pending_acquire_jobs(struct rk_rga_service *rga,
 int rk_rga_job_prepare_release_fence(struct rk_rga_job *job);
 void rk_rga_job_complete(struct rk_rga_job *job, int result);
 void rk_rga_job_complete_queued(struct rk_rga_job *job, int result);
-int rk_rga_job_replace_run(struct rk_rga_job *job, u32 task_index);
+int rk_rga_job_replace_run(struct rk_rga_job *job);
 int rk_rga_job_advance_task(struct rk_rga_job *job, int result);
 void rk_rga_job_release_hw(struct rk_rga_job *job);
 void rk_rga_hw_mark_recovery_failed(struct rk_rga_hw *hw, int error);
@@ -455,7 +453,7 @@ void rk_rga_hw_cancel_timeout_sync(struct rk_rga_hw *hw);
 u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
 			       const struct rk_rga_engine *engine);
 int rk_rga_job_validate_tasks(struct rk_rga_job *job);
-int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job);
+int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job);
 irqreturn_t rk_rga_irq_handler(int irq, void *data);
 irqreturn_t rk_rga_irq_thread(int irq, void *data);
 bool rk_rga_hw_mark_iommu_fault(struct rk_rga_hw *hw);
@@ -508,10 +506,10 @@ int rk_rga_hw_refresh_iommu(struct rk_rga_hw *hw);
 void rk_rga_hw_restore_iommu_after_reset(struct rk_rga_hw *hw);
 int rk_rga_run_result(const struct rk_rga_run *run, int result);
 irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw, struct rk_rga_run *run);
-int rk_rga_task_plan_build(struct rk_rga_job *job,
-			   const struct rk_rga_engine *engine);
-void rk_rga_job_emit_cmd(struct rk_rga_job *job,
-			 const struct rk_rga_engine *engine);
+int rk_rga_run_build_plan(struct rk_rga_run *run,
+			  const struct rk_rga_engine *engine);
+void rk_rga_run_emit(struct rk_rga_run *run,
+		     const struct rk_rga_engine *engine);
 void rk_rga_run_forget_irq(struct rk_rga_hw *hw, struct rk_rga_run *run);
 int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw, struct rk_rga_run *run);
 int rk_rga_run_go(struct rk_rga_hw *hw, struct rk_rga_run *run);

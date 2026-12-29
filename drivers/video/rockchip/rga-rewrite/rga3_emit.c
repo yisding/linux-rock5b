@@ -435,7 +435,7 @@ static void rk_rga3_emit_two_layers(struct rk_rga_job *job,
 				 &profile->transform);
 }
 
-void rk_rga3_emit(struct rk_rga_job *job, const struct rk_rga_task_plan *plan)
+void rk_rga3_emit(struct rk_rga_job *job, const struct rk_rga_plan *plan)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga3_bitblt_profile *profile =

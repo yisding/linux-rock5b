@@ -386,14 +386,14 @@ void rk_rga_job_complete_queued(struct rk_rga_job *job, int result)
 	rk_rga_job_put(job);
 }
 
-int rk_rga_job_replace_run(struct rk_rga_job *job, u32 task_index)
+int rk_rga_job_replace_run(struct rk_rga_job *job)
 {
 	struct rk_rga_run *old = READ_ONCE(job->run);
 	struct rk_rga_run *successor;
 
 	if (!old || old->state != RK_RGA_RUN_RETIRED)
 		return -EUCLEAN;
-	successor = rk_rga_run_alloc(job, task_index);
+	successor = rk_rga_run_alloc(job);
 	if (!successor)
 		return -ENOMEM;
 	/*
@@ -414,7 +414,7 @@ int rk_rga_job_advance_task(struct rk_rga_job *job, int result)
 	if (job->current_task + 1 >= job->task_count)
 		return 0;
 
-	ret = rk_rga_job_replace_run(job, job->current_task + 1);
+	ret = rk_rga_job_replace_run(job);
 	if (ret)
 		return ret;
 	job->current_task++;

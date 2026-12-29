@@ -9,34 +9,32 @@ struct rk_rga_fault_event {
 	struct rk_rga_run_ref ref;
 };
 
-static void rk_rga_run_init(struct rk_rga_run *run, struct rk_rga_job *job,
-			    u32 task_index)
+static void rk_rga_run_init(struct rk_rga_run *run, struct rk_rga_job *job)
 {
 	INIT_LIST_HEAD(&run->job_link);
 	refcount_set(&run->refs, 1);
 	run->job = job;
 	run->hw = NULL;
 	run->generation = 0;
-	run->task_index = task_index;
 	run->state = RK_RGA_RUN_UNINSTALLED;
 }
 
 void rk_rga_job_init_first_run(struct rk_rga_job *job)
 {
 	INIT_LIST_HEAD(&job->runs);
-	rk_rga_run_init(&job->first_run, job, 0);
+	rk_rga_run_init(&job->first_run, job);
 	list_add_tail(&job->first_run.job_link, &job->runs);
 	WRITE_ONCE(job->run, &job->first_run);
 }
 
-struct rk_rga_run *rk_rga_run_alloc(struct rk_rga_job *job, u32 task_index)
+struct rk_rga_run *rk_rga_run_alloc(struct rk_rga_job *job)
 {
 	struct rk_rga_run *run;
 
 	run = kzalloc(sizeof(*run), GFP_KERNEL);
 	if (!run)
 		return NULL;
-	rk_rga_run_init(run, job, task_index);
+	rk_rga_run_init(run, job);
 	list_add_tail(&run->job_link, &job->runs);
 
 	return run;
@@ -518,17 +516,17 @@ VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw,
 	return IRQ_WAKE_THREAD;
 }
 
-VISIBLE_IF_KUNIT int rk_rga_task_plan_build(struct rk_rga_job *job,
-					    const struct rk_rga_engine *engine)
+VISIBLE_IF_KUNIT int rk_rga_run_build_plan(struct rk_rga_run *run,
+					   const struct rk_rga_engine *engine)
 {
-	struct rk_rga_run *run = rk_rga_job_run(job);
+	struct rk_rga_job *job = run->job;
 	struct rga_req validation_task;
 	const struct rga_req *validate_task;
 	const struct rga_req *task;
-	struct rk_rga_task_plan *plan;
+	struct rk_rga_plan *plan;
 	int ret;
 
-	if (!run || !job->tasks || job->current_task >= job->task_count)
+	if (!job->tasks || job->current_task >= job->task_count)
 		return -EINVAL;
 
 	task = &job->tasks[job->current_task];
@@ -559,13 +557,11 @@ err_free:
 }
 
 /* Write the commands of the planned task.  Planning is what can fail. */
-VISIBLE_IF_KUNIT void rk_rga_job_emit_cmd(struct rk_rga_job *job,
-					  const struct rk_rga_engine *engine)
+VISIBLE_IF_KUNIT void rk_rga_run_emit(struct rk_rga_run *run,
+				      const struct rk_rga_engine *engine)
 {
-	struct rk_rga_run *run = rk_rga_job_run(job);
-
 	memset(run->cmd_vaddr, 0, run->cmd_size);
-	engine->emit(job, run->plan);
+	engine->emit(run->job, run->plan);
 }
 
 /* Start the engine on a run whose command words are written. */
@@ -604,7 +600,7 @@ err:
 	return ret;
 }
 
-int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
+int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 {
 	struct rk_rga_run *run = READ_ONCE(job->run);
 	int ret;
@@ -630,7 +626,7 @@ int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 	ret = rk_rga_run_map(hw, run);
 	if (ret)
 		return ret;
-	ret = rk_rga_task_plan_build(job, hw->engine);
+	ret = rk_rga_run_build_plan(run, hw->engine);
 	if (ret)
 		return ret;
 
@@ -640,7 +636,7 @@ int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 	if (ret)
 		return ret;
 
-	rk_rga_job_emit_cmd(job, hw->engine);
+	rk_rga_run_emit(run, hw->engine);
 
 	return rk_rga_run_go(hw, run);
 }
