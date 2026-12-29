@@ -6,7 +6,6 @@
 #include "mpp_rkvenc2.h"
 #include "mpp_run.h"
 #include "mpp_sched.h"
-#include "mpp_slot.h"
 
 static void rk_mpp_scheduler_skips_recovery_failed_kunit(struct kunit *test)
 {
@@ -38,7 +37,6 @@ static void rk_mpp_scheduler_skips_recovery_failed_kunit(struct kunit *test)
 
 static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 {
-	struct rk_mpp_activation_claim_token active_claim = {};
 	struct rk_mpp_service *srv;
 	struct rk_mpp_session *session_a;
 	struct rk_mpp_session *session_b;
@@ -48,9 +46,6 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	struct rk_mpp_job *job1;
 	struct rk_mpp_job *job2;
 	struct rk_mpp_job *other;
-	struct rk_mpp_activation *claimed;
-	unsigned long flags;
-	bool finished;
 
 	srv = rk_mpp_kunit_alloc_service(test);
 	session_a = rk_mpp_kunit_alloc_session(test, srv);
@@ -65,11 +60,7 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	session_a->client_type = RK_MPP_DEVICE_RKVDEC;
 	session_b->client_type = RK_MPP_DEVICE_RKVDEC;
 	busy_hw->admit.online = true;
-	active->activation->generation = 1;
-	active->activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_get(&busy_hw->slot->active,
-						    active->activation));
+	rk_mpp_kunit_run_job(test, busy_hw, active);
 	idle_hw->admit.online = true;
 
 	job1->client_type = RK_MPP_DEVICE_RKVDEC;
@@ -95,28 +86,10 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	 * Once job1 has started, job2 may join it on the other core: the
 	 * hardware holds job2 back where it needs rows of job1.
 	 */
-	spin_lock_irqsave(&busy_hw->slot->lock, flags);
-	claimed = rk_mpp_hw_claim_active_locked(busy_hw,
-						active->activation, 0,
-						RK_MPP_END_START_FAILURE,
-						&active_claim);
-	spin_unlock_irqrestore(&busy_hw->slot->lock, flags);
-	KUNIT_ASSERT_PTR_EQ(test, claimed, active->activation);
-	mutex_lock(&busy_hw->run_lock);
-	finished =
-		rk_mpp_kunit_finish_observed(busy_hw, NULL,
-					     &active_claim,
-			RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED, 0, false, 0);
-	KUNIT_ASSERT_TRUE(test, finished);
-	mutex_unlock(&busy_hw->run_lock);
-	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&active_claim));
+	rk_mpp_kunit_drop_job(test, busy_hw, active);
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), job1);
-	job1->activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-	job1->activation->generation = 2;
-	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_get(&busy_hw->slot->active,
-						    job1->activation));
+	rk_mpp_kunit_run_job(test, busy_hw, job1);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), job2);
 	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);

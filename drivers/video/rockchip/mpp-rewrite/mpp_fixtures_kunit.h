@@ -70,8 +70,6 @@ rk_mpp_kunit_finish_observed(struct rk_mpp_hw *hw, struct rk_mpp_hw *ccu,
 			     enum rk_mpp_activation_terminal_observation observation,
 			     u32 hw_status, bool bus_idle_checked,
 			     int bus_idle_status);
-void
-rk_mpp_activation_retry_quarantine_subtest(struct kunit *test);
 extern const struct rk_mpp_reset_backend_ops rk_mpp_kunit_reset_ops;
 
 #endif /* __MPP_FIXTURES_KUNIT_H__ */
