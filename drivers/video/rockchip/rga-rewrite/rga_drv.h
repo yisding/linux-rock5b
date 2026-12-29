@@ -379,7 +379,6 @@ extern const struct file_operations rk_rga_fops;
 /* rga_job.c */
 void rk_rga_job_get(struct rk_rga_job *job);
 void rk_rga_job_put(struct rk_rga_job *job);
-void rk_rga_session_mark_closing(struct rk_rga_session *session);
 struct rk_rga_job *
 rk_rga_job_create(struct rk_rga_session *session,
 		  const struct rga_user_request *request, struct rga_req *reqs,
@@ -387,7 +386,7 @@ rk_rga_job_create(struct rk_rga_session *session,
 void rk_rga_job_complete(struct rk_rga_job *job, int result);
 int rk_rga_job_submit(struct rk_rga_session *session,
 		      struct rk_rga_job *job, __s32 __user *release_fd);
-bool rk_rga_session_jobs_empty(struct rk_rga_session *session);
+void rk_rga_session_end_jobs(struct rk_rga_session *session);
 void rk_rga_jobs_abort_stranded(struct rk_rga_service *rga, int result);
 
 /* rga_fence.c */
@@ -420,10 +419,10 @@ void rk_rga_sched_dispatch(struct rk_rga_hw *hw);
 void rk_rga_sched_run_done(struct rk_rga_hw *hw, struct rk_rga_job *job,
 			   int result);
 int rk_rga_sched_queue(struct rk_rga_job *job);
-void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result);
-int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result);
-void rk_rga_session_abort_hw_jobs(struct rk_rga_session *session,
-				  int result);
+void rk_rga_sched_stop(struct rk_rga_hw *hw,
+		       const struct rk_rga_session *session, int result,
+		       const char *who);
+void rk_rga_sched_stop_session(const struct rk_rga_session *session, int result);
 
 /* rga_run.c */
 struct rk_rga_job *rk_rga_run_claim(struct rk_rga_hw *hw,
@@ -514,10 +513,9 @@ struct rk_rga_hw *
 rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start);
 int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,
 			   u32 *core_mask);
-void rk_rga_hw_enqueue_job_locked(struct rk_rga_hw *hw,
-				  struct rk_rga_job *job);
-int rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
-				 struct rk_rga_session *session, int result);
+void rk_rga_sched_enqueue_locked(struct rk_rga_hw *hw, struct rk_rga_job *job);
+int rk_rga_sched_abort(struct rk_rga_hw *hw,
+		       const struct rk_rga_session *session, int result);
 
 /* rga_run.c */
 void rk_rga_run_forget_irq(struct rk_rga_hw *hw, struct rk_rga_run *run);

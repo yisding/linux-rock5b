@@ -287,9 +287,9 @@ static void rk_rga_remove_unmasks_line_kunit(struct kunit *test)
 
 			engine->reset_result = -ETIMEDOUT;
 			rk_rga_kunit_install(hw, rk_rga_kunit_bare_job(test));
-			KUNIT_EXPECT_NE(test, rk_rga_hw_abort_jobs(hw, -EIO), 0);
+			KUNIT_EXPECT_NE(test, rk_rga_sched_abort(hw, NULL, -EIO), 0);
 			engine->reset_result = 0;
-			KUNIT_EXPECT_EQ(test, rk_rga_hw_abort_jobs(hw, -EIO), 0);
+			KUNIT_EXPECT_EQ(test, rk_rga_sched_abort(hw, NULL, -EIO), 0);
 		}
 		if (masks & RK_RGA_KUNIT_ASLEEP)
 			KUNIT_EXPECT_EQ(test, rk_rga_hw_suspend(hw->dev), 0);

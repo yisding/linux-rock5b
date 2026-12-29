@@ -318,27 +318,14 @@ err_disable_pm:
 	return ret;
 }
 
-/*
- * End all work of a core and let no more in.  An engine that does not stop may
- * still write to memory that is about to be freed, so there is no way out of
- * here but success.
- */
-static void rk_rga_hw_stop(struct rk_rga_hw *hw, int result)
+/* End all work of a core and let no more in. */
+static void rk_rga_hw_stop(struct rk_rga_hw *hw, int result, const char *who)
 {
-	unsigned int attempt = 0;
-	int ret;
-
 	scoped_guard(spinlock_irqsave, &hw->job_lock)
 		hw->removing = true;
 
 	rk_rga_jobs_abort_stranded(hw->rga, result);
-	while ((ret = rk_rga_hw_abort_jobs(hw, result))) {
-		if (!(attempt++ % 10))
-			dev_crit(hw->dev,
-				 "retrying until active DMA is stopped or isolated: %d\n",
-				 ret);
-		msleep(1000);
-	}
+	rk_rga_sched_stop(hw, NULL, result, who);
 }
 
 VISIBLE_IF_KUNIT void rk_rga_hw_remove(struct platform_device *pdev)
@@ -349,7 +336,7 @@ VISIBLE_IF_KUNIT void rk_rga_hw_remove(struct platform_device *pdev)
 		list_del_init(&hw->node);
 		hw->rga->hw_count--;
 	}
-	rk_rga_hw_stop(hw, -ENODEV);
+	rk_rga_hw_stop(hw, -ENODEV, "unbind");
 
 	rk_rga_hw_unhook_faults(hw);
 	cancel_delayed_work_sync(&hw->recover_work);
@@ -470,7 +457,7 @@ VISIBLE_IF_KUNIT void rk_rga_hw_shutdown(struct platform_device *pdev)
 	if (!hw)
 		return;
 
-	rk_rga_hw_stop(hw, -ESHUTDOWN);
+	rk_rga_hw_stop(hw, -ESHUTDOWN, "shutdown");
 
 	rk_rga_hw_mask_line(hw);
 	rk_rga_hw_unhook_faults(hw);

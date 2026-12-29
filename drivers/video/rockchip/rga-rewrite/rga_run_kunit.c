@@ -557,15 +557,14 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	run->mem.count = 1;
 	run->mem.on_device = true;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_abort_session_jobs(hw, job->session,
-							   -ECANCELED),
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_abort(hw, job->session, -ECANCELED),
 			-ETIMEDOUT);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, job);
 
 	/* A queued job touches no engine, so it does not have to wait. */
 	hw->removing = true;
 	rk_rga_kunit_park(hw, queued);
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_abort_jobs(hw, -ENODEV), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_abort(hw, NULL, -ENODEV), -ETIMEDOUT);
 	KUNIT_EXPECT_TRUE(test, queued->done);
 	KUNIT_EXPECT_EQ(test, queued->result, -ENODEV);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, job);

@@ -79,7 +79,7 @@ static void rk_rga_dead_core_line_masked_kunit(struct kunit *test)
 				break;
 			case RK_RGA_CLAIM_ABORT:
 				hw->removing = true;
-				rk_rga_hw_abort_jobs(hw, -ENODEV);
+				rk_rga_sched_abort(hw, NULL, -ENODEV);
 			}
 
 			KUNIT_EXPECT_TRUE(test, hw->recovery_failed);
@@ -94,7 +94,7 @@ static void rk_rga_dead_core_line_masked_kunit(struct kunit *test)
 			engine->reset_result = 0;
 			hw->removing = true;
 			KUNIT_EXPECT_EQ(test,
-					rk_rga_hw_abort_jobs(hw, -ENODEV), 0);
+					rk_rga_sched_abort(hw, NULL, -ENODEV), 0);
 			KUNIT_EXPECT_PTR_EQ(test, hw->active, NULL);
 			KUNIT_EXPECT_TRUE(test, rk_rga_kunit_line_masked(hw));
 			if (rk_rga_kunit_line_masked(hw))

@@ -67,16 +67,6 @@ VISIBLE_IF_KUNIT int rk_rga_session_track_job(struct rk_rga_session *session,
 	return 0;
 }
 
-/*
- * No more jobs, and no more tasks of those that are there.  The scheduler looks
- * at the flag under the lock of a core.
- */
-void rk_rga_session_mark_closing(struct rk_rga_session *session)
-{
-	guard(spinlock_irqsave)(&session->job_lock);
-	WRITE_ONCE(session->closing, true);
-}
-
 static void rk_rga_job_unlink_session(struct rk_rga_job *job)
 {
 	struct rk_rga_session *session = job->session;
@@ -363,16 +353,26 @@ int rk_rga_job_submit(struct rk_rga_session *session,
 	return ret;
 }
 
-bool rk_rga_session_jobs_empty(struct rk_rga_session *session)
+static bool rk_rga_session_jobs_empty(struct rk_rga_session *session)
 {
-	unsigned long flags;
-	bool empty;
+	guard(spinlock_irqsave)(&session->job_lock);
 
-	spin_lock_irqsave(&session->job_lock, flags);
-	empty = list_empty(&session->jobs);
-	spin_unlock_irqrestore(&session->job_lock, flags);
+	return list_empty(&session->jobs);
+}
 
-	return empty;
+/*
+ * @session goes away: let no more jobs in, and end those that are there.  The
+ * flag comes first.  A job that is on its way to a core sees it when it gets
+ * there, and that is what the last line waits for.
+ */
+void rk_rga_session_end_jobs(struct rk_rga_session *session)
+{
+	scoped_guard(spinlock_irqsave, &session->job_lock)
+		WRITE_ONCE(session->closing, true);
+
+	rk_rga_session_abort_pending_acquire_jobs(session, 0, -EFAULT);
+	rk_rga_sched_stop_session(session, -EFAULT);
+	wait_event(session->job_wait, rk_rga_session_jobs_empty(session));
 }
 
 /*

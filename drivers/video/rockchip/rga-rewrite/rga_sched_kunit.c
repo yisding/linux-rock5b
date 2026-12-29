@@ -329,7 +329,7 @@ static void rk_rga_hw_abort_queued_jobs_kunit(struct kunit *test)
 		rk_rga_kunit_park(hw, jobs[i]);
 	}
 
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_abort_jobs(hw, -ENODEV), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_abort(hw, NULL, -ENODEV), 0);
 
 	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
@@ -368,7 +368,7 @@ static void rk_rga_queue_refused_kunit(struct kunit *test)
 
 		rk_rga_kunit_track(hw, job);
 		if (cases[i].closing)
-			rk_rga_session_mark_closing(job->session);
+			job->session->closing = true;
 		KUNIT_EXPECT_EQ_MSG(test, rk_rga_kunit_queue_on(hw, job),
 				    cases[i].result, "case %u", i);
 		KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
@@ -481,7 +481,7 @@ static void rk_rga_job_holds_core_kunit(struct kunit *test)
 	/* A session that closes gets no further task, and no good result. */
 	job = rk_rga_kunit_startable_job(test, session, 2, BIT(0));
 	KUNIT_ASSERT_EQ(test, rk_rga_sched_queue(job), 0);
-	rk_rga_session_mark_closing(session);
+	session->closing = true;
 	rk_rga_kunit_interrupt(test, hw);
 	KUNIT_EXPECT_EQ(test, engine->starts, 3U);
 	KUNIT_EXPECT_TRUE(test, job->done);
@@ -604,6 +604,28 @@ static void rk_rga_close_races_tasks_kunit(struct kunit *test)
 		   finished);
 }
 
+/* Nothing is freed before the engine has stopped, however long that takes. */
+static void rk_rga_stop_tries_again_kunit(struct kunit *test)
+{
+	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
+	struct rk_rga_kunit_engine *engine = rk_rga_kunit_engine_of(hw);
+	struct rk_rga_job *running = rk_rga_kunit_fenced_job(test);
+	struct rk_rga_job *queued = rk_rga_kunit_fenced_job(test);
+
+	rk_rga_kunit_install(hw, running);
+	rk_rga_kunit_park(hw, queued);
+	hw->removing = true;
+	engine->reset_result = -ETIMEDOUT;
+	engine->failures = 1;
+
+	rk_rga_sched_stop(hw, NULL, -ENODEV, "unbind");
+	KUNIT_EXPECT_EQ(test, engine->resets, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active, NULL);
+	rk_rga_kunit_expect_ended(test, running, -ENODEV);
+	rk_rga_kunit_expect_ended(test, queued, -ENODEV);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
+}
+
 /* Whatever ends a job, the next one in the queue gets the core. */
 static void rk_rga_queue_goes_on_kunit(struct kunit *test)
 {
@@ -646,8 +668,8 @@ static void rk_rga_queue_goes_on_kunit(struct kunit *test)
 	rk_rga_hw_note_fault(hw);
 	flush_delayed_work(&hw->recover_work);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, jobs[2]);
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_abort_session_jobs(hw, sessions[1],
-							   -ECANCELED), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_abort(hw, sessions[1], -ECANCELED),
+			0);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, jobs[3]);
 	rk_rga_kunit_interrupt(test, hw);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, NULL);
@@ -690,8 +712,7 @@ static void rk_rga_start_failure_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rga2->regs_live_count, 1U);
 	KUNIT_EXPECT_EQ(test,
 			atomic_read(&rga->stats.dmabuf_rga2_reroute_count), 1);
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_abort_session_jobs(rga3, session,
-							   -ECANCELED), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_abort(rga3, session, -ECANCELED), 0);
 	KUNIT_EXPECT_EQ(test, job->result, -ECANCELED);
 
 	/* RGA2 is still in the mask: the error had another reason. */
@@ -1144,10 +1165,12 @@ static void rk_rga_priority_enqueue_kunit(struct kunit *test)
 	INIT_LIST_HEAD(&high->node);
 	INIT_LIST_HEAD(&equal->node);
 
-	rk_rga_hw_enqueue_job_locked(hw, low);
-	rk_rga_hw_enqueue_job_locked(hw, default_prio);
-	rk_rga_hw_enqueue_job_locked(hw, high);
-	rk_rga_hw_enqueue_job_locked(hw, equal);
+	spin_lock_irq(&hw->job_lock);
+	rk_rga_sched_enqueue_locked(hw, low);
+	rk_rga_sched_enqueue_locked(hw, default_prio);
+	rk_rga_sched_enqueue_locked(hw, high);
+	rk_rga_sched_enqueue_locked(hw, equal);
+	spin_unlock_irq(&hw->job_lock);
 
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 4U);
 	pos = list_first_entry(&hw->job_queue, struct rk_rga_job, node);
@@ -1174,6 +1197,7 @@ static struct kunit_case rk_rga_sched_test_cases[] = {
 	KUNIT_CASE(rk_rga_recovery_failed_dispatch_kunit),
 	KUNIT_CASE(rk_rga_job_holds_core_kunit),
 	KUNIT_CASE_SLOW(rk_rga_close_races_tasks_kunit),
+	KUNIT_CASE_SLOW(rk_rga_stop_tries_again_kunit),
 	KUNIT_CASE(rk_rga_queue_goes_on_kunit),
 	KUNIT_CASE(rk_rga_start_failure_kunit),
 	KUNIT_CASE(rk_rga_pending_multitask_core_mask_kunit),

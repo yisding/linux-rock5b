@@ -480,10 +480,7 @@ VISIBLE_IF_KUNIT int rk_rga_release(struct inode *inode, struct file *file)
 		return 0;
 
 	rk_rga_session_unlink(session);
-	rk_rga_session_mark_closing(session);
-	rk_rga_session_abort_pending_acquire_jobs(session, 0, -EFAULT);
-	rk_rga_session_abort_hw_jobs(session, -EFAULT);
-	wait_event(session->job_wait, rk_rga_session_jobs_empty(session));
+	rk_rga_session_end_jobs(session);
 
 	idr_for_each_entry(&session->imports, import, id)
 		rk_rga_import_put(import);

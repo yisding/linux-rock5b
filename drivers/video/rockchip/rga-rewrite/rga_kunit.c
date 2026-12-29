@@ -189,8 +189,7 @@ void rk_rga_kunit_sync_cleanup(void *data)
 	spin_lock_irqsave(&cleanup->hw->job_lock, flags);
 	cleanup->hw->removing = true;
 	spin_unlock_irqrestore(&cleanup->hw->job_lock, flags);
-	rk_rga_hw_abort_session_jobs(cleanup->hw, cleanup->session,
-				     -ECANCELED);
+	rk_rga_sched_abort(cleanup->hw, cleanup->session, -ECANCELED);
 	cancel_work_sync(&cleanup->ioctl->work);
 	cancel_delayed_work_sync(&cleanup->hw->recover_work);
 }
@@ -438,9 +437,13 @@ static int rk_rga_kunit_fake_pre_start(struct rk_rga_hw *hw)
 
 static int rk_rga_kunit_fake_soft_reset(struct rk_rga_hw *hw)
 {
-	rk_rga_kunit_engine_of(hw)->resets++;
+	struct rk_rga_kunit_engine *engine = rk_rga_kunit_engine_of(hw);
 
-	return rk_rga_kunit_engine_of(hw)->reset_result;
+	engine->resets++;
+	if (engine->failures && engine->resets > engine->failures)
+		return 0;
+
+	return engine->reset_result;
 }
 
 /*

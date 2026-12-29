@@ -36,6 +36,7 @@ struct rk_rga_kunit_engine {
 	struct rk_rga_irq irq;	/* what its interrupt register says */
 	int start_result;
 	int reset_result;	/* 0: a reset stops it */
+	unsigned int failures;	/* so many resets fail; 0: all of them */
 	unsigned int starts;
 	unsigned int start_refs;	/* on its core at the last start */
 	unsigned int resets;

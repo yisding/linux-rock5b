@@ -132,7 +132,7 @@ static void rk_rga_kunit_expect_async_end(struct kunit *test,
 	 * same 1 s budget the fence wait got so the refcount reads below are
 	 * deterministic.
 	 */
-	wait_event(session->job_wait, rk_rga_session_jobs_empty(session));
+	rk_rga_session_end_jobs(session);
 	deadline = jiffies + msecs_to_jiffies(1000);
 	while ((refcount_read(&src_import->refs) > 1 ||
 		refcount_read(&dst_import->refs) > 1) &&
@@ -545,7 +545,7 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 		/* The queued job's, plus the dispatcher's until it returns. */
 		KUNIT_EXPECT_GE(test, refcount_read(&hw->refs), 2);
 		KUNIT_EXPECT_EQ(test,
-				rk_rga_hw_abort_session_jobs(hw, &session, 0),
+				rk_rga_sched_abort(hw, &session, 0),
 				0);
 	} else {
 		unsigned long flags;
@@ -554,7 +554,7 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 		spin_lock_irqsave(&hw->job_lock, flags);
 		hw->removing = true;
 		spin_unlock_irqrestore(&hw->job_lock, flags);
-		rk_rga_hw_abort_session_jobs(hw, &session, -ETIMEDOUT);
+		rk_rga_sched_abort(hw, &session, -ETIMEDOUT);
 	}
 
 	completed = wait_for_completion_timeout(&ioctl->completed,
@@ -572,7 +572,7 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 		spin_lock_irqsave(&hw->job_lock, drain_flags);
 		hw->removing = true;
 		spin_unlock_irqrestore(&hw->job_lock, drain_flags);
-		rk_rga_hw_abort_session_jobs(hw, &session, -ETIMEDOUT);
+		rk_rga_sched_abort(hw, &session, -ETIMEDOUT);
 		cancel_work_sync(&ioctl->work);
 	}
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(ioctl->done));
