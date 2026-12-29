@@ -84,7 +84,7 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 		.nents = 1,
 		.orig_nents = 1,
 	};
-	struct rk_rga_import y_import = { .size = 2 * PAGE_SIZE };
+	struct rk_rga_import y_import = { .size = 3 * PAGE_SIZE };
 	struct rk_rga_import uv_import = { .size = PAGE_SIZE / 2 };
 	const struct rk_rga_mapping y = { .import = &y_import, .sgt = &y_sgt };
 	const struct rk_rga_mapping uv = {
@@ -103,7 +103,7 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 
 	sg_init_table(&y_sg, 1);
 	sg_dma_address(&y_sg) = 0x1003;
-	sg_dma_len(&y_sg) = 2 * PAGE_SIZE;
+	sg_dma_len(&y_sg) = 3 * PAGE_SIZE;
 	sg_init_table(&uv_sg, 1);
 	sg_dma_address(&uv_sg) = 0x8005;
 	sg_dma_len(&uv_sg) = PAGE_SIZE / 2;
@@ -120,22 +120,28 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, base[0], 3ULL);
 	KUNIT_EXPECT_EQ(test, base[1], 2ULL * PAGE_SIZE + 5);
 
-	/* Two planes in one import share the page where they meet. */
+	/*
+	 * Two planes in one import share the page where they meet.  Together
+	 * they need one page more than the first alone.
+	 */
 	planes[1] = &y;
+	layout.uv_size = PAGE_SIZE;
+	layout.total_size = 2 * PAGE_SIZE;
+	memset(page_table, 0, sizeof(page_table));
 	page_count = 0;
 	KUNIT_ASSERT_EQ(test,
 			rk_rga2_mmu_fill_img(&layout, planes, page_table,
 					     ARRAY_SIZE(page_table),
 					     &page_count, base),
 			0);
-	KUNIT_EXPECT_EQ(test, page_count, 2U);
+	KUNIT_EXPECT_EQ(test, page_count, 3U);
 	KUNIT_EXPECT_EQ(test, page_table[0], 0x1000U);
 	KUNIT_EXPECT_EQ(test, page_table[1], 0x2000U);
+	KUNIT_EXPECT_EQ(test, page_table[2], 0x3000U);
 	KUNIT_EXPECT_EQ(test, base[0], 3ULL);
 
 	/* An import that is too short for its plane is refused. */
 	planes[1] = &uv;
-	layout.uv_size = PAGE_SIZE;
 	page_count = 0;
 	KUNIT_EXPECT_EQ(test,
 			rk_rga2_mmu_fill_img(&layout, planes, page_table,
