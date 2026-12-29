@@ -338,17 +338,23 @@ static void rk_rga_hw_abort_queued_jobs_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
 }
 
-/* A core that is shut and will not open again for the job ends it at once. */
+/*
+ * A core that is shut and will not open again for the job, or a session that
+ * closes, ends it at once.
+ */
 static void rk_rga_queue_refused_kunit(struct kunit *test)
 {
 	static const struct {
-		bool removing, recovery_failed, resume_failed, suspended;
+		bool removing, recovery_failed, resume_failed, suspended, closing;
 		int result;
 	} cases[] = {
 		{ .removing = true, .result = -ENODEV },
 		{ .recovery_failed = true, .result = -EIO },
 		{ .resume_failed = true, .result = -EIO },
 		{ .resume_failed = true, .suspended = true, .result = -EIO },
+		{ .closing = true, .result = -EFAULT },
+		{ .closing = true, .suspended = true, .result = -EFAULT },
+		{ .closing = true, .removing = true, .result = -EFAULT },
 	};
 
 	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -360,7 +366,9 @@ static void rk_rga_queue_refused_kunit(struct kunit *test)
 		hw->resume_failed = cases[i].resume_failed;
 		hw->suspended = cases[i].suspended;
 
-		KUNIT_EXPECT_FALSE(test, rk_rga_hw_accepting_jobs(hw));
+		rk_rga_kunit_track(hw, job);
+		if (cases[i].closing)
+			rk_rga_session_mark_closing(job->session);
 		KUNIT_EXPECT_EQ_MSG(test, rk_rga_kunit_queue_on(hw, job),
 				    cases[i].result, "case %u", i);
 		KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
@@ -457,7 +465,6 @@ static void rk_rga_job_holds_core_kunit(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
 		KUNIT_EXPECT_FALSE(test, job->done);
 		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->recover_work));
-		KUNIT_EXPECT_TRUE(test, rk_rga_session_dispatches_idle(session));
 
 		rk_rga_kunit_interrupt(test, hw);
 	}
@@ -481,6 +488,120 @@ static void rk_rga_job_holds_core_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job->result, -EFAULT);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+}
+
+#define RK_RGA_KUNIT_TASKS	4
+#define RK_RGA_KUNIT_CLOSES	3000
+
+struct rk_rga_kunit_busy_cores {
+	struct rk_rga_hw *hw[2];
+	struct rk_rga_job *job;
+};
+
+/* The engines are done with every task as soon as it has started. */
+static void rk_rga_kunit_run_tasks(void *data)
+{
+	struct rk_rga_kunit_busy_cores *cores = data;
+	struct rk_rga_hw *hw;
+
+	for (u32 i = 0; !smp_load_acquire(&cores->job->done); i++) {
+		hw = cores->hw[i % ARRAY_SIZE(cores->hw)];
+		if (rk_rga_irq_handler(0, hw) == IRQ_WAKE_THREAD)
+			rk_rga_irq_thread(0, hw);
+		cond_resched();
+	}
+}
+
+/* A job that is its own owner, and tasks that go from core to core. */
+static struct rk_rga_job *
+rk_rga_kunit_owned_job(struct kunit *test, struct rk_rga_session *session)
+{
+	struct rk_rga_job *job = kzalloc_obj(*job, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	rk_rga_job_init(job);
+	job->reqs = kcalloc(RK_RGA_KUNIT_TASKS, sizeof(*job->reqs), GFP_KERNEL);
+	job->tasks = kcalloc(RK_RGA_KUNIT_TASKS, sizeof(*job->tasks),
+			     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job->reqs);
+	KUNIT_ASSERT_NOT_NULL(test, job->tasks);
+	job->task_count = RK_RGA_KUNIT_TASKS;
+	for (u32 i = 0; i < job->task_count; i++) {
+		job->tasks[i].req = &job->reqs[i];
+		job->tasks[i].core_mask = BIT(i % 2);
+	}
+	KUNIT_ASSERT_EQ(test, rk_rga_session_track_job(session, job), 0);
+
+	return job;
+}
+
+/*
+ * A session closes while its job goes from task to task.  In between, the job is
+ * in no slot and no queue, and close must not miss it: when it returns, the job
+ * is over and the session is freed.
+ */
+static void rk_rga_close_races_tasks_kunit(struct kunit *test)
+{
+	struct rk_rga_kunit_busy_cores *cores;
+	struct rk_rga_kunit_racer *engines;
+	u32 closed_in[RK_RGA_KUNIT_TASKS] = {};
+	u32 finished = 0;
+
+	cores = kunit_kzalloc(test, sizeof(*cores), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cores);
+	for (u32 i = 0; i < ARRAY_SIZE(cores->hw); i++) {
+		struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
+
+		rk_rga_kunit_add_device(test, hw);
+		rk_rga_kunit_engine_of(hw)->irq.done = true;
+		hw->index = i;
+		hw->core_mask = BIT(i);
+		hw->rga = i ? cores->hw[0]->rga : hw->rga;
+		list_add_tail(&hw->node, &hw->rga->hw_list);
+		cores->hw[i] = hw;
+	}
+	engines = rk_rga_kunit_racer(test, rk_rga_kunit_run_tasks, cores);
+
+	for (u32 round = 0; round < RK_RGA_KUNIT_CLOSES; round++) {
+		struct rk_rga_session *session = kzalloc_obj(*session, GFP_KERNEL);
+		struct file file = { .private_data = session };
+		struct rk_rga_job *job;
+
+		KUNIT_ASSERT_NOT_NULL(test, session);
+		rk_rga_session_init(session, cores->hw[0]->rga);
+		rk_rga_session_link(session);
+		job = rk_rga_kunit_owned_job(test, session);
+		cores->job = job;
+		rk_rga_kunit_go(engines);
+		KUNIT_ASSERT_EQ(test, rk_rga_sched_queue(job), 0);
+
+		ndelay(round % 256 * 250);
+		rk_rga_release(NULL, &file);
+		KUNIT_ASSERT_TRUE(test, job->done);
+		rk_rga_kunit_join(engines);
+
+		KUNIT_ASSERT_EQ(test, refcount_read(&job->refs), 1);
+		KUNIT_ASSERT_TRUE(test, job->result == 0 ||
+				  job->result == -EFAULT);
+		if (job->result) {
+			closed_in[job->current_task]++;
+		} else {
+			KUNIT_ASSERT_EQ(test, job->current_task,
+					job->task_count - 1);
+			finished++;
+		}
+		for (u32 i = 0; i < ARRAY_SIZE(cores->hw); i++) {
+			struct rk_rga_hw *hw = cores->hw[i];
+
+			KUNIT_ASSERT_PTR_EQ(test, hw->active, NULL);
+			KUNIT_ASSERT_EQ(test, hw->queued_jobs, 0U);
+			KUNIT_ASSERT_EQ(test, refcount_read(&hw->refs), 1);
+		}
+		rk_rga_job_put(job);
+	}
+	kunit_info(test, "closed in task 1: %u, 2: %u, 3: %u, 4: %u; too late: %u\n",
+		   closed_in[0], closed_in[1], closed_in[2], closed_in[3],
+		   finished);
 }
 
 /* Whatever ends a job, the next one in the queue gets the core. */
@@ -590,7 +711,6 @@ static void rk_rga_start_failure_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&rga3->refs), 1);
 	KUNIT_EXPECT_EQ(test,
 			atomic_read(&rga->stats.dmabuf_rga2_reroute_count), 1);
-	KUNIT_EXPECT_TRUE(test, rk_rga_session_dispatches_idle(session));
 }
 
 static void rk_rga_pending_multitask_core_mask_kunit(struct kunit *test)
@@ -657,54 +777,38 @@ static void rk_rga_mixed_task_engine_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 }
 
+/* A job lets go of one core when it goes on to the next. */
 static void rk_rga_mixed_task_core_handoff_kunit(struct kunit *test)
 {
-	u32 engines = 0;
-	struct rga_req tasks[2] = {
-		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
-					  RK_RGA_FORMAT_BGRA_8888),
-		rk_rga_fill_task(0),
-	};
+	struct rk_rga_hw *rga3 = rk_rga_kunit_fake_hw(test);
+	struct rk_rga_hw *rga2 = rk_rga_kunit_fake_hw(test);
 	struct rk_rga_job *job;
-	struct rk_rga_hw *rga3;
-	struct rk_rga_hw *rga2;
-	struct rk_rga_hw *selected;
-	LIST_HEAD(hw_list);
 
-	/* With the two requests it is too big for the stack. */
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_rga_kunit_set_tasks(test, job, tasks, ARRAY_SIZE(tasks));
-	job->import_count = 2;
-
-	rga3 = rk_rga_kunit_alloc_hw(test);
-	rga2 = rk_rga_kunit_alloc_hw(test);
-	rga3->engine = &rk_rga3_engine;
+	rk_rga_kunit_add_device(test, rga3);
+	rk_rga_kunit_add_device(test, rga2);
 	rga3->core_mask = BIT(0);
-	rga2->engine = &rk_rga2_engine;
 	rga2->core_mask = BIT(2);
-	refcount_set(&rga3->refs, 2);
-	list_add_tail(&rga3->node, &hw_list);
-	list_add_tail(&rga2->node, &hw_list);
+	rga2->rga = rga3->rga;
+	list_add_tail(&rga3->node, &rga3->rga->hw_list);
+	list_add_tail(&rga2->node, &rga3->rga->hw_list);
+	job = rk_rga_kunit_startable_job(test, rk_rga_kunit_session(rga3), 2,
+					 BIT(0));
+	job->tasks[1].core_mask = BIT(2);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_MASK);
-	selected = rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_MASK, 0);
-	KUNIT_ASSERT_PTR_EQ(test, selected, rga3);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_queue(job), 0);
+	KUNIT_EXPECT_PTR_EQ(test, rga3->active, job);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rga3->refs), 2);
 
-	job->run.hw = selected;
-	rk_rga_job_release_hw(job);
-	KUNIT_EXPECT_TRUE(test, rk_rga_kunit_advance_task(job, 0));
-	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(job), NULL);
+	rk_rga_kunit_interrupt(test, rga3);
+	KUNIT_EXPECT_PTR_EQ(test, rga3->active, NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&rga3->refs), 1);
+	KUNIT_EXPECT_PTR_EQ(test, rga2->active, job);
+	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(job), rga2);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rga2->refs), 2);
 	KUNIT_EXPECT_EQ(test, job->current_task, 1U);
 
-	tasks[1].core = BIT(2);
-	engines = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA2_MASK);
-	selected = rk_rga_find_best_hw(&hw_list, BIT(2), 0);
-	KUNIT_EXPECT_PTR_EQ(test, selected, rga2);
+	rk_rga_kunit_interrupt(test, rga2);
+	rk_rga_kunit_expect_ended(test, job, 0);
 	KUNIT_EXPECT_EQ(test, refcount_read(&rga2->refs), 1);
 }
 
@@ -1069,6 +1173,7 @@ static struct kunit_case rk_rga_sched_test_cases[] = {
 	KUNIT_CASE(rk_rga_queue_on_suspended_hw_kunit),
 	KUNIT_CASE(rk_rga_recovery_failed_dispatch_kunit),
 	KUNIT_CASE(rk_rga_job_holds_core_kunit),
+	KUNIT_CASE_SLOW(rk_rga_close_races_tasks_kunit),
 	KUNIT_CASE(rk_rga_queue_goes_on_kunit),
 	KUNIT_CASE(rk_rga_start_failure_kunit),
 	KUNIT_CASE(rk_rga_pending_multitask_core_mask_kunit),

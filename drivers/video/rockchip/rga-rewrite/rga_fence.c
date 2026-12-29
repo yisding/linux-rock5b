@@ -235,26 +235,6 @@ static void rk_rga_job_abort_acquire_state(struct rk_rga_job *job,
 	spin_unlock_irqrestore(&session->job_lock, flags);
 }
 
-static bool
-rk_rga_session_begin_acquire_dispatch(struct rk_rga_session *session,
-				      struct rk_rga_job *job)
-{
-	unsigned long flags;
-	bool dispatch = false;
-
-	spin_lock_irqsave(&session->job_lock, flags);
-	if (job->session == session && job->acquires.waiting) {
-		job->acquires.waiting = false;
-		if (!session->closing) {
-			session->dispatching_jobs++;
-			dispatch = true;
-		}
-	}
-	spin_unlock_irqrestore(&session->job_lock, flags);
-
-	return dispatch;
-}
-
 static void rk_rga_job_queue_acquire_work(struct rk_rga_job *job)
 {
 	if (atomic_cmpxchg(&job->acquires.work_queued, 0, 1) == 0)
@@ -434,27 +414,15 @@ void rk_rga_job_acquire_work(struct work_struct *work)
 	struct rk_rga_acquire_set *set =
 		container_of(work, struct rk_rga_acquire_set, work);
 	struct rk_rga_job *job = READ_ONCE(set->job);
-	struct rk_rga_session *session = READ_ONCE(job->session);
-	bool dispatching = false;
-	int ret = READ_ONCE(set->result);
+	int ret;
 
-	if (!ret && session)
-		dispatching =
-			rk_rga_session_begin_acquire_dispatch(session, job);
-	else
-		rk_rga_job_set_waiting_acquire(job, false);
-	if (!ret && !dispatching) {
-		rk_rga_job_set_waiting_acquire(job, false);
-		rk_rga_job_set_acquire_result(job, -EFAULT);
-		ret = READ_ONCE(set->result);
-	}
-
+	/* From here on nobody can abort the wait any more. */
+	rk_rga_job_set_waiting_acquire(job, false);
+	ret = READ_ONCE(set->result);
 	if (ret)
 		rk_rga_job_complete(job, ret);
 	else
 		rk_rga_sched_queue(job);
-	if (dispatching)
-		rk_rga_session_end_job_dispatch(session);
 }
 
 /*

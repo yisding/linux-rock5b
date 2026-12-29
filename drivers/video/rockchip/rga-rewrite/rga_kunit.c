@@ -600,7 +600,7 @@ void rk_rga_kunit_interrupt(struct kunit *test, struct rk_rga_hw *hw)
  * Submit @job without a session to the one of the core's service.  The caller
  * keeps the reference he created it with.
  */
-static void rk_rga_kunit_track(struct rk_rga_hw *hw, struct rk_rga_job *job)
+void rk_rga_kunit_track(struct rk_rga_hw *hw, struct rk_rga_job *job)
 {
 	if (!job->session)
 		WARN_ON(rk_rga_session_track_job(rk_rga_kunit_session(hw), job));
@@ -796,4 +796,58 @@ int rk_rga_kunit_race_thread(void *data)
 	__set_current_state(TASK_RUNNING);
 
 	return 0;
+}
+
+static int rk_rga_kunit_racer_thread(void *data)
+{
+	struct rk_rga_kunit_racer *racer = data;
+	int round = 0;
+
+	while (!kthread_should_stop()) {
+		if (atomic_read_acquire(&racer->round) == round) {
+			cond_resched();
+			continue;
+		}
+		racer->run(racer->data);
+		atomic_set_release(&racer->ended, ++round);
+	}
+
+	return 0;
+}
+
+static void rk_rga_kunit_stop_thread(void *data)
+{
+	kthread_stop(data);
+}
+
+struct rk_rga_kunit_racer *
+rk_rga_kunit_racer(struct kunit *test, void (*run)(void *data), void *data)
+{
+	struct rk_rga_kunit_racer *racer = kunit_kzalloc(test, sizeof(*racer),
+							 GFP_KERNEL);
+	struct task_struct *thread;
+
+	KUNIT_ASSERT_NOT_NULL(test, racer);
+	racer->run = run;
+	racer->data = data;
+	thread = kthread_run(rk_rga_kunit_racer_thread, racer, "rga-kunit-race");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(thread));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							rk_rga_kunit_stop_thread,
+							thread), 0);
+
+	return racer;
+}
+
+/* It takes the other thread about a microsecond to notice. */
+void rk_rga_kunit_go(struct rk_rga_kunit_racer *racer)
+{
+	atomic_inc_return_release(&racer->round);
+}
+
+/* Wait until the other thread is done with this round. */
+void rk_rga_kunit_join(struct rk_rga_kunit_racer *racer)
+{
+	while (atomic_read_acquire(&racer->ended) != atomic_read(&racer->round))
+		cond_resched();
 }

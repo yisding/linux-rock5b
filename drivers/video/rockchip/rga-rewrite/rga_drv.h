@@ -256,7 +256,6 @@ struct rk_rga_session {
 	struct rk_rga_service *rga;
 	struct list_head service_node;
 	struct list_head jobs;
-	u32 dispatching_jobs;
 	bool closing;
 };
 
@@ -380,16 +379,12 @@ extern const struct file_operations rk_rga_fops;
 /* rga_job.c */
 void rk_rga_job_get(struct rk_rga_job *job);
 void rk_rga_job_put(struct rk_rga_job *job);
-bool rk_rga_session_begin_job_dispatch(struct rk_rga_session *session);
-void rk_rga_session_end_job_dispatch(struct rk_rga_session *session);
 void rk_rga_session_mark_closing(struct rk_rga_session *session);
-bool rk_rga_session_dispatches_idle(struct rk_rga_session *session);
 struct rk_rga_job *
 rk_rga_job_create(struct rk_rga_session *session,
 		  const struct rga_user_request *request, struct rga_req *reqs,
 		  bool consume);
 void rk_rga_job_complete(struct rk_rga_job *job, int result);
-void rk_rga_job_release_hw(struct rk_rga_job *job);
 int rk_rga_job_submit(struct rk_rga_session *session,
 		      struct rk_rga_job *job, __s32 __user *release_fd);
 bool rk_rga_session_jobs_empty(struct rk_rga_session *session);

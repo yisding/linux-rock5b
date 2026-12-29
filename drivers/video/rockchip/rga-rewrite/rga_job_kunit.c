@@ -206,52 +206,6 @@ static void rk_rga_request_gauss_kunit(struct kunit *test)
 				  42, dst_import);
 }
 
-static void rk_rga_session_dispatch_close_handoff_kunit(struct kunit *test)
-{
-	struct rk_rga_session dispatch_session = { };
-	struct rk_rga_session worker_session = { };
-	struct rk_rga_job *job;
-
-	KUNIT_ASSERT_NOT_NULL(
-		test, rk_rga_kunit_session_init(test, &dispatch_session));
-	/* Acquire workers and multi-task IRQ handoffs use this same claim. */
-	KUNIT_EXPECT_TRUE(test,
-			  rk_rga_session_begin_job_dispatch(&dispatch_session));
-	KUNIT_EXPECT_EQ(test, dispatch_session.dispatching_jobs, 1U);
-
-	rk_rga_session_mark_closing(&dispatch_session);
-	KUNIT_EXPECT_FALSE(test,
-			   rk_rga_session_dispatches_idle(&dispatch_session));
-	KUNIT_EXPECT_FALSE(test,
-			   rk_rga_session_begin_job_dispatch(&dispatch_session));
-	rk_rga_session_end_job_dispatch(&dispatch_session);
-	KUNIT_EXPECT_TRUE(test,
-			  rk_rga_session_dispatches_idle(&dispatch_session));
-	idr_destroy(&dispatch_session.imports);
-	idr_destroy(&dispatch_session.requests);
-
-	KUNIT_ASSERT_NOT_NULL(
-		test, rk_rga_kunit_session_init(test, &worker_session));
-	job = kzalloc_obj(*job, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_rga_job_init(job);
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_session_track_job(&worker_session, job), 0);
-
-	rk_rga_session_mark_closing(&worker_session);
-	rk_rga_job_acquire_work(&job->acquires.work);
-
-	KUNIT_EXPECT_TRUE(test, job->done);
-	KUNIT_EXPECT_EQ(test, job->result, -EFAULT);
-	KUNIT_EXPECT_PTR_EQ(test, job->session, NULL);
-	KUNIT_EXPECT_TRUE(test, list_empty(&worker_session.jobs));
-	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
-
-	rk_rga_job_put(job);
-	idr_destroy(&worker_session.imports);
-	idr_destroy(&worker_session.requests);
-}
-
 static void rk_rga_job_free_release_fence_kunit(struct kunit *test)
 {
 	struct rk_rga_job *job;
@@ -302,7 +256,6 @@ static struct kunit_case rk_rga_job_test_cases[] = {
 	KUNIT_CASE(rk_rga_release_pending_acquire_job_kunit),
 	KUNIT_CASE(rk_rga_release_queued_job_kunit),
 	KUNIT_CASE(rk_rga_request_gauss_kunit),
-	KUNIT_CASE(rk_rga_session_dispatch_close_handoff_kunit),
 	KUNIT_CASE(rk_rga_job_free_release_fence_kunit),
 	{ }
 };

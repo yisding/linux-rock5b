@@ -47,6 +47,14 @@ rk_rga_kunit_engine_of(const struct rk_rga_hw *hw)
 	return container_of(hw->engine, struct rk_rga_kunit_engine, ops);
 }
 
+/* A second thread, which does one thing in every round of a race. */
+struct rk_rga_kunit_racer {
+	void (*run)(void *data);
+	void *data;
+	atomic_t round;		/* the one that may begin */
+	atomic_t ended;		/* the last one that is over */
+};
+
 struct rk_rga_kunit_race_thread {
 	struct completion *start;
 	struct completion done;
@@ -114,6 +122,7 @@ void rk_rga_kunit_interrupt(struct kunit *test, struct rk_rga_hw *hw);
 void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job);
 void rk_rga_kunit_park(struct rk_rga_hw *hw, struct rk_rga_job *job);
 void rk_rga_kunit_uninstall(struct rk_rga_hw *hw);
+void rk_rga_kunit_track(struct rk_rga_hw *hw, struct rk_rga_job *job);
 int rk_rga_kunit_queue_on(struct rk_rga_hw *hw, struct rk_rga_job *job);
 void rk_rga_kunit_expect_ended(struct kunit *test, struct rk_rga_job *job,
 			       int result);
@@ -130,5 +139,9 @@ void rk_rga_kunit_drop_imports(struct kunit *test,
 bool rk_rga_kunit_wait_refs(refcount_t *refs, unsigned int want);
 struct rk_rga_import *rk_rga_kunit_import(struct kunit *test);
 int rk_rga_kunit_race_thread(void *data);
+struct rk_rga_kunit_racer *
+rk_rga_kunit_racer(struct kunit *test, void (*run)(void *data), void *data);
+void rk_rga_kunit_go(struct rk_rga_kunit_racer *racer);
+void rk_rga_kunit_join(struct rk_rga_kunit_racer *racer);
 
 #endif /* __RGA_KUNIT_H__ */

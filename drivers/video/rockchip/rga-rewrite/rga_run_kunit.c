@@ -454,33 +454,11 @@ static void rk_rga_claim_kunit(struct kunit *test)
 
 #define RK_RGA_KUNIT_RACE_ROUNDS	10000
 
-struct rk_rga_kunit_deadline_thread {
-	struct rk_rga_hw *hw;
-	atomic_t round;		/* the run that may end */
-	atomic_t ended;		/* the last one this thread was done with */
-};
-
-static int rk_rga_kunit_deadline_thread(void *data)
+static void rk_rga_kunit_deadline_passes(void *data)
 {
-	struct rk_rga_kunit_deadline_thread *race = data;
-	int round = 0;
+	struct rk_rga_hw *hw = data;
 
-	while (!kthread_should_stop()) {
-		if (atomic_read_acquire(&race->round) == round) {
-			cond_resched();
-			continue;
-		}
-		round++;
-		rk_rga_hw_recover_work(&race->hw->recover_work.work);
-		atomic_set_release(&race->ended, round);
-	}
-
-	return 0;
-}
-
-static void rk_rga_kunit_stop_thread(void *data)
-{
-	kthread_stop(data);
+	rk_rga_hw_recover_work(&hw->recover_work.work);
 }
 
 /*
@@ -489,39 +467,25 @@ static void rk_rga_kunit_stop_thread(void *data)
  */
 static void rk_rga_deadline_races_irq_kunit(struct kunit *test)
 {
-	struct rk_rga_kunit_deadline_thread *race;
 	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
 	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 	struct rk_rga_stats *stats = &hw->rga->stats;
-	struct task_struct *thread;
+	struct rk_rga_kunit_racer *deadline =
+		rk_rga_kunit_racer(test, rk_rga_kunit_deadline_passes, hw);
 
-	race = kunit_kzalloc(test, sizeof(*race), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, race);
-	race->hw = hw;
 	rk_rga_kunit_engine_of(hw)->irq.done = true;
-
-	thread = kthread_run(rk_rga_kunit_deadline_thread, race,
-			     "rga-kunit-deadline");
-	KUNIT_ASSERT_FALSE(test, IS_ERR(thread));
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
-							rk_rga_kunit_stop_thread,
-							thread), 0);
 
 	for (int round = 1; round <= RK_RGA_KUNIT_RACE_ROUNDS; round++) {
 		job->done = false;
 		rk_rga_kunit_install(hw, job);
 		job->run.deadline = jiffies;
-		atomic_set_release(&race->round, round);
+		rk_rga_kunit_go(deadline);
 
-		/*
-		 * Come at another moment each time, sometimes too late: it
-		 * takes the other thread about a microsecond to notice.
-		 */
+		/* Come at another moment each time, sometimes too late. */
 		ndelay(round % 128 * 20);
 		if (rk_rga_irq_handler(0, hw) == IRQ_WAKE_THREAD)
 			rk_rga_irq_thread(0, hw);
-		while (atomic_read_acquire(&race->ended) != round)
-			cond_resched();
+		rk_rga_kunit_join(deadline);
 
 		KUNIT_ASSERT_PTR_EQ(test, hw->active, NULL);
 		KUNIT_ASSERT_TRUE(test, job->done);

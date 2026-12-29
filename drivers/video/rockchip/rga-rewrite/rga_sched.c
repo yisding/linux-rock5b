@@ -237,23 +237,17 @@ static struct rk_rga_job *rk_rga_sched_take_next(struct rk_rga_hw *hw)
  */
 static bool rk_rga_sched_reroute(struct rk_rga_hw *hw, struct rk_rga_job *job)
 {
-	struct rk_rga_session *session = job->session;
-	struct rk_rga_hw *other;
+	struct rk_rga_hw *other = rk_rga_hw_get_for_job(job);
 
-	if (!session || !rk_rga_session_begin_job_dispatch(session))
+	if (!other)
 		return false;
 
-	other = rk_rga_hw_get_for_job(job);
-	if (other) {
-		rk_rga_debug_record(hw->rga, RK_RGA_DEBUG_JOB_REROUTE, job,
-				    job->current_task, -EIO, 0, -EIO);
-		atomic_inc(&hw->rga->stats.dmabuf_rga2_reroute_count);
-		rk_rga_job_release_hw(job);
-		rk_rga_sched_queue_on_hw(job, other);
-	}
-	rk_rga_session_end_job_dispatch(session);
+	rk_rga_debug_record(hw->rga, RK_RGA_DEBUG_JOB_REROUTE, job,
+			    job->current_task, -EIO, 0, -EIO);
+	atomic_inc(&hw->rga->stats.dmabuf_rga2_reroute_count);
+	rk_rga_sched_queue_on_hw(job, other);
 
-	return other;
+	return true;
 }
 
 static void rk_rga_sched_start_failed(struct rk_rga_hw *hw,
@@ -313,22 +307,6 @@ void rk_rga_sched_dispatch(struct rk_rga_hw *hw)
 	rk_rga_sched_fail_queue_if_dead(hw);
 }
 
-/* Queue @job, whose task went well, for its next one. */
-static bool rk_rga_sched_queue_next_task(struct rk_rga_job *job)
-{
-	struct rk_rga_session *session = job->session;
-
-	rk_rga_job_release_hw(job);
-	if (!session || !rk_rga_session_begin_job_dispatch(session))
-		return false;
-
-	job->current_task++;
-	rk_rga_sched_queue(job);
-	rk_rga_session_end_job_dispatch(session);
-
-	return true;
-}
-
 /*
  * What follows every run: the job goes on to its next task or is complete, and
  * the core to its next job.  @job is what came out of the slot, or NULL if its
@@ -337,14 +315,12 @@ static bool rk_rga_sched_queue_next_task(struct rk_rga_job *job)
 void rk_rga_sched_run_done(struct rk_rga_hw *hw, struct rk_rga_job *job,
 			   int result)
 {
-	bool more = job && !result && job->current_task + 1 < job->task_count;
-
-	if (more && !rk_rga_sched_queue_next_task(job)) {
-		result = -EFAULT;
-		more = false;
-	}
-	if (job && !more)
+	if (job && !result && job->current_task + 1 < job->task_count) {
+		job->current_task++;
+		rk_rga_sched_queue(job);
+	} else if (job) {
 		rk_rga_job_complete(job, result);
+	}
 
 	rk_rga_sched_dispatch(hw);
 }
@@ -383,6 +359,8 @@ VISIBLE_IF_KUNIT void rk_rga_hw_enqueue_job_locked(struct rk_rga_hw *hw,
 
 queued:
 	hw->queued_jobs++;
+	atomic_inc(&hw->rga->stats.scheduled_job_count);
+	atomic_inc(&hw->rga->stats.scheduled_core_count[hw->index]);
 }
 
 /*
@@ -401,43 +379,45 @@ int rk_rga_sched_queue(struct rk_rga_job *job)
 	return rk_rga_sched_queue_on_hw(job, hw);
 }
 
-/* The job also takes the caller's reference on @hw. */
+/*
+ * The job also takes the caller's reference on @hw, and lets go of the core of
+ * its last task.
+ */
 VISIBLE_IF_KUNIT int rk_rga_sched_queue_on_hw(struct rk_rga_job *job,
 					      struct rk_rga_hw *hw)
 {
-	unsigned long flags;
 	int ret;
 
 	/* Every task has a run of its own. */
+	rk_rga_hw_put(job->run.hw);
 	memset(&job->run, 0, sizeof(job->run));
 	job->run.hw = hw;
-	if (!job->rga)
-		job->rga = hw->rga;
 
-	/*
-	 * A suspended core is not refused here.  Userspace is frozen while it
-	 * sleeps, so this is already admitted work (the next task of a request,
-	 * or a job whose acquire fence just signalled) that must wait for
-	 * resume, not fail: rk_rga_sched_dispatch() leaves it queued.
-	 */
-	spin_lock_irqsave(&hw->job_lock, flags);
-	ret = rk_rga_hw_gate_locked(hw);
-	if (ret && ret != -EAGAIN) {
-		spin_unlock_irqrestore(&hw->job_lock, flags);
+	scoped_guard(spinlock_irqsave, &hw->job_lock) {
+		ret = rk_rga_hw_gate_locked(hw);
+		/*
+		 * Userspace is frozen while a core sleeps, so this job was
+		 * admitted before: it is at its next task, or its fence has
+		 * just signalled.  It waits for resume.
+		 */
+		if (ret == -EAGAIN)
+			ret = 0;
+		/*
+		 * Close sets the flag before it takes this lock to look into
+		 * the queue: either it finds the job there, or we see the flag.
+		 */
+		if (READ_ONCE(job->session->closing))
+			ret = -EFAULT;
+		if (!ret) {
+			/* Ours, for the dispatch: @job may be gone by then. */
+			refcount_inc(&hw->refs);
+			rk_rga_hw_enqueue_job_locked(hw, job);
+		}
+	}
+	if (ret) {
 		rk_rga_job_complete(job, ret);
 		return ret;
 	}
-
-	/*
-	 * Once queued, the job owns the caller's hardware reference, and
-	 * another context can finish it and let an unbind free @hw before the
-	 * dispatch below touches it.  Hold a reference of our own across it.
-	 */
-	refcount_inc(&hw->refs);
-	rk_rga_hw_enqueue_job_locked(hw, job);
-	atomic_inc(&hw->rga->stats.scheduled_job_count);
-	atomic_inc(&hw->rga->stats.scheduled_core_count[hw->index]);
-	spin_unlock_irqrestore(&hw->job_lock, flags);
 
 	rk_rga_sched_dispatch(hw);
 	rk_rga_hw_put(hw);

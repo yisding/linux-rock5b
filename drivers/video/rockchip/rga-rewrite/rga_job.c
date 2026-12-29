@@ -7,8 +7,7 @@
  * to a queue, into the slot of a core and to the next task's queue.  The last
  * reference frees all that the job owns, sleeping.
  * session->job_lock protects what a closing session has to see: its list, its
- * closing flag, how many jobs are on their way to a core, and which jobs still
- * wait for a fence.
+ * closing flag, and which jobs still wait for a fence.
  *
  * How a task gets a core is in rga_sched.c, what happens there in rga_run.c.
  */
@@ -68,58 +67,14 @@ VISIBLE_IF_KUNIT int rk_rga_session_track_job(struct rk_rga_session *session,
 	return 0;
 }
 
-bool rk_rga_session_begin_job_dispatch(struct rk_rga_session *session)
-{
-	unsigned long flags;
-	bool dispatch = false;
-
-	spin_lock_irqsave(&session->job_lock, flags);
-	if (!session->closing) {
-		session->dispatching_jobs++;
-		dispatch = true;
-	}
-	spin_unlock_irqrestore(&session->job_lock, flags);
-
-	return dispatch;
-}
-
-void rk_rga_session_end_job_dispatch(struct rk_rga_session *session)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&session->job_lock, flags);
-	WARN_ON_ONCE(!session->dispatching_jobs);
-	if (session->dispatching_jobs)
-		session->dispatching_jobs--;
-	/*
-	 * Wake under job_lock.  rk_rga_release() frees the session as soon as
-	 * rk_rga_session_dispatches_idle() observes the drop, and wait_event()
-	 * evaluates that predicate before it ever touches job_wait, so a wake
-	 * issued after the unlock can land on freed memory.
-	 */
-	wake_up_all(&session->job_wait);
-	spin_unlock_irqrestore(&session->job_lock, flags);
-}
-
+/*
+ * No more jobs, and no more tasks of those that are there.  The scheduler looks
+ * at the flag under the lock of a core.
+ */
 void rk_rga_session_mark_closing(struct rk_rga_session *session)
 {
-	unsigned long flags;
-
-	spin_lock_irqsave(&session->job_lock, flags);
-	session->closing = true;
-	spin_unlock_irqrestore(&session->job_lock, flags);
-}
-
-bool rk_rga_session_dispatches_idle(struct rk_rga_session *session)
-{
-	unsigned long flags;
-	bool idle;
-
-	spin_lock_irqsave(&session->job_lock, flags);
-	idle = !session->dispatching_jobs;
-	spin_unlock_irqrestore(&session->job_lock, flags);
-
-	return idle;
+	guard(spinlock_irqsave)(&session->job_lock);
+	WRITE_ONCE(session->closing, true);
 }
 
 static void rk_rga_job_unlink_session(struct rk_rga_job *job)
@@ -320,16 +275,10 @@ void rk_rga_job_complete(struct rk_rga_job *job, int result)
 	wake_up_all(&job->wait);
 	if (rga)
 		atomic_inc(&rga->stats.completed_job_count);
-	rk_rga_job_release_hw(job);
-	rk_rga_job_unlink_session(job);
-	rk_rga_job_put(job);
-}
-
-/* The job no longer needs a core, or needs another one. */
-void rk_rga_job_release_hw(struct rk_rga_job *job)
-{
 	rk_rga_hw_put(job->run.hw);
 	job->run.hw = NULL;
+	rk_rga_job_unlink_session(job);
+	rk_rga_job_put(job);
 }
 
 static int rk_rga_job_wait(struct rk_rga_job *job)
