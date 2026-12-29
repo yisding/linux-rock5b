@@ -415,11 +415,10 @@ static int rk_rga3_choose_modes(const struct rga_req *task,
 	if (ret)
 		return ret;
 
-	if ((profile->src.mode == RK_RGA3_MODE_TILE ||
+	if (profile->alpha_blend &&
+	    (profile->src.mode == RK_RGA3_MODE_TILE ||
 	     profile->dst.mode == RK_RGA3_MODE_TILE ||
-	     profile->bg.mode == RK_RGA3_MODE_TILE) &&
-	    (profile->alpha_blend ||
-	     task->src.yrgb_addr == task->dst.yrgb_addr))
+	     profile->bg.mode == RK_RGA3_MODE_TILE))
 		return -EOPNOTSUPP;
 	if (profile->dst.mode == RK_RGA3_MODE_TILE &&
 	    (dst->x_offset || dst->y_offset))

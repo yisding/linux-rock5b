@@ -446,8 +446,6 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img, bool write,
 	    ((img->x_offset | img->y_offset | img->act_w | img->act_h |
 	      img->vir_w | img->vir_h) & 0x1))
 		return -EINVAL;
-	if (img->format == RK_RGA_FORMAT_Y4 && (img->vir_w & 0x7))
-		return -EINVAL;
 
 	ret = rk_rga_validate_virtual_row_strides(img);
 	if (ret)
