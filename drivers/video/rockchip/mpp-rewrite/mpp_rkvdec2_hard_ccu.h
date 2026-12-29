@@ -68,26 +68,13 @@ struct rk_mpp_hard_ccu_job {
 
 struct rk_mpp_rkvdec2_stop_core {
 	struct rk_mpp_hw *hw;
-	int bus_ret;
-	int reset_assert_ret;
-	int reset_deassert_ret;
 	bool irq_disabled;
-	bool reset_attempted;
-	bool reset_asserted;
-	bool reset_pulse_active;
 };
 
 struct rk_mpp_cluster_reset_request {
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_rkvdec2_stop_core *cores;
 	u32 count;
-};
-
-struct rk_mpp_cluster_reset_result {
-	u64 epoch;
-	int ccu_assert_ret;
-	int ccu_deassert_ret;
-	bool ccu_reset_asserted;
 };
 
 struct rk_mpp_cluster_dma_set {
@@ -114,9 +101,6 @@ int
 rk_mpp_rkvdec2_restart_ccu_unfinished_jobs(struct rk_mpp_hw *ccu,
 					   const struct rk_mpp_cluster_recovery_result *group);
 u32 rk_mpp_rkvdec2_drain_ccu_done_jobs(struct rk_mpp_hw *ccu);
-int
-rk_mpp_cluster_reset_valid_locked(struct rk_mpp_reset_domain *domain,
-				  const struct rk_mpp_cluster_reset_request *request);
 int
 rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 			      struct rk_mpp_cluster_recovery_result *result);
@@ -192,9 +176,6 @@ rk_mpp_cluster_refresh_dma(const struct rk_mpp_cluster_reset_request *request,
 u32
 rk_mpp_cluster_isolated_dma_count(const struct rk_mpp_cluster_dma_set *set);
 u32 rk_mpp_rkvdec2_stop_command(u32 core_work);
-int
-rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
-			   struct rk_mpp_cluster_reset_result *result);
 #endif
 
 #endif /* __MPP_RKVDEC2_HARD_CCU_H__ */

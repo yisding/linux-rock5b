@@ -210,34 +210,15 @@ int rk_mpp_hw_power_on(struct rk_mpp_hw *hw)
 	rk_mpp_hw_apply_clk_rates(hw);
 
 	/*
-	 * This deassert is unconditional -- it runs even when the core is
-	 * already powered.  rk_mpp_cluster_power_lease_acquire() reaches here
-	 * for *sibling* cores holding only the submitting core's run_lock,
-	 * while a sibling's own recovery pulses its reset under its own
-	 * run_lock; no lock was common to the two, so this deassert could land
-	 * inside the pulse's udelay, end it a couple of microseconds in, and
-	 * leave the peer's own deassert to no-op.  Its reset then reported
-	 * success without the core having been reset, and the job completed as
-	 * recovered with the latched error and DMA state still live.
-	 *
-	 * The domain lock closes that.  A pulse now lands either wholly before
-	 * this deassert (and re-asserts afterwards) or wholly after it (a
-	 * redundant deassert of an already-deasserted line); both are correct.
-	 * Holding it across the contended check as well is what keeps that
-	 * counter meaningful as a regression signal -- reset_pulse_active is
-	 * only ever set under this same lock, so any non-zero afterwards means
-	 * the serialization broke, not that the reader raced the pulse.
-	 *
-	 * Count the deassert itself too, per core: the expected number of
-	 * overlaps is (pulses on this core) x (deasserts on this core per
-	 * second) x (pulse width), and without this term a harness has to
-	 * guess it from the submit rate, which guesses high because a job
-	 * inheriting a coordinator power hold issues none.
+	 * How often a deassert should meet a pulse is (pulses of this core) x
+	 * (deasserts of this core per second) x (length of a pulse).  Count them
+	 * per core: the rate of submitted jobs is a bad guess, because a job that
+	 * inherits a coordinator's power hold causes none.
 	 */
 	atomic_inc(&hw->srv->counters.reset_deassert_count);
 	rk_mpp_count_core(hw->srv->counters.reset_deassert_core_count, hw);
 
-	ret = rk_mpp_reset_domain_power_deassert(hw);
+	ret = rk_mpp_hw_leave_reset(hw);
 	if (ret) {
 		rk_mpp_hw_fail(hw, ret);
 		goto err_pm_put;

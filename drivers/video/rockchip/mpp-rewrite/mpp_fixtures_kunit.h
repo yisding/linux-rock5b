@@ -10,6 +10,8 @@
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <kunit/device.h>
+#include <kunit/static_stub.h>
+#include <kunit/test-bug.h>
 #include <kunit/test.h>
 
 #include "mpp.h"
@@ -22,7 +24,19 @@ struct rk_mpp_kunit_vp9_cleanup {
 	struct rk_mpp_import *import;
 };
 
+/**
+ * struct rk_mpp_kunit_reset_trace - what a test sees instead of reset lines
+ * @hws: the devices that have one, from rk_mpp_kunit_add_reset()
+ * @num_hws: how many there are
+ * @targets: the devices whose reset was moved, in this order
+ * @deassert: which way
+ * @count: how many moves there were
+ * @fail_at: number of the move that fails, U32_MAX for none
+ * @fail_error: with this
+ */
 struct rk_mpp_kunit_reset_trace {
+	struct rk_mpp_hw *hws[RK_MPP_RKVDEC_MAX_CCU_CORES + 1];
+	u32 num_hws;
 	struct rk_mpp_hw *targets[2 * (RK_MPP_RKVDEC_MAX_CCU_CORES + 1)];
 	bool deassert[2 * (RK_MPP_RKVDEC_MAX_CCU_CORES + 1)];
 	u32 count;
@@ -70,6 +84,13 @@ rk_mpp_kunit_finish_observed(struct rk_mpp_hw *hw, struct rk_mpp_hw *ccu,
 			     enum rk_mpp_activation_terminal_observation observation,
 			     u32 hw_status, bool bus_idle_checked,
 			     int bus_idle_status);
-extern const struct rk_mpp_reset_backend_ops rk_mpp_kunit_reset_ops;
+/* Record every move of a reset line from here on, and move none. */
+struct rk_mpp_kunit_reset_trace *rk_mpp_kunit_trace_resets(struct kunit *test);
+/* Make @hw a device that has a reset line and an open register window. */
+void rk_mpp_kunit_add_reset(struct rk_mpp_kunit_reset_trace *trace,
+			    struct rk_mpp_hw *hw);
+/* Forget what was recorded, and let move number @fail_at fail with -EIO. */
+void rk_mpp_kunit_restart_trace(struct rk_mpp_kunit_reset_trace *trace,
+				u32 fail_at);
 
 #endif /* __MPP_FIXTURES_KUNIT_H__ */

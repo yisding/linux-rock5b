@@ -884,7 +884,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	core2 = kunit_kzalloc(test, sizeof(*core2), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, core2);
 	group->reset_effect = RK_MPP_RESET_TRANSLATIONS_LOST;
-	group->reset_epoch = 41;
+	group->reset_error = 41;
 	group->dma_group_count = 2;
 	group->dma_group_refresh_count = 2;
 	group->quiesced = true;
@@ -892,11 +892,11 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	*bad_group = *group;
 	bad_group->quiesced = false;
 	core->reset_effect = RK_MPP_RESET_TRANSLATIONS_LOST;
-	core->reset_epoch = 42;
+	core->reset_error = 42;
 	core->quiesced = true;
 	core->reusable = true;
 	core2->reset_effect = RK_MPP_RESET_TERMINALLY_ISOLATED;
-	core2->reset_epoch = 43;
+	core2->reset_error = 43;
 	core2->quiesced = true;
 
 	/*
@@ -1014,7 +1014,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 			(enum rk_mpp_activation_closure_state)
 			RK_MPP_ACTIVATION_CLOSURE_PENDING);
 	KUNIT_EXPECT_TRUE(test, initial->closure.group.valid);
-	KUNIT_EXPECT_EQ(test, initial->closure.group.result.reset_epoch, 41ULL);
+	KUNIT_EXPECT_EQ(test, initial->closure.group.result.reset_error, 41);
 	KUNIT_EXPECT_PTR_EQ(test, token.ref.activation, initial);
 	KUNIT_EXPECT_EQ(test, token.ref.generation, 7ULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 2);
@@ -1076,7 +1076,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 			(enum rk_mpp_activation_closure_state)
 			RK_MPP_ACTIVATION_CLOSURE_RETIRED);
 	KUNIT_EXPECT_TRUE(test, initial->closure.core.valid);
-	KUNIT_EXPECT_EQ(test, initial->closure.core.result.reset_epoch, 42ULL);
+	KUNIT_EXPECT_EQ(test, initial->closure.core.result.reset_error, 42);
 	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&successor->refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job0->refs), 3);
@@ -1088,7 +1088,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	finished = rk_mpp_activation_finish_retry(hw, &token, -EIO, core2);
 	KUNIT_EXPECT_FALSE(test, finished);
 	KUNIT_EXPECT_EQ(test, initial->closure.core.status, 0);
-	KUNIT_EXPECT_EQ(test, initial->closure.core.result.reset_epoch, 42ULL);
+	KUNIT_EXPECT_EQ(test, initial->closure.core.result.reset_error, 42);
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_put(&initial_inspection));
 	/* The last external put leaves the job's own reference in place. */
@@ -1138,11 +1138,10 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, successor->closure.state,
 			(enum rk_mpp_activation_closure_state)
 			RK_MPP_ACTIVATION_CLOSURE_RETIRED);
-	KUNIT_EXPECT_EQ(test, successor->closure.group.result.reset_epoch,
-			41ULL);
+	KUNIT_EXPECT_EQ(test, successor->closure.group.result.reset_error, 41);
 	KUNIT_EXPECT_TRUE(test, successor->closure.core.valid);
 	KUNIT_EXPECT_EQ(test, successor->closure.core.status, -EIO);
-	KUNIT_EXPECT_EQ(test, successor->closure.core.result.reset_epoch, 43ULL);
+	KUNIT_EXPECT_EQ(test, successor->closure.core.result.reset_error, 43);
 	KUNIT_EXPECT_FALSE(test, successor->closure.core.result.reusable);
 	released = rk_mpp_activation_storage_released(successor);
 	KUNIT_EXPECT_FALSE(test, released);
@@ -1586,137 +1585,117 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, failed_hw, core1);
 }
 
+/* A device that force_stop can stop: idle bus, reset line, open window. */
+static struct rk_mpp_hw *
+rk_mpp_kunit_alloc_stoppable_hw(struct kunit *test, struct rk_mpp_service *srv,
+				struct rk_mpp_kunit_reset_trace *trace,
+				const char *name, bool coordinator)
+{
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hard_hw(test, coordinator);
+	size_t size = RK_MPP_RKVDEC_DEBUG_INT_BASE + sizeof(u32);
+	u32 *regs = kunit_kzalloc(test, size, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	regs[RK_MPP_RKVDEC_DEBUG_INT_BASE / sizeof(*regs)] =
+		RK_MPP_RKVDEC_DEBUG_BUS_IDLE;
+	hw->regs[0] = (void __iomem *)regs;
+	hw->reg_size[0] = size;
+	rk_mpp_kunit_set_match(hw, coordinator ? &rk_mpp_rkvdec2_ccu :
+				   &rk_mpp_rkvdec2_core);
+	hw->dev = rk_mpp_kunit_device(test, name);
+	hw->srv = srv;
+	hw->io.count = 1;
+	hw->admit.online = true;
+	rk_mpp_kunit_add_reset(trace, hw);
+
+	return hw;
+}
+
+static int rk_mpp_kunit_force_stop(struct rk_mpp_hw *ccu,
+				   struct rk_mpp_cluster_recovery_result *result)
+{
+	guard(mutex)(&ccu->ccu_recovery_lock);
+
+	return rk_mpp_rkvdec2_force_stop_ccu(ccu, result);
+}
+
 static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 {
-	struct rk_mpp_rkvdec2_stop_core cores[2] = {};
-	struct rk_mpp_cluster_reset_request request;
-	struct rk_mpp_cluster_reset_result result;
-	struct rk_mpp_kunit_reset_trace *trace;
-	struct rk_mpp_reset_domain *domain;
-	struct rk_mpp_service *srv;
-	struct rk_mpp_hw *core0;
-	struct rk_mpp_hw *core1;
+	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_cluster_recovery_result result;
+	struct rk_mpp_hw *cores[2];
 	struct rk_mpp_hw *ccu;
-	struct device_node *identity;
-	struct device *ccu_dev;
-	int ret;
+	struct rk_mpp_job *job;
+	u32 *ccu_regs;
+	u32 i;
 
-	srv = rk_mpp_kunit_alloc_service(test);
-	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, domain);
-	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, trace);
-	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
-	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
-	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
-	identity = kunit_kzalloc(test, sizeof(*identity), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, identity);
-	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, ccu_dev);
+	cores[0] = rk_mpp_kunit_alloc_stoppable_hw(test, srv, trace,
+						   "mpp-stop-core0", false);
+	cores[1] = rk_mpp_kunit_alloc_stoppable_hw(test, srv, trace,
+						   "mpp-stop-core1", false);
+	ccu = rk_mpp_kunit_alloc_stoppable_hw(test, srv, trace,
+					      "mpp-stop-ccu", true);
+	ccu_regs = (u32 *)ccu->regs[0];
+	cores[0]->core_mask = 0x00010001;
+	cores[1]->core_mask = 0x00020002;
 
-	rk_mpp_reset_domain_init(domain, identity);
-	domain->backend_ops = &rk_mpp_kunit_reset_ops;
-	domain->backend_data = trace;
-	ccu_dev->of_node = identity;
+	/* The job runs on one core and only keeps the other one powered. */
+	job = rk_mpp_kunit_alloc_job(test, NULL, cores[0]);
+	job->rkvdec2.ccu = ccu;
+	job->rkvdec2.hard.core_work = cores[0]->core_mask;
+	job->rkvdec2.power_lease =
+		rk_mpp_cluster_power_lease_kunit(test, cores, ARRAY_SIZE(cores));
+	list_add_tail(&job->rkvdec2.hard.node, &ccu->hard->jobs);
 
-	core0->srv = srv;
-	rk_mpp_kunit_set_match(core0, &rk_mpp_rkvdec2_core);
-	core0->ccu_node = identity;
-	core0->power.resets = (struct reset_control *)&core0->power.reset_pulse_active;
-	INIT_LIST_HEAD(&core0->admit.link);
-	core1->srv = srv;
-	rk_mpp_kunit_set_match(core1, &rk_mpp_rkvdec2_core);
-	core1->ccu_node = identity;
-	core1->power.resets = (struct reset_control *)&core1->power.reset_pulse_active;
-	INIT_LIST_HEAD(&core1->admit.link);
-	ccu->srv = srv;
-	ccu->dev = ccu_dev;
-	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvdec2_ccu);
-	ccu->power.resets = (struct reset_control *)&ccu->power.reset_pulse_active;
-	INIT_LIST_HEAD(&ccu->admit.link);
-	core0->io.window_open = true;
-	core1->io.window_open = true;
-	ccu->io.window_open = true;
+	/* Both are stopped and reset, and the coordinator after them. */
+	ccu_regs[RK_MPP_RKVDEC_CCU_WORK_BASE / sizeof(u32)] =
+		RK_MPP_RKVDEC_CCU_WORK_EN;
+	KUNIT_ASSERT_EQ(test, rk_mpp_kunit_force_stop(ccu, &result), 0);
+	KUNIT_EXPECT_TRUE(test, result.quiesced);
+	KUNIT_EXPECT_TRUE(test, result.reusable);
+	KUNIT_EXPECT_EQ(test, result.reset_error, 0);
+	KUNIT_EXPECT_EQ(test,
+			ccu_regs[RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE / sizeof(u32)],
+			rk_mpp_rkvdec2_stop_command(0x3));
+	KUNIT_EXPECT_EQ(test,
+			ccu_regs[RK_MPP_RKVDEC_CCU_WORK_BASE / sizeof(u32)], 0U);
+	KUNIT_ASSERT_EQ(test, trace->count, 6U);
+	for (i = 0; i < trace->count; i++) {
+		KUNIT_EXPECT_PTR_EQ(test, trace->targets[i],
+				    i % 3 < 2 ? cores[i % 3] : ccu);
+		KUNIT_EXPECT_EQ(test, trace->deassert[i], i >= 3);
+	}
 
-	KUNIT_ASSERT_EQ(test,
-			rk_mpp_reset_domain_register_member(domain, core0), 0);
-	KUNIT_ASSERT_EQ(test,
-			rk_mpp_reset_domain_register_member(domain, core1), 0);
-	KUNIT_ASSERT_EQ(test,
-			rk_mpp_reset_domain_register_member(domain, ccu), 0);
+	/* A core that was cut off for good stays out, and out of use. */
+	rk_mpp_kunit_restart_trace(trace, U32_MAX);
+	cores[1]->power.terminally_stopped = true;
+	cores[1]->admit.failed = true;
+	KUNIT_ASSERT_EQ(test, rk_mpp_kunit_force_stop(ccu, &result), 0);
+	KUNIT_EXPECT_TRUE(test, result.quiesced);
+	KUNIT_EXPECT_FALSE(test, result.reusable);
+	KUNIT_ASSERT_EQ(test, trace->count, 4U);
+	KUNIT_EXPECT_PTR_EQ(test, trace->targets[0], cores[0]);
+	KUNIT_EXPECT_PTR_EQ(test, trace->targets[1], ccu);
+	cores[1]->power.terminally_stopped = false;
+	cores[1]->admit.failed = false;
 
-	cores[0].hw = core0;
-	cores[1].hw = core1;
-	request.ccu = ccu;
-	request.cores = cores;
-	request.count = ARRAY_SIZE(cores);
-	trace->fail_at = U32_MAX;
-	mutex_lock(&ccu->ccu_recovery_lock);
-	mutex_lock(&ccu->run_lock);
-	ret = rk_mpp_cluster_reset_group(&request, &result);
-	mutex_unlock(&ccu->run_lock);
-	mutex_unlock(&ccu->ccu_recovery_lock);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, result.epoch, 1ULL);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_epoch, 1ULL);
-	KUNIT_EXPECT_EQ(test, trace->count, 6U);
-	KUNIT_EXPECT_PTR_EQ(test, trace->targets[0], core0);
-	KUNIT_EXPECT_PTR_EQ(test, trace->targets[1], core1);
-	KUNIT_EXPECT_PTR_EQ(test, trace->targets[2], ccu);
-	KUNIT_EXPECT_PTR_EQ(test, trace->targets[3], core0);
-	KUNIT_EXPECT_PTR_EQ(test, trace->targets[4], core1);
-	KUNIT_EXPECT_PTR_EQ(test, trace->targets[5], ccu);
-	KUNIT_EXPECT_FALSE(test, trace->deassert[0]);
-	KUNIT_EXPECT_FALSE(test, trace->deassert[1]);
-	KUNIT_EXPECT_FALSE(test, trace->deassert[2]);
-	KUNIT_EXPECT_TRUE(test, trace->deassert[3]);
-	KUNIT_EXPECT_TRUE(test, trace->deassert[4]);
-	KUNIT_EXPECT_TRUE(test, trace->deassert[5]);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core0->power.reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core1->power.reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&ccu->power.reset_pulse_active), 0);
-	KUNIT_EXPECT_FALSE(test, core0->io.window_open);
-	KUNIT_EXPECT_FALSE(test, core1->io.window_open);
-	KUNIT_EXPECT_FALSE(test, ccu->io.window_open);
-
-	memset(cores, 0, sizeof(cores));
-	cores[0].hw = core0;
-	cores[1].hw = core1;
-	memset(trace, 0, sizeof(*trace));
-	trace->fail_at = 1;
-	trace->fail_error = -EIO;
-	mutex_lock(&ccu->ccu_recovery_lock);
-	mutex_lock(&ccu->run_lock);
-	ret = rk_mpp_cluster_reset_group(&request, &result);
-	mutex_unlock(&ccu->run_lock);
-	mutex_unlock(&ccu->ccu_recovery_lock);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, result.epoch, 2ULL);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_state,
-			(enum rk_mpp_reset_domain_state)
-			RK_MPP_RESET_DOMAIN_FAILED);
+	/*
+	 * An idle bus does not replace the reset.  Nothing here can cut the core
+	 * off from memory either, so the job must not be given back.
+	 */
+	rk_mpp_kunit_restart_trace(trace, 1);
+	for (i = 0; i < ARRAY_SIZE(cores); i++)
+		cores[i]->io.count = 0;
+	ccu->io.count = 0;
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_force_stop(ccu, &result), -EIO);
+	KUNIT_EXPECT_FALSE(test, result.quiesced);
+	KUNIT_EXPECT_FALSE(test, result.reusable);
+	KUNIT_EXPECT_EQ(test, result.reset_error, -EIO);
 	KUNIT_EXPECT_EQ(test, trace->count, 5U);
-	KUNIT_EXPECT_PTR_EQ(test, trace->targets[0], core0);
-	KUNIT_EXPECT_PTR_EQ(test, trace->targets[1], core1);
-	KUNIT_EXPECT_PTR_EQ(test, trace->targets[2], ccu);
-	KUNIT_EXPECT_PTR_EQ(test, trace->targets[3], core0);
-	KUNIT_EXPECT_PTR_EQ(test, trace->targets[4], ccu);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core0->power.reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core1->power.reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&ccu->power.reset_pulse_active), 0);
-
-	WRITE_ONCE(core1->power.reset_domain, NULL);
-	memset(trace, 0, sizeof(*trace));
-	trace->fail_at = U32_MAX;
-	mutex_lock(&ccu->ccu_recovery_lock);
-	mutex_lock(&ccu->run_lock);
-	ret = rk_mpp_cluster_reset_group(&request, &result);
-	mutex_unlock(&ccu->run_lock);
-	mutex_unlock(&ccu->ccu_recovery_lock);
-	KUNIT_EXPECT_EQ(test, ret, -EXDEV);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_epoch, 2ULL);
-	KUNIT_EXPECT_EQ(test, trace->count, 0U);
-	WRITE_ONCE(core1->power.reset_domain, domain);
+	KUNIT_EXPECT_FALSE(test, cores[0]->admit.failed);
+	KUNIT_EXPECT_TRUE(test, cores[1]->admit.failed);
+	KUNIT_EXPECT_TRUE(test, ccu->admit.failed);
 }
 
 static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {

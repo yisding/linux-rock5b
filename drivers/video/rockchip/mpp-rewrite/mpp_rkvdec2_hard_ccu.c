@@ -1536,132 +1536,6 @@ static int rk_mpp_rkvdec2_poll_reset_bus_idle(struct rk_mpp_hw *hw)
 				  RK_MPP_CCU_STOP_TIMEOUT_US);
 }
 
-int
-rk_mpp_cluster_reset_valid_locked(struct rk_mpp_reset_domain *domain,
-				  const struct rk_mpp_cluster_reset_request *request)
-{
-	u32 i;
-
-	lockdep_assert_held(&domain->lock);
-	if (!request || !request->ccu || !request->cores ||
-	    request->count > RK_MPP_RKVDEC_MAX_CCU_CORES)
-		return -EINVAL;
-
-	lockdep_assert_held(&request->ccu->ccu_recovery_lock);
-	lockdep_assert_held(&request->ccu->run_lock);
-	if (READ_ONCE(request->ccu->power.reset_domain) != domain ||
-	    list_empty(&request->ccu->power.reset_domain_link))
-		return -EXDEV;
-
-	for (i = 0; i < request->count; i++) {
-		struct rk_mpp_hw *hw = request->cores[i].hw;
-
-		if (!hw || READ_ONCE(hw->power.reset_domain) != domain ||
-		    list_empty(&hw->power.reset_domain_link))
-			return -EXDEV;
-	}
-
-	return 0;
-}
-
-/*
- * Own one physical HARD-CCU reset pulse. The caller keeps the existing
- * reference-pinned participant subset and order; the reset domain only checks
- * that they are its own. The domain mutex spans
- * reset writes and the single 10us delay. Register leases are revoked under
- * their raw spinlocks before the first reset write; logging, failure
- * publication, IOMMU isolation, and every other lock remain outside this
- * innermost sleepable leaf.
- */
-VISIBLE_IF_KUNIT int
-rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
-			   struct rk_mpp_cluster_reset_result *result)
-{
-	struct rk_mpp_reset_domain *domain;
-	struct rk_mpp_hw *ccu = request->ccu;
-	bool ccu_pulse_active = false;
-	int transaction_error = 0;
-	u32 i;
-	int ret;
-
-	memset(result, 0, sizeof(*result));
-	result->ccu_assert_ret = -ENODEV;
-	ret = rk_mpp_reset_domain_begin(ccu, RK_MPP_RESET_DOMAIN_RESETTING,
-					request);
-	if (ret)
-		return ret;
-
-	domain = READ_ONCE(ccu->power.reset_domain);
-	result->epoch = domain->reset_domain_epoch;
-	for (i = 0; i < request->count; i++) {
-		struct rk_mpp_hw *hw = request->cores[i].hw;
-
-		rk_mpp_hw_close_window(hw);
-	}
-	rk_mpp_hw_close_window(ccu);
-	for (i = 0; i < request->count; i++) {
-		struct rk_mpp_rkvdec2_stop_core *core = &request->cores[i];
-		struct rk_mpp_hw *hw = core->hw;
-
-		core->reset_assert_ret = -ENODEV;
-		core->reset_attempted = !READ_ONCE(hw->power.terminally_stopped);
-		if (!core->reset_attempted)
-			continue;
-		if (hw->power.resets) {
-			atomic_inc(&hw->srv->counters.reset_count);
-			atomic_inc(&hw->power.reset_pulse_active);
-			core->reset_pulse_active = true;
-			core->reset_assert_ret = rk_mpp_reset_domain_assert(hw);
-			core->reset_asserted = !core->reset_assert_ret;
-		}
-		if (core->reset_assert_ret && !transaction_error)
-			transaction_error = core->reset_assert_ret;
-	}
-
-	if (ccu->power.resets) {
-		atomic_inc(&ccu->srv->counters.reset_count);
-		atomic_inc(&ccu->power.reset_pulse_active);
-		ccu_pulse_active = true;
-		result->ccu_assert_ret = rk_mpp_reset_domain_assert(ccu);
-		result->ccu_reset_asserted = !result->ccu_assert_ret;
-	}
-	if (result->ccu_assert_ret && !transaction_error)
-		transaction_error = result->ccu_assert_ret;
-
-	fsleep(10);
-	for (i = 0; i < request->count; i++) {
-		struct rk_mpp_rkvdec2_stop_core *core = &request->cores[i];
-		struct rk_mpp_hw *hw = core->hw;
-
-		if (!core->reset_asserted ||
-		    READ_ONCE(hw->power.terminally_stopped))
-			continue;
-		core->reset_deassert_ret = rk_mpp_reset_domain_deassert(hw);
-		if (core->reset_deassert_ret && !transaction_error)
-			transaction_error = core->reset_deassert_ret;
-	}
-	if (result->ccu_reset_asserted &&
-	    !READ_ONCE(ccu->power.terminally_stopped)) {
-		result->ccu_deassert_ret = rk_mpp_reset_domain_deassert(ccu);
-		if (result->ccu_deassert_ret && !transaction_error)
-			transaction_error = result->ccu_deassert_ret;
-	}
-
-	for (i = 0; i < request->count; i++) {
-		struct rk_mpp_rkvdec2_stop_core *core = &request->cores[i];
-
-		if (core->reset_pulse_active) {
-			atomic_dec(&core->hw->power.reset_pulse_active);
-			core->reset_pulse_active = false;
-		}
-	}
-	if (ccu_pulse_active)
-		atomic_dec(&ccu->power.reset_pulse_active);
-	rk_mpp_reset_domain_finish(ccu, transaction_error);
-
-	return 0;
-}
-
 /*
  * Stop one HARD-CCU chain and complete the reset's DMA disposition before
  * returning. The caller-pinned participants define the affected set; a zero
@@ -1675,7 +1549,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 	struct rk_mpp_rkvdec2_stop_core cores[RK_MPP_RKVDEC_MAX_CCU_CORES] = {};
 	struct rk_mpp_cluster_dma_set dma_set;
 	struct rk_mpp_cluster_reset_request reset_request;
-	struct rk_mpp_cluster_reset_result reset_result;
+	struct rk_mpp_reset_line lines[RK_MPP_RKVDEC_MAX_CCU_CORES + 1];
 	struct rk_mpp_hw *refresh_failed_hw = NULL;
 	void __iomem *regs;
 	u32 core_command;
@@ -1683,19 +1557,16 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 	u32 core_work;
 	u32 uncovered_work;
 	u32 count;
+	u32 num_lines = 0;
 	u32 value;
 	u32 i;
-	bool ccu_reset_asserted = false;
 	bool collection_complete;
 	bool coverage_failed;
 	bool register_quiesced = false;
-	bool reset_failed = false;
 	bool reset_quiesced = false;
 	bool terminal = false;
-	int ccu_assert_ret = -ENODEV;
-	int ccu_deassert_ret = 0;
 	int dma_collect_ret = 0;
-	int group_reset_ret;
+	int idle_ret[ARRAY_SIZE(lines)];
 	int refresh_ret = 0;
 	int status_ret = -ENODEV;
 	int terminal_ret = 0;
@@ -1785,7 +1656,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 	/*
 	 * Core masks are hiword-update pairs. CORE_IDLE needs both the low
 	 * values and their high write enables, while CORE_STA reports the low
-	 * status bits. Include every pinned core even if a damaged descriptor
+	 * status bits. A sibling that is only kept powered is stopped as well.
 	 */
 	core_command = rk_mpp_rkvdec2_stop_command(core_work | covered);
 
@@ -1808,18 +1679,21 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 	}
 
 	/*
-	 * The coordinator reset does not reset decoder cores. Assert every
-	 * involved core reset independently; BUS_IDLE is an additional proof,
-	 * not a substitute for resetting a core that should be reusable. Poll
-	 * every participant before beginning the indivisible physical pulse.
+	 * The coordinator's reset does not reset the decoder cores, so each core
+	 * is reset as well.  An idle bus is one more proof that a core stands
+	 * still, not a substitute: only a reset makes it usable again.  Look at
+	 * all of them before the one pulse for all.
 	 */
 	for (i = 0; i < count; i++) {
 		struct rk_mpp_hw *hw = cores[i].hw;
 
 		if (READ_ONCE(hw->power.terminally_stopped))
 			continue;
-		cores[i].bus_ret = rk_mpp_rkvdec2_poll_reset_bus_idle(hw);
+		idle_ret[num_lines] = rk_mpp_rkvdec2_poll_reset_bus_idle(hw);
+		lines[num_lines++].hw = hw;
 	}
+	idle_ret[num_lines] = work_ret ?: status_ret;
+	lines[num_lines++].hw = ccu;
 
 	dma_collect_ret =
 		rk_mpp_cluster_collect_dma(&reset_request, &dma_set);
@@ -1829,84 +1703,33 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 		error = dma_collect_ret;
 		terminal = true;
 	}
-	group_reset_ret =
-		rk_mpp_cluster_reset_group(&reset_request, &reset_result);
-	if (group_reset_ret) {
-		ccu_assert_ret = group_reset_ret;
-		result->reset_error = group_reset_ret;
-		error = group_reset_ret;
-		reset_failed = true;
-		for (i = 0; i < count; i++) {
-			struct rk_mpp_hw *hw = cores[i].hw;
+	rk_mpp_reset_pulse(ccu->srv, lines, num_lines);
+	result->reset_effect = RK_MPP_RESET_TRANSLATIONS_LOST;
+	for (i = 0; i < num_lines; i++) {
+		int ret = lines[i].assert_ret;
 
-			if (!READ_ONCE(hw->power.terminally_stopped))
-				rk_mpp_hw_fail(hw, group_reset_ret);
-		}
-		rk_mpp_hw_fail(ccu, group_reset_ret);
-		terminal = true;
-	} else {
-		ccu_assert_ret = reset_result.ccu_assert_ret;
-		ccu_deassert_ret = reset_result.ccu_deassert_ret;
-		ccu_reset_asserted = reset_result.ccu_reset_asserted;
-		result->reset_effect = RK_MPP_RESET_TRANSLATIONS_LOST;
-		result->reset_epoch = reset_result.epoch;
-	}
-
-	for (i = 0; !group_reset_ret && i < count; i++) {
-		struct rk_mpp_hw *hw = cores[i].hw;
-		int reset_ret = cores[i].reset_assert_ret;
-
-		if (cores[i].reset_attempted && reset_ret) {
-			/*
-			 * BUS_IDLE can prove current quiescence, but without a
-			 * successful reset future reuse is unsafe. Poison the
-			 * core; the group-wide isolation below is the terminal
-			 * DMA proof.
-			 */
-			error = reset_ret != -ENODEV ? reset_ret :
-				cores[i].bus_ret ?: -EOPNOTSUPP;
-			if (!result->reset_error)
-				result->reset_error = error;
-			rk_mpp_hw_fail(hw, error);
-			terminal = true;
-			reset_failed = true;
-		}
-	}
-
-	if (!group_reset_ret && ccu_assert_ret) {
-		error = ccu_assert_ret != -ENODEV ? ccu_assert_ret :
-			work_ret ?: status_ret ?: -EOPNOTSUPP;
+		if (!ret)
+			continue;
+		/*
+		 * It may stand still, but it was not reset, so it cannot be used
+		 * again.  The isolation below is what proves that its DMA stopped.
+		 */
+		error = ret != -ENODEV ? ret : idle_ret[i] ?: -EOPNOTSUPP;
 		if (!result->reset_error)
 			result->reset_error = error;
-		rk_mpp_hw_fail(ccu, error);
+		rk_mpp_hw_fail(lines[i].hw, error);
 		terminal = true;
-		reset_failed = true;
 	}
-
-	for (i = 0; !group_reset_ret && i < count; i++) {
-		struct rk_mpp_hw *hw = cores[i].hw;
-		int ret = cores[i].reset_deassert_ret;
-
-		if (ret) {
-			error = ret;
-			if (!result->reset_error)
-				result->reset_error = ret;
-			rk_mpp_hw_fail(hw, ret);
-			terminal = true;
-			reset_failed = true;
-		}
-	}
-	if (!group_reset_ret && ccu_deassert_ret) {
-		error = ccu_deassert_ret;
+	for (i = 0; i < num_lines; i++) {
+		if (!lines[i].deassert_ret)
+			continue;
+		error = lines[i].deassert_ret;
 		if (!result->reset_error)
-			result->reset_error = ccu_deassert_ret;
-		rk_mpp_hw_fail(ccu, ccu_deassert_ret);
+			result->reset_error = error;
+		rk_mpp_hw_fail(lines[i].hw, error);
 		terminal = true;
-		reset_failed = true;
 	}
-	if (reset_failed && !result->reset_error)
-		result->reset_error = error;
-	reset_quiesced = !coverage_failed && !reset_failed;
+	reset_quiesced = !coverage_failed && !result->reset_error;
 	result->quiesced = reset_quiesced;
 
 	if (!terminal) {
@@ -1954,8 +1777,8 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 		dev_err_ratelimited(
 			ccu->dev,
 			"CCU recovery used terminal isolation (work %d status %d assert %d deassert %d isolate %d)\n",
-			work_ret, status_ret, ccu_assert_ret, ccu_deassert_ret,
-			terminal_ret);
+			work_ret, status_ret, lines[num_lines - 1].assert_ret,
+			lines[num_lines - 1].deassert_ret, terminal_ret);
 	}
 	if (!terminal)
 		result->reusable = result->quiesced &&
@@ -1969,8 +1792,6 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 		rk_mpp_hw_put(cores[i].hw);
 	}
 
-	WARN_ON_ONCE(!result->quiesced && !terminal && !register_quiesced &&
-		     !ccu_reset_asserted && !count);
 	if (terminal_ret && reset_quiesced)
 		return 0;
 

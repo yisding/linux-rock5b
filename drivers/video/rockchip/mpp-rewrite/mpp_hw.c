@@ -54,7 +54,6 @@ VISIBLE_IF_KUNIT void rk_mpp_hw_state_init(struct rk_mpp_hw *hw, bool coordinato
 		lockdep_set_class(&hw->run_lock, &rk_mpp_ccu_run_lock_key);
 	atomic_set(&hw->irq.disable_depth, 0);
 	INIT_LIST_HEAD(&hw->iommu.fault_link);
-	INIT_LIST_HEAD(&hw->power.reset_domain_link);
 }
 
 const struct of_device_id rk_mpp_hw_of_match[] = {
@@ -370,15 +369,6 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	hw->power.resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(hw->power.resets))
 		return PTR_ERR(hw->power.resets);
-
-	/*
-	 * Reset controls and the immutable topology identity are now complete.
-	 * Publish domain membership before runtime PM or read-ID can deassert.
-	 */
-	ret = rk_mpp_hw_init_reset_domain(hw);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "cannot register reset-domain authority\n");
 
 	ret = rk_mpp_hw_alloc_rcb(hw);
 	if (ret)

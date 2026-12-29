@@ -279,13 +279,13 @@ struct rk_mpp_hw {
  * @procfs_root: procfs directory
  * @hw_lock: guards which cores are online and everything down to
  *	     @core_select_seq
- * @reset_domains: reset lines that several cores share.  Entries are only added.
- * @reset_domain_count: how many
  * @hw_list: all cores and coordinators
  * @hw_support: one bit for each client type that a core serves
  * @bound_hw_count: how many devices are bound
  * @core_select_seq: where the search for an idle core starts, so that equal
  *		     cores take turns
+ * @reset_lock: held around every move of a reset line, so that nothing ends the
+ *		reset pulse of a core early.  Innermost of the mutexes.
  * @dma_group_lock: guards @dma_groups and @dma_group_seq
  * @dma_groups: cores that share an IOMMU domain
  * @dma_group_seq: number of the last group.  Numbers are never used again, so an
@@ -323,12 +323,12 @@ struct rk_mpp_service {
 
 	/* Which cores there are. */
 	struct mutex hw_lock;
-	struct rk_mpp_reset_domain reset_domains[RK_MPP_MAX_RESET_DOMAINS];
-	u32 reset_domain_count;
 	struct list_head hw_list;
 	u32 hw_support;
 	u32 bound_hw_count;
 	u32 core_select_seq;
+
+	struct mutex reset_lock; /* the reset lines of all of them */
 
 	/* How they reach memory. */
 	struct mutex dma_group_lock;

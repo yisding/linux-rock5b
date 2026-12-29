@@ -40,13 +40,7 @@ struct rk_mpp_hw_io {
  * @num_clks: how many there are
  * @normal_rates: the rate for each clock, 0 to leave it alone; or NULL
  * @resets: all reset lines of the device, or NULL
- * @reset_pulse_active: this core's reset is being pulsed.  Set and cleared
- *	under the lock of @reset_domain.  rk_mpp_hw_power_on() reads it under
- *	the same lock and must never find it set: if
- *	reset_deassert_contended_count does not stay zero, that rule broke
- * @reset_domain: orders the resets of all devices with one coordinator.  Set
- *	before the first power-on, cleared after remove has drained everything
- * @reset_domain_link: in @reset_domain->members
+ * @reset_pulse_active: this core's reset is being pulsed; srv->reset_lock
  * @genpd_attached: the device has a real power domain, so "off" can be proved
  * @terminally_stopped: the core lost its memory access for good
  * @terminally_drained: every power reference was dropped for good
@@ -56,9 +50,7 @@ struct rk_mpp_hw_power {
 	int num_clks;
 	u32 *normal_rates;
 	struct reset_control *resets;
-	atomic_t reset_pulse_active;
-	struct rk_mpp_reset_domain *reset_domain;
-	struct list_head reset_domain_link;
+	bool reset_pulse_active;
 	bool genpd_attached;
 	bool terminally_stopped;
 	bool terminally_drained;

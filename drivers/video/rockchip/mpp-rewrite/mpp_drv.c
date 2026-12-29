@@ -41,6 +41,7 @@ VISIBLE_IF_KUNIT void rk_mpp_service_state_init(struct rk_mpp_service *srv)
 {
 	memset(srv, 0, sizeof(*srv));
 	mutex_init(&srv->hw_lock);
+	mutex_init(&srv->reset_lock);
 	mutex_init(&srv->dma_group_lock);
 	mutex_init(&srv->sched_lock);
 	mutex_init(&srv->quarantine_lock);
@@ -71,7 +72,6 @@ const struct file_operations rk_mpp_fops = {
 static void rk_mpp_unregister_hw(struct rk_mpp_service *srv)
 {
 	platform_driver_unregister(&rk_mpp_hw_driver);
-	rk_mpp_reset_domains_destroy(srv);
 	rk_mpp_dma_groups_destroy(srv);
 	flush_work(&srv->sched_work);
 	WRITE_ONCE(srv->debug_ready, false);

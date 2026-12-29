@@ -11,7 +11,6 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 {
 	struct rk_mpp_cluster_recovery_result result;
 	struct rk_mpp_kunit_reset_trace *trace;
-	struct rk_mpp_reset_domain *domain;
 	struct rk_mpp_service *srv;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_hw *hw;
@@ -19,24 +18,14 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	u32 *ccu_regs;
 	int ret;
 
-	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, trace);
-	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, domain);
+	trace = rk_mpp_kunit_trace_resets(test);
 	srv = rk_mpp_kunit_alloc_service(test);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
 
-	rk_mpp_reset_domain_init(domain, NULL);
-	domain->backend_ops = &rk_mpp_kunit_reset_ops;
-	domain->backend_data = trace;
 	hw->srv = srv;
 	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
-	hw->power.resets = (struct reset_control *)&hw->power.reset_pulse_active;
+	rk_mpp_kunit_add_reset(trace, hw);
 	hw->admit.online = true;
-	hw->io.window_open = true;
-	trace->fail_at = U32_MAX;
-	ret = rk_mpp_reset_domain_register_member(domain, hw);
-	KUNIT_ASSERT_EQ(test, ret, 0);
 
 	mutex_lock(&hw->run_lock);
 	ret = rk_mpp_hw_stop_and_recover(hw, NULL, &result);
@@ -45,7 +34,6 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, result.reset_effect,
 			(enum rk_mpp_reset_effect)
 			RK_MPP_RESET_TRANSLATIONS_LOST);
-	KUNIT_EXPECT_EQ(test, result.reset_epoch, 1ULL);
 	KUNIT_EXPECT_EQ(test, result.reset_error, 0);
 	KUNIT_EXPECT_EQ(test, result.refresh_error, 0);
 	KUNIT_EXPECT_EQ(test, result.isolation_error, 0);
@@ -91,148 +79,102 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, result.reset_effect,
 			(enum rk_mpp_reset_effect)
 			RK_MPP_RESET_TERMINALLY_ISOLATED);
-	KUNIT_EXPECT_EQ(test, result.reset_epoch, 0ULL);
 	KUNIT_EXPECT_TRUE(test, result.quiesced);
 	KUNIT_EXPECT_FALSE(test, result.reusable);
 	KUNIT_EXPECT_EQ(test, trace->count, 4U);
-
-	KUNIT_EXPECT_EQ(test, rk_mpp_reset_domain_unregister_member(hw), 0);
 }
 
-static void rk_mpp_reset_domain_registry_kunit(struct kunit *test)
+static void rk_mpp_reset_pulse_kunit(struct kunit *test)
 {
-	struct rk_mpp_reset_domain *domains[RK_MPP_MAX_RESET_DOMAINS];
-	struct device_node *identities[RK_MPP_MAX_RESET_DOMAINS + 1];
-	struct device_node *identity;
-	struct rk_mpp_reset_domain *domain;
-	struct rk_mpp_service *srv;
-	struct rk_mpp_hw *hw;
-	bool added;
-	int ret;
+	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_reset_line lines[3];
 	u32 i;
 
-	srv = rk_mpp_kunit_alloc_service(test);
-	hw = rk_mpp_kunit_alloc_hw(test, false);
-
-	for (i = 0; i < ARRAY_SIZE(identities); i++) {
-		identities[i] = kunit_kzalloc(test, 1, GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, identities[i]);
+	for (i = 0; i < ARRAY_SIZE(lines); i++) {
+		lines[i].hw = rk_mpp_kunit_alloc_hw(test, false);
+		lines[i].hw->srv = srv;
+		rk_mpp_kunit_add_reset(trace, lines[i].hw);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(domains); i++) {
-		identity = identities[i];
-		mutex_lock(&srv->hw_lock);
-		domains[i] = rk_mpp_reset_domain_get_locked(srv, identity, &added);
-		mutex_unlock(&srv->hw_lock);
-		KUNIT_ASSERT_FALSE(test, IS_ERR(domains[i]));
-		KUNIT_EXPECT_TRUE(test, added);
+	/* All of them go into reset before the first one leaves it. */
+	rk_mpp_reset_pulse(srv, lines, ARRAY_SIZE(lines));
+	KUNIT_ASSERT_EQ(test, trace->count, 6U);
+	for (i = 0; i < trace->count; i++) {
+		KUNIT_EXPECT_PTR_EQ(test, trace->targets[i], lines[i % 3].hw);
+		KUNIT_EXPECT_EQ(test, trace->deassert[i], i >= 3);
 	}
-	KUNIT_EXPECT_EQ(test, srv->reset_domain_count,
-			(u32)RK_MPP_MAX_RESET_DOMAINS);
+	for (i = 0; i < ARRAY_SIZE(lines); i++) {
+		KUNIT_EXPECT_EQ(test, lines[i].assert_ret, 0);
+		KUNIT_EXPECT_EQ(test, lines[i].deassert_ret, 0);
+		KUNIT_EXPECT_FALSE(test, lines[i].hw->power.reset_pulse_active);
+	}
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.reset_count), 3);
 
-	mutex_lock(&srv->hw_lock);
-	domain = rk_mpp_reset_domain_get_locked(srv, identities[0], &added);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_EXPECT_PTR_EQ(test, domain, domains[0]);
-	KUNIT_EXPECT_FALSE(test, added);
+	/* One that did not go into reset has none to leave. */
+	rk_mpp_kunit_restart_trace(trace, 1);
+	rk_mpp_reset_pulse(srv, lines, ARRAY_SIZE(lines));
+	KUNIT_ASSERT_EQ(test, trace->count, 5U);
+	KUNIT_EXPECT_PTR_EQ(test, trace->targets[3], lines[0].hw);
+	KUNIT_EXPECT_PTR_EQ(test, trace->targets[4], lines[2].hw);
+	KUNIT_EXPECT_EQ(test, lines[0].assert_ret, 0);
+	KUNIT_EXPECT_EQ(test, lines[1].assert_ret, -EIO);
+	KUNIT_EXPECT_EQ(test, lines[1].deassert_ret, 0);
+	KUNIT_EXPECT_EQ(test, lines[2].assert_ret, 0);
+	KUNIT_EXPECT_FALSE(test, lines[1].hw->power.reset_pulse_active);
 
-	identity = identities[RK_MPP_MAX_RESET_DOMAINS];
-	mutex_lock(&srv->hw_lock);
-	domain = rk_mpp_reset_domain_get_locked(srv, identity, &added);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_EXPECT_TRUE(test, IS_ERR(domain));
-	KUNIT_EXPECT_EQ(test, PTR_ERR(domain), -ENOSPC);
-	KUNIT_EXPECT_EQ(test, srv->reset_domain_count,
-			(u32)RK_MPP_MAX_RESET_DOMAINS);
-	KUNIT_EXPECT_PTR_EQ(test, hw->power.reset_domain, NULL);
+	/* One that stays in reset does not keep the others there. */
+	rk_mpp_kunit_restart_trace(trace, 3);
+	rk_mpp_reset_pulse(srv, lines, ARRAY_SIZE(lines));
+	KUNIT_EXPECT_EQ(test, trace->count, 6U);
+	KUNIT_EXPECT_EQ(test, lines[0].deassert_ret, -EIO);
+	KUNIT_EXPECT_EQ(test, lines[1].assert_ret, 0);
+	KUNIT_EXPECT_EQ(test, lines[1].deassert_ret, 0);
+	KUNIT_EXPECT_EQ(test, lines[2].deassert_ret, 0);
+	KUNIT_EXPECT_FALSE(test, lines[0].hw->power.reset_pulse_active);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.reset_count), 9);
 
-	ret = rk_mpp_reset_domain_register_member(domains[0], hw);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, domains[0]->reset_domain_member_count, 1U);
-	KUNIT_EXPECT_EQ(test, rk_mpp_reset_domain_unregister_member(hw), 0);
-	ret = rk_mpp_reset_domain_register_member(domains[1], hw);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_PTR_EQ(test, hw->power.reset_domain, domains[1]);
-	KUNIT_EXPECT_EQ(test, domains[0]->reset_domain_member_count, 0U);
-	KUNIT_EXPECT_EQ(test, domains[1]->reset_domain_member_count, 1U);
-	KUNIT_EXPECT_EQ(test, rk_mpp_reset_domain_unregister_member(hw), 0);
+	/* A device without a reset line is not counted, but it is closed. */
+	rk_mpp_kunit_restart_trace(trace, U32_MAX);
+	lines[1].hw->power.resets = NULL;
+	lines[1].hw->io.window_open = true;
+	rk_mpp_reset_pulse(srv, lines, ARRAY_SIZE(lines));
+	KUNIT_EXPECT_EQ(test, trace->count, 4U);
+	KUNIT_EXPECT_EQ(test, lines[0].assert_ret, 0);
+	KUNIT_EXPECT_EQ(test, lines[1].assert_ret, -ENODEV);
+	KUNIT_EXPECT_EQ(test, lines[2].assert_ret, 0);
+	KUNIT_EXPECT_FALSE(test, lines[1].hw->io.window_open);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.reset_count), 11);
 }
 
-static void rk_mpp_reset_domain_state_kunit(struct kunit *test)
+static void rk_mpp_hw_leave_reset_kunit(struct kunit *test)
 {
-	struct rk_mpp_reset_domain *domain;
-	struct rk_mpp_hw *owner;
-	struct rk_mpp_hw *peer;
-	u64 epoch;
-	int ret;
+	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	atomic_t *contended = &srv->counters.reset_deassert_contended_count;
 
-	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, domain);
-	owner = rk_mpp_kunit_alloc_hw(test, false);
-	peer = rk_mpp_kunit_alloc_hw(test, false);
+	hw->srv = srv;
+	rk_mpp_kunit_add_reset(trace, hw);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_leave_reset(hw), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, trace->targets[0], hw);
+	KUNIT_EXPECT_TRUE(test, trace->deassert[0]);
+	/* The core may be running: only a pulse closes the window. */
+	KUNIT_EXPECT_TRUE(test, hw->io.window_open);
+	KUNIT_EXPECT_EQ(test, atomic_read(contended), 0);
 
-	rk_mpp_reset_domain_init(domain, NULL);
-	owner->core_id = 2;
-	peer->core_id = 3;
-	owner->admit.online = true;
-	peer->admit.online = true;
-
-	ret = rk_mpp_reset_domain_register_member(domain, owner);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	ret = rk_mpp_reset_domain_register_member(domain, peer);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_member_count, 2U);
-	KUNIT_EXPECT_PTR_EQ(test, owner->power.reset_domain, domain);
-	KUNIT_EXPECT_PTR_EQ(test, peer->power.reset_domain, domain);
-	ret = rk_mpp_reset_domain_register_member(domain, owner);
-	KUNIT_EXPECT_EQ(test, ret, -EEXIST);
-
-	ret = rk_mpp_reset_domain_begin(owner,
-					RK_MPP_RESET_DOMAIN_POWER_DEASSERT,
-					NULL);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_state,
-			(enum rk_mpp_reset_domain_state)
-			RK_MPP_RESET_DOMAIN_POWER_DEASSERT);
-	KUNIT_EXPECT_PTR_EQ(test, domain->reset_domain_responsible, owner);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_epoch, 0ULL);
-	rk_mpp_reset_domain_finish(owner, 0);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_state,
-			(enum rk_mpp_reset_domain_state)
-			RK_MPP_RESET_DOMAIN_IDLE);
-
-	ret = rk_mpp_reset_domain_begin(owner,
-					RK_MPP_RESET_DOMAIN_RESETTING,
-					NULL);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	epoch = domain->reset_domain_epoch;
-	KUNIT_EXPECT_EQ(test, epoch, 1ULL);
-	rk_mpp_reset_domain_finish(owner, -EIO);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_state,
-			(enum rk_mpp_reset_domain_state)
-			RK_MPP_RESET_DOMAIN_FAILED);
-
-	/* FAILED records the last outcome; it does not refuse a safe retry. */
-	ret = rk_mpp_reset_domain_begin(peer,
-					RK_MPP_RESET_DOMAIN_RESETTING,
-					NULL);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_epoch, epoch + 1);
-	KUNIT_EXPECT_PTR_EQ(test, domain->reset_domain_responsible, peer);
-	rk_mpp_reset_domain_finish(peer, 0);
-
-	KUNIT_EXPECT_EQ(test, rk_mpp_reset_domain_unregister_member(peer), 0);
-	KUNIT_EXPECT_PTR_EQ(test, peer->power.reset_domain, NULL);
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_member_count, 1U);
-	KUNIT_EXPECT_EQ(test, rk_mpp_reset_domain_unregister_member(owner), 0);
-	KUNIT_EXPECT_TRUE(test, list_empty(&domain->members));
-	KUNIT_EXPECT_EQ(test, domain->reset_domain_member_count, 0U);
+	/* A pulse that does not hold the lock is what the counter is for. */
+	hw->power.reset_pulse_active = true;
+	rk_mpp_kunit_restart_trace(trace, 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_leave_reset(hw), -EIO);
+	KUNIT_EXPECT_EQ(test, atomic_read(contended), 1);
 }
 
 static struct kunit_case rk_mpp_reset_test_cases[] = {
 	KUNIT_CASE(rk_mpp_cluster_recovery_result_kunit),
-	KUNIT_CASE(rk_mpp_reset_domain_registry_kunit),
-	KUNIT_CASE(rk_mpp_reset_domain_state_kunit),
+	KUNIT_CASE(rk_mpp_reset_pulse_kunit),
+	KUNIT_CASE(rk_mpp_hw_leave_reset_kunit),
 	{}
 };
 

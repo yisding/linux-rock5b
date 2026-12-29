@@ -9,6 +9,7 @@
 #include "mpp_hw.h"
 #include "mpp_import.h"
 #include "mpp_job.h"
+#include "mpp_reset.h"
 #include "mpp_rkvdec2.h"
 #include "mpp_rkvdec2_hard_ccu.h"
 #include "mpp_run.h"
@@ -327,38 +328,71 @@ rk_mpp_kunit_finish_observed(struct rk_mpp_hw *hw, struct rk_mpp_hw *ccu,
 							  bus_idle_status);
 }
 
-static int
-rk_mpp_kunit_reset_record(struct rk_mpp_reset_domain *domain,
-			  struct rk_mpp_hw *hw, bool deassert)
+static int rk_mpp_kunit_record_reset(struct rk_mpp_hw *hw, bool deassert)
 {
-	struct rk_mpp_kunit_reset_trace *trace = domain->backend_data;
+	struct rk_mpp_kunit_reset_trace *trace = kunit_get_current_test()->priv;
 	u32 index = trace->count++;
 
 	if (WARN_ON_ONCE(index >= ARRAY_SIZE(trace->targets)))
 		return -EOVERFLOW;
 	trace->targets[index] = hw;
 	trace->deassert[index] = deassert;
-	if (index == trace->fail_at)
-		return trace->fail_error;
 
-	return 0;
+	return index == trace->fail_at ? trace->fail_error : 0;
 }
 
-static int
-rk_mpp_kunit_reset_assert(struct rk_mpp_reset_domain *domain,
-			  struct rk_mpp_hw *hw)
+static int rk_mpp_kunit_reset_assert(struct rk_mpp_hw *hw)
 {
-	return rk_mpp_kunit_reset_record(domain, hw, false);
+	struct kunit *test = kunit_get_current_test();
+	struct rk_mpp_kunit_reset_trace *trace = test->priv;
+	u32 i;
+
+	KUNIT_EXPECT_TRUE(test, mutex_is_locked(&hw->srv->reset_lock));
+	KUNIT_EXPECT_TRUE(test, hw->power.reset_pulse_active);
+	/* No handler may read a register from now on, not even of a later one. */
+	for (i = 0; i < trace->num_hws; i++)
+		KUNIT_EXPECT_FALSE(test, trace->hws[i]->io.window_open);
+
+	return rk_mpp_kunit_record_reset(hw, false);
 }
 
-static int
-rk_mpp_kunit_reset_deassert(struct rk_mpp_reset_domain *domain,
+static int rk_mpp_kunit_reset_deassert(struct rk_mpp_hw *hw)
+{
+	KUNIT_EXPECT_TRUE(kunit_get_current_test(),
+			  mutex_is_locked(&hw->srv->reset_lock));
+
+	return rk_mpp_kunit_record_reset(hw, true);
+}
+
+struct rk_mpp_kunit_reset_trace *rk_mpp_kunit_trace_resets(struct kunit *test)
+{
+	struct rk_mpp_kunit_reset_trace *trace;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	trace->fail_at = U32_MAX;
+	test->priv = trace;
+	kunit_activate_static_stub(test, rk_mpp_reset_line_assert,
+				   rk_mpp_kunit_reset_assert);
+	kunit_activate_static_stub(test, rk_mpp_reset_line_deassert,
+				   rk_mpp_kunit_reset_deassert);
+
+	return trace;
+}
+
+void rk_mpp_kunit_add_reset(struct rk_mpp_kunit_reset_trace *trace,
 			    struct rk_mpp_hw *hw)
 {
-	return rk_mpp_kunit_reset_record(domain, hw, true);
+	/* Nobody looks at it: rk_mpp_kunit_trace_resets() took the two users. */
+	hw->power.resets = (struct reset_control *)&hw->power.resets;
+	hw->io.window_open = true;
+	trace->hws[trace->num_hws++] = hw;
 }
 
-const struct rk_mpp_reset_backend_ops rk_mpp_kunit_reset_ops = {
-	.assert = rk_mpp_kunit_reset_assert,
-	.deassert = rk_mpp_kunit_reset_deassert,
-};
+void rk_mpp_kunit_restart_trace(struct rk_mpp_kunit_reset_trace *trace,
+				u32 fail_at)
+{
+	trace->count = 0;
+	trace->fail_at = fail_at;
+	trace->fail_error = -EIO;
+}
