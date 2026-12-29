@@ -7,14 +7,11 @@
 #include "rga_uapi.h"
 #include "rga_image.h"
 
-struct device;
 struct rk_rga_engine;
 struct rk_rga_hw;
-struct rk_rga_img_layout;
 struct rk_rga_mapping;
 struct rk_rga_run;
 struct rk_rga_plan;
-struct rk_rga_transform;
 struct sg_table;
 union rk_rga_profile;
 
@@ -147,8 +144,6 @@ int rk_rga2_validate_bitblt(const struct rga_req *task,
 void rk_rga2_emit_mmu(const struct rk_rga_plan *plan, u32 *cmd);
 int rk_rga2_validate_quantize(const struct rga_req *task);
 int rk_rga2_plan_axis(u32 src, u32 dst, u8 interp, struct rk_rga2_axis *axis);
-int rk_rga2_plan_scaler(const struct rga_req *task,
-			struct rk_rga2_bitblt_profile *profile);
 #endif
 
 #endif /* __RGA2_H__ */

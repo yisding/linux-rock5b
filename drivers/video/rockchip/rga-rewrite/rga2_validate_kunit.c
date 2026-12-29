@@ -314,7 +314,7 @@ struct rk_rga2_format_case {
 	const char *write_swaps;
 };
 
-/* The rows of the format table whose two directions differ. */
+/* The rows of the format table that are easy to get wrong. */
 static void rk_rga2_format_table_kunit(struct kunit *test)
 {
 	static const struct rk_rga2_format_case cases[] = {

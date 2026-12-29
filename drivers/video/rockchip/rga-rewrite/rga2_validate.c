@@ -689,8 +689,8 @@ static bool rk_rga2_format_needs_tile(const struct rk_rga2_format *fmt)
  * The scaler runs before the turn, so it pairs the source window with the raw
  * wire destination window, which librga submits pre-swapped.
  */
-VISIBLE_IF_KUNIT int rk_rga2_plan_scaler(const struct rga_req *task,
-					 struct rk_rga2_bitblt_profile *profile)
+static int rk_rga2_plan_scaler(const struct rga_req *task,
+			       struct rk_rga2_bitblt_profile *profile)
 {
 	struct rk_rga2_axis *x = &profile->x;
 	struct rk_rga2_axis *y = &profile->y;

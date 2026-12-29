@@ -9,7 +9,6 @@
 
 struct rk_rga_engine;
 struct rk_rga_plan;
-struct rk_rga_transform;
 union rk_rga_profile;
 
 extern const struct rk_rga_engine rk_rga3_engine;

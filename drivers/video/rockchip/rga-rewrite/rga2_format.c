@@ -30,7 +30,7 @@ static const struct {
 	[RK_RGA_FORMAT_RGB_565] = { { 0x4, F_OK }, { 0x4, F_OK } },
 	[RK_RGA_FORMAT_BGR_565] = { { 0x4, F_OK | F_RB }, { 0x4, F_OK | F_RB } },
 
-	/* Reading, the 16-bit formats always have alpha in front. */
+	/* Read, these always have alpha in front, and need no swap bit for it. */
 	[RK_RGA_FORMAT_RGBA_5551] = { { }, { 0x5, F_OK } },
 	[RK_RGA_FORMAT_BGRA_5551] = { { }, { 0x5, F_OK | F_RB } },
 	[RK_RGA_FORMAT_ARGB_5551] = { { 0x5, F_OK }, { 0x5, F_OK | F_AL } },

@@ -97,7 +97,7 @@ VISIBLE_IF_KUNIT int rk_rga3_validate_tile_image(const struct rga_img_info_t *im
 	/*
 	 * The semiplanar tile contract requires a 16-byte width stride,
 	 * matching RGA3's byte_stride_align. 10-bit vir_w is already a byte
-	 * stride (see rk_rga_yuv10_plane_layout()), so one rule covers both
+	 * stride (see rk_rga_img_layout()), so one rule covers both
 	 * depths. librga's own rga_check_align() only ever emits 10-bit
 	 * strides whose byte form is a multiple of 80, so this accepts
 	 * everything current userspace can produce.

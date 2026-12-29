@@ -386,7 +386,7 @@ static void rk_rga3_pattern_rotate_reject_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&task, &profile), 0);
 }
 
-/* The rows of the format table whose two directions differ. */
+/* The rows of the format table that are easy to get wrong. */
 static void rk_rga3_format_table_kunit(struct kunit *test)
 {
 	static const struct {
