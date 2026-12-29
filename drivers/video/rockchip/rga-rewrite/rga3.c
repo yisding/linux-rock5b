@@ -37,22 +37,9 @@ static int rk_rga3_soft_reset(struct rk_rga_hw *hw)
 	return i == RK_RGA_RESET_TIMEOUT_US ? -ETIMEDOUT : 0;
 }
 
-static int rk_rga3_start(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec)
+static void rk_rga3_start(struct rk_rga_hw *hw,
+			  const struct rk_rga_task_exec *exec)
 {
-	int ret;
-
-	lockdep_assert_held(&hw->run_lock);
-	if (exec->hw != hw || !rk_rga_task_exec_plan(exec))
-		return -EUCLEAN;
-	exec->hw_start_ns = ktime_get_ns();
-	ret = rk_rga_hw_schedule_timeout(hw, exec);
-	if (ret) {
-		exec->hw_start_ns = 0;
-		return ret;
-	}
-	dma_wmb();
-
-	rk_rga_task_exec_forget_irq(hw, exec);
 	rk_rga_write(hw, RK_RGA3_INT_DONE_MASK | RK_RGA3_INT_ERROR_MASK,
 		     RK_RGA3_INT_EN);
 	rk_rga_write(hw, lower_32_bits(exec->cmd_dma), RK_RGA3_CMD_ADDR);
@@ -60,10 +47,6 @@ static int rk_rga3_start(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec)
 	rk_rga_write(hw, RK_RGA3_SYS_CTRL_CMD_MODE |
 		     RK_RGA3_SYS_CTRL_RGA_LGC_CLK_ON, RK_RGA3_SYS_CTRL);
 	rk_rga_write(hw, RK_RGA3_CMD_CTRL_LINE_START, RK_RGA3_CMD_CTRL);
-	atomic_inc(&hw->rga->started_job_count);
-	rk_rga_count_core(hw->rga->started_core_count, hw);
-
-	return 0;
 }
 
 int rk_rga3_irq_result(const struct rk_rga_task_exec *exec)

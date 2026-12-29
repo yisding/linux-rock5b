@@ -365,12 +365,14 @@ struct rk_rga_task_plan {
  * @emit: write the command words; they are zero before
  * @map_image: make a mapped image reachable, and fix its plane addresses
  * @unmap: undo every @map_image of a run, before its DMA mappings go
- * @start: ring the doorbell, with hw->run_lock held
+ * @pre_start: what the engine needs before every start.  May fail.
+ * @start: program the registers of a run, the doorbell last
  * @soft_reset: stop whatever runs.  Fails if the engine does not confirm it.
  * @clear_irq: acknowledge every interrupt, with hw->job_lock held
  *
  * A hook is NULL where the hardware has no such step.  Only RGA2 has
- * @check_bases, @map_image and @unmap; only RGA3 has @finish_plan.
+ * @check_bases, @map_image, @unmap and @pre_start; only RGA3 has @finish_plan.
+ * From @emit to @soft_reset, hw->run_lock is held.
  */
 struct rk_rga_engine {
 	const char *name;
@@ -397,7 +399,8 @@ struct rk_rga_engine {
 			 const struct rk_rga_img_layout *layout,
 			 struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel);
 	void (*unmap)(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
-	int (*start)(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
+	int (*pre_start)(struct rk_rga_hw *hw);
+	void (*start)(struct rk_rga_hw *hw, const struct rk_rga_task_exec *exec);
 	int (*soft_reset)(struct rk_rga_hw *hw);
 	void (*clear_irq)(struct rk_rga_hw *hw);
 };
@@ -480,14 +483,8 @@ int rk_rga_job_advance_task(struct rk_rga_job *job, int result);
 void rk_rga_job_release_hw(struct rk_rga_job *job);
 void rk_rga_hw_mark_recovery_failed(struct rk_rga_hw *hw, int error);
 int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw);
-void rk_rga_task_exec_forget_irq(struct rk_rga_hw *hw,
-				 struct rk_rga_task_exec *exec);
 void rk_rga_hw_cancel_timeout(struct rk_rga_hw *hw);
 void rk_rga_hw_cancel_timeout_sync(struct rk_rga_hw *hw);
-int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
-			       struct rk_rga_task_exec *exec);
-const struct rk_rga_task_plan *
-rk_rga_task_exec_plan(const struct rk_rga_task_exec *exec);
 u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
 			       const struct rk_rga_engine *engine);
 int rk_rga_job_validate_tasks(struct rk_rga_job *job);
@@ -556,6 +553,11 @@ int rk_rga_task_plan_build(struct rk_rga_job *job,
 			   const struct rk_rga_engine *engine);
 void rk_rga_job_emit_cmd(struct rk_rga_job *job,
 			 const struct rk_rga_engine *engine);
+void rk_rga_task_exec_forget_irq(struct rk_rga_hw *hw,
+				 struct rk_rga_task_exec *exec);
+int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
+			       struct rk_rga_task_exec *exec);
+int rk_rga_task_exec_go(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
 struct rk_rga_hw *
 rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start);
 int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,

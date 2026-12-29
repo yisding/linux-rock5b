@@ -405,8 +405,8 @@ static int rk_rga_task_exec_alloc_cmd(struct rk_rga_task_exec *exec,
  * the latch: only an interrupt the task itself raises may retire it.  The IRQ
  * thread checks irq_seen for the same reason.
  */
-void rk_rga_task_exec_forget_irq(struct rk_rga_hw *hw,
-				 struct rk_rga_task_exec *exec)
+VISIBLE_IF_KUNIT void rk_rga_task_exec_forget_irq(struct rk_rga_hw *hw,
+						  struct rk_rga_task_exec *exec)
 {
 	unsigned long flags;
 
@@ -457,8 +457,8 @@ void rk_rga_hw_cancel_timeout_sync(struct rk_rga_hw *hw)
 		WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&ref));
 }
 
-int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
-			       struct rk_rga_task_exec *exec)
+VISIBLE_IF_KUNIT int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
+						struct rk_rga_task_exec *exec)
 {
 	struct rk_rga_task_exec_ref old = {};
 	struct rk_rga_task_exec_ref next = {};
@@ -613,20 +613,12 @@ VISIBLE_IF_KUNIT int rk_rga_task_plan_build(struct rk_rga_job *job,
 	if (engine->finish_plan)
 		engine->finish_plan(plan);
 
-	/* A fully validated immutable plan becomes visible as one publication. */
-	smp_store_release(&exec->plan, plan);
+	exec->plan = plan;
 	return 0;
 
 err_free:
 	kfree(plan);
 	return ret;
-}
-
-const struct rk_rga_task_plan *
-rk_rga_task_exec_plan(const struct rk_rga_task_exec *exec)
-{
-	/* Pair with task-plan release publication after validation completes. */
-	return exec ? smp_load_acquire(&exec->plan) : NULL;
 }
 
 /* Write the commands of the planned task.  Planning is what can fail. */
@@ -636,7 +628,44 @@ VISIBLE_IF_KUNIT void rk_rga_job_emit_cmd(struct rk_rga_job *job,
 	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
 
 	memset(exec->cmd_vaddr, 0, exec->cmd_size);
-	engine->emit(job, rk_rga_task_exec_plan(exec));
+	engine->emit(job, exec->plan);
+}
+
+/* Start the engine on a run whose command words are written. */
+VISIBLE_IF_KUNIT int rk_rga_task_exec_go(struct rk_rga_hw *hw,
+					 struct rk_rga_task_exec *exec)
+{
+	const struct rk_rga_engine *engine = hw->engine;
+	int ret;
+
+	lockdep_assert_held(&hw->run_lock);
+
+	exec->hw_start_ns = ktime_get_ns();
+	/* The deadline runs before the engine does: no start is unwatched. */
+	ret = rk_rga_hw_schedule_timeout(hw, exec);
+	if (ret)
+		goto err;
+	/* The engine fetches the command words as soon as start() rings. */
+	dma_wmb();
+	if (engine->pre_start) {
+		ret = engine->pre_start(hw);
+		if (ret)
+			goto err_cancel;
+	}
+	/* Last, so that only what this run raises can end it. */
+	rk_rga_task_exec_forget_irq(hw, exec);
+	engine->start(hw, exec);
+	atomic_inc(&hw->rga->started_job_count);
+	rk_rga_count_core(hw->rga->started_core_count, hw);
+
+	return 0;
+
+err_cancel:
+	rk_rga_hw_cancel_timeout(hw);
+err:
+	exec->hw_start_ns = 0;
+
+	return ret;
 }
 
 int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
@@ -678,7 +707,7 @@ int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 
 	rk_rga_job_emit_cmd(job, hw->engine);
 
-	return hw->engine->start(hw, exec);
+	return rk_rga_task_exec_go(hw, exec);
 }
 
 irqreturn_t rk_rga_irq_handler(int irq, void *data)

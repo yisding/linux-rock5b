@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
+#include <kunit/test-bug.h>
 
 static void rk_rga_kunit_device_release(struct device *dev)
 {
@@ -10,10 +11,22 @@ static void rk_rga_kunit_cancel_delayed_work(void *data)
 	cancel_delayed_work_sync(data);
 }
 
+static int rk_rga_kunit_pre_start_fails(struct rk_rga_hw *hw)
+{
+	return -ETIMEDOUT;
+}
+
+static void rk_rga_kunit_start_is_watched(struct rk_rga_hw *hw,
+					  const struct rk_rga_task_exec *exec)
+{
+	KUNIT_EXPECT_TRUE(kunit_get_current_test(),
+			  delayed_work_pending(&hw->timeout_work));
+}
+
 /*
  * The doorbell may ring only once the deadline is armed, or an engine that
- * hangs at once would never be recovered.  A start whose deadline is refused
- * must therefore not reach the doorbell at all.
+ * hangs at once would never be recovered.  A start that cannot arm it, or
+ * whose reset fails, must not reach the doorbell at all.
  */
 static void rk_rga_start_order_kunit(struct kunit *test)
 {
@@ -40,6 +53,8 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 
 	for (u32 i = 0; i < ARRAY_SIZE(engines); i++) {
 		struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
+		struct rk_rga_engine broken = *engines[i].engine;
+		struct rk_rga_engine watched = *engines[i].engine;
 		u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
 		struct rk_rga_task_exec *exec;
 		struct rk_rga_job *job;
@@ -66,7 +81,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 
 		/* The deadline watches the slot, which is still empty. */
 		mutex_lock(&hw->run_lock);
-		KUNIT_EXPECT_EQ(test, hw->engine->start(hw, exec), -ESTALE);
+		KUNIT_EXPECT_EQ(test, rk_rga_task_exec_go(hw, exec), -ESTALE);
 		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4], 0U);
 		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->timeout_work));
 		KUNIT_EXPECT_EQ(test, exec->hw_start_ns, 0ULL);
@@ -77,7 +92,23 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		installed = rk_rga_hw_install_active_locked(hw, exec);
 		spin_unlock_irq(&hw->job_lock);
 		KUNIT_EXPECT_TRUE(test, installed);
-		KUNIT_EXPECT_EQ(test, hw->engine->start(hw, exec), 0);
+
+		broken.pre_start = rk_rga_kunit_pre_start_fails;
+		hw->engine = &broken;
+		KUNIT_EXPECT_EQ(test, rk_rga_task_exec_go(hw, exec), -ETIMEDOUT);
+		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4], 0U);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->timeout_work));
+		KUNIT_EXPECT_EQ(test, exec->hw_start_ns, 0ULL);
+		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->started_job_count),
+				0);
+		KUNIT_EXPECT_FALSE(test, hw->recovery_failed);
+
+		watched.start = rk_rga_kunit_start_is_watched;
+		hw->engine = &watched;
+		KUNIT_EXPECT_EQ(test, rk_rga_task_exec_go(hw, exec), 0);
+
+		hw->engine = engines[i].engine;
+		KUNIT_EXPECT_EQ(test, rk_rga_task_exec_go(hw, exec), 0);
 		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4],
 				engines[i].ring);
 		KUNIT_EXPECT_EQ(test, regs[RK_RGA2_SYS_CTRL / 4],
@@ -85,7 +116,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
 		KUNIT_EXPECT_NE(test, exec->hw_start_ns, 0ULL);
 		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->started_job_count),
-				1);
+				2);
 		mutex_unlock(&hw->run_lock);
 	}
 }

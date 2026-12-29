@@ -52,9 +52,6 @@ static void rk_rga2_write_full_csc(struct rk_rga_hw *hw,
 		.uv = { .max = 0xff, .min = 0 },
 	};
 
-	if (!(csc->flag & RK_RGA_FULL_CSC_ENABLE))
-		return;
-
 	if (clip_enabled)
 		clip = *full_clip;
 
@@ -140,68 +137,39 @@ static int rk_rga2_soft_reset(struct rk_rga_hw *hw)
 	return -ETIMEDOUT;
 }
 
-static const struct rga_pre_intr_info *
-rk_rga_task_exec_pre_intr(const struct rk_rga_task_exec *exec);
-
-static int rk_rga_task_exec_write_full_csc(struct rk_rga_hw *hw,
-					   const struct rk_rga_task_exec *exec);
-
-static int rk_rga2_start(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec)
+/* The run's deadline is armed and the engine is freshly reset. */
+static void rk_rga2_start(struct rk_rga_hw *hw,
+			  const struct rk_rga_task_exec *exec)
 {
-	const struct rga_pre_intr_info *intr = rk_rga_task_exec_pre_intr(exec);
-	u32 sys_ctrl = RK_RGA2_SYS_CTRL_AUTO_CKG | RK_RGA2_SYS_CTRL_CMD_MODE;
-	u32 int_enable = RK_RGA2_INT_ENABLE_MASK |
-			 rk_rga2_pre_intr_int_enable(intr);
-	int ret;
-
-	lockdep_assert_held(&hw->run_lock);
-	if (!intr || exec->hw != hw)
-		return -EUCLEAN;
-	exec->hw_start_ns = ktime_get_ns();
-	ret = rk_rga_hw_schedule_timeout(hw, exec);
-	if (ret)
-		goto err_start;
-	dma_wmb();
-
+	const struct rga_req *req = &exec->plan->req;
+	const struct rga_pre_intr_info *intr = &req->pre_intr_info;
 	/*
-	 * The engine's own reset after a job (AUTO_RST) makes later jobs time
-	 * out at low voltage, so it stays off and every job starts with a
-	 * reset instead.
+	 * Not AUTO_RST, the reset the engine does by itself after a job: at low
+	 * voltage it makes later jobs time out.  Every start does a reset of
+	 * its own instead (pre_start).
 	 */
-	ret = rk_rga2_soft_reset(hw);
-	if (ret)
-		goto err_timeout;
+	u32 sys_ctrl = RK_RGA2_SYS_CTRL_AUTO_CKG | RK_RGA2_SYS_CTRL_CMD_MODE;
 
-	rk_rga_task_exec_forget_irq(hw, exec);
-	ret = rk_rga_task_exec_write_full_csc(hw, exec);
-	if (ret)
-		goto err_timeout;
+	if (req->full_csc.flag & RK_RGA_FULL_CSC_ENABLE)
+		rk_rga2_write_full_csc(hw, &req->full_csc,
+				       req->feature.full_csc_clip_en,
+				       &req->full_csc_clip);
 	if (intr->enable) {
-		u32 read_line = rk_rga2_pre_intr_read_line(intr);
-		u32 write_line = rk_rga2_pre_intr_write_line(intr);
-
 		if (intr->read_intr_en)
-			rk_rga_write(hw, read_line, RK_RGA2_READ_LINE_CNT);
+			rk_rga_write(hw, rk_rga2_pre_intr_read_line(intr),
+				     RK_RGA2_READ_LINE_CNT);
 		if (intr->write_intr_en)
-			rk_rga_write(hw, write_line, RK_RGA2_WRITE_LINE_CNT);
+			rk_rga_write(hw, rk_rga2_pre_intr_write_line(intr),
+				     RK_RGA2_WRITE_LINE_CNT);
 		sys_ctrl |= rk_rga2_pre_intr_sys_ctrl(intr);
 	}
 	rk_rga_write(hw, rk_rga_read(hw, RK_RGA2_INT) |
-		     int_enable, RK_RGA2_INT);
+		     RK_RGA2_INT_ENABLE_MASK |
+		     rk_rga2_pre_intr_int_enable(intr), RK_RGA2_INT);
 	rk_rga_write(hw, lower_32_bits(exec->cmd_dma), RK_RGA2_CMD_BASE);
 	rk_rga_write(hw, sys_ctrl, RK_RGA2_SYS_CTRL);
 	rk_rga_write(hw, rk_rga_read(hw, RK_RGA2_CMD_CTRL) |
 		     RK_RGA2_CMD_CTRL_CMD_LINE_ST, RK_RGA2_CMD_CTRL);
-	atomic_inc(&hw->rga->started_job_count);
-	rk_rga_count_core(hw->rga->started_core_count, hw);
-
-	return 0;
-
-err_timeout:
-	rk_rga_hw_cancel_timeout(hw);
-err_start:
-	exec->hw_start_ns = 0;
-	return ret;
 }
 
 int rk_rga2_irq_result(const struct rk_rga_task_exec *exec)
@@ -247,34 +215,6 @@ void rk_rga2_log_parse_error(struct rk_rga_hw *hw,
 		dev_err_ratelimited(hw->dev,
 				    "RGA2 parser: unknown status bits %#x\n",
 				    (u32)(status & ~RK_RGA2_PARSE_KNOWN_MASK));
-}
-
-static const struct rga_pre_intr_info *
-rk_rga_task_exec_pre_intr(const struct rk_rga_task_exec *exec)
-{
-	const struct rk_rga_task_plan *plan;
-
-	/* Pair with task-plan release publication after validation completes. */
-	plan = exec ? smp_load_acquire(&exec->plan) : NULL;
-
-	return plan ? &plan->req.pre_intr_info : NULL;
-}
-
-static int rk_rga_task_exec_write_full_csc(struct rk_rga_hw *hw,
-					   const struct rk_rga_task_exec *exec)
-{
-	const struct rk_rga_task_plan *plan;
-
-	/* Pair with task-plan release publication after validation completes. */
-	plan = exec ? smp_load_acquire(&exec->plan) : NULL;
-
-	if (!plan)
-		return -EUCLEAN;
-	rk_rga2_write_full_csc(hw, &plan->req.full_csc,
-			       plan->req.feature.full_csc_clip_en,
-			       &plan->req.full_csc_clip);
-
-	return 0;
 }
 
 static u32 rk_rga2_read_version(struct rk_rga_hw *hw,
@@ -333,6 +273,7 @@ const struct rk_rga_engine rk_rga2_engine = {
 	.emit = rk_rga2_emit,
 	.map_image = rk_rga2_map_image,
 	.unmap = rk_rga2_unmap,
+	.pre_start = rk_rga2_soft_reset,
 	.start = rk_rga2_start,
 	.soft_reset = rk_rga2_soft_reset,
 	.clear_irq = rk_rga2_clear_irq,
