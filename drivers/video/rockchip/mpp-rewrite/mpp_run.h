@@ -59,8 +59,6 @@ bool
 rk_mpp_activation_take_selected_hw_locked(struct rk_mpp_activation *activation,
 					  struct rk_mpp_hw *expected_hw,
 					  struct rk_mpp_hw **selected_hw);
-bool
-rk_mpp_activation_release_selected_hw(struct rk_mpp_activation *activation);
 bool rk_mpp_job_drop_hw(struct rk_mpp_job *job);
 int rk_mpp_hw_begin_active_job(struct rk_mpp_hw *hw,
 			       struct rk_mpp_job *job,
@@ -151,6 +149,8 @@ void rk_mpp_slot_init(struct rk_mpp_hw *hw, struct rk_mpp_slot *slot);
 bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw);
 bool
 rk_mpp_activation_storage_released(const struct rk_mpp_activation *activation);
+bool
+rk_mpp_activation_release_selected_hw(struct rk_mpp_activation *activation);
 u64 rk_mpp_hw_install_active_locked(struct rk_mpp_hw *hw,
 				    struct rk_mpp_job *job);
 struct rk_mpp_activation *
