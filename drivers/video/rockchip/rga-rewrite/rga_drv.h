@@ -205,37 +205,46 @@ static inline struct rk_rga_hw *rk_rga_job_hw(const struct rk_rga_job *job)
 }
 
 struct rk_rga_hw {
-	struct list_head node;
+	/* Fixed once the core is in the list. */
 	struct device *dev;
 	struct rk_rga_service *rga;
-	bool has_iommu;			/* a Rockchip one: RGA3 */
+	const struct rk_rga_engine *engine;
 	void __iomem *regs;
+	struct clk_bulk_data *clks;
+	int num_clks;
+	struct reset_control *resets;
+	int irq;
+	bool has_iommu;			/* a Rockchip one: RGA3 */
+	struct rga_version_t version;
+	u32 core_mask;			/* the bit userspace knows it by */
+	int index;			/* the number of that bit */
 	/* RGA2 only: RK_RGA2_MMU_SINK_PAGES poisoned pages behind table guards */
 	void *rga2_mmu_sink;
 	dma_addr_t rga2_mmu_sink_dma;
-	struct clk_bulk_data *clks;
-	struct reset_control *resets;
-	int num_clks;
-	int irq;
-	int index;
-	const struct rk_rga_engine *engine;
-	struct rga_version_t version;
-	u32 core_mask;
-	refcount_t refs;
-	wait_queue_head_t idle;
-	spinlock_t job_lock;
-	struct mutex run_lock; /* serializes start, timeout, IRQ, and remove */
+
+	struct list_head node;		/* in rga->hw_list, under rga->hw_lock */
+
+	struct mutex run_lock;		/* one at a time starts or ends a run */
 	struct delayed_work recover_work;	/* the deadline or a fault */
+	bool irq_masked_for_sleep;	/* no lock: PM and driver callbacks */
+
+	spinlock_t job_lock;		/* all that follows */
+	refcount_t refs;
+	wait_queue_head_t idle;		/* woken when a reference goes */
 	struct list_head job_queue;
-	struct rk_rga_job *active;	/* the slot, with the queue's reference */
 	u32 queued_jobs;
-	/* job_lock-held count of clock-live power holders; gates IRQ MMIO */
-	unsigned int regs_live_count;
-	bool recovery_failed;		/* dead, see rk_rga_hw_mark_dead() */
+	/*
+	 * The slot.  It has the reference that the queue had.  Written under
+	 * run_lock and job_lock, so either is enough to read it.
+	 */
+	struct rk_rga_job *active;
+	unsigned int regs_live_count;	/* users of the clocks */
+
+	/* What can shut the gate, see rk_rga_hw_gate_locked(). */
 	bool removing;
 	bool suspended;
 	bool resume_failed;
-	bool irq_masked_for_sleep;	/* only for the PM and driver callbacks */
+	bool recovery_failed;		/* dead, see rk_rga_hw_mark_dead() */
 };
 
 struct rk_rga_session {

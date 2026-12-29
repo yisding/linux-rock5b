@@ -141,20 +141,6 @@ VISIBLE_IF_KUNIT int rk_rga_hw_read_version(struct rk_rga_hw *hw,
 	return 0;
 }
 
-static int rk_rga_hw_detect_version(struct rk_rga_hw *hw, u32 *raw_version)
-{
-	int ret;
-
-	ret = rk_rga_hw_power_on_internal(hw, false);
-	if (ret)
-		return ret;
-
-	ret = rk_rga_hw_read_version(hw, raw_version);
-	rk_rga_hw_power_off(hw);
-
-	return ret;
-}
-
 /* What a core needs before it can take jobs, whatever hardware it has. */
 VISIBLE_IF_KUNIT void rk_rga_hw_state_init(struct rk_rga_hw *hw)
 {
@@ -167,65 +153,44 @@ VISIBLE_IF_KUNIT void rk_rga_hw_state_init(struct rk_rga_hw *hw)
 	INIT_LIST_HEAD(&hw->node);
 }
 
-static int rk_rga_hw_probe(struct platform_device *pdev)
+static int rk_rga_hw_get_resources(struct rk_rga_hw *hw,
+				   struct platform_device *pdev)
 {
-	const struct rk_rga_engine *engine;
-	struct device *dev = &pdev->dev;
+	struct device *dev = hw->dev;
 	struct resource *res;
-	struct rk_rga_hw *hw;
-	u32 raw_version = 0;
-	int irq;
-	int ret;
-
-	engine = of_device_get_match_data(dev);
-	if (!engine)
-		return -EINVAL;
-
-	hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
-	if (!hw)
-		return -ENOMEM;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!res || resource_size(res) < engine->min_reg_size)
+	if (!res || resource_size(res) < hw->engine->min_reg_size)
 		return dev_err_probe(dev, -EINVAL,
 				     "%s register window is missing or too small\n",
-				     engine->name);
+				     hw->engine->name);
 
 	hw->regs = devm_ioremap_resource(dev, res);
 	if (IS_ERR(hw->regs))
 		return PTR_ERR(hw->regs);
 
-	irq = platform_get_irq(pdev, 0);
-	if (irq < 0)
-		return irq;
-	hw->irq = irq;
+	hw->irq = platform_get_irq(pdev, 0);
+	if (hw->irq < 0)
+		return hw->irq;
 
 	hw->num_clks = devm_clk_bulk_get_all(dev, &hw->clks);
 	if (hw->num_clks <= 0)
 		return hw->num_clks ?: -EINVAL;
 
 	hw->resets = devm_reset_control_array_get_optional_exclusive(dev);
-	if (IS_ERR(hw->resets))
-		return PTR_ERR(hw->resets);
 
-	hw->dev = dev;
-	hw->rga = &rk_rga;
-	hw->engine = engine;
-	ret = rk_rga_hw_reset_controls(hw);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "failed to reset %s hardware\n",
-				     engine->name);
+	return PTR_ERR_OR_ZERO(hw->resets);
+}
 
-	ret = dma_set_mask(dev, engine->dma_mask);
+static int rk_rga_hw_init_dma(struct rk_rga_hw *hw)
+{
+	int ret;
+
+	ret = dma_set_mask(hw->dev, hw->engine->dma_mask);
 	if (ret)
 		return ret;
 
-	ret = dma_set_coherent_mask(dev, DMA_BIT_MASK(32));
-	if (ret)
-		return ret;
-
-	ret = engine->init(hw);
+	ret = dma_set_coherent_mask(hw->dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
 
@@ -236,54 +201,110 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 	 * requires (and trips DMA-debug on any single span above 64 KiB).
 	 * Advertise a 4 GiB segment ceiling instead.
 	 */
-	dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
+	dma_set_max_seg_size(hw->dev, DMA_BIT_MASK(32));
 
+	return hw->engine->init(hw);
+}
+
+/* The first access to the registers: is this the hardware we know? */
+static int rk_rga_hw_identify(struct rk_rga_hw *hw)
+{
+	u32 raw_version = 0;
+	int ret;
+
+	ret = rk_rga_hw_power_on_internal(hw, false);
+	if (!ret) {
+		ret = rk_rga_hw_read_version(hw, &raw_version);
+		rk_rga_hw_power_off(hw);
+	}
+	if (ret == -ENODEV)
+		return dev_err_probe(hw->dev, ret,
+				     "unsupported %s hardware version %#010x (%s)\n",
+				     hw->engine->name, raw_version,
+				     (char *)hw->version.str);
+	if (ret)
+		return dev_err_probe(hw->dev, ret,
+				     "failed to read %s hardware version\n",
+				     hw->engine->name);
+
+	return 0;
+}
+
+/* From here on, jobs can come. */
+static int rk_rga_hw_publish(struct rk_rga_hw *hw)
+{
+	struct rk_rga_service *rga = hw->rga;
+
+	guard(mutex)(&rga->hw_lock);
+	hw->core_mask = rk_rga_find_free_core_mask(&rga->hw_list, hw->engine);
+	if (!hw->core_mask)
+		return dev_err_probe(hw->dev, -ENOSPC,
+				     "no free public core slot\n");
+
+	hw->index = __ffs(hw->core_mask);
+	list_add_tail(&hw->node, &rga->hw_list);
+	rga->hw_count++;
+
+	return 0;
+}
+
+static int rk_rga_hw_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct rk_rga_hw *hw;
+	int ret;
+
+	hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
+	if (!hw)
+		return -ENOMEM;
+
+	hw->dev = dev;
+	hw->rga = &rk_rga;
+	hw->engine = of_device_get_match_data(dev);
+	if (!hw->engine)
+		return -EINVAL;
+
+	ret = rk_rga_hw_get_resources(hw, pdev);
+	if (ret)
+		return ret;
+
+	/* Firmware may have left it running.  Stop it before it gets memory. */
+	ret = rk_rga_hw_reset_controls(hw);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to reset %s hardware\n",
+				     hw->engine->name);
+
+	ret = rk_rga_hw_init_dma(hw);
+	if (ret)
+		return ret;
+
+	/* The line may be shared, so the handler can run once it is there. */
 	rk_rga_hw_state_init(hw);
 	platform_set_drvdata(pdev, hw);
-
 	ret = devm_request_threaded_irq(dev, hw->irq, rk_rga_irq_handler,
-					rk_rga_irq_thread, engine->irq_flags,
-					dev_name(dev), hw);
+					rk_rga_irq_thread,
+					hw->engine->irq_flags, dev_name(dev),
+					hw);
 	if (ret)
 		return ret;
 
 	pm_runtime_enable(dev);
-	ret = rk_rga_hw_detect_version(hw, &raw_version);
-	if (ret) {
-		pm_runtime_disable(dev);
-		if (ret == -ENODEV)
-			return dev_err_probe(dev, ret,
-				"unsupported %s hardware version %#010x (%s)\n",
-				engine->name, raw_version,
-				(char *)hw->version.str);
-		return dev_err_probe(dev, ret,
-				     "failed to read %s hardware version\n",
-				     engine->name);
-	}
+	ret = rk_rga_hw_identify(hw);
+	if (ret)
+		goto err_disable_pm;
 
 	hw->has_iommu = iommu_get_domain_for_dev(dev);
 	ret = rk_rga_hw_hook_faults(hw);
-	if (ret) {
-		pm_runtime_disable(dev);
-		return ret;
-	}
+	if (ret)
+		goto err_disable_pm;
 
-	mutex_lock(&hw->rga->hw_lock);
-	hw->core_mask =
-		rk_rga_find_free_core_mask(&hw->rga->hw_list, engine);
-	if (!hw->core_mask) {
-		mutex_unlock(&hw->rga->hw_lock);
-		ret = -ENOSPC;
+	ret = rk_rga_hw_publish(hw);
+	if (ret)
 		goto err_unhook_faults;
-	}
-	hw->index = __ffs(hw->core_mask);
-	list_add_tail(&hw->node, &hw->rga->hw_list);
-	hw->rga->hw_count++;
-	mutex_unlock(&hw->rga->hw_lock);
 
 	dev_info(dev,
 		 "registered %s %s core %d mask %#x irq %d clocks %d\n",
-		 engine->name, (char *)hw->version.str, hw->index,
+		 hw->engine->name, (char *)hw->version.str, hw->index,
 		 hw->core_mask, hw->irq, hw->num_clks);
 
 	return 0;
@@ -291,40 +312,49 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 err_unhook_faults:
 	rk_rga_hw_unhook_faults(hw);
 	cancel_delayed_work_sync(&hw->recover_work);
+err_disable_pm:
 	pm_runtime_disable(dev);
 
-	return dev_err_probe(dev, ret, "no free public core slot\n");
+	return ret;
+}
+
+/*
+ * End all work of a core and let no more in.  An engine that does not stop may
+ * still write to memory that is about to be freed, so there is no way out of
+ * here but success.
+ */
+static void rk_rga_hw_stop(struct rk_rga_hw *hw, int result)
+{
+	unsigned int attempt = 0;
+	int ret;
+
+	scoped_guard(spinlock_irqsave, &hw->job_lock)
+		hw->removing = true;
+
+	rk_rga_jobs_abort_stranded(hw->rga, result);
+	while ((ret = rk_rga_hw_abort_jobs(hw, result))) {
+		if (!(attempt++ % 10))
+			dev_crit(hw->dev,
+				 "retrying until active DMA is stopped or isolated: %d\n",
+				 ret);
+		msleep(1000);
+	}
 }
 
 static void rk_rga_hw_remove(struct platform_device *pdev)
 {
 	struct rk_rga_hw *hw = platform_get_drvdata(pdev);
-	unsigned long flags;
-	unsigned int stop_attempt = 0;
-	int stop_ret;
 
-	mutex_lock(&hw->rga->hw_lock);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	hw->removing = true;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	list_del_init(&hw->node);
-	hw->rga->hw_count--;
-	mutex_unlock(&hw->rga->hw_lock);
+	scoped_guard(mutex, &hw->rga->hw_lock) {
+		list_del_init(&hw->node);
+		hw->rga->hw_count--;
+	}
+	rk_rga_hw_stop(hw, -ENODEV);
 
-	rk_rga_jobs_abort_stranded(hw->rga, -ENODEV);
-	do {
-		stop_ret = rk_rga_hw_abort_jobs(hw, -ENODEV);
-		if (stop_ret) {
-			if (!(stop_attempt++ % 10))
-				dev_crit(hw->dev,
-					 "unbind retrying: active DMA is not yet stopped or isolated: %d\n",
-					 stop_ret);
-			msleep(1000);
-		}
-	} while (stop_ret);
 	rk_rga_hw_unhook_faults(hw);
 	cancel_delayed_work_sync(&hw->recover_work);
 	wait_event(hw->idle, rk_rga_hw_unreferenced(hw));
+
 	/*
 	 * The line may be shared with the IOMMU, so leave it as it was found.
 	 * The handler ignores what a dead core still raises.
@@ -436,28 +466,11 @@ VISIBLE_IF_KUNIT int rk_rga_hw_resume(struct device *dev)
 static void rk_rga_hw_shutdown(struct platform_device *pdev)
 {
 	struct rk_rga_hw *hw = platform_get_drvdata(pdev);
-	unsigned long flags;
-	unsigned int stop_attempt = 0;
-	int ret;
 
 	if (!hw)
 		return;
 
-	spin_lock_irqsave(&hw->job_lock, flags);
-	hw->removing = true;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	rk_rga_jobs_abort_stranded(hw->rga, -ESHUTDOWN);
-
-	do {
-		ret = rk_rga_hw_abort_jobs(hw, -ESHUTDOWN);
-		if (ret) {
-			if (!(stop_attempt++ % 10))
-				dev_crit(hw->dev,
-					 "shutdown retrying until active DMA is stopped or isolated: %d\n",
-					 ret);
-			msleep(1000);
-		}
-	} while (ret);
+	rk_rga_hw_stop(hw, -ESHUTDOWN);
 
 	rk_rga_hw_mask_line(hw);
 	rk_rga_hw_unhook_faults(hw);
