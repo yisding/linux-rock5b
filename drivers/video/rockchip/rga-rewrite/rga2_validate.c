@@ -58,7 +58,7 @@ static bool rk_rga2_transform_is_identity(const struct rga_req *task)
 {
 	struct rk_rga_transform transform;
 
-	return !rk_rga_decode_transform(task, RK_RGA_HW_RGA2, &transform) &&
+	return !rk_rga_decode_transform(task, RK_RGA_MIRROR_ONCE, &transform) &&
 	       !transform.turns && !transform.mirror;
 }
 
@@ -414,8 +414,8 @@ rk_rga2_validate_fill_csc(const struct rga_req *task,
 	return 0;
 }
 
-int rk_rga2_validate_color_fill(const struct rga_req *task,
-				struct rk_rga2_fill_profile *profile)
+static int rk_rga2_validate_color_fill(const struct rga_req *task,
+				       struct rk_rga2_fill_profile *profile)
 {
 	int ret;
 
@@ -485,8 +485,8 @@ static int rk_rga2_palette_source_mode(const struct rga_req *task)
 	return 0;
 }
 
-int rk_rga2_validate_color_palette(const struct rga_req *task,
-				   struct rk_rga2_palette_profile *profile)
+static int rk_rga2_validate_color_palette(const struct rga_req *task,
+					  struct rk_rga2_palette_profile *profile)
 {
 	int ret;
 
@@ -543,7 +543,7 @@ int rk_rga2_validate_color_palette(const struct rga_req *task,
 				      &profile->dst_layout);
 }
 
-int rk_rga2_validate_update_palette(const struct rga_req *task)
+static int rk_rga2_validate_update_palette(const struct rga_req *task)
 {
 	if (task->render_mode != RK_RGA_RENDER_UPDATE_PALETTE)
 		return -EOPNOTSUPP;
@@ -683,8 +683,9 @@ VISIBLE_IF_KUNIT int rk_rga2_check_scale(const struct rga_req *task)
 					task->interp.verti);
 }
 
-int rk_rga2_validate_bitblt(const struct rga_req *task,
-			    struct rk_rga2_bitblt_profile *profile)
+VISIBLE_IF_KUNIT int
+rk_rga2_validate_bitblt(const struct rga_req *task,
+			struct rk_rga2_bitblt_profile *profile)
 {
 	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
 	bool uses_pat;
@@ -707,7 +708,7 @@ int rk_rga2_validate_bitblt(const struct rga_req *task,
 	ret = rk_rga2_validate_feature(task, profile->feature);
 	if (ret)
 		return ret;
-	ret = rk_rga_decode_transform(task, RK_RGA_HW_RGA2, &profile->transform);
+	ret = rk_rga_decode_transform(task, RK_RGA_MIRROR_ONCE, &profile->transform);
 	if (ret)
 		return ret;
 	ret = rk_rga2_validate_full_csc(task);
@@ -774,4 +775,23 @@ int rk_rga2_validate_bitblt(const struct rga_req *task,
 		return -EOPNOTSUPP;
 
 	return 0;
+}
+
+/* Can RGA2 run @task, and with which profile? */
+int rk_rga2_validate(const struct rga_req *task,
+		     union rk_rga_task_profile *profile)
+{
+	switch (task->render_mode) {
+	case RK_RGA_RENDER_BITBLT:
+		return rk_rga2_validate_bitblt(task, &profile->rga2_bitblt);
+	case RK_RGA_RENDER_COLOR_FILL:
+		return rk_rga2_validate_color_fill(task, &profile->rga2_fill);
+	case RK_RGA_RENDER_COLOR_PALETTE:
+		return rk_rga2_validate_color_palette(task,
+						      &profile->rga2_palette);
+	case RK_RGA_RENDER_UPDATE_PALETTE:
+		return rk_rga2_validate_update_palette(task);
+	default:
+		return -EOPNOTSUPP;
+	}
 }

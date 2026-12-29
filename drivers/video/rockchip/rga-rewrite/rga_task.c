@@ -82,13 +82,9 @@ static u8 rk_rga_mirror_axes(u8 code)
 	return code >= 2 && code <= 4 ? code - 1 : 0;
 }
 
-/*
- * The low nibble of rotate_mode turns or mirrors, the high one only mirrors.
- * When both mirror the same axis the vendor driver mirrors once on RGA2 and
- * not at all on RGA3; im2d never sends that.
- */
+/* The low nibble of rotate_mode turns or mirrors, the high one only mirrors. */
 int rk_rga_decode_transform(const struct rga_req *task,
-			    enum rk_rga_hw_type hw_type,
+			    enum rk_rga_mirror_rule rule,
 			    struct rk_rga_transform *transform)
 {
 	u8 low = rk_rga_mirror_axes(task->rotate_mode & 0x0f);
@@ -99,7 +95,8 @@ int rk_rga_decode_transform(const struct rga_req *task,
 		return -EOPNOTSUPP;
 
 	transform->turns = rk_rga_quarter_turns(task);
-	transform->mirror = hw_type == RK_RGA_HW_RGA3 ? low ^ high : low | high;
+	transform->mirror = rule == RK_RGA_MIRROR_CANCEL ? low ^ high :
+							   low | high;
 	half_turn = transform->turns >= 2;
 	transform->rot_90 = transform->turns & 1;
 	transform->x_mirror = half_turn != !!(transform->mirror & BIT(0));

@@ -19,10 +19,10 @@ static void rk_rga3_yuv422_rotate_policy_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&task, &profile),
 			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA2);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA2_MASK);
 
 	task.core = RK_RGA_CORE_RGA3_MASK;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 }
 
 static void rk_rga3_tile8x8_profile_kunit(struct kunit *test)
@@ -41,7 +41,7 @@ static void rk_rga3_tile8x8_profile_kunit(struct kunit *test)
 	/* RGA3 tile input channels require a 16-aligned height stride. */
 	task.src.vir_h = ALIGN(task.src.vir_h, 16);
 	task.dst.rd_mode = RK_RGA_TILE_MODE;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
 
 	ctrl = cmd[RK_RGA3_WR_CTRL_OFFSET / 4];
 	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WR_MODE,
@@ -53,7 +53,7 @@ static void rk_rga3_tile8x8_profile_kunit(struct kunit *test)
 
 	task.src.rd_mode = RK_RGA_TILE_MODE;
 	task.dst.rd_mode = RK_RGA_RASTER_MODE;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, RK_RGA_HW_RGA3), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga3_engine), 0);
 
 	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
 	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WIN0_RD_MODE,
@@ -64,7 +64,7 @@ static void rk_rga3_tile8x8_profile_kunit(struct kunit *test)
 			src_tile_uv_stride);
 
 	task.dst.rd_mode = RK_RGA_TILE_MODE;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
 
 	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
 	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WIN0_RD_MODE,
@@ -83,7 +83,7 @@ static void rk_rga3_tile8x8_profile_kunit(struct kunit *test)
 
 	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
 	task.dst.rd_mode = RK_RGA_TILE_MODE;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 }
 
 static void rk_rga3_tile8x8_alignment_kunit(struct kunit *test)
@@ -129,7 +129,7 @@ static void rk_rga3_tile8x8_alignment_kunit(struct kunit *test)
 	{
 		struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
 
-		KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA3);
+		KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 	}
 }
 

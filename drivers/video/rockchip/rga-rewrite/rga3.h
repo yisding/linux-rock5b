@@ -8,11 +8,15 @@
 #include "rga_image.h"
 
 struct rk_rga3_alpha_factor;
+struct rk_rga_engine;
 struct rk_rga_hw;
 struct rk_rga_job;
 struct rk_rga_task_exec;
 struct rk_rga_task_plan;
 struct rk_rga_transform;
+union rk_rga_task_profile;
+
+extern const struct rk_rga_engine rk_rga3_engine;
 
 /*
  * RGA3 fetches a window base on a 16-byte granularity: the low four bits of
@@ -59,20 +63,15 @@ struct rk_rga3_alpha_factor {
 
 void rk_rga3_read_irq_status(struct rk_rga_hw *hw,
 			     struct rk_rga_task_exec *exec);
-void rk_rga3_clear_irq(struct rk_rga_hw *hw);
-int rk_rga3_soft_reset(struct rk_rga_hw *hw);
-int rk_rga3_execution_publish_and_start(struct rk_rga_hw *hw,
-					struct rk_rga_task_exec *exec);
 int rk_rga3_irq_result(const struct rk_rga_task_exec *exec);
 int rk_rga3_format_info(u32 format, bool write,
 			struct rk_rga3_format_info *info);
 extern const struct rk_rga3_alpha_factor
 rk_rga3_alpha_factors[RK_RGA_ALPHA_BLEND_CLEAR + 1];
-int rk_rga3_validate_bitblt(const struct rga_req *task,
-			    struct rk_rga3_bitblt_profile *profile);
-void rk_rga3_swap_blend_layers(struct rk_rga_task_plan *plan);
-void rk_rga3_emit_simple_bitblt(struct rk_rga_job *job,
-				const struct rk_rga_task_plan *plan);
+int rk_rga3_validate(const struct rga_req *task,
+		     union rk_rga_task_profile *profile);
+void rk_rga3_finish_plan(struct rk_rga_task_plan *plan);
+void rk_rga3_emit(struct rk_rga_job *job, const struct rk_rga_task_plan *plan);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 int rk_rga3_hw_rd_mode(u32 user_mode, u32 *hw_mode);
@@ -80,6 +79,8 @@ int rk_rga3_validate_image(const struct rga_img_info_t *img, bool write);
 int rk_rga3_validate_tile_image(const struct rga_img_info_t *img,
 				bool input);
 int rk_rga3_validate_alpha_blend(const struct rga_req *task);
+int rk_rga3_validate_bitblt(const struct rga_req *task,
+			    struct rk_rga3_bitblt_profile *profile);
 #endif
 
 #endif /* __RGA3_H__ */

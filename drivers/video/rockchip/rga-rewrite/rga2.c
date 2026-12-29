@@ -93,7 +93,7 @@ void rk_rga2_read_irq_status(struct rk_rga_hw *hw,
 	exec->parse_status = rk_rga_read(hw, RK_RGA2_INTR_STATUS2);
 }
 
-void rk_rga2_clear_irq(struct rk_rga_hw *hw)
+static void rk_rga2_clear_irq(struct rk_rga_hw *hw)
 {
 	rk_rga_write(hw, rk_rga_read(hw, RK_RGA2_INT) | RK_RGA2_INT_CLEAR_MASK,
 		     RK_RGA2_INT);
@@ -121,7 +121,7 @@ void rk_rga2_clear_line_irq(struct rk_rga_hw *hw)
 		     RK_RGA2_INT);
 }
 
-int rk_rga2_soft_reset(struct rk_rga_hw *hw)
+static int rk_rga2_soft_reset(struct rk_rga_hw *hw)
 {
 	u32 i;
 
@@ -146,8 +146,7 @@ rk_rga_task_exec_pre_intr(const struct rk_rga_task_exec *exec);
 static int rk_rga_task_exec_write_full_csc(struct rk_rga_hw *hw,
 					   const struct rk_rga_task_exec *exec);
 
-int rk_rga2_execution_publish_and_start(struct rk_rga_hw *hw,
-					struct rk_rga_task_exec *exec)
+static int rk_rga2_start(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec)
 {
 	const struct rga_pre_intr_info *intr = rk_rga_task_exec_pre_intr(exec);
 	u32 sys_ctrl = RK_RGA2_SYS_CTRL_AUTO_CKG | RK_RGA2_SYS_CTRL_CMD_MODE;
@@ -277,3 +276,64 @@ static int rk_rga_task_exec_write_full_csc(struct rk_rga_hw *hw,
 
 	return 0;
 }
+
+static u32 rk_rga2_read_version(struct rk_rga_hw *hw,
+				struct rga_version_t *version)
+{
+	u32 raw = rk_rga_read(hw, RK_RGA2_VERSION_NUM);
+
+	version->major = FIELD_GET(RK_RGA2_VERSION_MAJOR, raw);
+	version->minor = FIELD_GET(RK_RGA2_VERSION_MINOR, raw);
+	version->revision = FIELD_GET(RK_RGA2_VERSION_REVISION, raw);
+
+	return raw;
+}
+
+static int rk_rga2_init(struct rk_rga_hw *hw)
+{
+	size_t sink_size = RK_RGA2_MMU_SINK_PAGES * PAGE_SIZE;
+	struct device *dev = hw->dev;
+
+	/*
+	 * The internal MMU consumes page-granular entries.  Preserve a USERPTR
+	 * segment's page offset when SWIOTLB bounces it, so adjacent source
+	 * pages still end and begin on page-table boundaries.
+	 */
+	dma_set_min_align_mask(dev, PAGE_SIZE - 1);
+
+	hw->rga2_mmu_sink = dmam_alloc_coherent(dev, sink_size,
+						&hw->rga2_mmu_sink_dma,
+						GFP_KERNEL);
+	if (!hw->rga2_mmu_sink)
+		return -ENOMEM;
+	if (upper_32_bits(hw->rga2_mmu_sink_dma + sink_size - 1))
+		return dev_err_probe(dev, -EOVERFLOW,
+				     "RGA2 MMU sink above 4 GiB\n");
+	memset(hw->rga2_mmu_sink, RK_RGA2_MMU_SINK_POISON, sink_size);
+
+	return 0;
+}
+
+const struct rk_rga_engine rk_rga2_engine = {
+	.name = "rga2",
+	.core_slots = RK_RGA_CORE_RGA2_MASK,
+	.version_major = 3,
+	.version_minor = 2,
+	.version_revision = 0x63318,
+	.min_reg_size = RK_RGA2_MIN_REG_SIZE,
+	.cmd_size = RK_RGA2_CMD_REG_COUNT * sizeof(u32),
+	.dma_mask = DMA_BIT_MASK(32),
+	.base_align = 1,
+	.irq_flags = IRQF_ONESHOT,
+	.scattered = true,
+	.init = rk_rga2_init,
+	.read_version = rk_rga2_read_version,
+	.validate = rk_rga2_validate,
+	.check_bases = rk_rga2_check_img_base_align,
+	.emit = rk_rga2_emit,
+	.map_image = rk_rga2_map_image,
+	.unmap = rk_rga2_unmap,
+	.start = rk_rga2_start,
+	.soft_reset = rk_rga2_soft_reset,
+	.clear_irq = rk_rga2_clear_irq,
+};

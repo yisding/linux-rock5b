@@ -8,6 +8,7 @@
 #include "rga_image.h"
 
 struct device;
+struct rk_rga_engine;
 struct rk_rga_hw;
 struct rk_rga_img_imports;
 struct rk_rga_img_layout;
@@ -16,6 +17,9 @@ struct rk_rga_task_exec;
 struct rk_rga_task_plan;
 struct rk_rga_transform;
 struct sg_table;
+union rk_rga_task_profile;
+
+extern const struct rk_rga_engine rk_rga2_engine;
 
 /*
  * Every RGA2 page table is framed by guard entries on both sides. They point
@@ -94,24 +98,14 @@ struct rk_rga2_palette_profile {
 	struct rk_rga_img_layout dst_layout;
 };
 
-void rk_rga_task_exec_release_rga2_mmu(struct rk_rga_task_exec *exec);
-bool
-rk_rga2_img_uses_userptr_mmu(struct rk_rga_job *job,
-			     const struct rk_rga_img_imports *imports,
-			     struct rk_rga_hw *hw);
-int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
-			    struct rga_img_info_t *img,
-			    const struct rk_rga_img_imports *imports,
-			    const struct rk_rga_img_layout *layout,
-			    struct rk_rga_hw *hw,
-			    enum rk_rga2_mmu_channel channel);
+int rk_rga2_map_image(struct rk_rga_job *job, struct rga_img_info_t *img,
+		      const struct rk_rga_img_imports *imports,
+		      const struct rk_rga_img_layout *layout,
+		      struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel);
+void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
 void rk_rga2_read_irq_status(struct rk_rga_hw *hw,
 			     struct rk_rga_task_exec *exec);
-void rk_rga2_clear_irq(struct rk_rga_hw *hw);
 void rk_rga2_clear_line_irq(struct rk_rga_hw *hw);
-int rk_rga2_soft_reset(struct rk_rga_hw *hw);
-int rk_rga2_execution_publish_and_start(struct rk_rga_hw *hw,
-					struct rk_rga_task_exec *exec);
 int rk_rga2_irq_result(const struct rk_rga_task_exec *exec);
 void rk_rga2_log_parse_error(struct rk_rga_hw *hw,
 			     const struct rk_rga_task_exec *exec);
@@ -120,22 +114,9 @@ int rk_rga2_format_info(u32 format, bool write,
 int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
 				 bool write);
 u32 rk_rga2_rop_ctrl(u16 rop_code);
-int rk_rga2_validate_color_fill(const struct rga_req *task,
-				struct rk_rga2_fill_profile *profile);
-int rk_rga2_validate_color_palette(const struct rga_req *task,
-				   struct rk_rga2_palette_profile *profile);
-int rk_rga2_validate_update_palette(const struct rga_req *task);
-int rk_rga2_validate_bitblt(const struct rga_req *task,
-			    struct rk_rga2_bitblt_profile *profile);
-void rk_rga2_emit_color_palette(struct rk_rga_job *job,
-				const struct rk_rga_task_plan *plan);
-void rk_rga2_emit_update_palette(struct rk_rga_job *job,
-				 const struct rk_rga_task_plan *plan);
-void rk_rga2_emit_simple_bitblt(struct rk_rga_job *job,
-				const struct rk_rga_task_plan *plan);
-void rk_rga2_emit_color_fill(struct rk_rga_job *job,
-			     const struct rk_rga_task_plan *plan);
-void rk_rga2_emit_mmu(struct rk_rga_job *job);
+int rk_rga2_validate(const struct rga_req *task,
+		     union rk_rga_task_profile *profile);
+void rk_rga2_emit(struct rk_rga_job *job, const struct rk_rga_task_plan *plan);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 u32 rk_rga2_pre_intr_read_line(const struct rga_pre_intr_info *intr);
@@ -157,6 +138,10 @@ bool rk_rga2_dither_flags_allowed(const struct rga_req *task);
 bool rk_rga2_task_uses_rop(const struct rga_req *task);
 bool rk_rga2_rop_bitblt_allowed(const struct rga_req *task);
 int rk_rga2_validate_rop(const struct rga_req *task);
+int rk_rga2_validate_bitblt(const struct rga_req *task,
+			    struct rk_rga2_bitblt_profile *profile);
+void rk_rga2_emit_mmu(struct rk_rga_job *job,
+		      const struct rk_rga_task_plan *plan);
 int rk_rga2_validate_quantize(const struct rga_req *task);
 int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp);
 int rk_rga2_check_scale(const struct rga_req *task);

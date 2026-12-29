@@ -16,11 +16,8 @@
 
 #include "rga_drv.h"
 #include <kunit/visibility.h>
-#include "rga2_regs.h"
-#include "rga3_regs.h"
 
 #define RK_RGA_REWRITE_VERSION		"rk3588-rga-rewrite-0.1"
-#define RK_RGA_VERSION_REVISION	GENMASK(19, 0)
 
 struct rk_rga_service rk_rga;
 
@@ -42,71 +39,6 @@ VISIBLE_IF_KUNIT void rk_rga_service_state_init(struct rk_rga_service *rga)
 static void rk_rga_of_node_put(void *data)
 {
 	of_node_put(data);
-}
-
-static void rk_rga_set_version(struct rga_version_t *version, __u32 major,
-			       __u32 minor, __u32 revision)
-{
-	version->major = major;
-	version->minor = minor;
-	version->revision = revision;
-	snprintf((char *)version->str, sizeof(version->str), "%x.%01x.%05x",
-		 major, minor, revision);
-}
-
-static int rk_rga_decode_hw_version(enum rk_rga_hw_type type, u32 raw,
-				    struct rga_version_t *version)
-{
-	u32 major;
-	u32 minor;
-
-	switch (type) {
-	case RK_RGA_HW_RGA2:
-		major = FIELD_GET(RK_RGA2_VERSION_MAJOR, raw);
-		minor = FIELD_GET(RK_RGA2_VERSION_MINOR, raw);
-		break;
-	case RK_RGA_HW_RGA3:
-		major = FIELD_GET(RK_RGA3_VERSION_MAJOR, raw);
-		minor = FIELD_GET(RK_RGA3_VERSION_MINOR, raw);
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	rk_rga_set_version(version, major, minor,
-			   FIELD_GET(RK_RGA_VERSION_REVISION, raw));
-
-	return 0;
-}
-
-VISIBLE_IF_KUNIT int rk_rga_validate_hw_version(const struct rk_rga_hw_match *match,
-						u32 raw,
-						struct rga_version_t *version)
-{
-	int ret;
-
-	ret = rk_rga_decode_hw_version(match->type, raw, version);
-	if (ret)
-		return ret;
-
-	if (version->major != match->version_major ||
-	    version->minor != match->version_minor ||
-	    version->revision != match->version_revision)
-		return -ENODEV;
-
-	return 0;
-}
-
-static void rk_rga_set_iommu_dma_limit(struct device *dev)
-{
-	if (!dev->bus_dma_limit || dev->bus_dma_limit > RK_RGA_IOMMU_DMA_LIMIT)
-		dev->bus_dma_limit = RK_RGA_IOMMU_DMA_LIMIT;
-}
-
-VISIBLE_IF_KUNIT unsigned int
-rk_rga_hw_min_dma_align_mask(enum rk_rga_hw_type type)
-{
-	return type == RK_RGA_HW_RGA2 ? PAGE_SIZE - 1 : 0;
 }
 
 VISIBLE_IF_KUNIT struct rk_rga_hw *
@@ -243,37 +175,38 @@ static int rk_rga_iommu_unregister_fault_handler(struct rk_rga_hw *hw)
 	return 0;
 }
 
-static const struct rk_rga_hw_match rk_rga2_match = {
-	.type = RK_RGA_HW_RGA2,
-	.name = "rga2",
-	.version_major = 3,
-	.version_minor = 2,
-	.version_revision = 0x63318,
-	.min_reg_size = RK_RGA2_MIN_REG_SIZE,
-};
-
-static const struct rk_rga_hw_match rk_rga3_match = {
-	.type = RK_RGA_HW_RGA3,
-	.name = "rga3",
-	.version_major = 3,
-	.version_minor = 0,
-	.version_revision = 0x76831,
-	.min_reg_size = RK_RGA3_MIN_REG_SIZE,
-};
-
 static const struct of_device_id rk_rga_of_match[] = {
-	{ .compatible = "rockchip,rga2", .data = &rk_rga2_match },
-	{ .compatible = "rockchip,rga2_core0", .data = &rk_rga2_match },
-	{ .compatible = "rockchip,rk3588-rga", .data = &rk_rga2_match },
-	{ .compatible = "rockchip,rk3288-rga", .data = &rk_rga2_match },
-	{ .compatible = "rockchip,rga3", .data = &rk_rga3_match },
-	{ .compatible = "rockchip,rga3_core0", .data = &rk_rga3_match },
-	{ .compatible = "rockchip,rga3_core1", .data = &rk_rga3_match },
-	{ .compatible = "rockchip,rk3588-rga3", .data = &rk_rga3_match },
+	{ .compatible = "rockchip,rga2", .data = &rk_rga2_engine },
+	{ .compatible = "rockchip,rga2_core0", .data = &rk_rga2_engine },
+	{ .compatible = "rockchip,rk3588-rga", .data = &rk_rga2_engine },
+	{ .compatible = "rockchip,rk3288-rga", .data = &rk_rga2_engine },
+	{ .compatible = "rockchip,rga3", .data = &rk_rga3_engine },
+	{ .compatible = "rockchip,rga3_core0", .data = &rk_rga3_engine },
+	{ .compatible = "rockchip,rga3_core1", .data = &rk_rga3_engine },
+	{ .compatible = "rockchip,rk3588-rga3", .data = &rk_rga3_engine },
 	{ }
 };
 
 MODULE_DEVICE_TABLE(of, rk_rga_of_match);
+
+/* Refuse a version that the driver was not written for. */
+VISIBLE_IF_KUNIT int rk_rga_hw_read_version(struct rk_rga_hw *hw,
+					    u32 *raw_version)
+{
+	const struct rk_rga_engine *engine = hw->engine;
+	struct rga_version_t *version = &hw->version;
+
+	*raw_version = engine->read_version(hw, version);
+	snprintf((char *)version->str, sizeof(version->str), "%x.%01x.%05x",
+		 version->major, version->minor, version->revision);
+
+	if (version->major != engine->version_major ||
+	    version->minor != engine->version_minor ||
+	    version->revision != engine->version_revision)
+		return -ENODEV;
+
+	return 0;
+}
 
 static int rk_rga_hw_detect_version(struct rk_rga_hw *hw, u32 *raw_version)
 {
@@ -283,13 +216,10 @@ static int rk_rga_hw_detect_version(struct rk_rga_hw *hw, u32 *raw_version)
 	if (ret)
 		return ret;
 
-	*raw_version = rk_rga_read(hw,
-				   hw->type == RK_RGA_HW_RGA3 ?
-				   RK_RGA3_VERSION_NUM : RK_RGA2_VERSION_NUM);
+	ret = rk_rga_hw_read_version(hw, raw_version);
 	rk_rga_hw_power_off(hw);
 
-	return rk_rga_validate_hw_version(hw->match, *raw_version,
-					  &hw->version);
+	return ret;
 }
 
 /* What a core needs before it can take jobs, whatever hardware it has. */
@@ -310,17 +240,16 @@ VISIBLE_IF_KUNIT void rk_rga_hw_state_init(struct rk_rga_hw *hw)
 
 static int rk_rga_hw_probe(struct platform_device *pdev)
 {
-	const struct rk_rga_hw_match *match;
+	const struct rk_rga_engine *engine;
 	struct device *dev = &pdev->dev;
 	struct resource *res;
 	struct rk_rga_hw *hw;
 	u32 raw_version = 0;
-	unsigned long irq_flags;
 	int irq;
 	int ret;
 
-	match = of_device_get_match_data(dev);
-	if (!match)
+	engine = of_device_get_match_data(dev);
+	if (!engine)
 		return -EINVAL;
 
 	hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
@@ -328,10 +257,10 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!res || resource_size(res) < match->min_reg_size)
+	if (!res || resource_size(res) < engine->min_reg_size)
 		return dev_err_probe(dev, -EINVAL,
 				     "%s register window is missing or too small\n",
-				     match->name);
+				     engine->name);
 
 	hw->regs = devm_ioremap_resource(dev, res);
 	if (IS_ERR(hw->regs))
@@ -352,16 +281,14 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 
 	hw->dev = dev;
 	hw->rga = &rk_rga;
-	hw->type = match->type;
-	hw->match = match;
+	hw->engine = engine;
 	ret = rk_rga_hw_reset_controls(hw);
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "failed to reset %s hardware\n",
-				     match->name);
+				     engine->name);
 
-	ret = dma_set_mask(dev, hw->type == RK_RGA_HW_RGA3 ?
-			   DMA_BIT_MASK(40) : DMA_BIT_MASK(32));
+	ret = dma_set_mask(dev, engine->dma_mask);
 	if (ret)
 		return ret;
 
@@ -369,28 +296,9 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/*
-	 * RGA2's internal MMU consumes page-granular entries. Preserve a
-	 * USERPTR segment's page offset when SWIOTLB bounces it, so adjacent
-	 * source pages still end and begin on RGA2 page-table boundaries.
-	 */
-	if (hw->type == RK_RGA_HW_RGA2)
-		dma_set_min_align_mask(dev,
-				       rk_rga_hw_min_dma_align_mask(hw->type));
-
-	if (hw->type == RK_RGA_HW_RGA2) {
-		size_t sink_size = RK_RGA2_MMU_SINK_PAGES * PAGE_SIZE;
-
-		hw->rga2_mmu_sink = dmam_alloc_coherent(dev, sink_size,
-							&hw->rga2_mmu_sink_dma,
-							GFP_KERNEL);
-		if (!hw->rga2_mmu_sink)
-			return -ENOMEM;
-		if (upper_32_bits(hw->rga2_mmu_sink_dma + sink_size - 1))
-			return dev_err_probe(dev, -EOVERFLOW,
-					     "RGA2 MMU sink above 4 GiB\n");
-		memset(hw->rga2_mmu_sink, RK_RGA2_MMU_SINK_POISON, sink_size);
-	}
+	ret = engine->init(hw);
+	if (ret)
+		return ret;
 
 	/*
 	 * Contiguous dma-buf imports routinely exceed the 64 KiB default
@@ -400,9 +308,6 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 	 * Advertise a 4 GiB segment ceiling instead.
 	 */
 	dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
-
-	if (hw->type == RK_RGA_HW_RGA3)
-		rk_rga_set_iommu_dma_limit(dev);
 
 	rk_rga_hw_state_init(hw);
 	platform_set_drvdata(pdev, hw);
@@ -414,15 +319,8 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 	}
-	/*
-	 * RK3588 RGA3 shares its level IRQ with the external IOMMU. The hard
-	 * handler clears RGA status before waking the completion thread, so
-	 * masking the entire shared line until that thread exits is unnecessary
-	 * and conflicts with rockchip-iommu's non-oneshot IRQ registration.
-	 */
-	irq_flags = hw->type == RK_RGA_HW_RGA3 ? IRQF_SHARED : IRQF_ONESHOT;
 	ret = devm_request_threaded_irq(dev, hw->irq, rk_rga_irq_handler,
-					rk_rga_irq_thread, irq_flags,
+					rk_rga_irq_thread, engine->irq_flags,
 					dev_name(dev), hw);
 	if (ret)
 		return ret;
@@ -435,11 +333,11 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 		if (ret == -ENODEV)
 			return dev_err_probe(dev, ret,
 				"unsupported %s hardware version %#010x (%s)\n",
-				match->name, raw_version,
+				engine->name, raw_version,
 				(char *)hw->version.str);
 		return dev_err_probe(dev, ret,
 				     "failed to read %s hardware version\n",
-				     match->name);
+				     engine->name);
 	}
 
 	ret = rk_rga_iommu_register_fault_handler(hw);
@@ -450,7 +348,7 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 
 	mutex_lock(&hw->rga->hw_lock);
 	hw->core_mask =
-		rk_rga_find_free_core_mask(&hw->rga->hw_list, hw->type);
+		rk_rga_find_free_core_mask(&hw->rga->hw_list, engine);
 	if (!hw->core_mask) {
 		mutex_unlock(&hw->rga->hw_lock);
 		ret = -ENOSPC;
@@ -463,7 +361,7 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 
 	dev_info(dev,
 		 "registered %s %s core %d mask %#x irq %d clocks %d\n",
-		 match->name, (char *)hw->version.str, hw->index,
+		 engine->name, (char *)hw->version.str, hw->index,
 		 hw->core_mask, hw->irq, hw->num_clks);
 
 	return 0;

@@ -109,7 +109,7 @@ static void rk_rga2_compact_10bit_profile_kunit(struct kunit *test)
 
 	rk_rga_kunit_img_10b_stride(&task.src);
 	task.core = BIT(2);
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_HW_RGA2);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA2_MASK);
 
 	src_info = cmd[RK_RGA2_SRC_INFO_OFFSET / 4];
 	KUNIT_EXPECT_EQ(test, src_info & RK_RGA2_SRC_FORMAT, 0xa);
@@ -118,7 +118,7 @@ static void rk_rga2_compact_10bit_profile_kunit(struct kunit *test)
 
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YCBCR_420_SP,
 				    1920, 1080);
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, RK_RGA_HW_RGA2), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
 	src_info = cmd[RK_RGA2_SRC_INFO_OFFSET / 4];
 	KUNIT_EXPECT_EQ(test, src_info & RK_RGA2_SRC_HSCL_MODE,
 			FIELD_PREP(RK_RGA2_SRC_HSCL_MODE,
@@ -130,22 +130,22 @@ static void rk_rga2_compact_10bit_profile_kunit(struct kunit *test)
 	/* Four pixels share five bytes: other starts have no byte address. */
 	task.src.x_offset = 2;
 	task.src.act_w = 1912;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EINVAL);
 	task.src.x_offset = 4;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA2);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA2_MASK);
 	task.src.x_offset = 0;
 	task.src.act_w = 1920;
 
 	task.src.compact_mode = RK_RGA_10BIT_INCOMPACT;
 	task.src.vir_w = 3840; /* 1920 incompact pixels, byte stride */
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
 					 RK_RGA_FORMAT_YCBCR_420_SP_10B);
 	rk_rga_kunit_img_10b_stride(&task.dst);
 	task.core = BIT(2);
 	job->tasks = &task;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 }
 
 static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)

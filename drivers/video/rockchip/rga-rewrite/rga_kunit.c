@@ -1,47 +1,49 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
 
-/* The types of core that can run one task of a synthetic job. */
-int rk_rga_kunit_task_type_mask(struct rk_rga_job *job, u32 task_index,
-				u32 *type_mask)
+/*
+ * The engines that can run one task of a synthetic job, each as the mask of
+ * all its cores.
+ */
+int rk_rga_kunit_task_engines(struct rk_rga_job *job, u32 task_index,
+			      u32 *engines)
 {
 	u32 core_mask = 0;
 	int ret = rk_rga_task_find_cores(job, task_index, &core_mask);
 
-	*type_mask = 0;
+	*engines = 0;
 	if (core_mask & RK_RGA_CORE_RGA3_MASK)
-		*type_mask |= RK_RGA_HW_TYPE_MASK_RGA3;
+		*engines |= RK_RGA_CORE_RGA3_MASK;
 	if (core_mask & RK_RGA_CORE_RGA2_MASK)
-		*type_mask |= RK_RGA_HW_TYPE_MASK_RGA2;
+		*engines |= RK_RGA_CORE_RGA2_MASK;
 
 	return ret;
 }
 
 /* The same for the current task, once every task is known to be valid. */
-int rk_rga_kunit_type_mask(struct rk_rga_job *job, u32 *type_mask)
+int rk_rga_kunit_engines(struct rk_rga_job *job, u32 *engines)
 {
 	int ret;
 
 	for (u32 i = 0; i < job->task_count; i++) {
-		ret = rk_rga_kunit_task_type_mask(job, i, type_mask);
+		ret = rk_rga_kunit_task_engines(job, i, engines);
 		if (ret)
 			return ret;
 	}
 
-	return rk_rga_kunit_task_type_mask(job, job->current_task, type_mask);
+	return rk_rga_kunit_task_engines(job, job->current_task, engines);
 }
 
 /* The engine the current task goes to: RGA3 when either can run it. */
-int rk_rga_kunit_hw_type(struct rk_rga_job *job)
+int rk_rga_kunit_engine(struct rk_rga_job *job)
 {
-	u32 type_mask;
-	int ret = rk_rga_kunit_type_mask(job, &type_mask);
+	u32 engines;
+	int ret = rk_rga_kunit_engines(job, &engines);
 
 	if (ret)
 		return ret;
 
-	return type_mask & RK_RGA_HW_TYPE_MASK_RGA3 ? RK_RGA_HW_RGA3 :
-						      RK_RGA_HW_RGA2;
+	return engines & RK_RGA_CORE_RGA3_MASK ?: engines;
 }
 
 int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result)
@@ -99,14 +101,14 @@ struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 
 /* Plan the synthetic request as it stands now, emit it, drop the plan. */
 int rk_rga_kunit_emit_on(struct rk_rga_job *job,
-			 enum rk_rga_hw_type hw_type)
+			 const struct rk_rga_engine *engine)
 {
 	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
-	int ret = rk_rga_task_plan_build(job, hw_type);
+	int ret = rk_rga_task_plan_build(job, engine);
 
 	if (ret)
 		return ret;
-	rk_rga_job_emit_cmd(job);
+	rk_rga_job_emit_cmd(job, engine);
 	kfree(exec->plan);
 	exec->plan = NULL;
 
@@ -116,10 +118,14 @@ int rk_rga_kunit_emit_on(struct rk_rga_job *job,
 /* The same on the engine the task goes to, which is the return value. */
 int rk_rga_kunit_emit(struct rk_rga_job *job)
 {
-	int hw_type = rk_rga_kunit_hw_type(job);
+	int engine = rk_rga_kunit_engine(job);
 
-	return hw_type < 0 ? hw_type :
-	       rk_rga_kunit_emit_on(job, hw_type) ?: hw_type;
+	if (engine < 0)
+		return engine;
+
+	return rk_rga_kunit_emit_on(job, engine == RK_RGA_CORE_RGA3_MASK ?
+					 &rk_rga3_engine : &rk_rga2_engine) ?:
+	       engine;
 }
 
 /*
@@ -364,6 +370,7 @@ struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, hw);
 	rk_rga_hw_state_init(hw);
+	hw->engine = &rk_rga3_engine;
 
 	return hw;
 }

@@ -38,16 +38,16 @@ struct rk_rga_kunit_race_thread {
 	enum rk_rga_kunit_race_op op;
 };
 
-int rk_rga_kunit_task_type_mask(struct rk_rga_job *job, u32 task_index,
-				u32 *type_mask);
-int rk_rga_kunit_type_mask(struct rk_rga_job *job, u32 *type_mask);
-int rk_rga_kunit_hw_type(struct rk_rga_job *job);
+int rk_rga_kunit_task_engines(struct rk_rga_job *job, u32 task_index,
+			      u32 *engines);
+int rk_rga_kunit_engines(struct rk_rga_job *job, u32 *engines);
+int rk_rga_kunit_engine(struct rk_rga_job *job);
 int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result);
 struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 				    struct rga_req *tasks,
 				    u32 task_count, u32 import_count);
 int rk_rga_kunit_emit_on(struct rk_rga_job *job,
-			 enum rk_rga_hw_type hw_type);
+			 const struct rk_rga_engine *engine);
 int rk_rga_kunit_emit(struct rk_rga_job *job);
 u32 rk_rga3_kunit_src_win(const u32 *cmd, u32 win0_offset);
 void rk_rga3_kunit_expect_placed(struct kunit *test, const u32 *cmd,

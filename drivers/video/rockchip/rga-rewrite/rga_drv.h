@@ -178,15 +178,6 @@ static inline struct rk_rga_hw *rk_rga_job_hw(const struct rk_rga_job *job)
 	return exec ? exec->hw : NULL;
 }
 
-struct rk_rga_hw_match {
-	enum rk_rga_hw_type type;
-	const char *name;
-	__u32 version_major;
-	__u32 version_minor;
-	__u32 version_revision;
-	u32 min_reg_size;
-};
-
 struct rk_rga_hw {
 	struct list_head node;
 	struct list_head fault_node;
@@ -203,8 +194,7 @@ struct rk_rga_hw {
 	int num_clks;
 	int irq;
 	int index;
-	enum rk_rga_hw_type type;
-	const struct rk_rga_hw_match *match;
+	const struct rk_rga_engine *engine;
 	struct rga_version_t version;
 	u32 core_mask;
 	refcount_t refs;
@@ -347,9 +337,69 @@ union rk_rga_task_profile {
  * owned representation and the backend profile selected during planning.
  */
 struct rk_rga_task_plan {
-	enum rk_rga_hw_type hw_type;
 	struct rga_req req;
 	union rk_rga_task_profile profile;
+};
+
+/**
+ * struct rk_rga_engine - one kind of RGA hardware
+ * @name: for log lines
+ * @core_slots: the public core bits (RK_RGA_CORE_*) that cores of this kind get
+ * @version_major: with @version_minor and @version_revision, the only hardware
+ *	version the driver was written and tested for
+ * @version_minor: see @version_major
+ * @version_revision: see @version_major
+ * @min_reg_size: bytes of the register window that the driver uses
+ * @cmd_size: bytes of the command words of one task
+ * @dma_mask: what the engine can address.  Command words, page tables and the
+ *	IOVAs of RGA3's IOMMU stay below 4 GiB on both.
+ * @base_align: what the start of every mapped plane must be a multiple of
+ * @irq_flags: how the interrupt line is requested
+ * @scattered: the engine has its own MMU, so it can use a DMA mapping with gaps
+ *
+ * @init: probe, after the first reset and before the core is in the list
+ * @read_version: fill in the numbers, return the register they came from
+ * @validate: can the engine run this request?  Fills in its profile.
+ * @check_bases: are the final plane addresses aligned for their format?
+ * @finish_plan: last changes to a plan whose addresses are known
+ * @emit: write the command words; they are zero before
+ * @map_image: make a mapped image reachable, and fix its plane addresses
+ * @unmap: undo every @map_image of a run, before its DMA mappings go
+ * @start: ring the doorbell, with hw->run_lock held
+ * @soft_reset: stop whatever runs.  Fails if the engine does not confirm it.
+ * @clear_irq: acknowledge every interrupt, with hw->job_lock held
+ *
+ * A hook is NULL where the hardware has no such step.  Only RGA2 has
+ * @check_bases, @map_image and @unmap; only RGA3 has @finish_plan.
+ */
+struct rk_rga_engine {
+	const char *name;
+	u32 core_slots;
+	u32 version_major;
+	u32 version_minor;
+	u32 version_revision;
+	u32 min_reg_size;
+	u32 cmd_size;
+	u64 dma_mask;
+	u32 base_align;
+	unsigned long irq_flags;
+	bool scattered;
+
+	int (*init)(struct rk_rga_hw *hw);
+	u32 (*read_version)(struct rk_rga_hw *hw, struct rga_version_t *version);
+	int (*validate)(const struct rga_req *task,
+			union rk_rga_task_profile *profile);
+	int (*check_bases)(const struct rga_img_info_t *img, bool write);
+	void (*finish_plan)(struct rk_rga_task_plan *plan);
+	void (*emit)(struct rk_rga_job *job, const struct rk_rga_task_plan *plan);
+	int (*map_image)(struct rk_rga_job *job, struct rga_img_info_t *img,
+			 const struct rk_rga_img_imports *imports,
+			 const struct rk_rga_img_layout *layout,
+			 struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel);
+	void (*unmap)(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
+	int (*start)(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
+	int (*soft_reset)(struct rk_rga_hw *hw);
+	void (*clear_irq)(struct rk_rga_hw *hw);
 };
 
 static inline void rk_rga_cmd_write(struct rk_rga_job *job, u32 offset, u32 value)
@@ -436,13 +486,10 @@ void rk_rga_hw_cancel_timeout(struct rk_rga_hw *hw);
 void rk_rga_hw_cancel_timeout_sync(struct rk_rga_hw *hw);
 int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
 			       struct rk_rga_task_exec *exec);
-int rk_rga_task_select_profile(const struct rga_req *task,
-			       enum rk_rga_hw_type type,
-			       union rk_rga_task_profile *profile);
 const struct rk_rga_task_plan *
 rk_rga_task_exec_plan(const struct rk_rga_task_exec *exec);
 u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
-			       enum rk_rga_hw_type type);
+			       const struct rk_rga_engine *engine);
 int rk_rga_job_validate_tasks(struct rk_rga_job *job);
 int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job);
 irqreturn_t rk_rga_irq_handler(int irq, void *data);
@@ -481,11 +528,7 @@ void rk_rga_session_init(struct rk_rga_session *session,
 void rk_rga_session_link(struct rk_rga_session *session);
 void rk_rga_session_unlink(struct rk_rga_session *session);
 extern const struct dma_fence_ops rk_rga_fence_ops;
-int rk_rga_validate_hw_version(const struct rk_rga_hw_match *match,
-			       u32 raw,
-			       struct rga_version_t *version);
-unsigned int
-rk_rga_hw_min_dma_align_mask(enum rk_rga_hw_type type);
+int rk_rga_hw_read_version(struct rk_rga_hw *hw, u32 *raw_version);
 bool rk_rga_job_release_exec_storage(struct rk_rga_job *job);
 void rk_rga_job_free(struct rk_rga_job *job);
 int rk_rga_session_track_job(struct rk_rga_session *session,
@@ -502,7 +545,7 @@ rk_rga_job_publish_armed_acquire_callbacks(struct rk_rga_job *job);
 int rk_rga_job_arm_acquire_callbacks(struct rk_rga_job *job);
 int rk_rga_hw_refresh_iommu(struct rk_rga_hw *hw);
 void rk_rga_hw_restore_iommu_after_reset(struct rk_rga_hw *hw);
-int rk_rga_irq_completion_result(enum rk_rga_hw_type type,
+int rk_rga_irq_completion_result(const struct rk_rga_engine *engine,
 				 const struct rk_rga_task_exec *exec);
 int
 rk_rga_task_exec_terminal_result(const struct rk_rga_task_exec *exec,
@@ -510,8 +553,9 @@ rk_rga_task_exec_terminal_result(const struct rk_rga_task_exec *exec,
 irqreturn_t rk_rga_hw_irq_status(struct rk_rga_hw *hw,
 				 struct rk_rga_task_exec *exec);
 int rk_rga_task_plan_build(struct rk_rga_job *job,
-			   enum rk_rga_hw_type hw_type);
-void rk_rga_job_emit_cmd(struct rk_rga_job *job);
+			   const struct rk_rga_engine *engine);
+void rk_rga_job_emit_cmd(struct rk_rga_job *job,
+			 const struct rk_rga_engine *engine);
 struct rk_rga_hw *
 rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start);
 int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,

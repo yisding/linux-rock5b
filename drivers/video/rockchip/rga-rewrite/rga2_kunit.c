@@ -64,14 +64,14 @@ static void rk_rga2_pre_intr_kunit(struct kunit *test)
 
 	intr.enable = 1;
 	task.pre_intr_info = intr;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, RK_RGA_HW_RGA2), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					 RK_RGA_FORMAT_RGBA_8888);
 	task.core = BIT(2);
 	task.pre_intr_info = intr;
 	job->import_count = 2;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, RK_RGA_HW_RGA2), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
 }
 
 static struct kunit_case rk_rga_rga2_test_cases[] = {

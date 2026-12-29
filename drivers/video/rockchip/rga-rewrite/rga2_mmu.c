@@ -19,7 +19,7 @@ static dma_addr_t rk_rga2_mmu_sink_dma(const struct rk_rga_hw *hw, u32 channel,
 static void rk_rga2_mmu_check_sinks(struct rk_rga_task_exec *exec, u32 channel,
 				    const struct rk_rga2_mmu_table *table);
 
-void rk_rga_task_exec_release_rga2_mmu(struct rk_rga_task_exec *exec)
+void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec)
 {
 	if (!exec->rga2_mmu)
 		return;
@@ -59,7 +59,7 @@ static bool rk_rga2_import_requires_mmu(struct rk_rga_job *job,
 	return mapping && mapping->rga2_mmu_required;
 }
 
-bool
+static bool
 rk_rga2_img_uses_userptr_mmu(struct rk_rga_job *job,
 			     const struct rk_rga_img_imports *imports,
 			     struct rk_rga_hw *hw)
@@ -316,12 +316,12 @@ VISIBLE_IF_KUNIT int rk_rga2_mmu_fill_img(struct rk_rga_job *job,
 	return 0;
 }
 
-int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
-			    struct rga_img_info_t *img,
-			    const struct rk_rga_img_imports *imports,
-			    const struct rk_rga_img_layout *layout,
-			    struct rk_rga_hw *hw,
-			    enum rk_rga2_mmu_channel channel)
+static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
+				   struct rga_img_info_t *img,
+				   const struct rk_rga_img_imports *imports,
+				   const struct rk_rga_img_layout *layout,
+				   struct rk_rga_hw *hw,
+				   enum rk_rga2_mmu_channel channel)
 {
 	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
 	struct rk_rga2_mmu_table *table;
@@ -411,6 +411,20 @@ err_free_table:
 	dma_free_coherent(table->dev, table->size, table->vaddr, table->dma);
 	put_device(table->dev);
 	memset(table, 0, sizeof(*table));
+	return ret;
+}
+
+int rk_rga2_map_image(struct rk_rga_job *job, struct rga_img_info_t *img,
+		      const struct rk_rga_img_imports *imports,
+		      const struct rk_rga_img_layout *layout,
+		      struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel)
+{
+	int ret = rk_rga2_prepare_img_mmu(job, img, imports, layout, hw,
+					  channel);
+
+	if (ret && rk_rga2_img_uses_userptr_mmu(job, imports, hw))
+		atomic_inc(&job->rga->userptr_rga2_mmu_prepare_failure_count);
+
 	return ret;
 }
 

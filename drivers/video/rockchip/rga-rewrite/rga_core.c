@@ -191,7 +191,7 @@ void rk_rga_hw_mark_recovery_failed(struct rk_rga_hw *hw, int error)
 	atomic_inc(&hw->rga->recovery_failure_count);
 	dev_err(hw->dev,
 		"%s core %d quarantined after recovery reset failure: %d\n",
-		hw->match->name, hw->index, error);
+		hw->engine->name, hw->index, error);
 }
 
 /*
@@ -209,7 +209,7 @@ VISIBLE_IF_KUNIT void rk_rga_hw_restore_iommu_after_reset(struct rk_rga_hw *hw)
 		return;
 
 	dev_err(hw->dev, "%s IOMMU restore after recovery reset failed: %d\n",
-		hw->match->name, ret);
+		hw->engine->name, ret);
 	rk_rga_hw_mark_recovery_failed(hw, ret);
 }
 
@@ -223,18 +223,14 @@ int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw)
 {
 	int ret;
 
-	if (hw->type == RK_RGA_HW_RGA3)
-		ret = rk_rga3_soft_reset(hw);
-	else
-		ret = rk_rga2_soft_reset(hw);
-
+	ret = hw->engine->soft_reset(hw);
 	if (!ret) {
 		rk_rga_hw_restore_iommu_after_reset(hw);
 		return 0;
 	}
 
 	dev_warn(hw->dev, "%s soft reset during recovery failed: %d\n",
-		 hw->match->name, ret);
+		 hw->engine->name, ret);
 
 	if (!hw->resets)
 		goto failed;
@@ -243,7 +239,7 @@ int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw)
 	if (ret) {
 		dev_warn(hw->dev,
 			 "%s reset-control recovery fallback failed: %d\n",
-			 hw->match->name, ret);
+			 hw->engine->name, ret);
 		goto failed;
 	}
 

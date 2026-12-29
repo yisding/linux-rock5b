@@ -301,8 +301,9 @@ static int rk_rga3_choose_blend_layers(const struct rga_req *task,
 	return 0;
 }
 
-int rk_rga3_validate_bitblt(const struct rga_req *task,
-			    struct rk_rga3_bitblt_profile *profile)
+VISIBLE_IF_KUNIT int
+rk_rga3_validate_bitblt(const struct rga_req *task,
+			struct rk_rga3_bitblt_profile *profile)
 {
 	bool has_pat = rk_rga_img_has_addr(&task->pat);
 	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
@@ -344,7 +345,7 @@ int rk_rga3_validate_bitblt(const struct rga_req *task,
 	if (ret)
 		return ret;
 
-	ret = rk_rga_decode_transform(task, RK_RGA_HW_RGA3, &profile->transform);
+	ret = rk_rga_decode_transform(task, RK_RGA_MIRROR_CANCEL, &profile->transform);
 	if (ret)
 		return ret;
 	/* The BSP wire/canvas transform for pattern blend is not established. */
@@ -470,12 +471,19 @@ int rk_rga3_validate_bitblt(const struct rga_req *task,
 	return 0;
 }
 
+/* Can RGA3 run @task, and with which profile?  It only knows bitblt. */
+int rk_rga3_validate(const struct rga_req *task,
+		     union rk_rga_task_profile *profile)
+{
+	return rk_rga3_validate_bitblt(task, &profile->rga3_bitblt);
+}
+
 /*
  * Make the source the bottom layer.  The global alphas stay where they are:
  * they belong to the layers, not the images, in the vendor driver, and ffmpeg's
  * overlay relies on the source's value fading the image that ends up on top.
  */
-void rk_rga3_swap_blend_layers(struct rk_rga_task_plan *plan)
+static void rk_rga3_swap_blend_layers(struct rk_rga_task_plan *plan)
 {
 	struct rk_rga3_bitblt_profile *profile = &plan->profile.rga3_bitblt;
 
@@ -486,4 +494,10 @@ void rk_rga3_swap_blend_layers(struct rk_rga_task_plan *plan)
 	if (plan->req.PD_mode >= RK_RGA_ALPHA_BLEND_SRC &&
 	    plan->req.PD_mode < RK_RGA_ALPHA_BLEND_XOR)
 		plan->req.PD_mode = ((plan->req.PD_mode - 1) ^ 1) + 1;
+}
+
+void rk_rga3_finish_plan(struct rk_rga_task_plan *plan)
+{
+	if (plan->profile.rga3_bitblt.swap_layers)
+		rk_rga3_swap_blend_layers(plan);
 }

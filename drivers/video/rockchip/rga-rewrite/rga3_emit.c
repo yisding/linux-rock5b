@@ -435,8 +435,7 @@ static void rk_rga3_emit_two_layers(struct rk_rga_job *job,
 				 &profile->transform);
 }
 
-void rk_rga3_emit_simple_bitblt(struct rk_rga_job *job,
-				const struct rk_rga_task_plan *plan)
+void rk_rga3_emit(struct rk_rga_job *job, const struct rk_rga_task_plan *plan)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga3_bitblt_profile *profile =
@@ -450,11 +449,10 @@ void rk_rga3_emit_simple_bitblt(struct rk_rga_job *job,
 					 &profile->dst_fmt, profile->src_mode,
 					 &profile->transform);
 
-	if (profile->alpha_blend) {
+	if (profile->alpha_blend)
 		rk_rga3_emit_alpha_overlap(job, task, profile);
-	} else {
+	else
 		rk_rga3_emit_copy_overlap(job, task, profile);
-	}
 
 	rk_rga3_emit_wr(job, task, &profile->dst_fmt, profile->dst_mode);
 }

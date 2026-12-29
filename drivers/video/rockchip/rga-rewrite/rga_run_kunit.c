@@ -18,23 +18,19 @@ static void rk_rga_kunit_cancel_delayed_work(void *data)
 static void rk_rga_start_order_kunit(struct kunit *test)
 {
 	static const struct {
-		struct rk_rga_hw_match match;
-		int (*start)(struct rk_rga_hw *hw,
-			     struct rk_rga_task_exec *exec);
+		const struct rk_rga_engine *engine;
 		u32 sys_ctrl;
 		u32 doorbell;
 		u32 ring;
 	} engines[] = {
 		{
-			.match = { .type = RK_RGA_HW_RGA2 },
-			.start = rk_rga2_execution_publish_and_start,
+			.engine = &rk_rga2_engine,
 			.sys_ctrl = RK_RGA2_SYS_CTRL_AUTO_CKG |
 				    RK_RGA2_SYS_CTRL_CMD_MODE,
 			.doorbell = RK_RGA2_CMD_CTRL,
 			.ring = RK_RGA2_CMD_CTRL_CMD_LINE_ST,
 		}, {
-			.match = { .type = RK_RGA_HW_RGA3 },
-			.start = rk_rga3_execution_publish_and_start,
+			.engine = &rk_rga3_engine,
 			.sys_ctrl = RK_RGA3_SYS_CTRL_CMD_MODE |
 				    RK_RGA3_SYS_CTRL_RGA_LGC_CLK_ON,
 			.doorbell = RK_RGA3_CMD_CTRL,
@@ -59,8 +55,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 						rk_rga_kunit_cancel_delayed_work,
 						&hw->timeout_work);
 		KUNIT_ASSERT_EQ(test, ret, 0);
-		hw->type = engines[i].match.type;
-		hw->match = &engines[i].match;
+		hw->engine = engines[i].engine;
 		hw->regs = (void __iomem *)regs;
 		rk_rga_job_init(job);
 		exec = job->current_exec;
@@ -71,7 +66,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 
 		/* The deadline watches the slot, which is still empty. */
 		mutex_lock(&hw->run_lock);
-		KUNIT_EXPECT_EQ(test, engines[i].start(hw, exec), -ESTALE);
+		KUNIT_EXPECT_EQ(test, hw->engine->start(hw, exec), -ESTALE);
 		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4], 0U);
 		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->timeout_work));
 		KUNIT_EXPECT_EQ(test, exec->hw_start_ns, 0ULL);
@@ -82,7 +77,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		installed = rk_rga_hw_install_active_locked(hw, exec);
 		spin_unlock_irq(&hw->job_lock);
 		KUNIT_EXPECT_TRUE(test, installed);
-		KUNIT_EXPECT_EQ(test, engines[i].start(hw, exec), 0);
+		KUNIT_EXPECT_EQ(test, hw->engine->start(hw, exec), 0);
 		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4],
 				engines[i].ring);
 		KUNIT_EXPECT_EQ(test, regs[RK_RGA2_SYS_CTRL / 4],
@@ -103,31 +98,31 @@ static void rk_rga_irq_completion_result_kunit(struct kunit *test)
 
 	job.exec_storage.intr_status = RK_RGA3_INT_FRM_DONE;
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_irq_completion_result(RK_RGA_HW_RGA3,
+			rk_rga_irq_completion_result(&rk_rga3_engine,
 						     &job.exec_storage), 0);
 	job.exec_storage.intr_status = RK_RGA3_INT_FRM_DONE | RK_RGA3_INT_RGA_MMU_INTR;
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_irq_completion_result(RK_RGA_HW_RGA3,
+			rk_rga_irq_completion_result(&rk_rga3_engine,
 						     &job.exec_storage),
 			-EACCES);
 	job.exec_storage.intr_status = RK_RGA3_INT_FRM_DONE |
 			  RK_RGA3_INT_RGA_MI_RD_BUS_ERR;
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_irq_completion_result(RK_RGA_HW_RGA3,
+			rk_rga_irq_completion_result(&rk_rga3_engine,
 						     &job.exec_storage),
 			-EFAULT);
 
 	job.exec_storage.intr_status = RK_RGA2_INT_ALL_CMD_DONE_INT_FLAG |
 			  RK_RGA2_INT_MMU_INT_FLAG;
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_irq_completion_result(RK_RGA_HW_RGA2,
+			rk_rga_irq_completion_result(&rk_rga2_engine,
 						     &job.exec_storage),
 			-EACCES);
 	job.exec_storage.intr_status = RK_RGA2_INT_ALL_CMD_DONE_INT_FLAG |
 			  RK_RGA2_INT_CONFIG_ERR;
 	job.exec_storage.parse_status = RK_RGA2_PARSE_SRC1_ODD_VIOLATION;
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_irq_completion_result(RK_RGA_HW_RGA2,
+			rk_rga_irq_completion_result(&rk_rga2_engine,
 						     &job.exec_storage),
 			-EACCES);
 	KUNIT_EXPECT_TRUE(test, RK_RGA2_INT_ERROR_MASK &
@@ -137,10 +132,6 @@ static void rk_rga_irq_completion_result_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, RK_RGA2_INT_ENABLE_MASK &
 			  RK_RGA2_INT_CONFIG_ERR_EN);
 	KUNIT_EXPECT_EQ(test, RK_RGA2_PARSE_KNOWN_MASK, GENMASK(3, 0));
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_irq_completion_result((enum rk_rga_hw_type)-1,
-						     &job.exec_storage),
-			-EINVAL);
 	job.exec_storage.iommu_fault_seen = true;
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_task_exec_terminal_result(&job.exec_storage, 0),
@@ -154,7 +145,7 @@ static void rk_rga_irq_completion_result_kunit(struct kunit *test)
 	regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 	hw->regs = (void __iomem *)regs;
-	hw->type = RK_RGA_HW_RGA3;
+	hw->engine = &rk_rga3_engine;
 	memset(&job, 0, sizeof(job));
 	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_RGA_MI_RD_BUS_ERR;
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq_status(hw, &job.exec_storage),
@@ -294,7 +285,6 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 
 static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 {
-	static const struct rk_rga_hw_match match = { .name = "kunit" };
 	struct rk_rga_job_mapping mapping = {};
 	struct rk_rga_service *rga;
 	struct rk_rga_hw *hw;
@@ -315,10 +305,9 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dev_set_name(dev, "rga-rewrite-kunit"), 0);
 	hw->dev = dev;
 	hw->rga = rga;
-	hw->match = &match;
 	hw->regs_live_count = 1;
 	/* These registers never report a finished reset. */
-	hw->type = RK_RGA_HW_RGA3;
+	hw->engine = &rk_rga3_engine;
 	hw->regs = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, (void __force *)hw->regs);
 	refcount_set(&hw->refs, 3);
@@ -374,7 +363,7 @@ static void rk_rga_timeout_target_replacement_kunit(struct kunit *test)
 
 	/* timeout_work uses INIT_DELAYED_WORK(), so keep its owner off-stack. */
 	hw = rk_rga_kunit_alloc_hw(test);
-	hw->type = RK_RGA_HW_RGA3;
+	hw->engine = &rk_rga3_engine;
 	hw->rga = rk_rga_kunit_alloc_service(test);
 	KUNIT_ASSERT_NOT_NULL(test, hw->rga);
 	hw->regs = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);

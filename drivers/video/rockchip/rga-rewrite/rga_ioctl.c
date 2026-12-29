@@ -317,7 +317,7 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl_get_rga2_version(struct rk_rga_service *rga,
 
 	mutex_lock(&rga->hw_lock);
 	list_for_each_entry(hw, &rga->hw_list, node) {
-		if (hw->type == RK_RGA_HW_RGA2) {
+		if (hw->core_mask & RK_RGA_CORE_RGA2_MASK) {
 			version = hw->version;
 			found = true;
 			break;

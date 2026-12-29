@@ -14,12 +14,6 @@ static void rk_rga2_mmu_sgt_kunit(struct kunit *test)
 	u32 page_count = 0;
 	u32 head_offset = 0;
 
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_hw_min_dma_align_mask(RK_RGA_HW_RGA2),
-			(unsigned int)PAGE_SIZE - 1);
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_hw_min_dma_align_mask(RK_RGA_HW_RGA3), 0U);
-
 	sg_init_table(sgl, ARRAY_SIZE(sgl));
 	sg_dma_address(&sgl[0]) = 0x1003;
 	sg_dma_len(&sgl[0]) = PAGE_SIZE - 3;
@@ -117,7 +111,7 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, hw);
 	job = rk_rga_kunit_job(test, NULL, 0, 0);
-	hw->type = RK_RGA_HW_RGA2;
+	hw->engine = &rk_rga2_engine;
 	mappings[0].hw = hw;
 	mappings[1].hw = hw;
 	job->exec_storage.mappings = mappings;

@@ -289,14 +289,6 @@ void rk_rga_job_record_hw_stats(struct rk_rga_job *job)
 	job->total_hw_elapsed_ns = 0;
 }
 
-static size_t rk_rga_cmd_size(struct rk_rga_hw *hw)
-{
-	if (hw->type == RK_RGA_HW_RGA3)
-		return RK_RGA3_CMD_REG_COUNT * sizeof(u32);
-
-	return RK_RGA2_CMD_REG_COUNT * sizeof(u32);
-}
-
 static void rk_rga_task_exec_free_cmd(struct rk_rga_task_exec *exec)
 {
 	if (!exec->cmd_vaddr)
@@ -375,7 +367,7 @@ static int rk_rga_task_exec_alloc_cmd(struct rk_rga_task_exec *exec,
 				      struct rk_rga_hw *hw)
 {
 	struct rk_rga_job *job = exec->job;
-	size_t size = rk_rga_cmd_size(hw);
+	size_t size = hw->engine->cmd_size;
 
 	if (exec->cmd_vaddr && exec->cmd_hw == hw &&
 	    exec->cmd_size >= size)
@@ -419,10 +411,7 @@ void rk_rga_task_exec_forget_irq(struct rk_rga_hw *hw,
 	unsigned long flags;
 
 	spin_lock_irqsave(&hw->job_lock, flags);
-	if (hw->type == RK_RGA_HW_RGA3)
-		rk_rga3_clear_irq(hw);
-	else
-		rk_rga2_clear_irq(hw);
+	hw->engine->clear_irq(hw);
 	exec->irq_result = 0;
 	exec->irq_seen = false;
 	spin_unlock_irqrestore(&hw->job_lock, flags);
@@ -502,17 +491,16 @@ int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
 	return ret;
 }
 
-VISIBLE_IF_KUNIT int rk_rga_irq_completion_result(enum rk_rga_hw_type type,
-						  const struct rk_rga_task_exec *exec)
+VISIBLE_IF_KUNIT int
+rk_rga_irq_completion_result(const struct rk_rga_engine *engine,
+			     const struct rk_rga_task_exec *exec)
 {
-	if (type == RK_RGA_HW_RGA3)
+	if (engine == &rk_rga3_engine)
 		return exec->intr_status & RK_RGA3_INT_ERROR_MASK ?
 		       rk_rga3_irq_result(exec) : 0;
-	if (type == RK_RGA_HW_RGA2)
-		return exec->intr_status & RK_RGA2_INT_ERROR_MASK ?
-		       rk_rga2_irq_result(exec) : 0;
 
-	return -EINVAL;
+	return exec->intr_status & RK_RGA2_INT_ERROR_MASK ?
+	       rk_rga2_irq_result(exec) : 0;
 }
 
 VISIBLE_IF_KUNIT int
@@ -528,14 +516,14 @@ VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq_status(struct rk_rga_hw *hw,
 	bool done;
 	bool error;
 
-	if (hw->type == RK_RGA_HW_RGA3) {
+	if (hw->engine == &rk_rga3_engine) {
 		rk_rga3_read_irq_status(hw, exec);
 		done = exec->intr_status & RK_RGA3_INT_DONE_MASK;
 		error = exec->intr_status & RK_RGA3_INT_ERROR_MASK;
 		if (!done && !error)
 			return IRQ_NONE;
 		exec->irq_seen = true;
-		rk_rga3_clear_irq(hw);
+		hw->engine->clear_irq(hw);
 	} else {
 		rk_rga2_read_irq_status(hw, exec);
 		done = exec->intr_status & RK_RGA2_INT_DONE_MASK;
@@ -555,7 +543,7 @@ VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq_status(struct rk_rga_hw *hw,
 			atomic_set(&hw->rga->rga2_last_parse_status,
 				   exec->parse_status);
 		}
-		rk_rga2_clear_irq(hw);
+		hw->engine->clear_irq(hw);
 	}
 	/*
 	 * RGA3 keeps running after an error, and its shared line stays enabled
@@ -563,7 +551,7 @@ VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq_status(struct rk_rga_hw *hw,
 	 * failed task into a good one or skip its recovery reset.
 	 */
 	if (!exec->irq_result) {
-		exec->irq_result = rk_rga_irq_completion_result(hw->type, exec);
+		exec->irq_result = rk_rga_irq_completion_result(hw->engine, exec);
 		if (exec->irq_result)
 			atomic_inc(&hw->rga->irq_error_count);
 	}
@@ -575,17 +563,17 @@ static irqreturn_t rk_rga_hw_clear_spurious_irq(struct rk_rga_hw *hw)
 {
 	u32 intr;
 
-	if (hw->type == RK_RGA_HW_RGA3) {
+	if (hw->engine == &rk_rga3_engine) {
 		intr = rk_rga_read(hw, RK_RGA3_INT_RAW);
 		if (!(intr & (RK_RGA3_INT_DONE_MASK | RK_RGA3_INT_ERROR_MASK)))
 			return IRQ_NONE;
-		rk_rga3_clear_irq(hw);
+		hw->engine->clear_irq(hw);
 	} else {
 		intr = rk_rga_read(hw, RK_RGA2_INT);
 		if (!(intr & (RK_RGA2_INT_DONE_MASK | RK_RGA2_INT_ERROR_MASK |
 			      RK_RGA2_INT_LINE_MASK)))
 			return IRQ_NONE;
-		rk_rga2_clear_irq(hw);
+		hw->engine->clear_irq(hw);
 	}
 
 	atomic_inc(&hw->rga->irq_spurious_count);
@@ -593,33 +581,8 @@ static irqreturn_t rk_rga_hw_clear_spurious_irq(struct rk_rga_hw *hw)
 	return IRQ_HANDLED;
 }
 
-/* Can @type run @task, and with which profile? */
-int rk_rga_task_select_profile(const struct rga_req *task,
-			       enum rk_rga_hw_type type,
-			       union rk_rga_task_profile *profile)
-{
-	if (type == RK_RGA_HW_RGA3)
-		return task->render_mode == RK_RGA_RENDER_BITBLT ?
-		       rk_rga3_validate_bitblt(task, &profile->rga3_bitblt) :
-		       -EOPNOTSUPP;
-
-	switch (task->render_mode) {
-	case RK_RGA_RENDER_BITBLT:
-		return rk_rga2_validate_bitblt(task, &profile->rga2_bitblt);
-	case RK_RGA_RENDER_COLOR_FILL:
-		return rk_rga2_validate_color_fill(task, &profile->rga2_fill);
-	case RK_RGA_RENDER_COLOR_PALETTE:
-		return rk_rga2_validate_color_palette(task,
-						      &profile->rga2_palette);
-	case RK_RGA_RENDER_UPDATE_PALETTE:
-		return rk_rga2_validate_update_palette(task);
-	default:
-		return -EOPNOTSUPP;
-	}
-}
-
 VISIBLE_IF_KUNIT int rk_rga_task_plan_build(struct rk_rga_job *job,
-					    enum rk_rga_hw_type hw_type)
+					    const struct rk_rga_engine *engine)
 {
 	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
 	struct rga_req validation_task;
@@ -630,8 +593,6 @@ VISIBLE_IF_KUNIT int rk_rga_task_plan_build(struct rk_rga_job *job,
 
 	if (!exec || !job->tasks || job->current_task >= job->task_count)
 		return -EINVAL;
-	if (exec->plan)
-		return exec->plan->hw_type == hw_type ? 0 : -EXDEV;
 
 	task = &job->tasks[job->current_task];
 	validate_task = rk_rga_job_validation_task(job, job->current_task,
@@ -639,19 +600,18 @@ VISIBLE_IF_KUNIT int rk_rga_task_plan_build(struct rk_rga_job *job,
 	plan = kzalloc(sizeof(*plan), GFP_KERNEL);
 	if (!plan)
 		return -ENOMEM;
-	plan->hw_type = hw_type;
 	plan->req = *task;
 	/* Emitters see the destination as it lies in memory. */
 	plan->req.dst = rk_rga_canvas_dst(task);
 
-	ret = rk_rga_task_select_profile(validate_task, hw_type, &plan->profile);
+	ret = engine->validate(validate_task, &plan->profile);
 	if (!ret && task->gauss_config.size && !job->gauss_coeffs)
 		ret = -EINVAL;
 	if (ret)
 		goto err_free;
 
-	if (hw_type == RK_RGA_HW_RGA3 && plan->profile.rga3_bitblt.swap_layers)
-		rk_rga3_swap_blend_layers(plan);
+	if (engine->finish_plan)
+		engine->finish_plan(plan);
 
 	/* A fully validated immutable plan becomes visible as one publication. */
 	smp_store_release(&exec->plan, plan);
@@ -670,26 +630,13 @@ rk_rga_task_exec_plan(const struct rk_rga_task_exec *exec)
 }
 
 /* Write the commands of the planned task.  Planning is what can fail. */
-VISIBLE_IF_KUNIT void rk_rga_job_emit_cmd(struct rk_rga_job *job)
+VISIBLE_IF_KUNIT void rk_rga_job_emit_cmd(struct rk_rga_job *job,
+					  const struct rk_rga_engine *engine)
 {
 	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
-	const struct rk_rga_task_plan *plan = rk_rga_task_exec_plan(exec);
 
 	memset(exec->cmd_vaddr, 0, exec->cmd_size);
-	if (plan->hw_type == RK_RGA_HW_RGA3) {
-		rk_rga3_emit_simple_bitblt(job, plan);
-		return;
-	}
-
-	if (plan->req.render_mode == RK_RGA_RENDER_BITBLT)
-		rk_rga2_emit_simple_bitblt(job, plan);
-	else if (plan->req.render_mode == RK_RGA_RENDER_COLOR_FILL)
-		rk_rga2_emit_color_fill(job, plan);
-	else if (plan->req.render_mode == RK_RGA_RENDER_COLOR_PALETTE)
-		rk_rga2_emit_color_palette(job, plan);
-	else
-		rk_rga2_emit_update_palette(job, plan);
-	rk_rga2_emit_mmu(job);
+	engine->emit(job, rk_rga_task_exec_plan(exec));
 }
 
 int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
@@ -718,7 +665,7 @@ int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 	ret = rk_rga_job_prepare_hw_mappings(hw, job);
 	if (ret)
 		return ret;
-	ret = rk_rga_task_plan_build(job, hw->type);
+	ret = rk_rga_task_plan_build(job, hw->engine);
 	if (ret)
 		return ret;
 
@@ -729,11 +676,9 @@ int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 	if (ret)
 		return ret;
 
-	rk_rga_job_emit_cmd(job);
-	if (hw->type == RK_RGA_HW_RGA3)
-		return rk_rga3_execution_publish_and_start(hw, exec);
+	rk_rga_job_emit_cmd(job, hw->engine);
 
-	return rk_rga2_execution_publish_and_start(hw, exec);
+	return hw->engine->start(hw, exec);
 }
 
 irqreturn_t rk_rga_irq_handler(int irq, void *data)
@@ -863,7 +808,7 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 	WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&trigger));
 	rk_rga_hw_cancel_timeout(hw);
 	result = rk_rga_task_exec_terminal_result(exec, exec->irq_result);
-	if (hw->type == RK_RGA_HW_RGA2 &&
+	if (hw->engine == &rk_rga2_engine &&
 	    (exec->intr_status & RK_RGA2_INT_CONFIG_ERR))
 		rk_rga2_log_parse_error(hw, exec);
 	if (result) {
@@ -1007,7 +952,7 @@ rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
 		return;
 	}
 
-	if (hw->type == RK_RGA_HW_RGA3)
+	if (hw->engine == &rk_rga3_engine)
 		rk_rga3_read_irq_status(hw, exec);
 	else
 		rk_rga2_read_irq_status(hw, exec);
@@ -1026,7 +971,7 @@ rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
 		result = -EIO;
 		dev_err(hw->dev, "job failed on IOMMU fault\n");
 	} else {
-		bool done = hw->type == RK_RGA_HW_RGA3 ?
+		bool done = hw->engine == &rk_rga3_engine ?
 			    !!(exec->intr_status & RK_RGA3_INT_DONE_MASK) :
 			    !!(exec->intr_status & RK_RGA2_INT_DONE_MASK);
 
@@ -1038,7 +983,7 @@ rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
 			 * delivered.  Report what the hardware actually did;
 			 * the recovery reset below still clears the latch.
 			 */
-			result = rk_rga_irq_completion_result(hw->type, exec);
+			result = rk_rga_irq_completion_result(hw->engine, exec);
 		} else {
 			result = -EBUSY;
 		}

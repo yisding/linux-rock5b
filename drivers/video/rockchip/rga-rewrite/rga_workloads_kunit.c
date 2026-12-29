@@ -8,17 +8,17 @@ static void rk_rga_ffmpeg_rga3_profiles_kunit(struct kunit *test)
 					  RK_RGA_FORMAT_RGB_888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YUYV_422,
 					 RK_RGA_FORMAT_BGRA_8888);
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP_10B,
 					 RK_RGA_FORMAT_YCBCR_420_SP);
 	task.src.compact_mode = RK_RGA_10BIT_INCOMPACT;
 	rk_rga_kunit_img_10b_stride(&task.src);
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					 RK_RGA_FORMAT_BGRA_8888);
@@ -31,7 +31,7 @@ static void rk_rga_ffmpeg_rga3_profiles_kunit(struct kunit *test)
 	task.rotate_mode = 1;
 	task.sina = 65536;
 	swap(task.dst.act_w, task.dst.act_h);
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 }
 
 static void rk_rga_gstreamer_legacy_convert_profiles_kunit(struct kunit *test)
@@ -48,7 +48,7 @@ static void rk_rga_gstreamer_legacy_convert_profiles_kunit(struct kunit *test)
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YCBCR_420_SP,
 				    640, 360);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
 	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
 	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_R2Y_EN);
 	KUNIT_EXPECT_FALSE(test, ctrl & RK_RGA3_WIN0_Y2R_EN);
@@ -66,7 +66,7 @@ static void rk_rga_gstreamer_legacy_convert_profiles_kunit(struct kunit *test)
 	/* librga submits the 90-degree destination window pre-swapped. */
 	swap(task.dst.act_w, task.dst.act_h);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
 	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
 	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_Y2R_EN);
 	KUNIT_EXPECT_FALSE(test, ctrl & RK_RGA3_WIN0_R2Y_EN);
@@ -80,13 +80,13 @@ static void rk_rga_gstreamer_legacy_convert_profiles_kunit(struct kunit *test)
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_BGRA_8888,
 				    640, 360);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_HW_RGA2);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA2_MASK);
 }
 
 struct rk_rga_gstreamer_format_case {
 	u32 src_format;
 	u32 dst_format;
-	enum rk_rga_hw_type expected_type;
+	int expected_engine;
 	bool rotate_90;
 	bool expect_y2r;
 	bool expect_r2y;
@@ -146,8 +146,8 @@ rk_rga_gstreamer_legacy_convert_matrix_case(struct kunit *test,
 		swap(task.dst.act_w, task.dst.act_h);
 	}
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), profile->expected_type);
-	if (profile->expected_type != RK_RGA_HW_RGA3)
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), profile->expected_engine);
+	if (profile->expected_engine != RK_RGA_CORE_RGA3_MASK)
 		return;
 
 	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
@@ -167,126 +167,126 @@ static void rk_rga_gstreamer_legacy_format_matrix_kunit(struct kunit *test)
 		{
 			.src_format = RK_RGA_FORMAT_BGR_565,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_r2y = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_RGB_888,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_r2y = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_BGR_888,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_r2y = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_RGBA_8888,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_r2y = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_BGRA_8888,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_r2y = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_RGBX_8888,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_r2y = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_BGRX_8888,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_r2y = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_BGRX_8888,
 			.dst_format = RK_RGA_FORMAT_BGRX_8888,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.rotate_90 = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_422_SP,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCRCB_422_SP,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_420_SP_10B,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_src_yuv10_compact = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_422_SP_10B,
 			.dst_format = RK_RGA_FORMAT_YCBCR_422_SP,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_src_yuv10_compact = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_420_SP,
 			.dst_format = RK_RGA_FORMAT_BGR_565,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.rotate_90 = true,
 			.expect_y2r = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCRCB_420_SP,
 			.dst_format = RK_RGA_FORMAT_RGB_888,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.rotate_90 = true,
 			.expect_y2r = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_422_SP,
 			.dst_format = RK_RGA_FORMAT_BGR_888,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_y2r = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCRCB_422_SP,
 			.dst_format = RK_RGA_FORMAT_RGBA_8888,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_y2r = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_420_SP,
 			.dst_format = RK_RGA_FORMAT_BGRA_8888,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_y2r = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_420_SP,
 			.dst_format = RK_RGA_FORMAT_RGBX_8888,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_y2r = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_420_SP,
 			.dst_format = RK_RGA_FORMAT_BGRX_8888,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_y2r = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_420_SP_10B,
 			.dst_format = RK_RGA_FORMAT_BGRX_8888,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_y2r = true,
 			.expect_src_yuv10_compact = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_422_SP_10B,
 			.dst_format = RK_RGA_FORMAT_BGRA_8888,
-			.expected_type = RK_RGA_HW_RGA3,
+			.expected_engine = RK_RGA_CORE_RGA3_MASK,
 			.expect_y2r = true,
 			.expect_src_yuv10_compact = true,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_420_P,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA2,
+			.expected_engine = RK_RGA_CORE_RGA2_MASK,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCRCB_420_P,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_SP,
-			.expected_type = RK_RGA_HW_RGA2,
+			.expected_engine = RK_RGA_CORE_RGA2_MASK,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCBCR_420_SP,
 			.dst_format = RK_RGA_FORMAT_YCBCR_420_P,
-			.expected_type = RK_RGA_HW_RGA2,
+			.expected_engine = RK_RGA_CORE_RGA2_MASK,
 		}, {
 			.src_format = RK_RGA_FORMAT_YCRCB_420_SP,
 			.dst_format = RK_RGA_FORMAT_YCRCB_420_P,
-			.expected_type = RK_RGA_HW_RGA2,
+			.expected_engine = RK_RGA_CORE_RGA2_MASK,
 		},
 	};
 	size_t i;
@@ -350,7 +350,7 @@ rk_rga_rknn_preprocess_profile_case(struct kunit *test,
 	task.dst.vir_h = dst_vir_h;
 	task.yuv2rgb_mode = profile->expect_y2r || profile->expect_r2y;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
 
 	ctrl = rk_rga3_kunit_src_win(cmd, RK_RGA3_WIN0_RD_CTRL_OFFSET);
 	KUNIT_EXPECT_EQ(test, !!(ctrl & RK_RGA3_WIN0_Y2R_EN),
@@ -438,7 +438,7 @@ static void rk_rga_gstreamer_legacy_rotation_extrema_kunit(struct kunit *test)
 	task.sina = 0;
 	task.cosa = -65536;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
 	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
 	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_R2Y_EN);
 	KUNIT_EXPECT_FALSE(test, ctrl & RK_RGA3_WIN0_ROT);
@@ -457,7 +457,7 @@ static void rk_rga_gstreamer_legacy_rotation_extrema_kunit(struct kunit *test)
 	/* librga submits the 270-degree destination window pre-swapped. */
 	swap(task.dst.act_w, task.dst.act_h);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
 	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
 	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_Y2R_EN);
 	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_ROT);
@@ -475,12 +475,12 @@ static void rk_rga_ffmpeg_fbc_profiles_kunit(struct kunit *test)
 
 	task.src.rd_mode = RK_RGA_FBC_MODE;
 	task.src.vir_h = 1088;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
 	task.src.rd_mode = RK_RGA_RASTER_MODE;
 	task.dst.rd_mode = RK_RGA_FBC_MODE;
 	task.dst.vir_h = 720;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
 	/* RGA2-Pro compressed source modes are recognized but unsupported.
 	 * Both reject in rk_rga3_hw_rd_mode() before any format or
@@ -491,13 +491,13 @@ static void rk_rga_ffmpeg_fbc_profiles_kunit(struct kunit *test)
 	task.dst.rd_mode = RK_RGA_RASTER_MODE;
 	task.src.x_offset = 64;
 	task.src.y_offset = 4;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					 RK_RGA_FORMAT_BGRA_8888);
 	task.src.rd_mode = RK_RGA_AFBC32X8_MODE;
 	task.dst.rd_mode = RK_RGA_RASTER_MODE;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 
 	KUNIT_EXPECT_EQ(test, rk_rga3_hw_rd_mode(RK_RGA_RKFBC_MODE, &hw_mode),
 			-EOPNOTSUPP);
@@ -524,7 +524,7 @@ static void rk_rga_ffmpeg_alpha_overlay_kunit(struct kunit *test)
 	task.fg_global_alpha = 0xff;
 	task.bg_global_alpha = 0xff;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_YCBCR_420_SP,
 				    1280, 720);
@@ -533,16 +533,16 @@ static void rk_rga_ffmpeg_alpha_overlay_kunit(struct kunit *test)
 	task.pat = rk_rga_kunit_img(0x30000000, RK_RGA_FORMAT_RGBA_8888,
 				    1280, 720);
 	task.yuv2rgb_mode = 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YCBCR_420_SP,
 				    1280, 720);
 	task.yuv2rgb_mode = 1 | (2 << 2);
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), RK_RGA_HW_RGA3);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
 	task.rotate_mode = 1;
 	task.sina = 65536;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_hw_type(job), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 }
 
 static struct kunit_case rk_rga_workloads_test_cases[] = {

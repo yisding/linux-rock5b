@@ -51,8 +51,8 @@ static bool rk_rga_hw_tie_better(const struct rk_rga_hw *best,
 {
 	if (!best)
 		return true;
-	if (hw->type != best->type)
-		return hw->type == RK_RGA_HW_RGA3;
+	if (hw->engine != best->engine)
+		return best->engine->scattered;
 
 	return rk_rga_core_distance(hw, rr_start) <
 	       rk_rga_core_distance(best, rr_start);
@@ -88,27 +88,17 @@ rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start)
 	return best;
 }
 
+/* The lowest public core bit of this kind that no listed core has, or 0. */
 u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
-			       enum rk_rga_hw_type type)
+			       const struct rk_rga_engine *engine)
 {
+	u32 free_mask = engine->core_slots;
 	struct rk_rga_hw *hw;
-	u32 free_mask;
 
-	if (type == RK_RGA_HW_RGA3)
-		free_mask = RK_RGA_CORE_RGA3_MASK;
-	else if (type == RK_RGA_HW_RGA2)
-		free_mask = RK_RGA_CORE_RGA2_MASK;
-	else
-		return 0;
+	list_for_each_entry(hw, hw_list, node)
+		free_mask &= ~hw->core_mask;
 
-	list_for_each_entry(hw, hw_list, node) {
-		if (hw->type == type)
-			free_mask &= ~hw->core_mask;
-	}
-	if (!free_mask)
-		return 0;
-
-	return BIT(__ffs(free_mask));
+	return free_mask & -free_mask;
 }
 
 VISIBLE_IF_KUNIT int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,
@@ -131,11 +121,9 @@ VISIBLE_IF_KUNIT int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_ind
 
 	allowed = task->core ?: RK_RGA_CORE_MASK;
 	if (allowed & RK_RGA_CORE_RGA3_MASK)
-		rga3_ret = rk_rga_task_select_profile(task, RK_RGA_HW_RGA3,
-						      &profile);
+		rga3_ret = rk_rga3_engine.validate(task, &profile);
 	if (allowed & RK_RGA_CORE_RGA2_MASK)
-		rga2_ret = rk_rga_task_select_profile(task, RK_RGA_HW_RGA2,
-						      &profile);
+		rga2_ret = rk_rga2_engine.validate(task, &profile);
 	if (rga3_ret && rga2_ret) {
 		ret = rga3_ret != -EOPNOTSUPP ? rga3_ret : rga2_ret;
 		/*

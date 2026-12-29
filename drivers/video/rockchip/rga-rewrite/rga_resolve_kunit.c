@@ -624,7 +624,7 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 		.task_count = 1,
 		.import_count = 2,
 	};
-	u32 type_mask;
+	u32 engines;
 
 	fixture = kunit_kcalloc(test, 4, sizeof(*fixture), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, fixture);
@@ -670,8 +670,8 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	task_imports.dst.yrgb = dst;
 	task_imports.pat.yrgb = NULL;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
-	KUNIT_EXPECT_NE(test, type_mask, 0U);
+			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+	KUNIT_EXPECT_NE(test, engines, 0U);
 
 	task_imports.pat.yrgb = pat;
 	task.bsfilter_flag = 1;
@@ -682,8 +682,8 @@ static void rk_rga_zero_iova_import_binding_kunit(struct kunit *test)
 	task.bg_global_alpha = 0xff;
 	job.import_count = 3;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_kunit_task_type_mask(&job, 0, &type_mask), 0);
-	KUNIT_EXPECT_TRUE(test, type_mask & RK_RGA_HW_TYPE_MASK_RGA3);
+			rk_rga_kunit_task_engines(&job, 0, &engines), 0);
+	KUNIT_EXPECT_TRUE(test, engines & RK_RGA_CORE_RGA3_MASK);
 }
 
 static void rk_rga_task_import_alias_kunit(struct kunit *test)

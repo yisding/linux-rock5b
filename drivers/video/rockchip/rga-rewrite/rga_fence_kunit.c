@@ -89,7 +89,7 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 	refcount_inc(&dst_import->refs);
 
 	hw->rga = session->rga;
-	hw->type = RK_RGA_HW_RGA3;
+	hw->engine = &rk_rga3_engine;
 	hw->core_mask = BIT(0);
 	list_add_tail(&hw->node, &session->rga->hw_list);
 	rk_rga_session_link(session);
@@ -152,7 +152,7 @@ static void
 rk_rga_incompatible_hw_pending_acquire_kunit(struct kunit *test)
 {
 	struct rk_rga_hw rga3 = {
-		.type = RK_RGA_HW_RGA3,
+		.engine = &rk_rga3_engine,
 		.core_mask = BIT(0),
 	};
 	struct rk_rga_session *session;

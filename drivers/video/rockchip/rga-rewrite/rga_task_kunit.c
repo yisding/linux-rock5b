@@ -18,7 +18,7 @@ static void rk_rga2_transform_expect(struct kunit *test, u8 rotate_mode,
 	struct rga_img_info_t dst = rk_rga_canvas_dst(&task);
 	struct rk_rga_transform transform;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&task, RK_RGA_HW_RGA2,
+	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&task, RK_RGA_MIRROR_ONCE,
 						      &transform), 0);
 	KUNIT_EXPECT_EQ(test, transform.turns, rot);
 	KUNIT_EXPECT_EQ(test, transform.mirror, mir);
@@ -61,7 +61,7 @@ static void rk_rga2_decode_transform_kunit(struct kunit *test)
 	rk_rga2_transform_expect(test, 1 | (2 << 4), -65536, 0, 3, 1,
 				 false, true, 480, 640);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&bad, RK_RGA_HW_RGA2,
+	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&bad, RK_RGA_MIRROR_ONCE,
 						      &transform), 0);
 	KUNIT_EXPECT_EQ(test, transform.turns, 0);
 	KUNIT_EXPECT_EQ(test, transform.mirror, 0);
@@ -69,7 +69,7 @@ static void rk_rga2_decode_transform_kunit(struct kunit *test)
 	bad.sina = 0;
 	bad.cosa = 65536;
 	bad.src.rotate_mode = 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&bad, RK_RGA_HW_RGA2,
+	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&bad, RK_RGA_MIRROR_ONCE,
 						      &transform), -EOPNOTSUPP);
 }
 
@@ -84,7 +84,7 @@ static void rk_rga3_transform_expect(struct kunit *test, u8 rotate_mode,
 	};
 	struct rk_rga_transform transform;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&task, RK_RGA_HW_RGA3,
+	KUNIT_EXPECT_EQ(test, rk_rga_decode_transform(&task, RK_RGA_MIRROR_CANCEL,
 						      &transform), 0);
 	KUNIT_EXPECT_EQ(test, transform.rot_90, rot_90);
 	KUNIT_EXPECT_EQ(test, transform.x_mirror, x_mirror);

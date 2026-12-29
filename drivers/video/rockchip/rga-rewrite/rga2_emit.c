@@ -377,8 +377,8 @@ VISIBLE_IF_KUNIT u32 rk_rga2_pack_nn_quantize(__s16 r, __s16 g, __s16 b)
 	       (((u32)b & RK_RGA2_NN_QUANTIZE_MASK) << 20);
 }
 
-void rk_rga2_emit_color_palette(struct rk_rga_job *job,
-				const struct rk_rga_task_plan *plan)
+static void rk_rga2_emit_color_palette(struct rk_rga_job *job,
+				       const struct rk_rga_task_plan *plan)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga2_palette_profile *profile =
@@ -415,8 +415,8 @@ void rk_rga2_emit_color_palette(struct rk_rga_job *job,
 			 NULL, NULL, RK_RGA2_FEATURE_NONE, &no_transform);
 }
 
-void rk_rga2_emit_update_palette(struct rk_rga_job *job,
-				 const struct rk_rga_task_plan *plan)
+static void rk_rga2_emit_update_palette(struct rk_rga_job *job,
+					const struct rk_rga_task_plan *plan)
 {
 	const struct rga_req *task = &plan->req;
 
@@ -597,8 +597,8 @@ static void rk_rga2_emit_osd(struct rk_rga_job *job,
 	}
 }
 
-void rk_rga2_emit_simple_bitblt(struct rk_rga_job *job,
-				const struct rk_rga_task_plan *plan)
+static void rk_rga2_emit_simple_bitblt(struct rk_rga_job *job,
+				       const struct rk_rga_task_plan *plan)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga2_bitblt_profile *profile =
@@ -695,8 +695,8 @@ static u32 rk_rga2_pack_gr(__s16 x, __s16 y)
 	return (u16)x | ((u32)(u16)y << 16);
 }
 
-void rk_rga2_emit_color_fill(struct rk_rga_job *job,
-			     const struct rk_rga_task_plan *plan)
+static void rk_rga2_emit_color_fill(struct rk_rga_job *job,
+				    const struct rk_rga_task_plan *plan)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga2_fill_profile *profile =
@@ -730,17 +730,17 @@ void rk_rga2_emit_color_fill(struct rk_rga_job *job,
 	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);
 }
 
-void rk_rga2_emit_mmu(struct rk_rga_job *job)
+VISIBLE_IF_KUNIT void rk_rga2_emit_mmu(struct rk_rga_job *job,
+				       const struct rk_rga_task_plan *plan)
 {
 	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
-	const struct rk_rga_task_plan *plan = rk_rga_task_exec_plan(exec);
 	struct rk_rga2_mmu_table *src0;
 	struct rk_rga2_mmu_table *src1;
 	struct rk_rga2_mmu_table *dst;
 	struct rk_rga2_mmu_table *els;
 	u32 ctrl = 0;
 
-	if (!exec->rga2_mmu || !plan)
+	if (!exec->rga2_mmu)
 		return;
 	src0 = &exec->rga2_mmu[RK_RGA2_MMU_SRC0];
 	src1 = &exec->rga2_mmu[RK_RGA2_MMU_SRC1];
@@ -772,4 +772,22 @@ void rk_rga2_emit_mmu(struct rk_rga_job *job)
 			 dst->vaddr ? lower_32_bits(dst->dma) >> 4 : 0);
 	rk_rga_cmd_write(job, RK_RGA2_MMU_ELS_BASE_OFFSET,
 			 els->vaddr ? lower_32_bits(els->dma) >> 4 : 0);
+}
+
+void rk_rga2_emit(struct rk_rga_job *job, const struct rk_rga_task_plan *plan)
+{
+	switch (plan->req.render_mode) {
+	case RK_RGA_RENDER_BITBLT:
+		rk_rga2_emit_simple_bitblt(job, plan);
+		break;
+	case RK_RGA_RENDER_COLOR_FILL:
+		rk_rga2_emit_color_fill(job, plan);
+		break;
+	case RK_RGA_RENDER_COLOR_PALETTE:
+		rk_rga2_emit_color_palette(job, plan);
+		break;
+	default:
+		rk_rga2_emit_update_palette(job, plan);
+	}
+	rk_rga2_emit_mmu(job, plan);
 }

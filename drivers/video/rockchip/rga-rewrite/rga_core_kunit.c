@@ -3,11 +3,11 @@
 
 static void rk_rga_iommu_refresh_kunit(struct kunit *test)
 {
-	static const struct rk_rga_hw_match match = { .name = "kunit" };
+	static const struct rk_rga_engine engine = { .name = "kunit" };
 	struct rk_rga_service *rga;
 	struct iommu_domain domain = {};
 	struct rk_rga_hw hw = {
-		.match = &match,
+		.engine = &engine,
 	};
 
 	rga = rk_rga_kunit_alloc_service(test);

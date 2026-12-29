@@ -2,11 +2,33 @@
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 
-static void
-__rk_rga_task_exec_release_mappings(struct rk_rga_task_exec *exec)
+/*
+ * Retire every selected-core mapping while the core -- and therefore its
+ * shared IOMMU power domain -- is still powered. Callers must have stopped the
+ * engine first. DMA-BUF unmap may perform bounce-buffer copyback, and USERPTR
+ * copyback must likewise finish before completion is published.
+ */
+void rk_rga_task_exec_release_mappings_powered(
+	struct rk_rga_task_exec *exec, struct rk_rga_hw *hw)
 {
+	unsigned long flags;
+	bool powered;
+
+	lockdep_assert_held(&hw->run_lock);
+	WARN_ON_ONCE(exec->hw != hw);
+	spin_lock_irqsave(&hw->job_lock, flags);
+	powered = hw->regs_live_count;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+	WARN_ON_ONCE(!powered);
+
+	if (exec->userptr_device_owned) {
+		rk_rga_task_exec_sync_userptr_for_cpu(exec, hw->dev);
+		exec->userptr_device_owned = false;
+	}
+
 	/* RGA2 page-table entries refer to the job mappings released below. */
-	rk_rga_task_exec_release_rga2_mmu(exec);
+	if (hw->engine->unmap)
+		hw->engine->unmap(hw, exec);
 
 	for (u32 i = 0; i < exec->mapping_count; i++) {
 		struct rk_rga_job_mapping *mapping = &exec->mappings[i];
@@ -36,33 +58,6 @@ __rk_rga_task_exec_release_mappings(struct rk_rga_task_exec *exec)
 	kfree(exec->mappings);
 	exec->mappings = NULL;
 	exec->mapping_count = 0;
-}
-
-/*
- * Retire every selected-core mapping while the core -- and therefore its
- * shared IOMMU power domain -- is still powered. Callers must have stopped the
- * engine first. DMA-BUF unmap may perform bounce-buffer copyback, and USERPTR
- * copyback must likewise finish before completion is published.
- */
-void rk_rga_task_exec_release_mappings_powered(
-	struct rk_rga_task_exec *exec, struct rk_rga_hw *hw)
-{
-	unsigned long flags;
-	bool powered;
-
-	lockdep_assert_held(&hw->run_lock);
-	WARN_ON_ONCE(exec->hw != hw);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	powered = hw->regs_live_count;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	WARN_ON_ONCE(!powered);
-
-	if (exec->userptr_device_owned) {
-		rk_rga_task_exec_sync_userptr_for_cpu(exec, hw->dev);
-		exec->userptr_device_owned = false;
-	}
-
-	__rk_rga_task_exec_release_mappings(exec);
 }
 
 /*
@@ -142,16 +137,16 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		bool iommu_mapped;
 		bool rga2_mmu;
 
-		if (hw->type == RK_RGA_HW_RGA2)
+		if (hw->engine->scattered)
 			atomic_inc(&job->rga->userptr_rga2_map_attempt_count);
 		ret = rk_rga_map_userptr_sgt(import, dev, dma_dir, &sgt,
 					     &view,
 					     &mapped_iova, &domain,
 					     &iova_size, &iommu_mapped,
-					     hw->type == RK_RGA_HW_RGA2,
+					     hw->engine->scattered,
 					     &rga2_mmu);
 		if (ret) {
-			if (hw->type == RK_RGA_HW_RGA2) {
+			if (hw->engine->scattered) {
 				if (ret == -EIO)
 					rk_rga_job_exclude_rga2(job);
 				atomic_inc(&job->rga->userptr_rga2_map_failure_count);
@@ -159,7 +154,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 			rk_rga_hw_put(hw);
 			return ret;
 		}
-		if (hw->type == RK_RGA_HW_RGA2 && rga2_mmu)
+		if (hw->engine->scattered && rga2_mmu)
 			atomic_inc(&job->rga->userptr_rga2_mmu_mapping_count);
 
 		exec->mappings[exec->mapping_count] = (struct rk_rga_job_mapping) {
@@ -192,7 +187,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 	sgt = dma_buf_map_attachment_unlocked(attach, dma_dir);
 	if (IS_ERR(sgt)) {
 		ret = PTR_ERR(sgt);
-		if (hw->type == RK_RGA_HW_RGA2 && ret == -EIO) {
+		if (hw->engine->scattered && ret == -EIO) {
 			rk_rga_job_exclude_rga2(job);
 			atomic_inc(&job->rga->dmabuf_rga2_map_failure_count);
 		}
@@ -208,8 +203,8 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 	 * not leave a misleading "reject dma-buf remap" line in dmesg.
 	 */
 	ret = rk_rga_check_dma_sgt(sgt, "dma-buf remap", import->size, iova,
-				   hw->type != RK_RGA_HW_RGA2);
-	if (ret && hw->type == RK_RGA_HW_RGA2 &&
+				   !hw->engine->scattered);
+	if (ret && hw->engine->scattered &&
 	    (ret == -EOPNOTSUPP || ret == -EOVERFLOW) &&
 	    !rk_rga_check_dma_sgt_coverage(sgt, import->size, iova)) {
 		/*
@@ -222,7 +217,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		ret = 0;
 	}
 	if (ret) {
-		if (hw->type == RK_RGA_HW_RGA2)
+		if (hw->engine->scattered)
 			rk_rga_check_dma_sgt(sgt, "dma-buf remap",
 					     import->size, iova, true);
 		dma_buf_unmap_attachment_unlocked(attach, sgt,
@@ -303,7 +298,7 @@ rk_rga_job_find_mapping(struct rk_rga_job *job,
 static int rk_rga_check_mapped_base(struct rk_rga_job *job,
 				    const struct rk_rga_hw *hw, dma_addr_t iova)
 {
-	if (hw->type != RK_RGA_HW_RGA3 || IS_ALIGNED(iova, RK_RGA3_BASE_ALIGN))
+	if (IS_ALIGNED(iova, hw->engine->base_align))
 		return 0;
 	atomic_inc(&job->rga->misaligned_base_reject_count);
 	return -EINVAL;
@@ -315,6 +310,7 @@ VISIBLE_IF_KUNIT int rk_rga_job_rebase_img_to_hw(struct rk_rga_job *job,
 						 struct rk_rga_hw *hw,
 						 enum rk_rga2_mmu_channel channel)
 {
+	const struct rk_rga_engine *engine = hw->engine;
 	struct rk_rga_img_layout layout;
 	dma_addr_t iova;
 	int ret;
@@ -337,14 +333,14 @@ VISIBLE_IF_KUNIT int rk_rga_job_rebase_img_to_hw(struct rk_rga_job *job,
 			return -EINVAL;
 		img->uv_addr = img->yrgb_addr;
 		img->v_addr = 0;
-		goto prepare_mmu;
+		goto map_image;
 	}
 	if (!layout.uv_size) {
 		if (img_imports->uv || img_imports->v)
 			return -EINVAL;
 		img->uv_addr = 0;
 		img->v_addr = 0;
-		goto prepare_mmu;
+		goto map_image;
 	}
 	if (!img_imports->uv)
 		return -EINVAL;
@@ -393,19 +389,18 @@ VISIBLE_IF_KUNIT int rk_rga_job_rebase_img_to_hw(struct rk_rga_job *job,
 		img->v_addr = 0;
 	}
 
-prepare_mmu:
-	if (hw->type != RK_RGA_HW_RGA2)
+map_image:
+	if (engine->map_image) {
+		ret = engine->map_image(job, img, img_imports, &layout, hw,
+					channel);
+		if (ret)
+			return ret;
+	}
+	if (!engine->check_bases)
 		return 0;
 
-	ret = rk_rga2_prepare_img_mmu(job, img, img_imports, &layout, hw,
-				      channel);
-	if (ret && rk_rga2_img_uses_userptr_mmu(job, img_imports, hw))
-		atomic_inc(&job->rga->userptr_rga2_mmu_prepare_failure_count);
-	if (ret)
-		return ret;
-
 	/* The plane addresses are final here, RGA2 MMU offsets included. */
-	ret = rk_rga2_check_img_base_align(img, channel == RK_RGA2_MMU_DST);
+	ret = engine->check_bases(img, channel == RK_RGA2_MMU_DST);
 	if (ret)
 		atomic_inc(&job->rga->misaligned_base_reject_count);
 

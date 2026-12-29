@@ -12,15 +12,6 @@ struct rk_rga_session;
 
 #define RK_RGA_MAX_BYTE_STRIDE			32768
 
-enum rk_rga_hw_type {
-	RK_RGA_HW_RGA2 = 2,
-	RK_RGA_HW_RGA3 = 3,
-};
-#define RK_RGA_HW_TYPE_MASK_RGA2	BIT(RK_RGA_HW_RGA2)
-#define RK_RGA_HW_TYPE_MASK_RGA3	BIT(RK_RGA_HW_RGA3)
-#define RK_RGA_HW_TYPE_MASK_ALL		(RK_RGA_HW_TYPE_MASK_RGA2 | \
-					 RK_RGA_HW_TYPE_MASK_RGA3)
-
 enum rk_rga2_mmu_channel {
 	RK_RGA2_MMU_SRC0,
 	RK_RGA2_MMU_SRC1,
@@ -68,6 +59,15 @@ enum rk_rga_alpha_blend_mode {
 	RK_RGA_ALPHA_BLEND_CLEAR,
 };
 
+/*
+ * What two mirrors of the same axis make in the vendor driver, which has it
+ * different per engine.  im2d never sends two.
+ */
+enum rk_rga_mirror_rule {
+	RK_RGA_MIRROR_ONCE,	/* RGA2: one mirror */
+	RK_RGA_MIRROR_CANCEL,	/* RGA3: none */
+};
+
 struct rk_rga_transform {
 	u8 turns;	/* clockwise quarter turns */
 	u8 mirror;	/* before the turn: BIT(0) x, BIT(1) y */
@@ -113,7 +113,7 @@ bool rk_rga_img_has_addr(const struct rga_img_info_t *img);
 bool rk_rga_format_is_565(u32 format);
 u16 rk_rga_feature_flags(const struct rga_req *task);
 int rk_rga_decode_transform(const struct rga_req *task,
-			    enum rk_rga_hw_type hw_type,
+			    enum rk_rga_mirror_rule rule,
 			    struct rk_rga_transform *transform);
 bool rk_rga_img_rects_disjoint(const struct rga_img_info_t *a,
 			       const struct rga_img_info_t *b);

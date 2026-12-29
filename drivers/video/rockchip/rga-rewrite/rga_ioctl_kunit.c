@@ -510,7 +510,7 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 	rk_rga_kunit_add_imports(test, &session, 11, &src_import,
 				 12, &dst_import);
 
-	hw->type = RK_RGA_HW_RGA3;
+	hw->engine = &rk_rga3_engine;
 	hw->core_mask = BIT(0);
 	rk_rga_job_init(active);
 	active->current_exec->generation = 1;
@@ -727,20 +727,6 @@ static void rk_rga_request_submit_async_acquire_kunit(struct kunit *test)
 static void rk_rga_version_queries_kunit(struct kunit *test)
 {
 	struct rk_rga_service *rga;
-	const struct rk_rga_hw_match rga3_match = {
-		.type = RK_RGA_HW_RGA3,
-		.name = "rga3",
-		.version_major = 3,
-		.version_minor = 0,
-		.version_revision = 0x76831,
-	};
-	const struct rk_rga_hw_match rga2_match = {
-		.type = RK_RGA_HW_RGA2,
-		.name = "rga2",
-		.version_major = 3,
-		.version_minor = 2,
-		.version_revision = 0x63318,
-	};
 	struct rk_rga_hw *rga3;
 	struct rk_rga_hw *rga2;
 	struct rga_hw_versions_t hw_versions = {};
@@ -766,18 +752,10 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, rga);
 	rga3 = rk_rga_kunit_alloc_hw(test);
 	rga2 = rk_rga_kunit_alloc_hw(test);
-	rga3->type = RK_RGA_HW_RGA3;
-	rga3->match = &rga3_match;
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_validate_hw_version(&rga3_match, 0x30076831,
-						   &rga3->version), 0);
-	rga3->rga = rga;
-	rga2->type = RK_RGA_HW_RGA2;
-	rga2->match = &rga2_match;
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_validate_hw_version(&rga2_match, 0x03263318,
-						   &rga2->version), 0);
-	rga2->rga = rga;
+	rga3->core_mask = BIT(0);
+	rga3->version = (struct rga_version_t){ 3, 0, 0x76831, "3.0.76831" };
+	rga2->core_mask = BIT(2);
+	rga2->version = (struct rga_version_t){ 3, 2, 0x63318, "3.2.63318" };
 	list_add_tail(&rga3->node, &rga->hw_list);
 	list_add_tail(&rga2->node, &rga->hw_list);
 
