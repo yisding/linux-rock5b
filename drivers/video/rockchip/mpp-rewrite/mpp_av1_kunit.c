@@ -6,6 +6,7 @@
 #include "mpp_av1_afbc.h"
 #include "mpp_av1_regs.h"
 #include "mpp_fixtures_kunit.h"
+#include "mpp_run.h"
 
 static void rk_mpp_av1_afbc_config_kunit(struct kunit *test)
 {
@@ -244,9 +245,97 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 			1);
 }
 
+/* The compressor refuses a frame, and then nobody knows what the core does. */
+static void rk_mpp_av1_failed_start_kunit(struct kunit *test)
+{
+	static const u32 sizes[] = {
+		RK_MPP_AV1_VCD_MIN_REG_SIZE, RK_MPP_AV1_CACHE_MIN_REG_SIZE,
+		RK_MPP_AV1_AFBC_MIN_REG_SIZE,
+	};
+	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test,
+				rk_mpp_kunit_alloc_session(test, srv), hw);
+	struct rk_mpp_job *next = rk_mpp_kunit_alloc_job(test, job->session, hw);
+	/* As if switching the group to its empty domain had just worked. */
+	struct rk_mpp_dma_group group = { .isolated = true };
+	struct dma_buf dmabuf = { .size = SZ_8M };
+	struct rk_mpp_import import = { .dmabuf = &dmabuf, .iova = 0x80000000 };
+	struct rk_mpp_reg_binding binding = {
+		.index = RK_MPP_AV1_AFBC_OUTPUT_WORD,
+		.import = &import,
+	};
+	u32 *words;
+	void *regs;
+	u32 i;
+
+	hw->srv = srv;
+	hw->admit.online = true;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_av1_core);
+	rk_mpp_kunit_add_power(test, hw, "mpp-av1");
+	rk_mpp_kunit_add_reset(trace, hw);
+	KUNIT_ASSERT_EQ(test, hw->ops->init(hw), 0);
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		regs = kunit_kzalloc(test, sizes[i], GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, regs);
+		hw->regs[i] = (void __iomem *)regs;
+		hw->reg_size[i] = sizes[i];
+	}
+	/* A status that does not go away. */
+	writel(BIT(0), hw->regs[RK_MPP_AV1_AFBC_REGION] +
+	       RK_MPP_AV1_AFBC_ACKNOWLEDGE);
+
+	words = kunit_kcalloc(test, 512, sizeof(*words), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, words);
+	words[RK_MPP_AV1_PP_CONFIG_WORD] = RK_MPP_AV1_PP_TILE_16X16;
+	words[RK_MPP_AV1_DIMENSIONS_WORD] = (240U << 19) | (135U << 6);
+	words[RK_MPP_AV1_AFBC_OUTPUT_WORD] = lower_32_bits(import.iova);
+	job->client_type = RK_MPP_DEVICE_AV1DEC;
+	job->reg_image.regs = words;
+	job->reg_image.reg_words = 512;
+	job->reg_image.reg_bytes = 512 * sizeof(*words);
+	job->reg_image.bindings = &binding;
+	job->reg_image.binding_count = 1;
+	next->client_type = job->client_type;
+	next->reg_image = job->reg_image;
+
+	/*
+	 * The core cannot be cut off from memory.  So the job is as good as
+	 * started: it stays, and nobody may complete it.
+	 */
+	rk_mpp_hw_get(hw);
+	KUNIT_EXPECT_EQ(test, hw->ops->submit(job), 0);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
+
+	/* Remove tries again, and now it works. */
+	hw->iommu.group = &group;
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_abort_active(hw, -ENODEV,
+						     RK_MPP_END_REMOVE), 0);
+	KUNIT_EXPECT_EQ(test, job->result, -ENODEV);
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+
+	/* If it works at once, the job has just failed to start. */
+	hw->admit.failed = false;
+	hw->power.terminally_stopped = false;
+	hw->power.terminally_drained = false;
+	rk_mpp_kunit_restart_trace(trace, U32_MAX);
+	KUNIT_EXPECT_EQ(test, hw->ops->submit(next), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+	KUNIT_EXPECT_TRUE(test, hw->power.terminally_stopped);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_EQ(test, hw->io.count, 0U);
+	KUNIT_EXPECT_EQ(test, refcount_read(&next->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 1);
+	hw->iommu.group = NULL;
+}
+
 static struct kunit_case rk_mpp_av1_test_cases[] = {
 	KUNIT_CASE(rk_mpp_av1_afbc_config_kunit),
 	KUNIT_CASE(rk_mpp_av1_afbc_status_observation_kunit),
+	KUNIT_CASE(rk_mpp_av1_failed_start_kunit),
 	{}
 };
 

@@ -3,6 +3,8 @@
 
 #include "mpp.h"
 #include "mpp_fixtures_kunit.h"
+#include "mpp_power.h"
+#include "mpp_rkvenc2.h"
 #include "mpp_rkvenc2_dchs.h"
 #include "mpp_rkvenc2_regs.h"
 #include "mpp_run.h"
@@ -246,9 +248,64 @@ static void rk_mpp_rkvenc2_dchs_independent_cores_kunit(struct kunit *test)
 	}
 }
 
+/* A job that got a channel and then fails to start gives everything back. */
+static void rk_mpp_rkvenc2_start_failure_kunit(struct kunit *test)
+{
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_hw *ccu = rk_mpp_kunit_alloc_hw(test, true);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session, hw);
+	struct device_node *node;
+	void *regs;
+	u32 i;
+
+	node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	/* Unregistering the device prints its node, so make it a complete one. */
+	of_node_init(node);
+	node->full_name = "ccu";
+	ccu->dev = rk_mpp_kunit_device(test, "mpp-enc-ccu");
+	ccu->dev->of_node = node;
+	ccu->admit.online = true;
+	list_add_tail(&ccu->admit.link, &srv->hw_list);
+
+	hw->srv = srv;
+	hw->ccu_node = node;
+	hw->admit.online = true;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvenc2_core);
+	rk_mpp_kunit_add_power(test, hw, "mpp-enc-core");
+	KUNIT_ASSERT_EQ(test, hw->ops->init(hw), 0);
+	regs = kunit_kzalloc(test, hw->match->min_reg_size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	hw->regs[0] = (void __iomem *)regs;
+	hw->reg_size[0] = hw->match->min_reg_size;
+
+	job->client_type = RK_MPP_DEVICE_RKVENC;
+	job->reg_image.reg_words = RK_MPP_RKVENC_DCHS_WORD + 1;
+	job->reg_image.regs = kunit_kcalloc(test, job->reg_image.reg_words,
+					    sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job->reg_image.regs);
+
+	/*
+	 * The core has no clock that could time its watchdog.  A channel that
+	 * stays taken would turn the second error into -EBUSY.
+	 */
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, hw->ops->submit(job), -ENODEV);
+		KUNIT_EXPECT_FALSE(test, job->rkvenc2.dchs_active);
+		KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[0].job, NULL);
+		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+		KUNIT_EXPECT_EQ(test, hw->io.count, 0U);
+		KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+		KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 1);
+	}
+}
+
 static struct kunit_case rk_mpp_rkvenc2_dchs_test_cases[] = {
 	KUNIT_CASE(rk_mpp_rkvenc2_dchs_remap_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc2_dchs_independent_cores_kunit),
+	KUNIT_CASE(rk_mpp_rkvenc2_start_failure_kunit),
 	{}
 };
 
