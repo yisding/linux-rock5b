@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef __MPP_SLOT_H__
+#define __MPP_SLOT_H__
+
+#include "mpp.h"
+
+/**
+ * struct rk_mpp_slot - the one job that a core can run, and its watchers
+ * @hw: the core
+ * @lock: guards everything but the two works.  Interrupt handlers take it.
+ * @active: the attempt on the core; empty while the core is idle or its job is
+ *	    being ended
+ * @timeout: the attempt that @timeout_work watches
+ * @last_generation: number of the last attempt.  Every attempt gets a new one,
+ *		     so that an event that comes late cannot hit its successor.
+ * @fault_pending: an IOMMU fault waits for @fault_work; nothing may start
+ * @fault_generation: the attempt it hit, or 0 if the core was idle
+ * @timeout_work: the watchdog
+ * @fault_work: deals with an IOMMU fault
+ *
+ * This belongs to mpp_run.c; other files use the functions in mpp_run.h.
+ */
+struct rk_mpp_slot {
+	struct rk_mpp_hw *hw;
+	spinlock_t lock;
+	struct rk_mpp_activation_ref active;
+	struct rk_mpp_activation_ref timeout;
+	u64 last_generation;
+	bool fault_pending;
+	u64 fault_generation;
+	struct delayed_work timeout_work;
+	struct work_struct fault_work;
+};
+
+#endif /* __MPP_SLOT_H__ */

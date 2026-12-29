@@ -183,25 +183,13 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 	if (!mutex_trylock(&srv->hw_lock))
 		return -EBUSY;
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
-		u32 active_session = 0;
-		u32 active_job = 0;
-		u32 active_client = RK_MPP_DEVICE_BUTT;
-		u32 irq_status;
-		u64 active_start_ns = 0;
-		u64 active_ms;
+		struct rk_mpp_hw_activity activity;
+		u64 active_ms = 0;
 
-		spin_lock_irqsave(&hw->lock, flags);
-		job = rk_mpp_hw_active_job_locked(hw);
-		if (job) {
-			active_session = job->session->id;
-			active_job = job->id;
-			active_client = job->client_type;
-			active_start_ns = rk_mpp_job_resources(job)->hw_start_ns;
-		}
-		irq_status = hw->io.irq_status;
-		spin_unlock_irqrestore(&hw->lock, flags);
-		active_ms = active_start_ns && snapshot_ns >= active_start_ns ?
-			(snapshot_ns - active_start_ns) / NSEC_PER_MSEC : 0;
+		rk_mpp_hw_get_activity(hw, &activity);
+		if (activity.start_ns && snapshot_ns >= activity.start_ns)
+			active_ms = (snapshot_ns - activity.start_ns) /
+				    NSEC_PER_MSEC;
 
 		seq_printf(s, "%s %s %d %u %u %u %d %d %#x %u %u %u %llu %s\n",
 			   dev_name(hw->dev), hw->match->name, hw->core_id,
@@ -209,8 +197,9 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 			   READ_ONCE(hw->admit.failed),
 			   pm_runtime_active(hw->dev),
 			   refcount_read(&hw->admit.refs),
-			   atomic_read(&hw->admit.queued), irq_status,
-			   active_session, active_job, active_client, active_ms,
+			   atomic_read(&hw->admit.queued), activity.irq_status,
+			   activity.session_id, activity.job_id,
+			   activity.client_type, active_ms,
 			   hw->ccu_mode ?: "none");
 	}
 

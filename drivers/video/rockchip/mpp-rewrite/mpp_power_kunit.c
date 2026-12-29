@@ -5,6 +5,7 @@
 #include "mpp_fixtures_kunit.h"
 #include "mpp_power.h"
 #include "mpp_run.h"
+#include "mpp_slot.h"
 
 static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
 {
@@ -23,7 +24,7 @@ static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
 	job->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	job->current_activation->generation = 7;
 	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_get(&hw->active_ref,
+			  rk_mpp_activation_ref_get(&hw->slot->active,
 						    job->current_activation));
 
 	KUNIT_ASSERT_EQ(test, rk_mpp_hw_open_window(hw, 7), 0);
@@ -63,9 +64,9 @@ static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, lease.register_epoch, 3ULL);
 	KUNIT_EXPECT_EQ(test, lease.register_generation, 0ULL);
 	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
-	spin_lock_irqsave(&hw->lock, flags);
-	moved = rk_mpp_activation_ref_move(&active_ref, &hw->active_ref);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
+	moved = rk_mpp_activation_ref_move(&active_ref, &hw->slot->active);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	KUNIT_ASSERT_TRUE(test, moved);
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_ref_put(&active_ref));
 }

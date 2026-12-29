@@ -4,6 +4,23 @@
 
 #include "mpp.h"
 
+/**
+ * struct rk_mpp_hw_activity - what a core is doing, for people to read
+ * @session_id: session of the running job; 0 without one
+ * @job_id: its number in the session
+ * @client_type: its kind, RK_MPP_DEVICE_BUTT without a job
+ * @start_ns: when it started
+ * @irq_status: interrupt status that nobody has handled yet
+ */
+struct rk_mpp_hw_activity {
+	u32 session_id;
+	u32 job_id;
+	u32 client_type;
+	u32 irq_status;
+	u64 start_ns;
+};
+
+int rk_mpp_hw_alloc_slot(struct rk_mpp_hw *hw);
 struct rk_mpp_activation *
 rk_mpp_hw_active_activation_locked(const struct rk_mpp_hw *hw);
 struct rk_mpp_job *
@@ -21,6 +38,8 @@ u64
 rk_mpp_activation_install_locked(struct rk_mpp_hw *hw,
 				 struct rk_mpp_activation *activation);
 bool rk_mpp_hw_is_idle(struct rk_mpp_hw *hw);
+void rk_mpp_hw_get_activity(struct rk_mpp_hw *hw,
+			    struct rk_mpp_hw_activity *activity);
 bool
 rk_mpp_activation_ref_empty(const struct rk_mpp_activation_ref *ref);
 bool
@@ -104,7 +123,8 @@ bool rk_mpp_hw_take_active_if(struct rk_mpp_hw *hw,
 			      struct rk_mpp_activation_claim_token *token);
 void rk_mpp_hw_disarm_watchdog(struct rk_mpp_hw *hw);
 void rk_mpp_hw_disarm_watchdog_sync(struct rk_mpp_hw *hw);
-bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw);
+void rk_mpp_hw_report_iommu_fault(struct rk_mpp_hw *hw);
+void rk_mpp_hw_flush_iommu_fault(struct rk_mpp_hw *hw);
 bool
 rk_mpp_hw_active_job_is(struct rk_mpp_hw *hw, const struct rk_mpp_job *match);
 struct rk_mpp_hw *
@@ -115,8 +135,6 @@ bool rk_mpp_hw_abort_job(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
 			 int result, bool queue_owner);
 void rk_mpp_hw_arm_watchdog(struct rk_mpp_hw *hw);
 int rk_mpp_hw_start(struct rk_mpp_hw *hw, u64 generation, u32 value, u32 reg);
-void rk_mpp_hw_timeout_work(struct work_struct *work);
-void rk_mpp_hw_iommu_fault_work(struct work_struct *work);
 int rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,
 			   enum rk_mpp_end_reason reason);
 int
@@ -127,6 +145,8 @@ rk_mpp_hw_abort_active_recovery_locked(struct rk_mpp_hw *hw,
 				       const struct rk_mpp_cluster_recovery_result *group);
 
 #if IS_ENABLED(CONFIG_KUNIT)
+void rk_mpp_slot_init(struct rk_mpp_hw *hw, struct rk_mpp_slot *slot);
+bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw);
 bool
 rk_mpp_activation_storage_released(const struct rk_mpp_activation *activation);
 u64 rk_mpp_hw_install_active_locked(struct rk_mpp_hw *hw,

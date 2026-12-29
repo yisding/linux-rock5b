@@ -24,6 +24,7 @@
 #include "mpp_rkvdec2_regs.h"
 #include "mpp_run.h"
 #include "mpp_sched.h"
+#include "mpp_slot.h"
 #include "mpp_topology.h"
 
 /*
@@ -747,12 +748,12 @@ rk_mpp_hw_active_retry_matches_locked(struct rk_mpp_hw *hw,
 				      struct rk_mpp_activation *old)
 {
 	lockdep_assert_held(&job->session->lock);
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 
 	return old && old == READ_ONCE(job->current_activation) &&
-	       rk_mpp_activation_ref_valid(&hw->active_ref) &&
-	       old == hw->active_ref.activation &&
-	       old->generation == hw->active_ref.generation &&
+	       rk_mpp_activation_ref_valid(&hw->slot->active) &&
+	       old == hw->slot->active.activation &&
+	       old->generation == hw->slot->active.generation &&
 	       old->job == job && old->selected_hw == hw && old->generation &&
 	       old->slot_state == RK_MPP_ACTIVATION_SLOTTED &&
 	       old->transition_reason == RK_MPP_END_NONE;
@@ -768,9 +769,9 @@ VISIBLE_IF_KUNIT bool rk_mpp_hw_active_retry_ready(struct rk_mpp_hw *hw,
 
 	lockdep_assert_held(&hw->run_lock);
 	mutex_lock(&session->lock);
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	ready = rk_mpp_hw_active_retry_matches_locked(hw, job, old);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	mutex_unlock(&session->lock);
 
 	return ready;
@@ -802,7 +803,7 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 	 * so they observe either the complete predecessor or successor record.
 	 */
 	spin_lock_irqsave(&ccu->hard->lock, ccu_flags);
-	spin_lock(&hw->lock);
+	spin_lock(&hw->slot->lock);
 	if (!rk_mpp_hw_active_retry_matches_locked(hw, job, old) ||
 	    !successor || successor->job != job || !group || !token ||
 	    !rk_mpp_activation_ref_empty(&token->ref) || !group->quiesced ||
@@ -827,10 +828,10 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 		goto rollback_hw;
 	if (!rk_mpp_activation_ref_get(&successor_ref, successor))
 		goto rollback_install;
-	if (!rk_mpp_activation_ref_move(&token->ref, &hw->active_ref))
+	if (!rk_mpp_activation_ref_move(&token->ref, &hw->slot->active))
 		goto rollback_successor_ref;
-	if (!rk_mpp_activation_ref_move(&hw->active_ref, &successor_ref)) {
-		WARN_ON_ONCE(!rk_mpp_activation_ref_move(&hw->active_ref,
+	if (!rk_mpp_activation_ref_move(&hw->slot->active, &successor_ref)) {
+		WARN_ON_ONCE(!rk_mpp_activation_ref_move(&hw->slot->active,
 							 &token->ref));
 		goto rollback_successor_ref;
 	}
@@ -848,8 +849,8 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 	list_add_tail(&successor->job_link, &job->activations);
 	WRITE_ONCE(job->current_activation, successor);
 	rk_mpp_hw_clear_irq_record_locked(hw);
-	hw->iommu_fault_pending = false;
-	hw->iommu_fault_generation = 0;
+	hw->slot->fault_pending = false;
+	hw->slot->fault_generation = 0;
 	committed = true;
 	goto unlock;
 
@@ -866,7 +867,7 @@ rollback_hw:
 	successor->selected_hw = NULL;
 	put_hw = true;
 unlock:
-	spin_unlock(&hw->lock);
+	spin_unlock(&hw->slot->lock);
 	spin_unlock_irqrestore(&ccu->hard->lock, ccu_flags);
 unlock_session:
 	mutex_unlock(&session->lock);
@@ -887,7 +888,7 @@ rk_mpp_activation_finish_retry_locked(struct rk_mpp_hw *hw,
 	struct rk_mpp_activation *old = token ? token->ref.activation : NULL;
 	struct rk_mpp_job *job = old ? old->job : NULL;
 
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 	if (!job || !core || !rk_mpp_activation_ref_valid(&token->ref) ||
 	    old->generation != token->ref.generation ||
 	    old->selected_hw != hw || list_empty(&old->job_link) ||
@@ -932,7 +933,7 @@ rk_mpp_activation_retry_quarantine(struct rk_mpp_hw *hw,
 		lockdep_assert_held(&ccu->ccu_recovery_lock);
 
 	mutex_lock(&srv->quarantine_lock);
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	if (core && !activation->closure.core.valid) {
 		activation->closure.core.result = *core;
 		activation->closure.core.status = status;
@@ -940,7 +941,7 @@ rk_mpp_activation_retry_quarantine(struct rk_mpp_hw *hw,
 	}
 	rk_mpp_activation_quarantine_locked(srv, &token->ref,
 					    RK_MPP_END_RETRY_REPLACED);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	mutex_unlock(&srv->quarantine_lock);
 
 	rk_mpp_hw_fail(hw, error);
@@ -968,10 +969,10 @@ rk_mpp_activation_finish_retry(struct rk_mpp_hw *hw,
 	session = activation->job->session;
 	lockdep_assert_held(&hw->run_lock);
 	mutex_lock(&session->lock);
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	finished = rk_mpp_activation_finish_retry_locked(hw, token, status,
 							 core);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	if (finished)
 		finished = rk_mpp_activation_take_selected_hw_locked(activation, hw,
 								     &selected_hw);
@@ -2225,13 +2226,13 @@ rk_mpp_rkvdec2_hard_ccu_fault_owner(struct rk_mpp_hw *source,
 		    hw->group_ops != source->group_ops)
 			continue;
 
-		spin_lock_irqsave(&hw->lock, flags);
+		spin_lock_irqsave(&hw->slot->lock, flags);
 		job = rk_mpp_hw_active_job_locked(hw);
 		active = job && READ_ONCE(rk_mpp_job_resources(job)->rkvdec_ccu_started);
 		exact = active && known &&
 			lower_32_bits(rk_mpp_job_resources(job)->rkvdec_link_iova) ==
 			*descriptor;
-		spin_unlock_irqrestore(&hw->lock, flags);
+		spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 		if (!active)
 			continue;

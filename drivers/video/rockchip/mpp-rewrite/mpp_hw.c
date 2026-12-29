@@ -48,7 +48,6 @@ VISIBLE_IF_KUNIT void rk_mpp_hw_state_init(struct rk_mpp_hw *hw, bool coordinato
 	init_completion(&hw->admit.released);
 	mutex_init(&hw->run_lock);
 	mutex_init(&hw->ccu_recovery_lock);
-	spin_lock_init(&hw->lock);
 	raw_spin_lock_init(&hw->irq.aux_lock);
 	raw_spin_lock_init(&hw->io.lock);
 	if (coordinator) {
@@ -59,8 +58,6 @@ VISIBLE_IF_KUNIT void rk_mpp_hw_state_init(struct rk_mpp_hw *hw, bool coordinato
 	INIT_LIST_HEAD(&hw->iommu.fault_link);
 	INIT_LIST_HEAD(&hw->power.reset_domain_link);
 	INIT_LIST_HEAD(&hw->admit.cluster_link);
-	INIT_DELAYED_WORK(&hw->timeout_work, rk_mpp_hw_timeout_work);
-	INIT_WORK(&hw->iommu_fault_work, rk_mpp_hw_iommu_fault_work);
 }
 
 const struct of_device_id rk_mpp_hw_of_match[] = {
@@ -291,6 +288,9 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	rk_mpp_hw_state_init(hw, match->type == RK_MPP_DEVICE_BUTT);
 	if (match->ops)
 		hw->ops = match->ops;
+	ret = rk_mpp_hw_alloc_slot(hw);
+	if (ret)
+		return ret;
 
 	hw->ccu_node = of_parse_phandle(dev->of_node, "rockchip,ccu", 0);
 	if (hw->ccu_node) {
@@ -652,11 +652,19 @@ static void rk_mpp_hw_set_suspend_online(struct rk_mpp_hw *hw, bool online)
 	mutex_unlock(&srv->hw_lock);
 }
 
+/* Is a job on @hw or on its way there? */
+static bool rk_mpp_hw_has_work(struct rk_mpp_hw *hw)
+{
+	guard(mutex)(&hw->run_lock);
+
+	return !rk_mpp_hw_is_idle(hw) ||
+	       atomic_read(&hw->admit.queued) > 0 ||
+	       atomic_read(&hw->power.count) > 0;
+}
+
 static int rk_mpp_hw_suspend(struct device *dev)
 {
 	struct rk_mpp_hw *hw = dev_get_drvdata(dev);
-	unsigned long flags;
-	bool busy;
 	int ret;
 
 	if (!hw)
@@ -665,25 +673,17 @@ static int rk_mpp_hw_suspend(struct device *dev)
 	hw->sleep.was_online = READ_ONCE(hw->admit.online);
 	rk_mpp_hw_set_suspend_online(hw, false);
 
-	mutex_lock(&hw->run_lock);
-	spin_lock_irqsave(&hw->lock, flags);
-	busy = rk_mpp_hw_active_job_locked(hw) ||
-	       hw->iommu_fault_pending;
-	spin_unlock_irqrestore(&hw->lock, flags);
-	busy |= atomic_read(&hw->admit.queued) > 0;
-	busy |= atomic_read(&hw->power.count) > 0;
-	mutex_unlock(&hw->run_lock);
-	if (busy) {
+	if (rk_mpp_hw_has_work(hw)) {
 		ret = -EBUSY;
 		goto restore_online;
 	}
 
 	rk_mpp_hw_disarm_watchdog_sync(hw);
-	flush_work(&hw->iommu_fault_work);
+	rk_mpp_hw_flush_iommu_fault(hw);
 	if (hw->iommu.provider == RK_MPP_IOMMU_VSI) {
 		ret = vsi_iommu_prepare_dma(hw->dev);
 		if (ret == -EBUSY) {
-			flush_work(&hw->iommu_fault_work);
+			rk_mpp_hw_flush_iommu_fault(hw);
 			ret = vsi_iommu_prepare_dma(hw->dev);
 		}
 		if (ret)
@@ -692,22 +692,14 @@ static int rk_mpp_hw_suspend(struct device *dev)
 	ret = rk_mpp_iommu_sync_registered_handler(hw);
 	if (ret)
 		goto restore_online;
-	flush_work(&hw->iommu_fault_work);
+	rk_mpp_hw_flush_iommu_fault(hw);
 
 	/*
 	 * The device is offline, so the second check closes the interval in
 	 * which a provider callback already in flight could publish fault work
 	 * after the first idle snapshot.
 	 */
-	mutex_lock(&hw->run_lock);
-	spin_lock_irqsave(&hw->lock, flags);
-	busy = rk_mpp_hw_active_job_locked(hw) ||
-	       hw->iommu_fault_pending;
-	spin_unlock_irqrestore(&hw->lock, flags);
-	busy |= atomic_read(&hw->admit.queued) > 0;
-	busy |= atomic_read(&hw->power.count) > 0;
-	mutex_unlock(&hw->run_lock);
-	if (busy) {
+	if (rk_mpp_hw_has_work(hw)) {
 		ret = -EBUSY;
 		goto restore_online;
 	}

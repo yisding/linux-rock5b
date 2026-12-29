@@ -307,7 +307,7 @@ void rk_mpp_scheduler_work(struct work_struct *work)
 			 * An IOMMU fault that arrived after the core's last job
 			 * would refuse this one.  Let the worker clear it first.
 			 */
-			flush_work(&hw->iommu_fault_work);
+			rk_mpp_hw_flush_iommu_fault(hw);
 			ret = hw->ops->submit(job);
 		}
 

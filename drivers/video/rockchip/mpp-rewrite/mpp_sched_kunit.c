@@ -6,6 +6,7 @@
 #include "mpp_rkvenc2.h"
 #include "mpp_run.h"
 #include "mpp_sched.h"
+#include "mpp_slot.h"
 
 static void rk_mpp_scheduler_skips_recovery_failed_kunit(struct kunit *test)
 {
@@ -67,7 +68,7 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	active->current_activation->generation = 1;
 	active->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_get(&busy_hw->active_ref,
+			  rk_mpp_activation_ref_get(&busy_hw->slot->active,
 						    active->current_activation));
 	idle_hw->admit.online = true;
 
@@ -94,12 +95,12 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	 * Once job1 has started, job2 may join it on the other core: the
 	 * hardware holds job2 back where it needs rows of job1.
 	 */
-	spin_lock_irqsave(&busy_hw->lock, flags);
+	spin_lock_irqsave(&busy_hw->slot->lock, flags);
 	claimed = rk_mpp_hw_claim_active_locked(busy_hw,
 						active->current_activation, 0,
 						RK_MPP_END_START_FAILURE,
 						&active_claim);
-	spin_unlock_irqrestore(&busy_hw->lock, flags);
+	spin_unlock_irqrestore(&busy_hw->slot->lock, flags);
 	KUNIT_ASSERT_PTR_EQ(test, claimed, active->current_activation);
 	mutex_lock(&busy_hw->run_lock);
 	finished =
@@ -114,7 +115,7 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	job1->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	job1->current_activation->generation = 2;
 	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_get(&busy_hw->active_ref,
+			  rk_mpp_activation_ref_get(&busy_hw->slot->active,
 						    job1->current_activation));
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), job2);
 	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));

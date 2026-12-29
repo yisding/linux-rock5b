@@ -423,6 +423,7 @@ struct rk_mpp_group_ops {
  * @core_mask: the bit that means this core in the coordinator's registers
  * @hw_id: value of the version register
  * @run_lock: held to start or to end this core's job
+ * @slot: that job, see mpp_slot.h
  * @io: when an interrupt handler may touch registers
  * @power: clocks, resets, power domain
  * @irq: interrupt lines
@@ -450,6 +451,7 @@ struct rk_mpp_hw {
 	u32 hw_id;
 
 	struct mutex run_lock;
+	struct rk_mpp_slot *slot;
 	struct rk_mpp_hw_io io;
 	struct rk_mpp_hw_power power;
 	struct rk_mpp_hw_irq irq;
@@ -459,16 +461,6 @@ struct rk_mpp_hw {
 	struct rk_mpp_hw_sleep sleep;
 	struct rk_mpp_av1_hw *av1;
 	struct rk_mpp_hard_ccu_hw *hard;
-
-	/* The job on the core. */
-	spinlock_t lock;
-	struct rk_mpp_activation_ref active_ref;
-	struct rk_mpp_activation_ref timeout_ref;
-	u64 activation_generation_seq;
-	struct delayed_work timeout_work;
-	struct work_struct iommu_fault_work;
-	bool iommu_fault_pending;
-	u64 iommu_fault_generation;
 
 	/* The decoder's coordinator. */
 	struct mutex ccu_recovery_lock; /* serializes shared-CCU recovery/admission */

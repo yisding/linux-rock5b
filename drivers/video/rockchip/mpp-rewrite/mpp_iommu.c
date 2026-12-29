@@ -416,8 +416,7 @@ static int rk_mpp_iommu_fault_handler(struct iommu_domain *domain,
 								&srv->fault_hws,
 								&descriptor);
 		rk_mpp_hw_get(target);
-		if (rk_mpp_hw_mark_iommu_fault(target))
-			schedule_work(&target->iommu_fault_work);
+		rk_mpp_hw_report_iommu_fault(target);
 		if (target != source)
 			dev_err_ratelimited(source->dev,
 					    "IOMMU fault iova %#lx status %#x descriptor %#x; recovering owner %s\n",
@@ -533,7 +532,7 @@ rk_mpp_iommu_unregister_fault_handler(struct rk_mpp_hw *hw,
 		list_del_init(&hw->iommu.fault_link);
 	spin_unlock_irqrestore(&srv->fault_lock, flags);
 
-	flush_work(&hw->iommu_fault_work);
+	rk_mpp_hw_flush_iommu_fault(hw);
 	if (provider == RK_MPP_IOMMU_VSI && dma_quiesced)
 		vsi_iommu_clear_fault(hw->dev);
 	WRITE_ONCE(hw->iommu.provider, RK_MPP_IOMMU_NONE);

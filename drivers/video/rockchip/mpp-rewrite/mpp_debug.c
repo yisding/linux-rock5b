@@ -164,23 +164,12 @@ void rk_mpp_debug_record_active(struct rk_mpp_hw *hw,
 				enum rk_mpp_debug_event_type type,
 				int result, u32 irq_status, u64 data)
 {
-	struct rk_mpp_job *job;
-	unsigned long flags;
-	u32 session_id = 0;
-	u32 job_id = 0;
-	u32 client_type = RK_MPP_DEVICE_BUTT;
+	struct rk_mpp_hw_activity activity;
 
-	spin_lock_irqsave(&hw->lock, flags);
-	job = rk_mpp_hw_active_job_locked(hw);
-	if (job) {
-		session_id = job->session->id;
-		job_id = job->id;
-		client_type = job->client_type;
-	}
-	spin_unlock_irqrestore(&hw->lock, flags);
-
-	rk_mpp_debug_record_values(hw->srv, hw, type, session_id, job_id,
-				   client_type, result, irq_status, data);
+	rk_mpp_hw_get_activity(hw, &activity);
+	rk_mpp_debug_record_values(hw->srv, hw, type, activity.session_id,
+				   activity.job_id, activity.client_type,
+				   result, irq_status, data);
 }
 
 static int rk_mpp_debug_client_index(enum rk_mpp_device_type type)

@@ -12,6 +12,7 @@
 #include "mpp_run.h"
 #include "mpp_sched.h"
 #include "mpp_session.h"
+#include "mpp_slot.h"
 
 KUNIT_DEFINE_ACTION_WRAPPER(rk_mpp_kunit_kfree, kfree, const void *);
 
@@ -302,7 +303,7 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 	active->current_activation->generation = 1;
 	active->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_get(&hw->active_ref,
+			  rk_mpp_activation_ref_get(&hw->slot->active,
 						    active->current_activation));
 
 	kunit_remove_action(test, rk_mpp_kunit_kfree,
@@ -315,7 +316,7 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&session->imports));
 	KUNIT_EXPECT_TRUE(test, list_empty(&session->active_jobs));
 	KUNIT_EXPECT_EQ(test, session->active_job_count, 0U);
-	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.activation, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, NULL);
 	KUNIT_EXPECT_TRUE(test, completion_done(&hw->admit.released));
 	KUNIT_EXPECT_EQ(test, refcount_read(&session->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 1);

@@ -12,6 +12,7 @@
 #include "mpp_power.h"
 #include "mpp_reset.h"
 #include "mpp_run.h"
+#include "mpp_slot.h"
 #include "mpp_topology.h"
 
 /*
@@ -87,19 +88,19 @@ rk_mpp_hw_irq_register_lease_snapshot_locked(struct rk_mpp_hw *hw,
 	if (!lease->register_generation)
 		return true;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	if (!rk_mpp_hw_active_job_locked(hw) ||
 	    rk_mpp_hw_active_generation_locked(hw) !=
 		    lease->register_generation)
 		lease_current = false;
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return lease_current;
 }
 
 void rk_mpp_hw_clear_irq_record_locked(struct rk_mpp_hw *hw)
 {
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 
 	hw->io.irq_status = 0;
 	hw->io.irq_recorded = false;
@@ -111,7 +112,7 @@ bool
 rk_mpp_hw_irq_record_current_locked(const struct rk_mpp_hw *hw)
 {
 	lockdep_assert_held(&hw->io.lock);
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 
 	if (!hw->io.irq_recorded)
 		return false;
@@ -138,7 +139,7 @@ rk_mpp_hw_record_irq_status(struct rk_mpp_hw *hw,
 	if (!status)
 		return;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	if (hw->io.irq_status && hw->io.irq_recorded &&
 	    (hw->io.irq_epoch != lease->register_epoch ||
 	     hw->io.irq_generation != lease->register_generation))
@@ -147,7 +148,7 @@ rk_mpp_hw_record_irq_status(struct rk_mpp_hw *hw,
 	hw->io.irq_recorded = true;
 	hw->io.irq_epoch = lease->register_epoch;
 	hw->io.irq_generation = lease->register_generation;
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 }
 
 bool rk_mpp_hw_take_irq_status(struct rk_mpp_hw *hw, u32 *irq_status)
@@ -157,12 +158,12 @@ bool rk_mpp_hw_take_irq_status(struct rk_mpp_hw *hw, u32 *irq_status)
 	bool lease_current;
 
 	raw_spin_lock_irqsave(&hw->io.lock, regs_flags);
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	lease_current = rk_mpp_hw_irq_record_current_locked(hw);
 	if (irq_status)
 		*irq_status = lease_current ? hw->io.irq_status : 0;
 	rk_mpp_hw_clear_irq_record_locked(hw);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	raw_spin_unlock_irqrestore(&hw->io.lock, regs_flags);
 
 	return lease_current;

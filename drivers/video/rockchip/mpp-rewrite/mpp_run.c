@@ -17,6 +17,7 @@
 #include "mpp_rkvdec2_hard_ccu.h"
 #include "mpp_rkvenc2_dchs.h"
 #include "mpp_run.h"
+#include "mpp_slot.h"
 #include "mpp_topology.h"
 
 #define RK_MPP_WORK_TIMEOUT_MS		500
@@ -50,9 +51,9 @@ rk_mpp_activation_job(const struct rk_mpp_activation *activation)
 struct rk_mpp_activation *
 rk_mpp_hw_active_activation_locked(const struct rk_mpp_hw *hw)
 {
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 
-	return hw->active_ref.activation;
+	return hw->slot->active.activation;
 }
 
 struct rk_mpp_job *
@@ -65,26 +66,26 @@ u64 rk_mpp_hw_active_generation_locked(const struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_activation *activation;
 
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 	activation = rk_mpp_hw_active_activation_locked(hw);
 
 	if (!activation)
 		return 0;
-	if (WARN_ON_ONCE(hw->active_ref.generation != activation->generation))
+	if (WARN_ON_ONCE(hw->slot->active.generation != activation->generation))
 		return 0;
 
-	return hw->active_ref.generation;
+	return hw->slot->active.generation;
 }
 
 static u64 rk_mpp_hw_advance_active_generation_locked(struct rk_mpp_hw *hw)
 {
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 
-	hw->activation_generation_seq++;
-	if (!hw->activation_generation_seq)
-		hw->activation_generation_seq++;
+	hw->slot->last_generation++;
+	if (!hw->slot->last_generation)
+		hw->slot->last_generation++;
 
-	return hw->activation_generation_seq;
+	return hw->slot->last_generation;
 }
 
 void
@@ -274,7 +275,7 @@ rk_mpp_activation_install_locked(struct rk_mpp_hw *hw,
 {
 	u64 generation;
 
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 	if (!activation || !activation->job || activation->selected_hw != hw ||
 	    activation->slot_state != RK_MPP_ACTIVATION_UNINSTALLED ||
 	    activation->resource_state !=
@@ -302,8 +303,8 @@ VISIBLE_IF_KUNIT u64 rk_mpp_hw_install_active_locked(struct rk_mpp_hw *hw,
 	struct rk_mpp_activation *activation = job->current_activation;
 	u64 generation;
 
-	lockdep_assert_held(&hw->lock);
-	if (!rk_mpp_activation_ref_empty(&hw->active_ref))
+	lockdep_assert_held(&hw->slot->lock);
+	if (!rk_mpp_activation_ref_empty(&hw->slot->active))
 		return 0;
 	if (!activation || activation->job != job)
 		return 0;
@@ -311,7 +312,7 @@ VISIBLE_IF_KUNIT u64 rk_mpp_hw_install_active_locked(struct rk_mpp_hw *hw,
 	generation = rk_mpp_activation_install_locked(hw, activation);
 	if (!generation)
 		return 0;
-	if (!rk_mpp_activation_ref_get(&hw->active_ref, activation)) {
+	if (!rk_mpp_activation_ref_get(&hw->slot->active, activation)) {
 		activation->slot_state = RK_MPP_ACTIVATION_UNINSTALLED;
 		activation->resource_state =
 			RK_MPP_ACTIVATION_RESOURCES_PRISTINE;
@@ -333,20 +334,20 @@ rk_mpp_hw_claim_active_locked(struct rk_mpp_hw *hw,
 {
 	struct rk_mpp_activation *activation;
 
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 	if (!token || !rk_mpp_activation_ref_empty(&token->ref) || token->reason)
 		return NULL;
 	if (reason <= RK_MPP_END_NONE || reason >= RK_MPP_END_COUNT ||
 	    reason == RK_MPP_END_RETRY_REPLACED)
 		return NULL;
 
-	activation = hw->active_ref.activation;
+	activation = hw->slot->active.activation;
 	if (!activation || !activation->job ||
 	    activation->job->current_activation != activation ||
-	    hw->active_ref.generation != activation->generation ||
+	    hw->slot->active.generation != activation->generation ||
 	    (match && activation != match) ||
-	    (generation && hw->active_ref.generation != generation) ||
-	    (hw->iommu_fault_pending &&
+	    (generation && hw->slot->active.generation != generation) ||
+	    (hw->slot->fault_pending &&
 	     rk_mpp_transition_yields_to_fault(reason)))
 		return NULL;
 	if (WARN_ON_ONCE(activation->slot_state != RK_MPP_ACTIVATION_SLOTTED ||
@@ -354,7 +355,7 @@ rk_mpp_hw_claim_active_locked(struct rk_mpp_hw *hw,
 			 activation->transition_reason != RK_MPP_END_NONE))
 		return NULL;
 
-	if (!rk_mpp_activation_ref_move(&token->ref, &hw->active_ref))
+	if (!rk_mpp_activation_ref_move(&token->ref, &hw->slot->active))
 		return NULL;
 	activation->slot_state = RK_MPP_ACTIVATION_CLAIMED;
 	activation->transition_reason = reason;
@@ -368,7 +369,7 @@ VISIBLE_IF_KUNIT bool rk_mpp_hw_restore_active_locked(struct rk_mpp_hw *hw,
 {
 	struct rk_mpp_activation *activation;
 
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 	if (!token || !rk_mpp_activation_ref_valid(&token->ref))
 		return false;
 	activation = token->ref.activation;
@@ -378,7 +379,7 @@ VISIBLE_IF_KUNIT bool rk_mpp_hw_restore_active_locked(struct rk_mpp_hw *hw,
 			  list_empty(&activation->job_link))))
 		return false;
 
-	if (!rk_mpp_activation_ref_empty(&hw->active_ref))
+	if (!rk_mpp_activation_ref_empty(&hw->slot->active))
 		return false;
 	if (WARN_ON_ONCE(!activation ||
 			 activation->slot_state != RK_MPP_ACTIVATION_CLAIMED ||
@@ -387,7 +388,7 @@ VISIBLE_IF_KUNIT bool rk_mpp_hw_restore_active_locked(struct rk_mpp_hw *hw,
 			 token->reason == RK_MPP_END_NONE))
 		return false;
 
-	if (!rk_mpp_activation_ref_move(&hw->active_ref, &token->ref))
+	if (!rk_mpp_activation_ref_move(&hw->slot->active, &token->ref))
 		return false;
 	activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	activation->transition_reason = RK_MPP_END_NONE;
@@ -424,12 +425,32 @@ bool rk_mpp_hw_is_idle(struct rk_mpp_hw *hw)
 	unsigned long flags;
 	bool idle;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	idle = !rk_mpp_hw_active_job_locked(hw) &&
-	       !hw->iommu_fault_pending;
-	spin_unlock_irqrestore(&hw->lock, flags);
+	       !hw->slot->fault_pending;
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return idle;
+}
+
+void rk_mpp_hw_get_activity(struct rk_mpp_hw *hw,
+			    struct rk_mpp_hw_activity *activity)
+{
+	struct rk_mpp_job *job;
+
+	*activity = (struct rk_mpp_hw_activity) {
+		.client_type = RK_MPP_DEVICE_BUTT,
+	};
+
+	guard(spinlock_irqsave)(&hw->slot->lock);
+	activity->irq_status = hw->io.irq_status;
+	job = rk_mpp_hw_active_job_locked(hw);
+	if (!job)
+		return;
+	activity->session_id = job->session->id;
+	activity->job_id = job->id;
+	activity->client_type = job->client_type;
+	activity->start_ns = rk_mpp_job_resources(job)->hw_start_ns;
 }
 
 bool
@@ -649,14 +670,14 @@ int rk_mpp_hw_begin_active_job(struct rk_mpp_hw *hw,
 	if (!rk_mpp_hw_ccu_online(job->session->srv, hw))
 		return -ENODEV;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	if (!rk_mpp_hw_usable(hw)) {
 		ret = -ENODEV;
 	} else if (READ_ONCE(job->canceled)) {
 		ret = -ECANCELED;
 	} else if (rk_mpp_hw_active_job_locked(hw)) {
 		ret = -EBUSY;
-	} else if (hw->iommu_fault_pending) {
+	} else if (hw->slot->fault_pending) {
 		/*
 		 * A provider fault worker owns the idle-looking slot until it
 		 * has reset the engine and refreshed the IOMMU.  Admitting a
@@ -669,12 +690,12 @@ int rk_mpp_hw_begin_active_job(struct rk_mpp_hw *hw,
 		if (!installed_generation) {
 			ret = -EINVAL;
 		} else {
-			hw->iommu_fault_pending = false;
-			hw->iommu_fault_generation = 0;
+			hw->slot->fault_pending = false;
+			hw->slot->fault_generation = 0;
 			rk_mpp_hw_clear_irq_record_locked(hw);
 		}
 	}
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	if (generation)
 		*generation = installed_generation;
 
@@ -738,7 +759,7 @@ rk_mpp_activation_finish_terminal_locked(struct rk_mpp_hw *hw,
 	bool group_scope = !!group;
 
 	lockdep_assert_held(&hw->run_lock);
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 	if (!token || !rk_mpp_activation_ref_valid(&token->ref) || !core)
 		return false;
 	activation = token->ref.activation;
@@ -749,7 +770,7 @@ rk_mpp_activation_finish_terminal_locked(struct rk_mpp_hw *hw,
 	    activation->transition_reason != token->reason ||
 	    activation->slot_state != RK_MPP_ACTIVATION_CLAIMED ||
 	    !rk_mpp_activation_closure_pristine(activation) ||
-	    !rk_mpp_activation_ref_empty(&hw->active_ref))
+	    !rk_mpp_activation_ref_empty(&hw->slot->active))
 		return false;
 	if (group_scope) {
 		if (!ccu || group_status || !group->quiesced ||
@@ -794,11 +815,11 @@ rk_mpp_activation_finish_terminal(struct rk_mpp_hw *hw,
 	bool finished;
 
 	lockdep_assert_held(&hw->run_lock);
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	finished = rk_mpp_activation_finish_terminal_locked(hw, ccu, token,
 							    core_status, core,
 							    group_status, group);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return finished;
 }
@@ -817,7 +838,7 @@ rk_mpp_activation_finish_observed_terminal_locked(struct rk_mpp_hw *hw,
 	struct rk_mpp_job *job;
 
 	lockdep_assert_held(&hw->run_lock);
-	lockdep_assert_held(&hw->lock);
+	lockdep_assert_held(&hw->slot->lock);
 	if (!token || !rk_mpp_activation_ref_valid(&token->ref) ||
 	    observation <= RK_MPP_ACTIVATION_OBSERVATION_NONE ||
 	    observation >= RK_MPP_ACTIVATION_OBSERVATION_COUNT)
@@ -830,7 +851,7 @@ rk_mpp_activation_finish_observed_terminal_locked(struct rk_mpp_hw *hw,
 	    activation->transition_reason != token->reason ||
 	    activation->slot_state != RK_MPP_ACTIVATION_CLAIMED ||
 	    !rk_mpp_activation_closure_pristine(activation) ||
-	    !rk_mpp_activation_ref_empty(&hw->active_ref))
+	    !rk_mpp_activation_ref_empty(&hw->slot->active))
 		return false;
 
 	switch (observation) {
@@ -887,14 +908,14 @@ rk_mpp_activation_finish_observed_terminal(struct rk_mpp_hw *hw,
 	bool finished;
 
 	lockdep_assert_held(&hw->run_lock);
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	finished =
 		rk_mpp_activation_finish_observed_terminal_locked(hw, ccu, token,
 								  observation,
 								  hw_status,
 								  bus_idle_checked,
 								  bus_idle_status);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return finished;
 }
@@ -958,7 +979,7 @@ rk_mpp_activation_claim_quarantine(struct rk_mpp_hw *hw,
 	error = quarantine_error ?: core_status ?: group_status ?: -EUCLEAN;
 
 	mutex_lock(&srv->quarantine_lock);
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	if (rk_mpp_activation_closure_pristine(activation)) {
 		if (group_scope) {
 			if (group) {
@@ -983,7 +1004,7 @@ rk_mpp_activation_claim_quarantine(struct rk_mpp_hw *hw,
 	}
 	rk_mpp_activation_quarantine_locked(srv, &token->ref, token->reason);
 	token->reason = RK_MPP_END_NONE;
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	mutex_unlock(&srv->quarantine_lock);
 
 	rk_mpp_hw_fail(hw, error);
@@ -1007,17 +1028,17 @@ rk_mpp_hw_restore_or_quarantine(struct rk_mpp_hw *hw,
 	bool restored;
 
 	lockdep_assert_held(&hw->run_lock);
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	restored = rk_mpp_hw_restore_active_locked(hw, token);
 	if (restored) {
 		rk_mpp_hw_clear_irq_record_locked(hw);
 		if (force_iommu_fault)
-			hw->iommu_fault_pending = true;
-		if (hw->iommu_fault_pending)
-			hw->iommu_fault_generation =
+			hw->slot->fault_pending = true;
+		if (hw->slot->fault_pending)
+			hw->slot->fault_generation =
 				rk_mpp_hw_active_generation_locked(hw);
 	}
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	if (restored)
 		return true;
 
@@ -1075,14 +1096,14 @@ bool rk_mpp_hw_clear_active_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 
 	if (!token)
 		return false;
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	activation = rk_mpp_hw_claim_active_locked(hw, job->current_activation, 0,
 						   reason, token);
 	if (activation) {
 		rk_mpp_hw_clear_irq_record_locked(hw);
 		cleared = true;
 	}
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	if (cleared)
 		rk_mpp_hw_disarm_watchdog(hw);
@@ -1097,10 +1118,10 @@ rk_mpp_hw_take_active_job(struct rk_mpp_hw *hw, enum rk_mpp_end_reason reason,
 	struct rk_mpp_activation *activation;
 	unsigned long flags;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	activation = rk_mpp_hw_claim_active_locked(hw, NULL, 0, reason, token);
 	rk_mpp_hw_clear_irq_record_locked(hw);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return rk_mpp_activation_job(activation);
 }
@@ -1117,8 +1138,8 @@ rk_mpp_hw_take_irq_job(struct rk_mpp_hw *hw, u32 *irq_status,
 	bool pending;
 
 	raw_spin_lock_irqsave(&hw->io.lock, regs_flags);
-	spin_lock_irqsave(&hw->lock, flags);
-	pending = hw->iommu_fault_pending;
+	spin_lock_irqsave(&hw->slot->lock, flags);
+	pending = hw->slot->fault_pending;
 	if (!pending) {
 		lease_current = rk_mpp_hw_irq_record_current_locked(hw);
 		if (irq_status)
@@ -1129,7 +1150,7 @@ rk_mpp_hw_take_irq_job(struct rk_mpp_hw *hw, u32 *irq_status,
 								   token);
 		rk_mpp_hw_clear_irq_record_locked(hw);
 	}
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	raw_spin_unlock_irqrestore(&hw->io.lock, regs_flags);
 
 	if (fault_pending)
@@ -1149,17 +1170,17 @@ rk_mpp_hw_peek_irq_job(struct rk_mpp_hw *hw, u32 *irq_status,
 
 	lockdep_assert_held(&hw->run_lock);
 	raw_spin_lock_irqsave(&hw->io.lock, regs_flags);
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	lease_current = rk_mpp_hw_irq_record_current_locked(hw);
 	if (irq_status)
 		*irq_status = lease_current ? hw->io.irq_status : 0;
 	if (generation)
 		*generation = rk_mpp_hw_active_generation_locked(hw);
 	if (fault_pending)
-		*fault_pending = hw->iommu_fault_pending;
-	if (lease_current && !hw->iommu_fault_pending)
+		*fault_pending = hw->slot->fault_pending;
+	if (lease_current && !hw->slot->fault_pending)
 		job = rk_mpp_hw_active_job_locked(hw);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	raw_spin_unlock_irqrestore(&hw->io.lock, regs_flags);
 
 	return job;
@@ -1173,7 +1194,7 @@ bool rk_mpp_hw_take_active_if(struct rk_mpp_hw *hw,
 	unsigned long flags;
 	bool taken = false;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	if (rk_mpp_hw_claim_active_locked(hw, match->current_activation, 0,
 					  RK_MPP_END_CCU_DONE, token)) {
 		if (irq_status)
@@ -1181,7 +1202,7 @@ bool rk_mpp_hw_take_active_if(struct rk_mpp_hw *hw,
 		rk_mpp_hw_clear_irq_record_locked(hw);
 		taken = true;
 	}
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return taken;
 }
@@ -1195,7 +1216,7 @@ rk_mpp_hw_take_active_if_generation(struct rk_mpp_hw *hw,
 	unsigned long flags;
 	bool taken = false;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	activation = rk_mpp_activation_ref_valid(match) ?
 		rk_mpp_hw_claim_active_locked(hw, match->activation,
 					      match->generation,
@@ -1204,7 +1225,7 @@ rk_mpp_hw_take_active_if_generation(struct rk_mpp_hw *hw,
 		rk_mpp_hw_clear_irq_record_locked(hw);
 		taken = true;
 	}
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return taken;
 }
@@ -1218,10 +1239,10 @@ rk_mpp_hw_take_timeout_ref(struct rk_mpp_hw *hw,
 
 	if (!rk_mpp_activation_ref_empty(ref))
 		return false;
-	spin_lock_irqsave(&hw->lock, flags);
-	taken = rk_mpp_activation_ref_empty(&hw->timeout_ref) ? false :
-		rk_mpp_activation_ref_move(ref, &hw->timeout_ref);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
+	taken = rk_mpp_activation_ref_empty(&hw->slot->timeout) ? false :
+		rk_mpp_activation_ref_move(ref, &hw->slot->timeout);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return taken;
 }
@@ -1230,7 +1251,7 @@ void rk_mpp_hw_disarm_watchdog(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_activation_ref ref = {};
 
-	cancel_delayed_work(&hw->timeout_work);
+	cancel_delayed_work(&hw->slot->timeout_work);
 	if (rk_mpp_hw_take_timeout_ref(hw, &ref))
 		WARN_ON_ONCE(!rk_mpp_activation_ref_put(&ref));
 }
@@ -1239,32 +1260,45 @@ void rk_mpp_hw_disarm_watchdog_sync(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_activation_ref ref = {};
 
-	cancel_delayed_work_sync(&hw->timeout_work);
+	cancel_delayed_work_sync(&hw->slot->timeout_work);
 	if (rk_mpp_hw_take_timeout_ref(hw, &ref))
 		WARN_ON_ONCE(!rk_mpp_activation_ref_put(&ref));
 }
 
-bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw)
+VISIBLE_IF_KUNIT bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_job *active;
 	unsigned long flags;
 	u64 generation;
 	bool marked = false;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	active = rk_mpp_hw_active_job_locked(hw);
 	generation = rk_mpp_hw_active_generation_locked(hw);
-	if (!hw->iommu_fault_pending &&
+	if (!hw->slot->fault_pending &&
 	    (active || hw->iommu.provider == RK_MPP_IOMMU_VSI)) {
-		hw->iommu_fault_pending = true;
-		hw->iommu_fault_generation = active ? generation : 0;
+		hw->slot->fault_pending = true;
+		hw->slot->fault_generation = active ? generation : 0;
 		if (!active && hw->srv)
 			atomic_inc(&hw->srv->counters.iommu_idle_fault_count);
 		marked = true;
 	}
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return marked;
+}
+
+/* Stop @hw from starting jobs and let its worker repair it.  Any context. */
+void rk_mpp_hw_report_iommu_fault(struct rk_mpp_hw *hw)
+{
+	if (rk_mpp_hw_mark_iommu_fault(hw))
+		schedule_work(&hw->slot->fault_work);
+}
+
+/* Wait until a fault that was reported on @hw has been dealt with. */
+void rk_mpp_hw_flush_iommu_fault(struct rk_mpp_hw *hw)
+{
+	flush_work(&hw->slot->fault_work);
 }
 
 VISIBLE_IF_KUNIT struct rk_mpp_job *
@@ -1275,19 +1309,19 @@ rk_mpp_hw_take_iommu_fault_job(struct rk_mpp_hw *hw, bool *consumed,
 	unsigned long flags;
 	u64 generation;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	if (consumed)
-		*consumed = hw->iommu_fault_pending;
-	generation = hw->iommu_fault_generation;
-	hw->iommu_fault_pending = false;
-	hw->iommu_fault_generation = 0;
+		*consumed = hw->slot->fault_pending;
+	generation = hw->slot->fault_generation;
+	hw->slot->fault_pending = false;
+	hw->slot->fault_generation = 0;
 	if (generation)
 		activation = rk_mpp_hw_claim_active_locked(hw, NULL, generation,
 							   RK_MPP_END_IOMMU_FAULT,
 							   token);
 	if (activation)
 		rk_mpp_hw_clear_irq_record_locked(hw);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return rk_mpp_activation_job(activation);
 }
@@ -1298,9 +1332,9 @@ rk_mpp_hw_active_job_is(struct rk_mpp_hw *hw, const struct rk_mpp_job *match)
 	unsigned long flags;
 	bool active;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	active = rk_mpp_hw_active_activation_locked(hw) == match->current_activation;
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return active;
 }
@@ -1313,11 +1347,11 @@ rk_mpp_hw_job_is_quarantined(struct rk_mpp_hw *hw,
 	unsigned long flags;
 	bool quarantined;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	activation = READ_ONCE(job->current_activation);
 	quarantined = activation && activation->selected_hw == hw &&
 		activation->slot_state == RK_MPP_ACTIVATION_QUARANTINED;
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return quarantined;
 }
@@ -1332,7 +1366,7 @@ rk_mpp_hw_get_active_ccu_if(struct rk_mpp_hw *hw,
 	struct rk_mpp_job *job;
 	unsigned long flags;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	activation = rk_mpp_hw_active_activation_locked(hw);
 	job = rk_mpp_activation_job(activation);
 	if (job && (!match || activation == match) &&
@@ -1342,7 +1376,7 @@ rk_mpp_hw_get_active_ccu_if(struct rk_mpp_hw *hw,
 		ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
 		rk_mpp_hw_get(ccu);
 	}
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return ccu;
 }
@@ -1355,13 +1389,13 @@ rk_mpp_hw_get_active_ccu_for_job(struct rk_mpp_hw *hw,
 	struct rk_mpp_hw *ccu = NULL;
 	unsigned long flags;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	activation = rk_mpp_hw_active_activation_locked(hw);
 	if (activation && activation->job == match && rk_mpp_job_resources(match)->rkvdec_ccu) {
 		ccu = rk_mpp_job_resources(match)->rkvdec_ccu;
 		rk_mpp_hw_get(ccu);
 	}
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return ccu;
 }
@@ -1547,21 +1581,21 @@ void rk_mpp_hw_arm_watchdog(struct rk_mpp_hw *hw)
 	unsigned long flags;
 	unsigned long now;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	activation = rk_mpp_hw_active_activation_locked(hw);
 	job = rk_mpp_activation_job(activation);
-	if (hw->active_ref.activation != hw->timeout_ref.activation ||
-	    hw->active_ref.generation != hw->timeout_ref.generation) {
-		if (!rk_mpp_activation_ref_empty(&hw->active_ref) &&
+	if (hw->slot->active.activation != hw->slot->timeout.activation ||
+	    hw->slot->active.generation != hw->slot->timeout.generation) {
+		if (!rk_mpp_activation_ref_empty(&hw->slot->active) &&
 		    WARN_ON_ONCE(!rk_mpp_activation_ref_clone(&replacement,
-							      &hw->active_ref)))
+							      &hw->slot->active)))
 			goto snapshot_deadline;
-		if (!rk_mpp_activation_ref_empty(&hw->timeout_ref) &&
+		if (!rk_mpp_activation_ref_empty(&hw->slot->timeout) &&
 		    WARN_ON_ONCE(!rk_mpp_activation_ref_move(&old,
-							     &hw->timeout_ref)))
+							     &hw->slot->timeout)))
 			goto snapshot_deadline;
 		if (!rk_mpp_activation_ref_empty(&replacement) &&
-		    WARN_ON_ONCE(!rk_mpp_activation_ref_move(&hw->timeout_ref,
+		    WARN_ON_ONCE(!rk_mpp_activation_ref_move(&hw->slot->timeout,
 							     &replacement)))
 			goto snapshot_deadline;
 	}
@@ -1582,7 +1616,7 @@ void rk_mpp_hw_arm_watchdog(struct rk_mpp_hw *hw)
 	}
 snapshot_deadline:
 	deadline = activation ? activation->watchdog_deadline : 0;
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	if (!rk_mpp_activation_ref_empty(&replacement))
 		WARN_ON_ONCE(!rk_mpp_activation_ref_put(&replacement));
 	if (!rk_mpp_activation_ref_empty(&old))
@@ -1595,7 +1629,7 @@ snapshot_deadline:
 		 * roughly forever. Clamp it to the next tick instead.
 		 */
 		now = jiffies;
-		mod_delayed_work(system_wq, &hw->timeout_work,
+		mod_delayed_work(system_wq, &hw->slot->timeout_work,
 				 time_after(deadline, now) ? deadline - now : 1);
 	}
 }
@@ -1852,11 +1886,12 @@ rk_mpp_hw_recover_active(struct rk_mpp_hw *hw, bool iommu_fault,
 	rk_mpp_hw_put(ccu);
 }
 
-void rk_mpp_hw_timeout_work(struct work_struct *work)
+static void rk_mpp_hw_timeout_work(struct work_struct *work)
 {
-	struct rk_mpp_hw *hw =
-		container_of(to_delayed_work(work), struct rk_mpp_hw,
-			     timeout_work);
+	struct rk_mpp_slot *slot = container_of(to_delayed_work(work),
+						struct rk_mpp_slot,
+						timeout_work);
+	struct rk_mpp_hw *hw = slot->hw;
 	struct rk_mpp_activation_ref ref = {};
 	bool early;
 
@@ -1875,12 +1910,35 @@ void rk_mpp_hw_timeout_work(struct work_struct *work)
 		rk_mpp_hw_arm_watchdog(hw);
 }
 
-void rk_mpp_hw_iommu_fault_work(struct work_struct *work)
+static void rk_mpp_hw_iommu_fault_work(struct work_struct *work)
 {
-	struct rk_mpp_hw *hw =
-		container_of(work, struct rk_mpp_hw, iommu_fault_work);
+	struct rk_mpp_slot *slot =
+		container_of(work, struct rk_mpp_slot, fault_work);
 
-	rk_mpp_hw_recover_active(hw, true, NULL);
+	rk_mpp_hw_recover_active(slot->hw, true, NULL);
+}
+
+VISIBLE_IF_KUNIT void rk_mpp_slot_init(struct rk_mpp_hw *hw,
+				       struct rk_mpp_slot *slot)
+{
+	slot->hw = hw;
+	spin_lock_init(&slot->lock);
+	INIT_DELAYED_WORK(&slot->timeout_work, rk_mpp_hw_timeout_work);
+	INIT_WORK(&slot->fault_work, rk_mpp_hw_iommu_fault_work);
+	hw->slot = slot;
+}
+
+/* Give a core that is being probed its job slot.  Return: 0 or -ENOMEM. */
+int rk_mpp_hw_alloc_slot(struct rk_mpp_hw *hw)
+{
+	struct rk_mpp_slot *slot;
+
+	slot = devm_kzalloc(hw->dev, sizeof(*slot), GFP_KERNEL);
+	if (!slot)
+		return -ENOMEM;
+	rk_mpp_slot_init(hw, slot);
+
+	return 0;
 }
 
 int rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,

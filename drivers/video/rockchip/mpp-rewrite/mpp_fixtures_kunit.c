@@ -13,6 +13,7 @@
 #include "mpp_rkvdec2_hard_ccu.h"
 #include "mpp_run.h"
 #include "mpp_session.h"
+#include "mpp_slot.h"
 #include "mpp_topology.h"
 
 static struct sg_table *
@@ -53,8 +54,8 @@ void rk_mpp_kunit_cancel_hw_work(void *data)
 {
 	struct rk_mpp_hw *hw = data;
 
-	cancel_work_sync(&hw->iommu_fault_work);
-	cancel_delayed_work_sync(&hw->timeout_work);
+	cancel_work_sync(&hw->slot->fault_work);
+	cancel_delayed_work_sync(&hw->slot->timeout_work);
 }
 
 /*
@@ -66,7 +67,12 @@ void rk_mpp_kunit_cancel_hw_work(void *data)
 int rk_mpp_kunit_hw_init(struct kunit *test, struct rk_mpp_hw *hw,
 			 bool coordinator)
 {
+	struct rk_mpp_slot *slot = kunit_kzalloc(test, sizeof(*slot), GFP_KERNEL);
+
+	if (!slot)
+		return -ENOMEM;
 	rk_mpp_hw_state_init(hw, coordinator);
+	rk_mpp_slot_init(hw, slot);
 
 	return kunit_add_action_or_reset(test, rk_mpp_kunit_cancel_hw_work,
 					 hw);
@@ -136,9 +142,9 @@ u64 rk_mpp_kunit_run_job(struct kunit *test, struct rk_mpp_hw *hw,
 	unsigned long flags;
 	u64 generation;
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, job);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	KUNIT_ASSERT_NE(test, generation, 0ULL);
 
 	return generation;
@@ -373,9 +379,9 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	initial->selected_hw = hw;
 	rk_mpp_hw_get(hw);
 	rk_mpp_activation_storage_init(successor, job);
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, job);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	KUNIT_ASSERT_NE(test, generation, 0ULL);
 
 	mutex_lock(&ccu->ccu_recovery_lock);
@@ -391,7 +397,7 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, initial->selected_hw, hw);
 	KUNIT_EXPECT_PTR_EQ(test, successor->selected_hw, hw);
 	KUNIT_EXPECT_PTR_EQ(test, token.ref.activation, initial);
-	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.activation, successor);
+	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, successor);
 
 	finished = rk_mpp_activation_finish_retry(hw, &token, -EIO, NULL);
 	KUNIT_EXPECT_FALSE(test, finished);
@@ -407,13 +413,13 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, hw->admit.failed);
 	KUNIT_EXPECT_TRUE(test, ccu->admit.failed);
 
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->slot->lock, flags);
 	claimed =
 		rk_mpp_hw_claim_active_locked(hw, successor,
 					      successor->generation,
 					      RK_MPP_END_START_FAILURE,
 					      &cleanup_claim);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	KUNIT_EXPECT_PTR_EQ(test, claimed, successor);
 	if (claimed != successor)
 		goto out_unlock;
