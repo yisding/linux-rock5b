@@ -467,45 +467,39 @@ VISIBLE_IF_KUNIT int rk_mpp_job_apply_reg_offsets(struct rk_mpp_job *job)
 	u32 i;
 
 	for (i = 0; i < image->offset_count; i++) {
-		struct rk_mpp_reg_binding *binding;
-		dma_addr_t iova;
 		u32 index = image->offsets[i].index;
-		u32 *word;
+		struct rk_mpp_reg_binding *binding;
+		struct rk_mpp_import *import;
+		dma_addr_t iova;
 		u32 offset;
+		u32 *word;
 
 		ret = rk_mpp_job_reg_word(job, index, true, &word);
 		if (ret)
 			return ret;
 
+		/* Without a buffer, add to what userspace put there. */
 		binding = rk_mpp_job_find_reg_binding(job, index);
+		import = binding ? binding->import : NULL;
+		if (check_add_overflow(binding ? binding->offset : *word,
+				       image->offsets[i].offset, &offset)) {
+			rk_mpp_job_reject_reg(job, index,
+					      image->offsets[i].offset, import,
+					      -EOVERFLOW);
+			return -EOVERFLOW;
+		}
 		if (!binding) {
-			if (check_add_overflow(*word,
-					       image->offsets[i].offset, &offset)) {
-				rk_mpp_job_reject_reg(job, index,
-						      image->offsets[i].offset,
-						      NULL, -EOVERFLOW);
-				return -EOVERFLOW;
-			}
 			*word = offset;
 			continue;
 		}
 
-		if (check_add_overflow(binding->offset,
-				       image->offsets[i].offset, &offset)) {
-			rk_mpp_job_reject_reg(job, index,
-					      image->offsets[i].offset,
-					      binding->import, -EOVERFLOW);
-			return -EOVERFLOW;
-		}
-		ret = rk_mpp_job_iova_at_offset(job, index, binding->import,
-						offset, &iova);
+		ret = rk_mpp_job_iova_at_offset(job, index, import, offset,
+						&iova);
 		if (ret) {
-			rk_mpp_job_reject_reg(job, index, offset,
-					      binding->import, ret);
+			rk_mpp_job_reject_reg(job, index, offset, import, ret);
 			return ret;
 		}
-		if (binding->import->dmabuf &&
-		    offset == binding->import->dmabuf->size)
+		if (offset == import->dmabuf->size)
 			dev_notice_once(rk_mpp_job_dev(job),
 					"reg %u points one past its mapping (offset %#x): libmpp before the 2026-04 bitstream-top fix does this, and it faults only if the hardware wraps\n",
 					index, offset);
@@ -516,19 +510,6 @@ VISIBLE_IF_KUNIT int rk_mpp_job_apply_reg_offsets(struct rk_mpp_job *job)
 	}
 
 	return 0;
-}
-
-/*
- * Words addressable in a client's primary register region, or the generic
- * image ceiling when the client has no declared layout.
- */
-static u32 rk_mpp_client_reg_words(u32 client_type)
-{
-	const struct rk_mpp_codec *codec = rk_mpp_codec_for_type(client_type);
-	u32 bytes = codec ? codec->layout.regions[0].size :
-			    RK_MPP_MAX_REG_IMAGE_BYTES;
-
-	return bytes / sizeof(u32);
 }
 
 VISIBLE_IF_KUNIT bool rk_mpp_job_rkvdec_rcb_enabled(struct rk_mpp_job *job)
@@ -557,47 +538,68 @@ rk_mpp_hw_find_rcb_desc(const struct rk_mpp_hw *hw, u32 index)
 	return NULL;
 }
 
+/* The row buffer registers are in the block of the core itself, the first. */
+static bool rk_mpp_job_has_rcb_reg(const struct rk_mpp_job *job, u32 index)
+{
+	u32 region;
+	u32 offset;
+
+	return !rk_mpp_job_find_word(job, index, &region, &offset) && !region;
+}
+
+/* Put the address of a row buffer in register @index. */
+static int rk_mpp_job_set_rcb_reg(struct rk_mpp_job *job, u32 index,
+				  dma_addr_t iova)
+{
+	struct rk_mpp_reg_binding *binding;
+	u32 *word;
+	int ret;
+
+	ret = rk_mpp_job_reg_word(job, index, true, &word);
+	if (ret) {
+		/* The event of a failed translation does not say this. */
+		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_RCB_FAIL, ret, 0,
+					job->reg_image.rcb_count);
+		return ret;
+	}
+	*word = lower_32_bits(iova);
+
+	binding = rk_mpp_job_find_reg_binding(job, index);
+	if (!binding)
+		return rk_mpp_job_bind_reg(job, index, NULL, 0, iova);
+	/* The client's buffer stays held until release. */
+	binding->iova = iova;
+
+	return 0;
+}
+
+/* Divide the core's row buffer memory among the registers that the job names. */
 VISIBLE_IF_KUNIT int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	DECLARE_BITMAP(used, RK_MPP_MAX_RCB_ELEMS) = {};
-	dma_addr_t rcb_iova;
 	u32 rcb_offset = 0;
 	u32 i;
 	int ret;
 
-	if (!hw || !hw->rcb.size)
-		return 0;
-
-	if (!image->rcb_count)
-		return 0;
-	if (!rk_mpp_job_rkvdec_rcb_enabled(job))
+	if (!hw || !hw->rcb.size || !rk_mpp_job_rkvdec_rcb_enabled(job))
 		return 0;
 
 	for (i = 0; i < image->rcb_count; i++) {
 		const struct rk_mpp_rcb_desc *desc = &image->rcb_descs[i];
 		const struct rk_mpp_rcb_desc *trusted;
-		struct rk_mpp_reg_binding *binding;
-		u32 max_words = rk_mpp_client_reg_words(job->client_type);
-		u32 trusted_index;
-		u32 next_offset;
-		u32 *word;
 
 		/*
-		 * Bound against the client's own register region, not the
-		 * generic image ceiling. The deeper check in
-		 * rk_mpp_job_reg_word() uses the region size and returns
-		 * -ERANGE, and session->rcb_descs is sticky, so a single
-		 * out-of-range descriptor otherwise killed every later job on
-		 * that session. The BSP skips these (mpp_rkvdec2.c).
+		 * Skip what is not good, as the BSP does (mpp_rkvdec2.c).  The
+		 * session keeps the list, so an error here would fail every
+		 * later job of the session as well.
 		 */
 		trusted = rk_mpp_hw_find_rcb_desc(hw, desc->index);
-		if (desc->index >= max_words || !trusted || !desc->size ||
-		    desc->size > trusted->size)
+		if (!trusted || !rk_mpp_job_has_rcb_reg(job, desc->index) ||
+		    !desc->size || desc->size > trusted->size)
 			continue;
-		trusted_index = trusted - hw->rcb.descs;
-		if (test_bit(trusted_index, used))
+		if (__test_and_set_bit(trusted - hw->rcb.descs, used))
 			continue;
 		/*
 		 * The size supplied by userspace describes its expected workload, not
@@ -606,39 +608,14 @@ VISIBLE_IF_KUNIT int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 		 * leave the engine free to run beyond it. Duplicate register entries
 		 * are ignored rather than consuming another trusted extent.
 		 */
-		if (check_add_overflow(rcb_offset, trusted->size,
-				       &next_offset) ||
-		    next_offset > hw->rcb.size)
+		if (trusted->size > hw->rcb.size - rcb_offset)
 			continue;
-		if (check_add_overflow(hw->rcb.iova,
-				       (dma_addr_t)rcb_offset, &rcb_iova))
-			return -EOVERFLOW;
 
-		ret = rk_mpp_job_reg_word(job, desc->index, true, &word);
-		if (ret) {
-			/*
-			 * Recorded here rather than at the call site: this now
-			 * runs inside rk_mpp_job_translate_reg_image(), whose
-			 * own failure event would otherwise absorb it.
-			 */
-			rk_mpp_debug_record_job(job, RK_MPP_DEBUG_RCB_FAIL, ret,
-						0, image->rcb_count);
+		ret = rk_mpp_job_set_rcb_reg(job, desc->index,
+					     hw->rcb.iova + rcb_offset);
+		if (ret)
 			return ret;
-		}
-
-		binding = rk_mpp_job_find_reg_binding(job, desc->index);
-		if (binding) {
-			/* The client's buffer stays held until release. */
-			binding->iova = rcb_iova;
-		} else {
-			ret = rk_mpp_job_bind_reg(job, desc->index, NULL, 0,
-						  rcb_iova);
-			if (ret)
-				return ret;
-		}
-		*word = lower_32_bits(rcb_iova);
-		__set_bit(trusted_index, used);
-		rcb_offset = next_offset;
+		rcb_offset += trusted->size;
 	}
 
 	return 0;

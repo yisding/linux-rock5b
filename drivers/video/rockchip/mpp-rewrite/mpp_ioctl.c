@@ -194,7 +194,7 @@ static int rk_mpp_job_take_request(struct rk_mpp_job *job,
 {
 	const struct rk_mpp_command *command = rk_mpp_find_command(req->cmd);
 	struct rk_mpp_request *job_req;
-	void *payload __free(kfree) = NULL;
+	void *payload = NULL;
 	int ret;
 
 	ret = rk_mpp_job_check_request(job, command, req);
@@ -211,6 +211,7 @@ static int rk_mpp_job_take_request(struct rk_mpp_job *job,
 	job_req = &job->reqs[job->req_cnt].req;
 	*job_req = *req;
 	ret = rk_mpp_job_materialize_request(job, job_req, payload);
+	kfree(payload);
 	if (ret)
 		return ret;
 

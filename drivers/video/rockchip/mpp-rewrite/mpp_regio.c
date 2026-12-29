@@ -41,9 +41,9 @@ static bool rk_mpp_hw_has_span(struct rk_mpp_hw *hw,
 					 span->req->size);
 }
 
-int rk_mpp_job_validate_readbacks(
-	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
-	struct rk_mpp_hw *hw)
+int rk_mpp_job_validate_readbacks(struct rk_mpp_job *job,
+				  const struct rk_mpp_reg_image *image,
+				  struct rk_mpp_hw *hw)
 {
 	u32 i;
 
@@ -70,9 +70,9 @@ static bool rk_mpp_image_write_covers(const struct rk_mpp_reg_image *image,
 	return false;
 }
 
-int rk_mpp_job_validate_write_regs(
-	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
-	u32 start_offset)
+int rk_mpp_job_validate_write_regs(struct rk_mpp_job *job,
+				   const struct rk_mpp_reg_image *image,
+				   u32 start_offset)
 {
 	u32 i;
 
@@ -258,9 +258,9 @@ static int rk_mpp_job_write_owned_regs(struct rk_mpp_job *job,
 				     rk_mpp_job_write_owned_word, owned);
 }
 
-int rk_mpp_job_write_regs(
-	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
-	u32 start_offset, u32 *start_value)
+int rk_mpp_job_write_regs(struct rk_mpp_job *job,
+			  const struct rk_mpp_reg_image *image,
+			  u32 start_offset, u32 *start_value)
 {
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_owned_write owned = { .start_offset = start_offset };

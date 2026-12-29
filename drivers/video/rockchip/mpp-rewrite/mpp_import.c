@@ -182,18 +182,26 @@ VISIBLE_IF_KUNIT int rk_mpp_dma_contiguous_span(struct sg_table *sgt,
 	return 0;
 }
 
-int rk_mpp_import_iova_at_offset(const struct rk_mpp_import *import,
-				 u32 offset, dma_addr_t *iova)
+static int rk_mpp_import_add_offset(const struct rk_mpp_import *import,
+				    u32 offset, dma_addr_t *iova)
 {
-	if (!import || !import->dmabuf || !iova)
-		return -EINVAL;
-	if (offset >= import->dmabuf->size)
-		return -ERANGE;
 	if (check_add_overflow(import->iova, (dma_addr_t)offset, iova) ||
 	    upper_32_bits(*iova))
 		return -EOVERFLOW;
 
 	return 0;
+}
+
+int rk_mpp_import_iova_at_offset(const struct rk_mpp_import *import,
+				 u32 offset, dma_addr_t *iova)
+{
+	/* Only the core's row buffers are bound without one. */
+	if (!import)
+		return -EINVAL;
+	if (offset >= import->dmabuf->size)
+		return -ERANGE;
+
+	return rk_mpp_import_add_offset(import, offset, iova);
 }
 
 int rk_mpp_job_iova_at_offset(const struct rk_mpp_job *job, u32 index,
@@ -206,16 +214,10 @@ int rk_mpp_job_iova_at_offset(const struct rk_mpp_job *job, u32 index,
 	 * compatibility exception to ordinary address registers admitted a
 	 * one-past pointer that those engines can dereference directly.
 	 */
-	if (job && job->client_type == RK_MPP_DEVICE_RKVENC &&
-	    index == RK_MPP_RKVENC_BS_TOP_WORD && import && import->dmabuf &&
-	    offset == import->dmabuf->size) {
-		if (!iova)
-			return -EINVAL;
-		if (check_add_overflow(import->iova, (dma_addr_t)offset, iova) ||
-		    upper_32_bits(*iova))
-			return -EOVERFLOW;
-		return 0;
-	}
+	if (job->client_type == RK_MPP_DEVICE_RKVENC &&
+	    index == RK_MPP_RKVENC_BS_TOP_WORD &&
+	    import && offset == import->dmabuf->size)
+		return rk_mpp_import_add_offset(import, offset, iova);
 
 	return rk_mpp_import_iova_at_offset(import, offset, iova);
 }
