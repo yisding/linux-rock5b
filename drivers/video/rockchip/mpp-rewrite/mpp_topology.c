@@ -579,7 +579,7 @@ void rk_mpp_hw_fail(struct rk_mpp_hw *hw, int error)
 	if (!newly_failed)
 		return;
 
-	atomic_inc(&srv->recovery_failure_count);
+	atomic_inc(&srv->counters.recovery_failure_count);
 	dev_err(hw->dev, "%s core %d quarantined after recovery failure: %d\n",
 		hw->match->name, hw->core_id, error);
 	if (ccu_failure)

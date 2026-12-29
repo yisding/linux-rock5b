@@ -11,7 +11,6 @@
 
 #include "mpp.h"
 #include "mpp_debug.h"
-#include "mpp_drv.h"
 #include "mpp_hw.h"
 #include "mpp_iommu.h"
 #include "mpp_power.h"
@@ -20,11 +19,14 @@
 #include "mpp_topology.h"
 
 static struct rk_mpp_dma_group *
-rk_mpp_dma_group_find_locked(struct iommu_group *group)
+rk_mpp_dma_group_find_locked(struct rk_mpp_service *srv,
+			     struct iommu_group *group)
 {
 	struct rk_mpp_dma_group *dma_group;
 
-	list_for_each_entry(dma_group, &rk_mpp_srv.dma_groups, link) {
+	lockdep_assert_held(&srv->dma_group_lock);
+
+	list_for_each_entry(dma_group, &srv->dma_groups, link) {
 		if (dma_group->group == group)
 			return dma_group;
 	}
@@ -47,6 +49,7 @@ static int rk_mpp_dma_group_validate_device(struct device *dev, void *data)
 
 int rk_mpp_dma_group_register(struct rk_mpp_hw *hw)
 {
+	struct rk_mpp_service *srv = hw->srv;
 	struct iommu_domain *attached_domain;
 	struct rk_mpp_dma_group *dma_group;
 	struct iommu_group *group;
@@ -65,8 +68,8 @@ int rk_mpp_dma_group_register(struct rk_mpp_hw *hw)
 		goto err_put_group;
 	}
 
-	mutex_lock(&rk_mpp_srv.dma_group_lock);
-	dma_group = rk_mpp_dma_group_find_locked(group);
+	mutex_lock(&srv->dma_group_lock);
+	dma_group = rk_mpp_dma_group_find_locked(srv, group);
 	if (dma_group) {
 		if (dma_group->isolated ||
 		    attached_domain != dma_group->dma_domain ||
@@ -79,7 +82,7 @@ int rk_mpp_dma_group_register(struct rk_mpp_hw *hw)
 		hw->dma_group = dma_group;
 		list_add_tail(&hw->dma_group_link, &dma_group->members);
 		dma_group->member_count++;
-		mutex_unlock(&rk_mpp_srv.dma_group_lock);
+		mutex_unlock(&srv->dma_group_lock);
 		iommu_group_put(group);
 		return 0;
 	}
@@ -104,17 +107,17 @@ int rk_mpp_dma_group_register(struct rk_mpp_hw *hw)
 	INIT_LIST_HEAD(&dma_group->members);
 	dma_group->group = group;
 	dma_group->dma_domain = attached_domain;
-	dma_group->id = ++rk_mpp_srv.dma_group_seq;
+	dma_group->id = ++srv->dma_group_seq;
 	dma_group->member_count = 1;
 	hw->dma_group = dma_group;
 	list_add_tail(&hw->dma_group_link, &dma_group->members);
-	list_add_tail(&dma_group->link, &rk_mpp_srv.dma_groups);
-	mutex_unlock(&rk_mpp_srv.dma_group_lock);
+	list_add_tail(&dma_group->link, &srv->dma_groups);
+	mutex_unlock(&srv->dma_group_lock);
 
 	return 0;
 
 err_unlock:
-	mutex_unlock(&rk_mpp_srv.dma_group_lock);
+	mutex_unlock(&srv->dma_group_lock);
 err_put_group:
 	iommu_group_put(group);
 	return dev_err_probe(hw->dev, ret,
@@ -124,12 +127,13 @@ err_put_group:
 void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_dma_group *dma_group = hw->dma_group;
+	struct rk_mpp_service *srv = hw->srv;
 	bool release = false;
 
 	if (!dma_group)
 		return;
 
-	mutex_lock(&rk_mpp_srv.dma_group_lock);
+	mutex_lock(&srv->dma_group_lock);
 	if (!list_empty(&hw->dma_group_link)) {
 		list_del_init(&hw->dma_group_link);
 		dma_group->member_count--;
@@ -139,7 +143,7 @@ void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw)
 		list_del_init(&dma_group->link);
 		release = true;
 	}
-	mutex_unlock(&rk_mpp_srv.dma_group_lock);
+	mutex_unlock(&srv->dma_group_lock);
 
 	if (!release)
 		return;
@@ -159,15 +163,16 @@ void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw)
 static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
 {
 	struct rk_mpp_dma_group *dma_group = hw->dma_group;
+	struct rk_mpp_service *srv = hw->srv;
 	struct rk_mpp_hw *member;
 	int ret;
 
 	if (!dma_group)
 		return -ENODEV;
 
-	mutex_lock(&rk_mpp_srv.dma_group_lock);
+	mutex_lock(&srv->dma_group_lock);
 	if (dma_group->isolated) {
-		mutex_unlock(&rk_mpp_srv.dma_group_lock);
+		mutex_unlock(&srv->dma_group_lock);
 		return 0;
 	}
 
@@ -201,26 +206,26 @@ static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
 	dma_group->isolated = true;
 	list_for_each_entry(member, &dma_group->members, dma_group_link)
 		WRITE_ONCE(member->terminally_stopped, true);
-	mutex_unlock(&rk_mpp_srv.dma_group_lock);
+	mutex_unlock(&srv->dma_group_lock);
 
 	dev_crit(hw->dev,
 		 "DMA group permanently isolated after terminal recovery failure\n");
 	return 0;
 
 err_unlock:
-	mutex_unlock(&rk_mpp_srv.dma_group_lock);
+	mutex_unlock(&srv->dma_group_lock);
 	return ret;
 }
 
-void rk_mpp_dma_groups_destroy(void)
+void rk_mpp_dma_groups_destroy(struct rk_mpp_service *srv)
 {
 	struct rk_mpp_dma_group *dma_group;
 	struct rk_mpp_dma_group *tmp;
 	LIST_HEAD(orphaned);
 
-	mutex_lock(&rk_mpp_srv.dma_group_lock);
-	list_splice_init(&rk_mpp_srv.dma_groups, &orphaned);
-	mutex_unlock(&rk_mpp_srv.dma_group_lock);
+	mutex_lock(&srv->dma_group_lock);
+	list_splice_init(&srv->dma_groups, &orphaned);
+	mutex_unlock(&srv->dma_group_lock);
 
 	list_for_each_entry_safe(dma_group, tmp, &orphaned, link) {
 		list_del_init(&dma_group->link);
@@ -323,7 +328,7 @@ __rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw, struct rk_mpp_service *srv,
 	if (ret)
 		return ret;
 	if (srv)
-		atomic_inc(&srv->iommu_refresh_count);
+		atomic_inc(&srv->counters.iommu_refresh_count);
 
 	return 0;
 }
@@ -393,7 +398,7 @@ static int rk_mpp_iommu_fault_handler(struct iommu_domain *domain,
 	u32 descriptor_iova = 0;
 	bool descriptor_valid = false;
 
-	atomic_inc(&srv->iommu_fault_count);
+	atomic_inc(&srv->counters.iommu_fault_count);
 
 	spin_lock_irqsave(&srv->fault_lock, flags);
 	source = rk_mpp_iommu_find_fault_hw(&srv->fault_hws, domain,

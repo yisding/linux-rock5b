@@ -177,7 +177,7 @@ static void rk_mpp_rkvdec2_reference_iova_kunit(struct kunit *test)
 	written->dmabuf = dmabuf;
 	written->iova = 0x80000000;
 	refcount_set(&written->refs, 1);
-	atomic_set(&srv->import_count, 1);
+	atomic_set(&srv->counters.import_count, 1);
 	list_add_tail(&written->link, &session->imports);
 
 	/* The fixture's dma-buf cannot be mapped, so only reuse succeeds. */
@@ -198,7 +198,7 @@ static void rk_mpp_rkvdec2_reference_iova_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, IS_ERR(read));
 
 	rk_mpp_session_release_imports(session);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->import_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.import_count), 0);
 }
 
 static void rk_mpp_import_cache_identity_kunit(struct kunit *test)

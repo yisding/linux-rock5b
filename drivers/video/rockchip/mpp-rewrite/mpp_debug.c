@@ -269,10 +269,10 @@ void rk_mpp_job_note_hw_done(struct rk_mpp_job *job)
 	elapsed = ktime_get_ns() - start;
 	rk_mpp_job_resources(job)->hw_elapsed_ns += elapsed;
 	rk_mpp_job_resources(job)->hw_start_ns = 0;
-	rk_mpp_count_core_ns(job->session->srv->hw_total_core_ns,
+	rk_mpp_count_core_ns(job->session->srv->counters.hw_total_core_ns,
 			     job->current_activation->selected_hw,
 			     elapsed, false);
-	rk_mpp_count_core_ns(job->session->srv->hw_max_core_ns,
+	rk_mpp_count_core_ns(job->session->srv->counters.hw_max_core_ns,
 			     job->current_activation->selected_hw,
 			     elapsed, true);
 }
@@ -284,8 +284,8 @@ void rk_mpp_job_record_hw_stats(struct rk_mpp_job *job)
 	if (!elapsed)
 		return;
 
-	atomic64_add(elapsed, &job->session->srv->hw_total_ns);
-	rk_mpp_atomic64_max(&job->session->srv->hw_max_ns, elapsed);
+	atomic64_add(elapsed, &job->session->srv->counters.hw_total_ns);
+	rk_mpp_atomic64_max(&job->session->srv->counters.hw_max_ns, elapsed);
 	rk_mpp_job_resources(job)->hw_elapsed_ns = 0;
 }
 
@@ -293,16 +293,16 @@ void rk_mpp_count_scheduled_core(struct rk_mpp_job *job)
 {
 	struct rk_mpp_service *srv = job->session->srv;
 
-	atomic_inc(&srv->scheduled_job_count);
-	rk_mpp_count_core(srv->scheduled_core_count, job->current_activation->selected_hw);
+	atomic_inc(&srv->counters.scheduled_job_count);
+	rk_mpp_count_core(srv->counters.scheduled_core_count, job->current_activation->selected_hw);
 }
 
 void rk_mpp_count_dispatched_core(struct rk_mpp_job *job)
 {
 	struct rk_mpp_service *srv = job->session->srv;
 
-	atomic_inc(&srv->dispatched_job_count);
-	rk_mpp_count_core(srv->dispatched_core_count, job->current_activation->selected_hw);
+	atomic_inc(&srv->counters.dispatched_job_count);
+	rk_mpp_count_core(srv->counters.dispatched_core_count, job->current_activation->selected_hw);
 }
 
 void rk_mpp_count_started_core(struct rk_mpp_job *job)
@@ -311,8 +311,8 @@ void rk_mpp_count_started_core(struct rk_mpp_job *job)
 
 	rk_mpp_job_note_hw_done(job);
 	rk_mpp_job_resources(job)->hw_start_ns = ktime_get_ns();
-	atomic_inc(&srv->started_job_count);
-	rk_mpp_count_core(srv->started_core_count, job->current_activation->selected_hw);
+	atomic_inc(&srv->counters.started_job_count);
+	rk_mpp_count_core(srv->counters.started_core_count, job->current_activation->selected_hw);
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_STARTED, 0, 0,
 				job->reg_image.reg_words);
 }

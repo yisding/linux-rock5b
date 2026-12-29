@@ -10,7 +10,6 @@
 
 #include "mpp.h"
 #include "mpp_debug.h"
-#include "mpp_drv.h"
 #include "mpp_import.h"
 #include "mpp_job.h"
 #include "mpp_poll.h"
@@ -64,7 +63,7 @@ void rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
 			rk_mpp_job_put(job);
 			continue;
 		}
-		atomic_inc(&session->srv->aborted_job_count);
+		atomic_inc(&session->srv->counters.aborted_job_count);
 		queue_owner = rk_mpp_job_dequeue(job);
 		dispatch_retired = rk_mpp_hw_abort_job(job, reason,
 						       -ECANCELED, queue_owner);
@@ -91,14 +90,18 @@ VISIBLE_IF_KUNIT void rk_mpp_session_init(struct rk_mpp_session *session,
 
 int rk_mpp_open(struct inode *inode, struct file *filp)
 {
+	/* misc_open() leaves the miscdevice here. */
+	struct rk_mpp_service *srv = container_of(filp->private_data,
+						  struct rk_mpp_service,
+						  miscdev);
 	struct rk_mpp_session *session;
 
 	session = kzalloc(sizeof(*session), GFP_KERNEL);
 	if (!session)
 		return -ENOMEM;
 
-	rk_mpp_session_init(session, &rk_mpp_srv);
-	session->id = (u32)atomic_inc_return(&rk_mpp_srv.next_session_id);
+	rk_mpp_session_init(session, srv);
+	session->id = (u32)atomic_inc_return(&srv->next_session_id);
 	filp->private_data = session;
 
 	return nonseekable_open(inode, filp);

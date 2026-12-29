@@ -1066,7 +1066,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	mutex_lock(&hw->run_lock);
 	rk_mpp_hw_refresh_iommu(hw, job0, true);
 	mutex_unlock(&hw->run_lock);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->iommu_refresh_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 1);
 
 	/*
 	 * Only a reset of the core may replay the Rockchip enable sequence,
@@ -1078,9 +1078,9 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	hw->iommu_provider = RK_MPP_IOMMU_ROCKCHIP;
 	mutex_lock(&hw->run_lock);
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_refresh_iommu(hw, job0, true), -ENODEV);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->iommu_refresh_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 1);
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_refresh_iommu(hw, job0, false), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->iommu_refresh_count), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 2);
 	mutex_unlock(&hw->run_lock);
 	hw->iommu_provider = RK_MPP_IOMMU_NONE;
 	hw->srv = NULL;
@@ -1089,7 +1089,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	mutex_lock(&hw->run_lock);
 	rk_mpp_hw_refresh_iommu(hw, job0, true);
 	mutex_unlock(&hw->run_lock);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->iommu_refresh_count), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 2);
 
 	memset(&successor2->resources, 0, sizeof(successor2->resources));
 	successor2->resource_state = RK_MPP_ACTIVATION_RESOURCES_DRAINED;
@@ -1148,7 +1148,7 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_pm_runtime_disable,
 					core1_dev);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	atomic_set(&srv->queued_job_count, 1);
+	atomic_set(&srv->counters.queued_job_count, 1);
 
 	session->active_job_count = 2;
 
@@ -1244,7 +1244,7 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	flush_work(&srv->sched_work);
 
 	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->queued_job_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);
 	KUNIT_EXPECT_TRUE(test, list_empty(&queued->sched_link));
 	KUNIT_EXPECT_FALSE(test, list_empty(&queued->session_link));
 	KUNIT_EXPECT_EQ(test, queued->state,
@@ -1490,7 +1490,7 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, set.count, 2U);
 	KUNIT_EXPECT_EQ(test, result.dma_group_count, 2U);
 	KUNIT_EXPECT_EQ(test, result.dma_group_refresh_count, 2U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->iommu_refresh_count), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 2);
 	/* core1 shares group0 with core0 but owns a separately reset MMU. */
 	KUNIT_EXPECT_EQ(test, atomic_read(&rk_mpp_kunit_iotlb_flush_count), 3);
 	KUNIT_EXPECT_PTR_EQ(test, failed_hw, NULL);
@@ -1509,7 +1509,7 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -EIO);
 	KUNIT_EXPECT_EQ(test, result.dma_group_count, 2U);
 	KUNIT_EXPECT_EQ(test, result.dma_group_refresh_count, 1U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->iommu_refresh_count), 3);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 3);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rk_mpp_kunit_iotlb_flush_count), 5);
 	KUNIT_EXPECT_PTR_EQ(test, failed_hw, core2);
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_isolated_dma_count(&set), 1U);
@@ -1534,7 +1534,7 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
 	KUNIT_EXPECT_EQ(test, result.dma_group_count, 2U);
 	KUNIT_EXPECT_EQ(test, result.dma_group_refresh_count, 0U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->iommu_refresh_count), 4);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 4);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rk_mpp_kunit_iotlb_flush_count), 6);
 	KUNIT_EXPECT_PTR_EQ(test, failed_hw, core1);
 }

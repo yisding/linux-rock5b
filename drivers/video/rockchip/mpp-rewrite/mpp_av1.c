@@ -80,7 +80,7 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_publish_and_start(struct rk_mpp_hw *hw, u64 gene
 	if (ret) {
 		raw_spin_unlock(&hw->aux_lock);
 		raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
-		atomic_inc(&hw->srv->av1_afbc_stale_status_timeout_count);
+		atomic_inc(&hw->srv->counters.av1_afbc_stale_status_timeout_count);
 		dev_err_ratelimited(hw->dev,
 				    "AFBC status did not deassert before START: %d (status %#x)\n",
 				    ret, status);
@@ -336,7 +336,7 @@ rk_mpp_av1_irq(struct rk_mpp_hw *hw,
 	status = readl_relaxed(hw->regs[0] + RK_MPP_AV1_IRQ_BASE);
 	if (!status)
 		return IRQ_NONE;
-	atomic_inc(&hw->srv->irq_count);
+	atomic_inc(&hw->srv->counters.irq_count);
 	writel(0, hw->regs[0] + RK_MPP_AV1_IRQ_BASE);
 
 	raw_spin_lock_irqsave(&hw->aux_lock, flags);
@@ -375,7 +375,7 @@ static irqreturn_t rk_mpp_av1_thread(struct rk_mpp_hw *hw)
 			mutex_unlock(&hw->run_lock);
 			return IRQ_HANDLED;
 		}
-		atomic_inc(&hw->srv->spurious_irq_count);
+		atomic_inc(&hw->srv->counters.spurious_irq_count);
 		rk_mpp_debug_record_values(hw->srv, hw,
 					   RK_MPP_DEBUG_SPURIOUS_IRQ,
 					   0, 0, RK_MPP_DEVICE_AV1DEC,

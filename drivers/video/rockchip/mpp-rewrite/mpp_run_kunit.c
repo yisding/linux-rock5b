@@ -398,7 +398,7 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	hw->dma_group = NULL;
 	WRITE_ONCE(peer->cluster, cluster);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_has_quarantined_activation(peer));
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->quarantine_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.quarantine_count), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&quarantined_job->refs), 2);
 	claimed_job = rk_mpp_hw_take_active_job(hw, RK_MPP_END_START_FAILURE,
 						&cleanup_claim);
@@ -417,12 +417,12 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	quarantine_ref.activation = quarantined_activation;
 	quarantine_ref.generation = quarantine_generation;
 	list_del_init(&quarantined_activation->quarantine_link);
-	atomic_dec(&srv->quarantine_count);
+	atomic_dec(&srv->counters.quarantine_count);
 	mutex_unlock(&srv->quarantine_lock);
 	quarantined_activation->generation = quarantine_ref.generation;
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_ref_put(&quarantine_ref));
 	KUNIT_EXPECT_EQ(test, refcount_read(&quarantined_job->refs), 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->quarantine_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.quarantine_count), 0);
 }
 
 static void rk_mpp_activation_observed_terminal_kunit(struct kunit *test)

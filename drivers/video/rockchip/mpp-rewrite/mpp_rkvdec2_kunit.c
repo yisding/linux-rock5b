@@ -224,20 +224,20 @@ static void rk_mpp_rkvdec2_wait_bus_idle_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_wait_bus_idle(hw, &checked),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_FALSE(test, checked);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->rkvdec_bus_not_idle_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.rkvdec_bus_not_idle_count), 0);
 
 	atomic_set(&hw->power_count, 1);
 	regs[RK_MPP_RKVDEC_DEBUG_INT_BASE / sizeof(u32)] =
 		RK_MPP_RKVDEC_DEBUG_BUS_IDLE;
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_wait_bus_idle(hw, &checked), 0);
 	KUNIT_EXPECT_TRUE(test, checked);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->rkvdec_bus_not_idle_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.rkvdec_bus_not_idle_count), 0);
 
 	regs[RK_MPP_RKVDEC_DEBUG_INT_BASE / sizeof(u32)] = 0;
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_wait_bus_idle(hw, &checked),
 			-ETIMEDOUT);
 	KUNIT_EXPECT_TRUE(test, checked);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->rkvdec_bus_not_idle_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.rkvdec_bus_not_idle_count), 1);
 }
 
 static struct kunit_case rk_mpp_rkvdec2_test_cases[] = {

@@ -235,7 +235,7 @@ int rk_mpp_reset_domain_power_deassert(struct rk_mpp_hw *hw)
 		return ret;
 
 	if (atomic_read(&hw->reset_pulse_active))
-		atomic_inc(&hw->srv->reset_deassert_contended_count);
+		atomic_inc(&hw->srv->counters.reset_deassert_contended_count);
 	ret = rk_mpp_reset_domain_deassert(hw);
 	rk_mpp_reset_domain_finish(hw, ret);
 
@@ -348,8 +348,8 @@ rk_mpp_hw_reset_active(struct rk_mpp_hw *hw,
 	if (!hw->resets)
 		return 0;
 
-	atomic_inc(&hw->srv->reset_count);
-	rk_mpp_count_core(hw->srv->reset_core_count, hw);
+	atomic_inc(&hw->srv->counters.reset_count);
+	rk_mpp_count_core(hw->srv->counters.reset_core_count, hw);
 	ret = rk_mpp_reset_domain_recovery_pulse(hw, &result->reset_epoch);
 	if (!ret) {
 		result->reset_effect = RK_MPP_RESET_TRANSLATIONS_LOST;
@@ -406,7 +406,7 @@ rk_mpp_hw_stop_active(struct rk_mpp_hw *hw,
 		 * abnormal recovery fail-closed until hardware evidence supplies
 		 * such a proof.
 		 */
-		atomic_inc(&hw->srv->av1_reset_idle_unproven_count);
+		atomic_inc(&hw->srv->counters.av1_reset_idle_unproven_count);
 		rk_mpp_hw_fail(hw, -EOPNOTSUPP);
 		isolate_ret = rk_mpp_hw_terminal_isolate(hw);
 		result->isolation_error = isolate_ret;

@@ -37,7 +37,7 @@ static void rk_mpp_import_release(struct rk_mpp_import *import)
 	if (import->dev)
 		put_device(import->dev);
 	if (import->srv)
-		atomic_dec(&import->srv->import_count);
+		atomic_dec(&import->srv->counters.import_count);
 	kfree(import);
 }
 
@@ -337,7 +337,7 @@ struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 						    &stale_imports);
 		if (!existing) {
 			import->srv = session->srv;
-			atomic_inc(&session->srv->import_count);
+			atomic_inc(&session->srv->counters.import_count);
 			list_add_tail(&import->link, &session->imports);
 		}
 	}

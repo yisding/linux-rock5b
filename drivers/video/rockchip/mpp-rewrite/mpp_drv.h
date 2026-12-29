@@ -4,7 +4,12 @@
 
 #include "mpp.h"
 
-extern struct rk_mpp_service rk_mpp_srv;
+/*
+ * The one service of the module.  Only probe needs this: everything else gets
+ * the service from its core, its session or its caller.
+ */
+struct rk_mpp_service *rk_mpp_service(void);
+
 extern const struct file_operations rk_mpp_fops;
 
 #if IS_ENABLED(CONFIG_KUNIT)

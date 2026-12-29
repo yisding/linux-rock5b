@@ -576,7 +576,7 @@ int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw, bool *checked)
 				 value, value & RK_MPP_RKVDEC_DEBUG_BUS_IDLE,
 				 1, RK_MPP_CCU_STOP_TIMEOUT_US);
 	if (ret) {
-		atomic_inc(&hw->srv->rkvdec_bus_not_idle_count);
+		atomic_inc(&hw->srv->counters.rkvdec_bus_not_idle_count);
 		if (hw->dev)
 			dev_warn_ratelimited(hw->dev,
 					     "completing job with bus not idle after %uus\n",
@@ -898,7 +898,7 @@ rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw,
 
 		if (rk_mpp_rkvdec2_link_irq_decode(irq_val, core_status,
 						   &status)) {
-			atomic_inc(&hw->srv->irq_count);
+			atomic_inc(&hw->srv->counters.irq_count);
 			writel(rk_mpp_rkvdec2_link_irq_ack(irq_val),
 			       link + link_info->irq_base);
 			rk_mpp_hw_record_irq_status(hw, lease, status);
@@ -910,7 +910,7 @@ rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw,
 	status = readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_INT_STA_BASE);
 	if (!(status & RK_MPP_RKVDEC_IRQ_RAW))
 		return IRQ_NONE;
-	atomic_inc(&hw->srv->irq_count);
+	atomic_inc(&hw->srv->counters.irq_count);
 
 	writel(0, hw->regs[0] + RK_MPP_RKVDEC_INT_STA_BASE);
 	rk_mpp_hw_record_irq_status(hw, lease, status);
@@ -946,7 +946,7 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 			mutex_unlock(&hw->run_lock);
 			return IRQ_HANDLED;
 		}
-		atomic_inc(&hw->srv->spurious_irq_count);
+		atomic_inc(&hw->srv->counters.spurious_irq_count);
 		rk_mpp_debug_record_values(hw->srv, hw,
 					   RK_MPP_DEBUG_SPURIOUS_IRQ,
 					   0, 0, RK_MPP_DEVICE_RKVDEC,

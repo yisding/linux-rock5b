@@ -51,7 +51,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	list_add_tail(&queued->session_link, &session.active_jobs);
 	list_add_tail(&queued->sched_link, &srv->queued_jobs);
 	atomic_set(&hw->queued_job_count, 1);
-	atomic_set(&srv->queued_job_count, 1);
+	atomic_set(&srv->counters.queued_job_count, 1);
 
 	/*
 	 * The scheduler worker has unqueued this job but has not yet
@@ -80,8 +80,8 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, queued->current_activation->selected_hw,
 			    NULL);
 	KUNIT_EXPECT_EQ(test, atomic_read(&hw->queued_job_count), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->queued_job_count), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->aborted_job_count), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.aborted_job_count), 2);
 
 	/*
 	 * The abort unqueued only the first job, so it completed only that
@@ -190,7 +190,7 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 	list_add_tail(&queued->session_link, &session.active_jobs);
 	list_add_tail(&queued->sched_link, &srv->queued_jobs);
 	atomic_set(&hw->queued_job_count, 1);
-	atomic_set(&srv->queued_job_count, 1);
+	atomic_set(&srv->counters.queued_job_count, 1);
 
 	/*
 	 * Unqueued by the scheduler worker and not yet on hardware: the
@@ -221,8 +221,8 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&queued->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&hw->queued_job_count), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->queued_job_count), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->aborted_job_count), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.aborted_job_count), 2);
 
 	/* The reset cancels the worker's job but leaves it to the worker. */
 	KUNIT_EXPECT_TRUE(test, active->canceled);

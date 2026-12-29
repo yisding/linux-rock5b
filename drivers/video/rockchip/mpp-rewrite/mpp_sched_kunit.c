@@ -23,7 +23,7 @@ static void rk_mpp_scheduler_skips_recovery_failed_kunit(struct kunit *test)
 	hw->recovery_failed = true;
 	list_add_tail(&job->sched_link, &srv->queued_jobs);
 	atomic_set(&hw->queued_job_count, 1);
-	atomic_set(&srv->queued_job_count, 1);
+	atomic_set(&srv->counters.queued_job_count, 1);
 
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), NULL);
 	KUNIT_EXPECT_FALSE(test, list_empty(&srv->queued_jobs));
@@ -32,7 +32,7 @@ static void rk_mpp_scheduler_skips_recovery_failed_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), job);
 	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
 	KUNIT_EXPECT_EQ(test, atomic_read(&hw->queued_job_count), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->queued_job_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);
 }
 
 static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
@@ -79,7 +79,7 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	list_add_tail(&other->sched_link, &srv->queued_jobs);
 	atomic_set(&busy_hw->queued_job_count, 1);
 	atomic_set(&idle_hw->queued_job_count, 2);
-	atomic_set(&srv->queued_job_count, 3);
+	atomic_set(&srv->counters.queued_job_count, 3);
 
 	/*
 	 * job2's core is free, but job1 of the same session is still queued
@@ -88,7 +88,7 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	 */
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), other);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), NULL);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->queued_job_count), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 2);
 
 	/*
 	 * Once job1 has started, job2 may join it on the other core: the
@@ -118,7 +118,7 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 						    job1->current_activation));
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), job2);
 	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->queued_job_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);
 }
 
 static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
@@ -221,7 +221,7 @@ static void rk_mpp_job_queue_current_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, list_empty(&session->active_jobs));
 	KUNIT_EXPECT_FALSE(test, list_empty(&srv->queued_jobs));
 	KUNIT_EXPECT_EQ(test, session->active_job_count, 1U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->queued_job_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&hw->queued_job_count), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 3);
 

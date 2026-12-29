@@ -439,7 +439,7 @@ static int rk_mpp_batch_submit_job(struct rk_mpp_job *job)
 	ret = rk_mpp_job_submit(job);
 	if (ret) {
 		if (ret == -EOPNOTSUPP)
-			atomic_inc(&srv->unsupported_count);
+			atomic_inc(&srv->counters.unsupported_count);
 		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_SUBMIT_FAIL, ret, 0,
 					job->req_cnt);
 		goto release_hw;
@@ -454,7 +454,7 @@ refused:
 	 * One count per job refused during assembly, before any hardware work.
 	 * A conformance run can gate on this without parsing the event ring.
 	 */
-	atomic_inc(&srv->rejected_job_count);
+	atomic_inc(&srv->counters.rejected_job_count);
 	return ret;
 }
 
@@ -891,7 +891,7 @@ long rk_mpp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	if (!session)
 		return -EINVAL;
 
-	atomic_inc(&session->srv->ioctl_count);
+	atomic_inc(&session->srv->counters.ioctl_count);
 
 	return rk_mpp_collect_msgs(session, cmd, (void __user *)arg);
 }

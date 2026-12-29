@@ -178,7 +178,7 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
 	KUNIT_EXPECT_TRUE(test, observed);
 	KUNIT_EXPECT_EQ(test,
-			atomic_read(&srv->av1_afbc_prestart_status_count), 1);
+			atomic_read(&srv->counters.av1_afbc_prestart_status_count), 1);
 	KUNIT_EXPECT_EQ(test, hw->av1_afbc_status_generation, 0ULL);
 
 	writel(0, afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
@@ -190,7 +190,7 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
 	KUNIT_EXPECT_TRUE(test, observed);
 	KUNIT_EXPECT_EQ(test, hw->av1_afbc_status_generation, 5ULL);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->av1_afbc_before_vcd_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.av1_afbc_before_vcd_count), 1);
 
 	writel(0, afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
 	raw_spin_lock_irqsave(&hw->aux_lock, flags);
@@ -221,7 +221,7 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, readl(vcd + RK_MPP_AV1_IRQ_BASE), 0U);
 	KUNIT_EXPECT_EQ(test,
-			atomic_read(&srv->av1_afbc_stale_status_timeout_count),
+			atomic_read(&srv->counters.av1_afbc_stale_status_timeout_count),
 			1);
 }
 

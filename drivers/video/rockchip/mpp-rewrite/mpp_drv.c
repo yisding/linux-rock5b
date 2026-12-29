@@ -28,12 +28,14 @@
 #include "mpp_session.h"
 #include "mpp_topology.h"
 
-struct rk_mpp_service rk_mpp_srv;
+static struct rk_mpp_service rk_mpp_srv;
 
-static struct rk_mpp_debug_event
-	rk_mpp_debug_events[RK_MPP_DEBUG_EVENT_COUNT];
+static struct rk_mpp_debug_event rk_mpp_debug_events[RK_MPP_DEBUG_EVENT_COUNT];
 
-static bool rk_mpp_runtime_registered;
+struct rk_mpp_service *rk_mpp_service(void)
+{
+	return &rk_mpp_srv;
+}
 
 VISIBLE_IF_KUNIT void rk_mpp_service_state_init(struct rk_mpp_service *srv)
 {
@@ -46,10 +48,6 @@ VISIBLE_IF_KUNIT void rk_mpp_service_state_init(struct rk_mpp_service *srv)
 	spin_lock_init(&srv->fault_lock);
 	spin_lock_init(&srv->rkvenc_dchs_lock);
 	raw_spin_lock_init(&srv->debug_lock);
-	if (srv == &rk_mpp_srv) {
-		memset(rk_mpp_debug_events, 0, sizeof(rk_mpp_debug_events));
-		srv->debug_events = rk_mpp_debug_events;
-	}
 	WRITE_ONCE(srv->debug_ready, true);
 	INIT_LIST_HEAD(&srv->hw_list);
 	INIT_LIST_HEAD(&srv->dma_groups);
@@ -70,105 +68,61 @@ const struct file_operations rk_mpp_fops = {
 	.llseek		= noop_llseek,
 };
 
-static int rk_mpp_runtime_register(void)
+static void rk_mpp_unregister_hw(struct rk_mpp_service *srv)
 {
-	int ret;
-	u32 i;
+	platform_driver_unregister(&rk_mpp_hw_driver);
+	rk_mpp_clusters_destroy(srv);
+	rk_mpp_reset_domains_destroy(srv);
+	rk_mpp_dma_groups_destroy(srv);
+	flush_work(&srv->sched_work);
+	WRITE_ONCE(srv->debug_ready, false);
+}
 
-	rk_mpp_service_state_init(&rk_mpp_srv);
+static int __init rk_mpp_init(void)
+{
+	struct rk_mpp_service *srv = &rk_mpp_srv;
+	int ret;
+
+	rk_mpp_service_state_init(srv);
+	srv->debug_events = rk_mpp_debug_events;
 
 	ret = platform_driver_register(&rk_mpp_hw_driver);
 	if (ret)
 		return ret;
 
-	rk_mpp_srv.miscdev.minor = MISC_DYNAMIC_MINOR;
-	rk_mpp_srv.miscdev.name = "mpp_service";
-	rk_mpp_srv.miscdev.fops = &rk_mpp_fops;
+	srv->miscdev.minor = MISC_DYNAMIC_MINOR;
+	srv->miscdev.name = "mpp_service";
+	srv->miscdev.fops = &rk_mpp_fops;
 
-	ret = misc_register(&rk_mpp_srv.miscdev);
+	ret = misc_register(&srv->miscdev);
 	if (ret)
 		goto err_unregister_hw;
 
-	ret = rk_mpp_create_procfs(&rk_mpp_srv);
+	ret = rk_mpp_create_procfs(srv);
 	if (ret)
 		goto err_deregister_misc;
 
-	rk_mpp_srv.debugfs_root = debugfs_create_dir("rk_mpp_rewrite", NULL);
-	debugfs_create_file("state", 0400, rk_mpp_srv.debugfs_root,
-			    &rk_mpp_srv, &rk_mpp_debug_state_fops);
-	debugfs_create_file("events", 0600, rk_mpp_srv.debugfs_root,
-			    &rk_mpp_srv, &rk_mpp_debug_events_fops);
-	debugfs_create_u32("trace_mask", 0644, rk_mpp_srv.debugfs_root,
-			   &rk_mpp_srv.debug_trace_mask);
-	debugfs_create_u32("hw_support", 0444, rk_mpp_srv.debugfs_root,
-			   &rk_mpp_srv.hw_support);
-	debugfs_create_u32("bound_hw_count", 0444, rk_mpp_srv.debugfs_root,
-			   &rk_mpp_srv.bound_hw_count);
-	for (i = 0; i < ARRAY_SIZE(rk_mpp_counters); i++)
-		debugfs_create_atomic_t(rk_mpp_counters[i].name, 0444,
-					rk_mpp_srv.debugfs_root,
-					rk_mpp_counter(&rk_mpp_srv, i));
-	rk_mpp_debugfs_create_core_counts("scheduled",
-					  rk_mpp_srv.scheduled_core_count);
-	rk_mpp_debugfs_create_core_counts("dispatched",
-					  rk_mpp_srv.dispatched_core_count);
-	rk_mpp_debugfs_create_core_counts("reset",
-					  rk_mpp_srv.reset_core_count);
-	rk_mpp_debugfs_create_core_counts("reset_deassert",
-					  rk_mpp_srv.reset_deassert_core_count);
-	rk_mpp_debugfs_create_core_counts("started",
-					  rk_mpp_srv.started_core_count);
-	rk_mpp_debugfs_create_atomic64("hw_total_ns", &rk_mpp_srv.hw_total_ns);
-	rk_mpp_debugfs_create_atomic64("hw_max_ns", &rk_mpp_srv.hw_max_ns);
-	rk_mpp_debugfs_create_core_times("hw_total_ns",
-					 rk_mpp_srv.hw_total_core_ns);
-	rk_mpp_debugfs_create_core_times("hw_max_ns",
-					 rk_mpp_srv.hw_max_core_ns);
-	rk_mpp_debugfs_create_atomic64("av1_vcd_to_afbc_observed_max_ns",
-				       &rk_mpp_srv.av1_vcd_to_afbc_observed_max_ns);
+	rk_mpp_debugfs_init(srv);
 
 	pr_info("registered /dev/mpp_service (%s), hw_support=0x%08x\n",
-		RK_MPP_REWRITE_VERSION, rk_mpp_srv.hw_support);
-
-	rk_mpp_runtime_registered = true;
+		RK_MPP_REWRITE_VERSION, srv->hw_support);
 	return 0;
 
 err_deregister_misc:
-	misc_deregister(&rk_mpp_srv.miscdev);
+	misc_deregister(&srv->miscdev);
 err_unregister_hw:
-	platform_driver_unregister(&rk_mpp_hw_driver);
-	rk_mpp_clusters_destroy(&rk_mpp_srv);
-	rk_mpp_reset_domains_destroy(&rk_mpp_srv);
-	rk_mpp_dma_groups_destroy();
-	WRITE_ONCE(rk_mpp_srv.debug_ready, false);
+	rk_mpp_unregister_hw(srv);
 	return ret;
-}
-
-static void rk_mpp_runtime_unregister(void)
-{
-	if (!rk_mpp_runtime_registered)
-		return;
-
-	rk_mpp_runtime_registered = false;
-	rk_mpp_remove_procfs(&rk_mpp_srv);
-	debugfs_remove_recursive(rk_mpp_srv.debugfs_root);
-	misc_deregister(&rk_mpp_srv.miscdev);
-	platform_driver_unregister(&rk_mpp_hw_driver);
-	rk_mpp_clusters_destroy(&rk_mpp_srv);
-	rk_mpp_reset_domains_destroy(&rk_mpp_srv);
-	rk_mpp_dma_groups_destroy();
-	flush_work(&rk_mpp_srv.sched_work);
-	WRITE_ONCE(rk_mpp_srv.debug_ready, false);
-}
-
-static int __init rk_mpp_init(void)
-{
-	return rk_mpp_runtime_register();
 }
 
 static void __exit rk_mpp_exit(void)
 {
-	rk_mpp_runtime_unregister();
+	struct rk_mpp_service *srv = &rk_mpp_srv;
+
+	rk_mpp_remove_procfs(srv);
+	rk_mpp_debugfs_exit(srv);
+	misc_deregister(&srv->miscdev);
+	rk_mpp_unregister_hw(srv);
 }
 
 module_init(rk_mpp_init);

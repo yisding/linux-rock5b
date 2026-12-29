@@ -552,7 +552,7 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	import->dmabuf = dmabuf;
 	import->iova = 0x80000000;
 	refcount_set(&import->refs, 1);
-	atomic_set(&srv->import_count, 1);
+	atomic_set(&srv->counters.import_count, 1);
 	INIT_LIST_HEAD(&import->link);
 	cleanup->job = job;
 	cleanup->import = import;
@@ -597,7 +597,7 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_translate_reg_image(job), -EINVAL);
 
 	kunit_release_action(test, rk_mpp_kunit_vp9_cleanup, cleanup);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->import_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.import_count), 0);
 }
 
 static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)

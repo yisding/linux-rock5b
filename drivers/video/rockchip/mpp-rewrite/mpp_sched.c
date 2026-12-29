@@ -113,7 +113,7 @@ VISIBLE_IF_KUNIT int rk_mpp_job_queue_current_locked(struct rk_mpp_job *job)
 	mutex_lock(&srv->sched_lock);
 	list_add_tail(&job->sched_link, &srv->queued_jobs);
 	atomic_inc(&job->current_activation->selected_hw->queued_job_count);
-	atomic_inc(&srv->queued_job_count);
+	atomic_inc(&srv->counters.queued_job_count);
 	rk_mpp_count_scheduled_core(job);
 	mutex_unlock(&srv->sched_lock);
 
@@ -121,7 +121,7 @@ unlock_session:
 	mutex_unlock(&session->lock);
 
 	if (!ret)
-		atomic_inc(&srv->submitted_job_count);
+		atomic_inc(&srv->counters.submitted_job_count);
 	return ret;
 }
 
@@ -168,7 +168,7 @@ int rk_mpp_job_submit(struct rk_mpp_job *job)
 	if (ret)
 		return ret;
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_QUEUED, 0, 0,
-				atomic_read(&srv->queued_job_count));
+				atomic_read(&srv->counters.queued_job_count));
 
 	schedule_work(&srv->sched_work);
 
@@ -182,7 +182,7 @@ static void rk_mpp_job_unqueue_locked(struct rk_mpp_job *job)
 {
 	list_del_init(&job->sched_link);
 	atomic_dec(&job->current_activation->selected_hw->queued_job_count);
-	atomic_dec(&job->session->srv->queued_job_count);
+	atomic_dec(&job->session->srv->counters.queued_job_count);
 }
 
 bool rk_mpp_job_dequeue(struct rk_mpp_job *job)
@@ -327,7 +327,7 @@ void rk_mpp_scheduler_work(struct work_struct *work)
 		 */
 		if (ret) {
 			if (ret == -EOPNOTSUPP)
-				atomic_inc(&srv->unsupported_count);
+				atomic_inc(&srv->counters.unsupported_count);
 			rk_mpp_debug_record_job(job, RK_MPP_DEBUG_SUBMIT_FAIL,
 						ret, 0, 0);
 			rk_mpp_job_complete(job, ret);

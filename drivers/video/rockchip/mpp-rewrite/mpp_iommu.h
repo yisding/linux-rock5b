@@ -6,7 +6,7 @@
 
 int rk_mpp_dma_group_register(struct rk_mpp_hw *hw);
 void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw);
-void rk_mpp_dma_groups_destroy(void);
+void rk_mpp_dma_groups_destroy(struct rk_mpp_service *srv);
 int rk_mpp_hw_terminal_isolate(struct rk_mpp_hw *hw);
 int
 __rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw, struct rk_mpp_service *srv,

@@ -263,6 +263,7 @@ static int rk_mpp_hw_read_id(struct rk_mpp_hw *hw)
 static int rk_mpp_hw_probe(struct platform_device *pdev)
 {
 	const struct rk_mpp_hw_match *match;
+	struct rk_mpp_service *srv = rk_mpp_service();
 	struct rk_mpp_hw *hw;
 	struct device *dev = &pdev->dev;
 	int alias_id;
@@ -279,7 +280,7 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	hw->dev = dev;
-	hw->srv = &rk_mpp_srv;
+	hw->srv = srv;
 	hw->match = match;
 	hw->genpd_attached = !IS_ERR_OR_NULL(dev->pm_domain) &&
 			     of_property_present(dev->of_node,
@@ -443,32 +444,31 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_unregister_fault_handler;
 
-	mutex_lock(&rk_mpp_srv.hw_lock);
+	mutex_lock(&srv->hw_lock);
 	if (match->alias) {
 		alias_id = of_alias_get_id(dev->of_node, match->alias);
 	} else {
 		alias_id = -ENODEV;
 	}
-	ret = rk_mpp_alloc_core_id_locked(&rk_mpp_srv, match, alias_id);
+	ret = rk_mpp_alloc_core_id_locked(srv, match, alias_id);
 	if (ret < 0)
 		goto err_unlock_identity;
 	hw->core_id = ret;
-	ret = rk_mpp_validate_core_mask_locked(&rk_mpp_srv, match,
-					       hw->ccu_node, hw->core_mask);
+	ret = rk_mpp_validate_core_mask_locked(srv, match, hw->ccu_node,
+					       hw->core_mask);
 	if (ret)
 		goto err_unlock_identity;
 	ret = rk_mpp_hw_init_cluster_locked(hw);
 	if (ret)
 		goto err_unlock_identity;
 	hw->online = true;
-	list_add_tail(&hw->link, &rk_mpp_srv.hw_list);
+	list_add_tail(&hw->link, &srv->hw_list);
 	WARN_ON_ONCE(hw->cluster &&
-		     !rk_mpp_cluster_contains_published_view_locked(&rk_mpp_srv,
-							       hw->cluster));
-	hard_ccu_dma_ready =
-		rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(&rk_mpp_srv, hw);
-	rk_mpp_refresh_hw_support_locked(&rk_mpp_srv);
-	mutex_unlock(&rk_mpp_srv.hw_lock);
+		     !rk_mpp_cluster_contains_published_view_locked(srv,
+								    hw->cluster));
+	hard_ccu_dma_ready = rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, hw);
+	rk_mpp_refresh_hw_support_locked(srv);
+	mutex_unlock(&srv->hw_lock);
 	if (!hard_ccu_dma_ready)
 		dev_err(dev,
 			"hard-CCU decoder cores do not share one DMA/IOMMU domain; hardware support disabled\n");
@@ -485,7 +485,7 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	return 0;
 
 err_unlock_identity:
-	mutex_unlock(&rk_mpp_srv.hw_lock);
+	mutex_unlock(&srv->hw_lock);
 	rk_mpp_dma_group_unregister(hw);
 err_unregister_fault_handler:
 	while (rk_mpp_iommu_unregister_fault_handler(hw, true)) {
@@ -501,6 +501,7 @@ err_unregister_fault_handler:
 static void rk_mpp_hw_remove(struct platform_device *pdev)
 {
 	struct rk_mpp_hw *hw = platform_get_drvdata(pdev);
+	struct rk_mpp_service *srv = hw->srv;
 	struct rk_mpp_hw *ccu = NULL;
 	struct rk_mpp_cluster_recovery_result ccu_recovery;
 	bool ccu_was_online = false;
@@ -508,11 +509,11 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 	unsigned int stop_attempt = 0;
 	int stop_ret = 0;
 
-	mutex_lock(&rk_mpp_srv.hw_lock);
+	mutex_lock(&srv->hw_lock);
 	WRITE_ONCE(hw->online, false);
 	list_del_init(&hw->link);
-	rk_mpp_refresh_hw_support_locked(&rk_mpp_srv);
-	mutex_unlock(&rk_mpp_srv.hw_lock);
+	rk_mpp_refresh_hw_support_locked(srv);
+	mutex_unlock(&srv->hw_lock);
 
 	/* Only a hard-CCU chain can hold this core's work in another core's job. */
 	if (!rk_mpp_hw_is_coordinator(hw) && hw->ccu_node &&
@@ -523,19 +524,19 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 		 */
 		ccu = rk_mpp_hw_get_active_ccu_if(hw, NULL, 0);
 		if (!ccu)
-			ccu = rk_mpp_hw_get_ccu_for_core(hw->srv, hw);
+			ccu = rk_mpp_hw_get_ccu_for_core(srv, hw);
 	}
 retry_stop:
 	dma_unquiesced = false;
 	stop_ret = 0;
 	if (ccu) {
-		mutex_lock(&rk_mpp_srv.hw_lock);
+		mutex_lock(&srv->hw_lock);
 		if (ccu->online && !list_empty(&ccu->link)) {
 			WRITE_ONCE(ccu->online, false);
 			ccu_was_online = true;
-			rk_mpp_refresh_hw_support_locked(&rk_mpp_srv);
+			rk_mpp_refresh_hw_support_locked(srv);
 		}
-		mutex_unlock(&rk_mpp_srv.hw_lock);
+		mutex_unlock(&srv->hw_lock);
 	}
 
 	if (ccu) {
@@ -609,11 +610,11 @@ retry_stop:
 	}
 	if (ccu) {
 		if (ccu_was_online && !dma_unquiesced) {
-			mutex_lock(&rk_mpp_srv.hw_lock);
+			mutex_lock(&srv->hw_lock);
 			if (!list_empty(&ccu->link))
 				WRITE_ONCE(ccu->online, true);
-			rk_mpp_refresh_hw_support_locked(&rk_mpp_srv);
-			mutex_unlock(&rk_mpp_srv.hw_lock);
+			rk_mpp_refresh_hw_support_locked(srv);
+			mutex_unlock(&srv->hw_lock);
 		}
 		rk_mpp_hw_put(ccu);
 	}
@@ -633,19 +634,21 @@ retry_stop:
 		devm_free_irq(&pdev->dev, aux->irq, aux);
 		aux->registered = false;
 	}
-	mutex_lock(&rk_mpp_srv.hw_lock);
+	mutex_lock(&srv->hw_lock);
 	WARN_ON_ONCE(rk_mpp_cluster_unregister_member_locked(hw));
-	mutex_unlock(&rk_mpp_srv.hw_lock);
+	mutex_unlock(&srv->hw_lock);
 	rk_mpp_dma_group_unregister(hw);
 }
 
 static void rk_mpp_hw_set_suspend_online(struct rk_mpp_hw *hw, bool online)
 {
-	mutex_lock(&rk_mpp_srv.hw_lock);
+	struct rk_mpp_service *srv = hw->srv;
+
+	mutex_lock(&srv->hw_lock);
 	if (!list_empty(&hw->link))
 		WRITE_ONCE(hw->online, online);
-	rk_mpp_refresh_hw_support_locked(&rk_mpp_srv);
-	mutex_unlock(&rk_mpp_srv.hw_lock);
+	rk_mpp_refresh_hw_support_locked(srv);
+	mutex_unlock(&srv->hw_lock);
 }
 
 static int rk_mpp_hw_suspend(struct device *dev)

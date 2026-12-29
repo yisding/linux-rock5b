@@ -9,24 +9,62 @@
 #include "mpp.h"
 #include "mpp_debug.h"
 #include "mpp_debugfs.h"
-#include "mpp_drv.h"
 #include "mpp_rkvdec2.h"
 #include "mpp_run.h"
 #include "mpp_topology.h"
 
-static int rk_mpp_debugfs_atomic64_get(void *data, u64 *val)
-{
-	*val = atomic64_read(data);
-	return 0;
-}
+#define RK_MPP_COUNTER(field) { #field, offsetof(struct rk_mpp_counters, field) }
 
-DEFINE_DEBUGFS_ATTRIBUTE(rk_mpp_debugfs_atomic64_fops,
-			 rk_mpp_debugfs_atomic64_get, NULL, "%llu\n");
+/* Every plain counter: one file each, and one line in "state". */
+static const struct {
+	const char *name;
+	size_t offset;
+} rk_mpp_counter_files[] = {
+	RK_MPP_COUNTER(ioctl_count),
+	RK_MPP_COUNTER(unsupported_count),
+	RK_MPP_COUNTER(rejected_job_count),
+	RK_MPP_COUNTER(import_count),
+	RK_MPP_COUNTER(submitted_job_count),
+	RK_MPP_COUNTER(scheduled_job_count),
+	RK_MPP_COUNTER(dispatched_job_count),
+	RK_MPP_COUNTER(started_job_count),
+	RK_MPP_COUNTER(completed_job_count),
+	RK_MPP_COUNTER(failed_job_count),
+	RK_MPP_COUNTER(aborted_job_count),
+	RK_MPP_COUNTER(reset_count),
+	RK_MPP_COUNTER(recovery_failure_count),
+	RK_MPP_COUNTER(quarantine_count),
+	RK_MPP_COUNTER(reset_deassert_contended_count),
+	RK_MPP_COUNTER(reset_deassert_count),
+	RK_MPP_COUNTER(irq_count),
+	RK_MPP_COUNTER(rkvdec_bus_not_idle_count),
+	RK_MPP_COUNTER(spurious_irq_count),
+	RK_MPP_COUNTER(queued_job_count),
+	RK_MPP_COUNTER(timeout_count),
+	RK_MPP_COUNTER(iommu_fault_count),
+	RK_MPP_COUNTER(iommu_refresh_count),
+	RK_MPP_COUNTER(iommu_idle_fault_count),
+	RK_MPP_COUNTER(av1_afbc_irq_count),
+	RK_MPP_COUNTER(av1_afbc_prestart_status_count),
+	RK_MPP_COUNTER(av1_afbc_stale_status_timeout_count),
+	RK_MPP_COUNTER(av1_afbc_before_vcd_count),
+	RK_MPP_COUNTER(av1_afbc_observed_at_vcd_count),
+	RK_MPP_COUNTER(av1_afbc_after_vcd_count),
+	RK_MPP_COUNTER(av1_afbc_not_observed_at_vcd_count),
+	RK_MPP_COUNTER(av1_afbc_observed_at_quiesce_count),
+	RK_MPP_COUNTER(av1_afbc_not_observed_at_quiesce_count),
+	RK_MPP_COUNTER(av1_reset_idle_unproven_count),
+};
 
-void rk_mpp_debugfs_create_atomic64(const char *name, atomic64_t *value)
+static const char * const rk_mpp_core_files[RK_MPP_DEBUG_CLIENT_COUNT] = {
+	[RK_MPP_DEBUG_CLIENT_AV1] = "av1dec",
+	[RK_MPP_DEBUG_CLIENT_RKVDEC] = "rkvdec",
+	[RK_MPP_DEBUG_CLIENT_RKVENC] = "rkvenc",
+};
+
+static atomic_t *rk_mpp_counter(struct rk_mpp_service *srv, u32 i)
 {
-	debugfs_create_file(name, 0444, rk_mpp_srv.debugfs_root, value,
-			    &rk_mpp_debugfs_atomic64_fops);
+	return (void *)&srv->counters + rk_mpp_counter_files[i].offset;
 }
 
 static int rk_mpp_debug_events_show(struct seq_file *s, void *unused)
@@ -97,7 +135,7 @@ static ssize_t rk_mpp_debug_events_clear(struct file *file,
 	return len;
 }
 
-const struct file_operations rk_mpp_debug_events_fops = {
+static const struct file_operations rk_mpp_debug_events_fops = {
 	.owner = THIS_MODULE,
 	.open = rk_mpp_debug_events_open,
 	.read = seq_read,
@@ -136,11 +174,11 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 		   recent_events, next_event_seq);
 
 	seq_puts(s, "\n# counters\n");
-	for (i = 0; i < ARRAY_SIZE(rk_mpp_counters); i++)
-		seq_printf(s, "%s=%d\n", rk_mpp_counters[i].name,
+	for (i = 0; i < ARRAY_SIZE(rk_mpp_counter_files); i++)
+		seq_printf(s, "%s=%d\n", rk_mpp_counter_files[i].name,
 			   atomic_read(rk_mpp_counter(srv, i)));
 	seq_printf(s, "av1_vcd_to_afbc_observed_max_ns=%lld\n",
-		   atomic64_read(&srv->av1_vcd_to_afbc_observed_max_ns));
+		   atomic64_read(&srv->counters.av1_vcd_to_afbc_observed_max_ns));
 
 	seq_puts(s, "\n# hardware: device hw core online recovery_failed pm_active refs queued irq active_session active_job active_client active_ms ccu_mode\n");
 	if (!mutex_trylock(&srv->hw_lock))
@@ -239,7 +277,7 @@ static int rk_mpp_debug_state_open(struct inode *inode, struct file *file)
 	return single_open(file, rk_mpp_debug_state_show, inode->i_private);
 }
 
-const struct file_operations rk_mpp_debug_state_fops = {
+static const struct file_operations rk_mpp_debug_state_fops = {
 	.owner = THIS_MODULE,
 	.open = rk_mpp_debug_state_open,
 	.read = seq_read,
@@ -247,49 +285,97 @@ const struct file_operations rk_mpp_debug_state_fops = {
 	.release = single_release,
 };
 
-void
-rk_mpp_debugfs_create_core_counts(const char *prefix,
-				  atomic_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
-						   [RK_MPP_CORE_COUNTER_COUNT])
+static int rk_mpp_debugfs_ns_get(void *data, u64 *val)
 {
-	static const char * const names[RK_MPP_DEBUG_CLIENT_COUNT] = {
-		[RK_MPP_DEBUG_CLIENT_AV1] = "av1dec",
-		[RK_MPP_DEBUG_CLIENT_RKVDEC] = "rkvdec",
-		[RK_MPP_DEBUG_CLIENT_RKVENC] = "rkvenc",
-	};
+	*val = atomic64_read(data);
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(rk_mpp_debugfs_ns_fops, rk_mpp_debugfs_ns_get, NULL,
+			 "%llu\n");
+
+static void rk_mpp_debugfs_add_ns(struct dentry *dir, const char *name,
+				  atomic64_t *value)
+{
+	debugfs_create_file(name, 0444, dir, value, &rk_mpp_debugfs_ns_fops);
+}
+
+static void
+rk_mpp_debugfs_add_core_counts(struct dentry *dir, const char *prefix,
+			       atomic_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
+						[RK_MPP_CORE_COUNTER_COUNT])
+{
 	char name[48];
-	u32 client;
+	u32 client, core;
 
 	for (client = 0; client < RK_MPP_DEBUG_CLIENT_COUNT; client++) {
-		for (u32 i = 0; i < RK_MPP_CORE_COUNTER_COUNT; i++) {
+		for (core = 0; core < RK_MPP_CORE_COUNTER_COUNT; core++) {
 			snprintf(name, sizeof(name), "%s_%s_core%u_count",
-				 prefix, names[client], i);
-			debugfs_create_atomic_t(name, 0444,
-						rk_mpp_srv.debugfs_root,
-						&counters[client][i]);
+				 prefix, rk_mpp_core_files[client], core);
+			debugfs_create_atomic_t(name, 0444, dir,
+						&counters[client][core]);
 		}
 	}
 }
 
-void
-rk_mpp_debugfs_create_core_times(const char *prefix,
-				 atomic64_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
-						    [RK_MPP_CORE_COUNTER_COUNT])
+static void
+rk_mpp_debugfs_add_core_ns(struct dentry *dir, const char *prefix,
+			   atomic64_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
+					      [RK_MPP_CORE_COUNTER_COUNT])
 {
-	static const char * const names[RK_MPP_DEBUG_CLIENT_COUNT] = {
-		[RK_MPP_DEBUG_CLIENT_AV1] = "av1dec",
-		[RK_MPP_DEBUG_CLIENT_RKVDEC] = "rkvdec",
-		[RK_MPP_DEBUG_CLIENT_RKVENC] = "rkvenc",
-	};
 	char name[48];
-	u32 client;
+	u32 client, core;
 
 	for (client = 0; client < RK_MPP_DEBUG_CLIENT_COUNT; client++) {
-		for (u32 i = 0; i < RK_MPP_CORE_COUNTER_COUNT; i++) {
-			snprintf(name, sizeof(name), "%s_%s_core%u",
-				 prefix, names[client], i);
-			rk_mpp_debugfs_create_atomic64(name,
-						       &counters[client][i]);
+		for (core = 0; core < RK_MPP_CORE_COUNTER_COUNT; core++) {
+			snprintf(name, sizeof(name), "%s_%s_core%u", prefix,
+				 rk_mpp_core_files[client], core);
+			rk_mpp_debugfs_add_ns(dir, name,
+					      &counters[client][core]);
 		}
 	}
+}
+
+void rk_mpp_debugfs_init(struct rk_mpp_service *srv)
+{
+	struct rk_mpp_counters *counters = &srv->counters;
+	struct dentry *dir;
+	u32 i;
+
+	dir = debugfs_create_dir("rk_mpp_rewrite", NULL);
+	srv->debugfs_root = dir;
+
+	debugfs_create_file("state", 0400, dir, srv, &rk_mpp_debug_state_fops);
+	debugfs_create_file("events", 0600, dir, srv,
+			    &rk_mpp_debug_events_fops);
+	debugfs_create_u32("trace_mask", 0644, dir, &srv->debug_trace_mask);
+	debugfs_create_u32("hw_support", 0444, dir, &srv->hw_support);
+	debugfs_create_u32("bound_hw_count", 0444, dir, &srv->bound_hw_count);
+
+	for (i = 0; i < ARRAY_SIZE(rk_mpp_counter_files); i++)
+		debugfs_create_atomic_t(rk_mpp_counter_files[i].name, 0444, dir,
+					rk_mpp_counter(srv, i));
+	rk_mpp_debugfs_add_core_counts(dir, "scheduled",
+				       counters->scheduled_core_count);
+	rk_mpp_debugfs_add_core_counts(dir, "dispatched",
+				       counters->dispatched_core_count);
+	rk_mpp_debugfs_add_core_counts(dir, "reset",
+				       counters->reset_core_count);
+	rk_mpp_debugfs_add_core_counts(dir, "reset_deassert",
+				       counters->reset_deassert_core_count);
+	rk_mpp_debugfs_add_core_counts(dir, "started",
+				       counters->started_core_count);
+
+	rk_mpp_debugfs_add_ns(dir, "hw_total_ns", &counters->hw_total_ns);
+	rk_mpp_debugfs_add_ns(dir, "hw_max_ns", &counters->hw_max_ns);
+	rk_mpp_debugfs_add_core_ns(dir, "hw_total_ns",
+				   counters->hw_total_core_ns);
+	rk_mpp_debugfs_add_core_ns(dir, "hw_max_ns", counters->hw_max_core_ns);
+	rk_mpp_debugfs_add_ns(dir, "av1_vcd_to_afbc_observed_max_ns",
+			      &counters->av1_vcd_to_afbc_observed_max_ns);
+}
+
+void rk_mpp_debugfs_exit(struct rk_mpp_service *srv)
+{
+	debugfs_remove_recursive(srv->debugfs_root);
 }

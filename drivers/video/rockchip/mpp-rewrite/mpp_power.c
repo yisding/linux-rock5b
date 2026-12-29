@@ -306,8 +306,8 @@ int rk_mpp_hw_power_on(struct rk_mpp_hw *hw)
 	 * guess it from the submit rate, which guesses high because a job
 	 * inheriting a coordinator power hold issues none.
 	 */
-	atomic_inc(&hw->srv->reset_deassert_count);
-	rk_mpp_count_core(hw->srv->reset_deassert_core_count, hw);
+	atomic_inc(&hw->srv->counters.reset_deassert_count);
+	rk_mpp_count_core(hw->srv->counters.reset_deassert_core_count, hw);
 
 	ret = rk_mpp_reset_domain_power_deassert(hw);
 	if (ret) {

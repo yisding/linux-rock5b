@@ -346,7 +346,7 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 			(enum rk_mpp_activation_slot_state)
 			RK_MPP_ACTIVATION_QUARANTINED);
 	KUNIT_EXPECT_FALSE(test, list_empty(&initial->quarantine_link));
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->quarantine_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.quarantine_count), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&successor->refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 3);
@@ -393,10 +393,10 @@ out_unlock:
 	quarantine_ref.activation = initial;
 	quarantine_ref.generation = initial->generation;
 	list_del_init(&initial->quarantine_link);
-	atomic_dec(&srv->quarantine_count);
+	atomic_dec(&srv->counters.quarantine_count);
 	mutex_unlock(&srv->quarantine_lock);
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_ref_put(&quarantine_ref));
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->quarantine_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.quarantine_count), 0);
 	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&successor->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);

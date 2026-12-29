@@ -343,9 +343,9 @@ bool rk_mpp_job_complete(struct rk_mpp_job *job, int result)
 	if (WARN_ON_ONCE(!rk_mpp_activation_release_selected_hw(activation)))
 		return false;
 	rk_mpp_job_publish_outcome(job, final_result);
-	atomic_inc(&session->srv->completed_job_count);
+	atomic_inc(&session->srv->counters.completed_job_count);
 	if (final_result)
-		atomic_inc(&session->srv->failed_job_count);
+		atomic_inc(&session->srv->counters.failed_job_count);
 	rk_mpp_session_poll_notify(session);
 	schedule_work(&session->srv->sched_work);
 

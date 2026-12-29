@@ -255,9 +255,9 @@ rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw)
 				hw->av1_afbc_armed_generation;
 			hw->av1_afbc_status_ns = status_ns;
 			if (srv && hw->av1_vcd_irq_ns) {
-				atomic_inc(&srv->av1_afbc_after_vcd_count);
+				atomic_inc(&srv->counters.av1_afbc_after_vcd_count);
 				observed_max_ns =
-					&srv->av1_vcd_to_afbc_observed_max_ns;
+					&srv->counters.av1_vcd_to_afbc_observed_max_ns;
 				if (status_ns > hw->av1_vcd_irq_ns) {
 					status_delta =
 						status_ns - hw->av1_vcd_irq_ns;
@@ -265,11 +265,11 @@ rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw)
 							    status_delta);
 				}
 			} else if (srv) {
-				atomic_inc(&srv->av1_afbc_before_vcd_count);
+				atomic_inc(&srv->counters.av1_afbc_before_vcd_count);
 			}
 		}
 	} else if (srv) {
-		atomic_inc(&srv->av1_afbc_prestart_status_count);
+		atomic_inc(&srv->counters.av1_afbc_prestart_status_count);
 	}
 
 	return true;
@@ -308,9 +308,9 @@ void rk_mpp_av1_quiesce_aux_irqs(struct rk_mpp_hw *hw)
 		   hw->av1_afbc_armed_generation;
 	if (hw->av1_afbc_armed_generation) {
 		if (observed)
-			atomic_inc(&srv->av1_afbc_observed_at_quiesce_count);
+			atomic_inc(&srv->counters.av1_afbc_observed_at_quiesce_count);
 		else
-			atomic_inc(&srv->av1_afbc_not_observed_at_quiesce_count);
+			atomic_inc(&srv->counters.av1_afbc_not_observed_at_quiesce_count);
 	}
 	hw->av1_afbc_armed_generation = 0;
 	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
@@ -323,8 +323,8 @@ irqreturn_t rk_mpp_av1_afbc_irq(struct rk_mpp_hw *hw)
 	handled = READ_ONCE(hw->aux_irqs_active) &&
 		  rk_mpp_av1_afbc_ack(hw);
 	if (handled) {
-		atomic_inc(&hw->srv->irq_count);
-		atomic_inc(&hw->srv->av1_afbc_irq_count);
+		atomic_inc(&hw->srv->counters.irq_count);
+		atomic_inc(&hw->srv->counters.av1_afbc_irq_count);
 		rk_mpp_debug_record_active(hw, RK_MPP_DEBUG_IRQ, 0,
 					   BIT(0), 2);
 	}
@@ -410,9 +410,9 @@ void rk_mpp_av1_observe_afbc_at_vcd(struct rk_mpp_hw *hw,
 	done = hw->av1_afbc_status_generation == generation;
 	raw_spin_unlock_irqrestore(&hw->aux_lock, flags);
 	if (!done) {
-		atomic_inc(&srv->av1_afbc_not_observed_at_vcd_count);
+		atomic_inc(&srv->counters.av1_afbc_not_observed_at_vcd_count);
 		return;
 	}
 
-	atomic_inc(&srv->av1_afbc_observed_at_vcd_count);
+	atomic_inc(&srv->counters.av1_afbc_observed_at_vcd_count);
 }

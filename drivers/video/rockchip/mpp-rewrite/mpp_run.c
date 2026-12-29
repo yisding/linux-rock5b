@@ -927,7 +927,7 @@ void rk_mpp_activation_quarantine_locked(struct rk_mpp_service *srv,
 	if (list_empty(&activation->quarantine_link)) {
 		list_add_tail(&activation->quarantine_link,
 			      &srv->quarantined_activations);
-		atomic_inc(&srv->quarantine_count);
+		atomic_inc(&srv->counters.quarantine_count);
 	}
 	memset(ref, 0, sizeof(*ref));
 }
@@ -1268,7 +1268,7 @@ bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw)
 		hw->iommu_fault_pending = true;
 		hw->iommu_fault_generation = active ? generation : 0;
 		if (!active && hw->srv)
-			atomic_inc(&hw->srv->iommu_idle_fault_count);
+			atomic_inc(&hw->srv->counters.iommu_idle_fault_count);
 		marked = true;
 	}
 	spin_unlock_irqrestore(&hw->lock, flags);
@@ -1745,7 +1745,7 @@ rk_mpp_hw_recover_active(struct rk_mpp_hw *hw, bool iommu_fault,
 	} else {
 		result = -ETIMEDOUT;
 		recovery_result = result;
-		atomic_inc(&job->session->srv->timeout_count);
+		atomic_inc(&job->session->srv->counters.timeout_count);
 		dev_err_ratelimited(hw->dev,
 				    "client %u job %u timed out\n",
 				    job->client_type, job->id);

@@ -1721,7 +1721,7 @@ rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
 		if (!core->reset_attempted)
 			continue;
 		if (hw->resets) {
-			atomic_inc(&hw->srv->reset_count);
+			atomic_inc(&hw->srv->counters.reset_count);
 			atomic_inc(&hw->reset_pulse_active);
 			core->reset_pulse_active = true;
 			core->reset_assert_ret = rk_mpp_reset_domain_assert(hw);
@@ -1732,7 +1732,7 @@ rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
 	}
 
 	if (ccu->resets) {
-		atomic_inc(&ccu->srv->reset_count);
+		atomic_inc(&ccu->srv->counters.reset_count);
 		atomic_inc(&ccu->reset_pulse_active);
 		ccu_pulse_active = true;
 		result->ccu_assert_ret = rk_mpp_reset_domain_assert(ccu);
@@ -2262,7 +2262,7 @@ irqreturn_t rk_mpp_rkvdec2_hard_ccu_thread(struct rk_mpp_hw *hw)
 	u32 irq_status = 0;
 
 	if (!rk_mpp_hw_take_irq_status(hw, &irq_status) || !irq_status) {
-		atomic_inc(&hw->srv->spurious_irq_count);
+		atomic_inc(&hw->srv->counters.spurious_irq_count);
 		rk_mpp_debug_record_values(hw->srv, hw,
 					   RK_MPP_DEBUG_SPURIOUS_IRQ,
 					   0, 0, RK_MPP_DEVICE_RKVDEC,
@@ -2272,7 +2272,7 @@ irqreturn_t rk_mpp_rkvdec2_hard_ccu_thread(struct rk_mpp_hw *hw)
 
 	ccu = rk_mpp_hw_get_ccu_for_core(hw->srv, hw);
 	if (!ccu) {
-		atomic_inc(&hw->srv->spurious_irq_count);
+		atomic_inc(&hw->srv->counters.spurious_irq_count);
 		rk_mpp_debug_record_values(hw->srv, hw,
 					   RK_MPP_DEBUG_SPURIOUS_IRQ,
 					   0, 0, RK_MPP_DEVICE_RKVDEC,
@@ -2290,7 +2290,7 @@ irqreturn_t rk_mpp_rkvdec2_hard_ccu_thread(struct rk_mpp_hw *hw)
 	completed = rk_mpp_rkvdec2_drain_ccu_done_jobs(ccu);
 	mutex_unlock(&ccu->ccu_recovery_lock);
 	if (!completed) {
-		atomic_inc(&hw->srv->spurious_irq_count);
+		atomic_inc(&hw->srv->counters.spurious_irq_count);
 		rk_mpp_debug_record_values(hw->srv, hw,
 					   RK_MPP_DEBUG_SPURIOUS_IRQ,
 					   0, 0, RK_MPP_DEVICE_RKVDEC,

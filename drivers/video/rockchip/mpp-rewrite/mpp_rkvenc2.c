@@ -491,7 +491,7 @@ rk_mpp_rkvenc2_irq(struct rk_mpp_hw *hw,
 	status = readl_relaxed(hw->regs[0] + RK_MPP_RKVENC_INT_STA_BASE);
 	if (!status)
 		return IRQ_NONE;
-	atomic_inc(&hw->srv->irq_count);
+	atomic_inc(&hw->srv->counters.irq_count);
 
 	writel(status, hw->regs[0] + RK_MPP_RKVENC_INT_CLR_BASE);
 	if (status & RK_MPP_RKVENC_INT_WATCHDOG)
@@ -528,7 +528,7 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 			mutex_unlock(&hw->run_lock);
 			return IRQ_HANDLED;
 		}
-		atomic_inc(&hw->srv->spurious_irq_count);
+		atomic_inc(&hw->srv->counters.spurious_irq_count);
 		rk_mpp_debug_record_values(hw->srv, hw,
 					   RK_MPP_DEBUG_SPURIOUS_IRQ,
 					   0, 0, RK_MPP_DEVICE_RKVENC,
@@ -564,7 +564,7 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 	job = rk_mpp_hw_take_irq_job(hw, NULL, &fault_pending, &claim);
 	if (!job) {
 		if (!fault_pending) {
-			atomic_inc(&hw->srv->spurious_irq_count);
+			atomic_inc(&hw->srv->counters.spurious_irq_count);
 			rk_mpp_debug_record_values(hw->srv, hw,
 						   RK_MPP_DEBUG_SPURIOUS_IRQ,
 						   0, 0,

@@ -362,7 +362,7 @@ static void rk_mpp_batch_refused_job_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&sessions[1]->active_jobs));
 	KUNIT_EXPECT_EQ(test, sessions[1]->active_job_count, 0U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&finished->refs), 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->rejected_job_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.rejected_job_count), 1);
 }
 
 static void rk_mpp_switch_session_status_kunit(struct kunit *test)
