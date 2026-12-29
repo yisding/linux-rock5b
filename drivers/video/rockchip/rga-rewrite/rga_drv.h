@@ -435,11 +435,10 @@ rk_rga_job_create(struct rk_rga_session *session,
 		  const struct rga_user_request *request, struct rga_req *tasks,
 		  bool consume);
 int rk_rga_job_acquire_status(struct rk_rga_job *job, bool *pending);
-void rk_rga_session_abort_pending_acquire_jobs(
-	struct rk_rga_session *session, u32 available_core_mask, int result);
-void
-rk_rga_abort_incompatible_pending_acquire_jobs(struct rk_rga_service *rga,
-						int result);
+void rk_rga_session_abort_pending_acquire_jobs(struct rk_rga_session *session,
+					       u32 available_core_mask,
+					       int result);
+void rk_rga_jobs_abort_stranded(struct rk_rga_service *rga, int result);
 int rk_rga_job_prepare_release_fence(struct rk_rga_job *job);
 void rk_rga_job_complete(struct rk_rga_job *job, int result);
 void rk_rga_job_complete_queued(struct rk_rga_job *job, int result);
@@ -459,9 +458,9 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data);
 bool rk_rga_hw_mark_iommu_fault(struct rk_rga_hw *hw);
 void rk_rga_hw_timeout_work(struct work_struct *work);
 void rk_rga_hw_iommu_fault_work(struct work_struct *work);
-void rk_rga_hw_dispatch(struct rk_rga_hw *hw);
-int rk_rga_job_queue_ref(struct rk_rga_job *job, bool take_ref);
-int rk_rga_job_queue(struct rk_rga_job *job);
+void rk_rga_sched_dispatch(struct rk_rga_hw *hw);
+int rk_rga_sched_queue_ref(struct rk_rga_job *job, bool take_ref);
+int rk_rga_sched_queue(struct rk_rga_job *job);
 void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result);
 void rk_rga_hw_fail_resume(struct rk_rga_hw *hw);
 int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result);
@@ -529,8 +528,8 @@ rk_rga_iommu_find_fault_hw(struct list_head *fault_hws,
 			   struct device *iommu_dev);
 void rk_rga_hw_enqueue_job_locked(struct rk_rga_hw *hw,
 				  struct rk_rga_job *job);
-int rk_rga_job_queue_on_hw(struct rk_rga_job *job, struct rk_rga_hw *hw,
-			   bool take_ref);
+int rk_rga_sched_queue_on_hw(struct rk_rga_job *job, struct rk_rga_hw *hw,
+			     bool take_ref);
 bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 				  struct rk_rga_session *session,
 				  int result, int *stop_ret);

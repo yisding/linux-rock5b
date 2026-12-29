@@ -118,8 +118,7 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), 0);
 
 	list_del_init(&hw->node);
-	rk_rga_abort_incompatible_pending_acquire_jobs(session->rga,
-						       -ENODEV);
+	rk_rga_jobs_abort_stranded(session->rga, -ENODEV);
 	KUNIT_EXPECT_GT(test,
 			dma_fence_wait_timeout(release_fence, false,
 					       msecs_to_jiffies(1000)),
@@ -212,8 +211,7 @@ rk_rga_incompatible_hw_pending_acquire_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dma_fence_get_status(release_fence), 0);
 
 	/* An RGA3 remains, but the RGA2/core2-only job cannot use it. */
-	rk_rga_abort_incompatible_pending_acquire_jobs(session->rga,
-						       -ENODEV);
+	rk_rga_jobs_abort_stranded(session->rga, -ENODEV);
 	flush_work(&job->acquires.work);
 
 	KUNIT_EXPECT_TRUE(test, job->done);

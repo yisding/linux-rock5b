@@ -24,8 +24,9 @@ u32 rk_rga_available_core_mask(struct rk_rga_service *rga)
 	return core_mask;
 }
 
-VISIBLE_IF_KUNIT int rk_rga_job_queue_on_hw(struct rk_rga_job *job, struct rk_rga_hw *hw,
-				  bool take_ref);
+VISIBLE_IF_KUNIT int rk_rga_sched_queue_on_hw(struct rk_rga_job *job,
+					      struct rk_rga_hw *hw,
+					      bool take_ref);
 
 static u32 rk_rga_hw_load(struct rk_rga_hw *hw)
 {
@@ -194,7 +195,7 @@ static struct rk_rga_hw *rk_rga_hw_get_for_job(struct rk_rga_job *job)
 	return hw;
 }
 
-void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
+void rk_rga_sched_dispatch(struct rk_rga_hw *hw)
 {
 	struct rk_rga_service *rga = hw->rga;
 
@@ -286,7 +287,8 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 						continue;
 					}
 					mutex_unlock(&hw->run_lock);
-					rk_rga_job_queue_on_hw(job, fallback_hw, false);
+					rk_rga_sched_queue_on_hw(
+						job, fallback_hw, false);
 					rk_rga_session_end_job_dispatch(dispatch_session);
 					/*
 					 * Loop, never recurse: every queued job
@@ -343,7 +345,7 @@ queued:
 	hw->queued_jobs++;
 }
 
-int rk_rga_job_queue_ref(struct rk_rga_job *job, bool take_ref)
+int rk_rga_sched_queue_ref(struct rk_rga_job *job, bool take_ref)
 {
 	struct rk_rga_hw *hw = rk_rga_hw_get_for_job(job);
 
@@ -354,11 +356,12 @@ int rk_rga_job_queue_ref(struct rk_rga_job *job, bool take_ref)
 		return -ENODEV;
 	}
 
-	return rk_rga_job_queue_on_hw(job, hw, take_ref);
+	return rk_rga_sched_queue_on_hw(job, hw, take_ref);
 }
 
-VISIBLE_IF_KUNIT int rk_rga_job_queue_on_hw(struct rk_rga_job *job, struct rk_rga_hw *hw,
-					    bool take_ref)
+VISIBLE_IF_KUNIT int rk_rga_sched_queue_on_hw(struct rk_rga_job *job,
+					      struct rk_rga_hw *hw,
+					      bool take_ref)
 {
 	struct rk_rga_run *run = READ_ONCE(job->run);
 	unsigned long flags;
@@ -378,7 +381,7 @@ VISIBLE_IF_KUNIT int rk_rga_job_queue_on_hw(struct rk_rga_job *job, struct rk_rg
 	 * A suspended core is not refused here.  Userspace is frozen while it
 	 * sleeps, so this is already admitted work (the next task of a request,
 	 * or a job whose acquire fence just signalled) that must wait for
-	 * resume, not fail: rk_rga_hw_dispatch() leaves it queued.
+	 * resume, not fail: rk_rga_sched_dispatch() leaves it queued.
 	 */
 	spin_lock_irqsave(&hw->job_lock, flags);
 	if (hw->removing || hw->resume_failed || hw->recovery_failed) {
@@ -399,15 +402,15 @@ VISIBLE_IF_KUNIT int rk_rga_job_queue_on_hw(struct rk_rga_job *job, struct rk_rg
 	atomic_inc(&hw->rga->stats.scheduled_core_count[hw->index]);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
-	rk_rga_hw_dispatch(hw);
+	rk_rga_sched_dispatch(hw);
 	rk_rga_hw_put(hw);
 
 	return 0;
 }
 
-int rk_rga_job_queue(struct rk_rga_job *job)
+int rk_rga_sched_queue(struct rk_rga_job *job)
 {
-	return rk_rga_job_queue_ref(job, true);
+	return rk_rga_sched_queue_ref(job, true);
 }
 
 void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result)
@@ -589,11 +592,10 @@ void rk_rga_session_abort_hw_jobs(struct rk_rga_session *session,
 		do {
 			if (rk_rga_hw_abort_session_jobs(hw, session, result,
 						     &stop_ret))
-				rk_rga_hw_dispatch(hw);
+				rk_rga_sched_dispatch(hw);
 			if (stop_ret) {
 				rk_rga_hw_abort_queued_jobs(hw, -EIO);
-				rk_rga_abort_incompatible_pending_acquire_jobs(
-					session->rga, -EIO);
+				rk_rga_jobs_abort_stranded(session->rga, -EIO);
 				if (!(stop_attempt++ % 10))
 					dev_crit(hw->dev,
 						 "close retrying: active DMA is not yet stopped or isolated: %d\n",
@@ -602,8 +604,7 @@ void rk_rga_session_abort_hw_jobs(struct rk_rga_session *session,
 			}
 		} while (stop_ret);
 		if (READ_ONCE(hw->recovery_failed))
-			rk_rga_abort_incompatible_pending_acquire_jobs(
-				session->rga, -EIO);
+			rk_rga_jobs_abort_stranded(session->rga, -EIO);
 		rk_rga_hw_put(hw);
 	}
 }

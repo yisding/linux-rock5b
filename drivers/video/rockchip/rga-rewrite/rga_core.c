@@ -138,7 +138,7 @@ bool rk_rga_hw_accepting_jobs(const struct rk_rga_hw *hw)
 {
 	/*
 	 * A core suspended for system sleep is paused, not lost: it still
-	 * takes work, which rk_rga_hw_dispatch() holds queued until resume.
+	 * takes work, which rk_rga_sched_dispatch() holds queued until resume.
 	 */
 	return !READ_ONCE(hw->removing) &&
 	       !READ_ONCE(hw->resume_failed) &&

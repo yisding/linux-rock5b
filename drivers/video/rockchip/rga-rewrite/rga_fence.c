@@ -285,8 +285,9 @@ VISIBLE_IF_KUNIT bool rk_rga_job_can_finish_on(const struct rk_rga_job *job,
 }
 
 /* Fail the acquire-blocked jobs that @available_core_mask cannot finish. */
-void rk_rga_session_abort_pending_acquire_jobs(
-	struct rk_rga_session *session, u32 available_core_mask, int result)
+void rk_rga_session_abort_pending_acquire_jobs(struct rk_rga_session *session,
+					       u32 available_core_mask,
+					       int result)
 {
 	for (;;) {
 		struct rk_rga_job *job = NULL;
@@ -312,20 +313,6 @@ void rk_rga_session_abort_pending_acquire_jobs(
 		rk_rga_job_abort_pending_acquire(job, result);
 		rk_rga_job_put(job);
 	}
-}
-
-void
-rk_rga_abort_incompatible_pending_acquire_jobs(struct rk_rga_service *rga,
-						int result)
-{
-	struct rk_rga_session *session;
-	u32 available_core_mask = rk_rga_available_core_mask(rga);
-
-	mutex_lock(&rga->session_lock);
-	list_for_each_entry(session, &rga->sessions, service_node)
-		rk_rga_session_abort_pending_acquire_jobs(
-			session, available_core_mask, result);
-	mutex_unlock(&rga->session_lock);
 }
 
 VISIBLE_IF_KUNIT void rk_rga_job_acquire_cb(struct dma_fence *fence,
@@ -457,14 +444,14 @@ void rk_rga_job_acquire_work(struct work_struct *work)
 	if (ret)
 		rk_rga_job_complete(job, ret);
 	else
-		rk_rga_job_queue(job);
+		rk_rga_sched_queue(job);
 	if (dispatching)
 		rk_rga_session_end_job_dispatch(session);
 
 	rk_rga_job_put(job);
 }
 
-/* Like rk_rga_job_queue(), a failure completes the job. */
+/* Like rk_rga_sched_queue(), a failure completes the job. */
 int rk_rga_job_queue_after_acquires(struct rk_rga_job *job)
 {
 	int ret;

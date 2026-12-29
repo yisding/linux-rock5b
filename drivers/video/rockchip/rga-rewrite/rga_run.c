@@ -718,19 +718,19 @@ static void rk_rga_hw_finish_job_locked(struct rk_rga_hw *hw,
 	mutex_unlock(&hw->run_lock);
 
 	if (requeued) {
-		rk_rga_job_queue_ref(job, false);
+		rk_rga_sched_queue_ref(job, false);
 		rk_rga_session_end_job_dispatch(dispatch_session);
 	} else {
 		rk_rga_job_complete_queued(job, result);
 	}
-	rk_rga_hw_dispatch(hw);
+	rk_rga_sched_dispatch(hw);
 	/*
 	 * A reset that stopped DMA can still have quarantined the core, when
 	 * its MMU could not be put back into translation.  The dispatch above
 	 * then failed the queue; work blocked in acquire needs the same.
 	 */
 	if (READ_ONCE(hw->recovery_failed))
-		rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -EIO);
+		rk_rga_jobs_abort_stranded(hw->rga, -EIO);
 }
 
 irqreturn_t rk_rga_irq_thread(int irq, void *data)
@@ -776,7 +776,7 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 					     &retirement));
 		mutex_unlock(&hw->run_lock);
 		rk_rga_hw_abort_queued_jobs(hw, -EIO);
-		rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -EIO);
+		rk_rga_jobs_abort_stranded(hw->rga, -EIO);
 		return IRQ_HANDLED;
 	}
 	WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, result, true, &retirement));
@@ -940,7 +940,7 @@ rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
 		rk_rga_hw_enable_irq(hw, irq_disabled);
 		mutex_unlock(&hw->run_lock);
 		rk_rga_hw_abort_queued_jobs(hw, -EIO);
-		rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -EIO);
+		rk_rga_jobs_abort_stranded(hw->rga, -EIO);
 		return;
 	}
 	WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, result, true, &retirement));

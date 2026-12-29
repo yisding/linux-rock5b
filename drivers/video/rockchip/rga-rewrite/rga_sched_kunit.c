@@ -393,8 +393,7 @@ static void rk_rga_queue_on_removing_hw_kunit(struct kunit *test)
 	dma_fence_get(fence);
 	job->release_fence = fence;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_queue_on_hw(job, hw, true),
-			-ENODEV);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_queue_on_hw(job, hw, true), -ENODEV);
 	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&job->node));
@@ -434,7 +433,7 @@ static void rk_rga_queue_on_suspended_hw_kunit(struct kunit *test)
 
 	/* System sleep pauses the core: runnable work parks until resume. */
 	KUNIT_EXPECT_TRUE(test, rk_rga_hw_accepting_jobs(hw));
-	KUNIT_EXPECT_EQ(test, rk_rga_job_queue_on_hw(job, hw, true), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_queue_on_hw(job, hw, true), 0);
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 1U);
 	KUNIT_EXPECT_FALSE(test, list_empty(&job->node));
 	KUNIT_EXPECT_FALSE(test, job->done);
@@ -473,7 +472,7 @@ static void rk_rga_queue_on_suspended_hw_kunit(struct kunit *test)
 	dma_fence_get(fence);
 	job->release_fence = fence;
 	KUNIT_EXPECT_FALSE(test, rk_rga_hw_accepting_jobs(hw));
-	KUNIT_EXPECT_EQ(test, rk_rga_job_queue_on_hw(job, hw, true), -EIO);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_queue_on_hw(job, hw, true), -EIO);
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
 	KUNIT_EXPECT_TRUE(test, job->done);
 	KUNIT_EXPECT_EQ(test, job->result, -EIO);
@@ -500,7 +499,7 @@ static void rk_rga_queue_on_recovery_failed_hw_kunit(struct kunit *test)
 	dma_fence_get(fence);
 	job->release_fence = fence;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_job_queue_on_hw(job, hw, true), -EIO);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_queue_on_hw(job, hw, true), -EIO);
 	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&job->node));
@@ -541,7 +540,7 @@ static void rk_rga_recovery_failed_dispatch_kunit(struct kunit *test)
 	list_add_tail(&job1->node, &hw.job_queue);
 	hw.queued_jobs = 2;
 
-	rk_rga_hw_dispatch(&hw);
+	rk_rga_sched_dispatch(&hw);
 
 	KUNIT_EXPECT_TRUE(test, list_empty(&hw.job_queue));
 	KUNIT_EXPECT_EQ(test, hw.queued_jobs, 0U);

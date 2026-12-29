@@ -391,7 +391,7 @@ static void rk_rga_hw_remove(struct platform_device *pdev)
 	hw->rga->hw_count--;
 	mutex_unlock(&hw->rga->hw_lock);
 
-	rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -ENODEV);
+	rk_rga_jobs_abort_stranded(hw->rga, -ENODEV);
 	do {
 		stop_ret = rk_rga_hw_abort_jobs(hw, -ENODEV);
 		if (stop_ret) {
@@ -492,7 +492,7 @@ static int rk_rga_hw_suspend(struct device *dev)
 restore_admission:
 	WRITE_ONCE(hw->suspended, false);
 	/* Starts parked work; a core quarantined above fails it instead. */
-	rk_rga_hw_dispatch(hw);
+	rk_rga_sched_dispatch(hw);
 	return ret;
 }
 
@@ -526,7 +526,7 @@ static int rk_rga_hw_resume(struct device *dev)
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	WRITE_ONCE(hw->suspended, false);
 	/* Starts the work that parked while the core slept. */
-	rk_rga_hw_dispatch(hw);
+	rk_rga_sched_dispatch(hw);
 
 	return 0;
 }
@@ -544,7 +544,7 @@ static void rk_rga_hw_shutdown(struct platform_device *pdev)
 	spin_lock_irqsave(&hw->job_lock, flags);
 	hw->removing = true;
 	spin_unlock_irqrestore(&hw->job_lock, flags);
-	rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -ESHUTDOWN);
+	rk_rga_jobs_abort_stranded(hw->rga, -ESHUTDOWN);
 
 	do {
 		ret = rk_rga_hw_abort_jobs(hw, -ESHUTDOWN);

@@ -501,7 +501,7 @@ int rk_rga_job_submit(struct rk_rga_session *session,
 	if (acquire_pending)
 		ret = rk_rga_job_queue_after_acquires(job);
 	else
-		ret = rk_rga_job_queue(job);
+		ret = rk_rga_sched_queue(job);
 	if (!sync_file)
 		return ret ?: rk_rga_job_wait(job);
 
@@ -526,4 +526,21 @@ bool rk_rga_session_jobs_empty(struct rk_rga_session *session)
 	spin_unlock_irqrestore(&session->job_lock, flags);
 
 	return empty;
+}
+
+/*
+ * A core is gone.  Fail the jobs that wait for a fence and that the cores
+ * which are left could not finish; the caller deals with what was queued.
+ */
+void rk_rga_jobs_abort_stranded(struct rk_rga_service *rga, int result)
+{
+	struct rk_rga_session *session;
+	u32 available_core_mask = rk_rga_available_core_mask(rga);
+
+	mutex_lock(&rga->session_lock);
+	list_for_each_entry(session, &rga->sessions, service_node)
+		rk_rga_session_abort_pending_acquire_jobs(session,
+							  available_core_mask,
+							  result);
+	mutex_unlock(&rga->session_lock);
 }
