@@ -170,14 +170,23 @@ bool rk_mpp_hw_take_irq_status(struct rk_mpp_hw *hw, u32 *irq_status)
 }
 
 /*
+ * Are the clocks on?  Only a caller that holds a power reference, or keeps out
+ * those who do, may rely on the answer.
+ */
+bool rk_mpp_hw_powered(const struct rk_mpp_hw *hw)
+{
+	return READ_ONCE(hw->io.count);
+}
+
+/*
  * Debug-build contract guard for the wedge class where a store to a
  * clock-gated register file stalls the AXI/AHB interconnect and the CPU hangs
  * mid-write — the 2026-07-29 soft-CCU arm/start split and the 2026-07-30
  * group-power/autosuspend races both ended this way, silently, with no panic
- * or trace. power.count is nonzero exactly while a block's clocks are enabled
- * (rk_mpp_hw_power_on/off bracket it), so MMIO with power.count <= 0 is the
+ * or trace. io.count is nonzero exactly while a block's clocks are enabled
+ * (rk_mpp_hw_power_on/off bracket it), so MMIO with a zero count is the
  * precondition of that stall. Assert it loudly at the point of the write
- * instead of hanging one store later. One atomic read; WARN_ONCE keeps a
+ * instead of hanging one store later. One read; WARN_ONCE keeps a
  * regressed hot path from flooding. Compiled only where the rewrite KUnit or
  * lockdep debug config is on, so production builds carry no overhead.
  */
@@ -188,10 +197,9 @@ void rk_mpp_hw_assert_powered(const struct rk_mpp_hw *hw)
 	if (!hw)
 		return;
 	/* WARN bypasses pr_fmt, so spell the module prefix out to match. */
-	WARN_ONCE(atomic_read(&hw->power.count) <= 0,
-		  KBUILD_MODNAME ": MMIO to %s with clocks gated (power_count=%d)\n",
-		  hw->dev ? dev_name(hw->dev) : "<unbound>",
-		  atomic_read(&hw->power.count));
+	WARN_ONCE(!rk_mpp_hw_powered(hw),
+		  KBUILD_MODNAME ": MMIO to %s with clocks gated (power_count=0)\n",
+		  hw->dev ? dev_name(hw->dev) : "<unbound>");
 #endif
 }
 
@@ -266,7 +274,6 @@ struct clk *rk_mpp_hw_find_clk(struct rk_mpp_hw *hw, const char *id)
 
 int rk_mpp_hw_power_on(struct rk_mpp_hw *hw)
 {
-	unsigned long flags;
 	int ret;
 
 	if (READ_ONCE(hw->power.terminally_stopped) ||
@@ -321,10 +328,8 @@ int rk_mpp_hw_power_on(struct rk_mpp_hw *hw)
 	ret = clk_bulk_prepare_enable(hw->power.num_clks, hw->power.clks);
 	if (ret)
 		goto err_pm_put;
-	raw_spin_lock_irqsave(&hw->io.lock, flags);
-	hw->io.count++;
-	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
-	atomic_inc(&hw->power.count);
+	scoped_guard(raw_spinlock_irqsave, &hw->io.lock)
+		WRITE_ONCE(hw->io.count, hw->io.count + 1);
 
 	return 0;
 
@@ -333,30 +338,32 @@ err_pm_put:
 	return ret;
 }
 
+/*
+ * Drop one power reference, if there is one; the caller then stops the clocks
+ * once.  An interrupt handler runs under io.lock from its look at the window to
+ * its last register access, so none is at work any more when this returns.
+ */
+static bool rk_mpp_hw_drop_power_ref(struct rk_mpp_hw *hw)
+{
+	guard(raw_spinlock_irqsave)(&hw->io.lock);
+	if (!hw->io.count)
+		return false;
+
+	WRITE_ONCE(hw->io.count, hw->io.count - 1);
+	if (!hw->io.count)
+		rk_mpp_hw_close_window_locked(hw, hw->io.reset_epoch);
+
+	return true;
+}
+
 void rk_mpp_hw_power_off(struct rk_mpp_hw *hw)
 {
-	unsigned long flags;
-
-	if (atomic_read(&hw->power.count) <= 0)
+	if (!rk_mpp_hw_powered(hw))
 		return;
 
 	rk_mpp_hw_deactivate_aux_irqs(hw);
-	if (atomic_dec_if_positive(&hw->power.count) < 0)
+	if (!rk_mpp_hw_drop_power_ref(hw))
 		return;
-
-	/*
-	 * Retract the regs-live publication before gating the clocks. The hard
-	 * IRQ dispatcher runs the backend handler entirely under io.lock, so
-	 * acquiring it here means no handler is mid-MMIO when they go down.
-	 */
-	raw_spin_lock_irqsave(&hw->io.lock, flags);
-	if (WARN_ON_ONCE(!hw->io.count))
-		hw->io.count = 0;
-	else
-		hw->io.count--;
-	if (!hw->io.count)
-		rk_mpp_hw_close_window_locked(hw, hw->io.reset_epoch);
-	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 
 	clk_bulk_disable_unprepare(hw->power.num_clks, hw->power.clks);
 	pm_runtime_mark_last_busy(hw->dev);
@@ -385,20 +392,10 @@ static bool rk_mpp_hw_genpd_is_off(struct rk_mpp_hw *hw)
  */
 bool rk_mpp_hw_terminal_drain_power(struct rk_mpp_hw *hw)
 {
-	unsigned long flags;
-	int ret = 0;
+	int ret;
 
 	rk_mpp_hw_deactivate_aux_irqs(hw);
-	while (atomic_dec_if_positive(&hw->power.count) >= 0) {
-		/* Match normal power-off: retract MMIO before gating clocks. */
-		raw_spin_lock_irqsave(&hw->io.lock, flags);
-		if (WARN_ON_ONCE(!hw->io.count))
-			hw->io.count = 0;
-		else
-			hw->io.count--;
-		if (!hw->io.count)
-			rk_mpp_hw_close_window_locked(hw, hw->io.reset_epoch);
-		raw_spin_unlock_irqrestore(&hw->io.lock, flags);
+	while (rk_mpp_hw_drop_power_ref(hw)) {
 		clk_bulk_disable_unprepare(hw->power.num_clks, hw->power.clks);
 		ret = pm_runtime_put_sync_suspend(hw->dev);
 		if (ret < 0)

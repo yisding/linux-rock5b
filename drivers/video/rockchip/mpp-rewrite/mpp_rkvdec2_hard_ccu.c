@@ -446,13 +446,13 @@ static void rk_mpp_rkvdec2_leave_chain(struct rk_mpp_job *job,
 	 * runtime-PM references drained, so its register window is no longer
 	 * accessible -- and it is already stopped, which is exactly what this
 	 * write would assert.  Mirror the guard rk_mpp_rkvdec2_force_stop_ccu()
-	 * applies before its own MMIO.  power.count is defence in depth: every
+	 * applies before its own MMIO.  The power check is defence in depth: every
 	 * job that sets rkvdec2.hard.started holds a coordinator power reference
 	 * until after this point.
 	 */
 	if (!READ_ONCE(ccu->power.terminally_stopped) &&
 	    !READ_ONCE(ccu->power.terminally_drained) &&
-	    atomic_read(&ccu->power.count) > 0 &&
+	    rk_mpp_hw_powered(ccu) &&
 	    rk_mpp_rkvdec2_ccu_regs_ready(ccu))
 		writel_relaxed(0, ccu->regs[0] + RK_MPP_RKVDEC_CCU_WORK_BASE);
 }
@@ -1522,7 +1522,7 @@ static int rk_mpp_rkvdec2_poll_reset_bus_idle(struct rk_mpp_hw *hw)
 	void __iomem *debug;
 	u32 value;
 
-	if (atomic_read(&hw->power.count) <= 0 ||
+	if (!rk_mpp_hw_powered(hw) ||
 	    !rk_mpp_hw_reg_range_valid(hw, 0,
 				       RK_MPP_RKVDEC_DEBUG_INT_BASE,
 				       sizeof(u32)))

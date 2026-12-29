@@ -19,7 +19,8 @@ struct rk_mpp_irq_register_lease {
 /**
  * struct rk_mpp_hw_io - when an interrupt handler may touch registers
  * @lock: held by the hard interrupt around the whole backend handler
- * @count: how many holders keep the clocks on
+ * @count: how many holders keep the core powered and its clocks on.  Without
+ *	   @lock ask rk_mpp_hw_powered().
  * @window_open: a job is started, so an interrupt can be its own
  * @reset_epoch: number of the last reset
  * @window_epoch: @reset_epoch when the window was opened
@@ -30,8 +31,7 @@ struct rk_mpp_irq_register_lease {
  * @irq_status: what the hard interrupt read, for the interrupt thread
  *
  * power_off() takes @lock before it gates the clocks, so a handler can never be
- * in the middle of a register access when they stop.  hw->power.count could not
- * do that: it says whether the core is powered, but not for how long.
+ * in the middle of a register access when they stop.
  *
  * The four @irq members are not covered by @lock but by slot->lock, because
  * they are forgotten together with the job they belong to.
@@ -51,7 +51,6 @@ struct rk_mpp_hw_io {
 
 /**
  * struct rk_mpp_hw_power - clocks, reset lines and power domain of one core
- * @count: how many holders keep the core powered
  * @clks: all clocks of the device
  * @num_clks: how many there are
  * @normal_rates: the rate for each clock, 0 to leave it alone; or NULL
@@ -68,7 +67,6 @@ struct rk_mpp_hw_io {
  * @terminally_drained: every power reference was dropped for good
  */
 struct rk_mpp_hw_power {
-	atomic_t count;
 	struct clk_bulk_data *clks;
 	int num_clks;
 	u32 *normal_rates;
@@ -97,6 +95,7 @@ rk_mpp_hw_record_irq_status(struct rk_mpp_hw *hw,
 			    const struct rk_mpp_irq_register_lease *lease,
 			    u32 status);
 bool rk_mpp_hw_take_irq_status(struct rk_mpp_hw *hw, u32 *irq_status);
+bool rk_mpp_hw_powered(const struct rk_mpp_hw *hw);
 void rk_mpp_hw_assert_powered(const struct rk_mpp_hw *hw);
 int rk_mpp_hw_read_clk_rates(struct rk_mpp_hw *hw);
 struct clk *rk_mpp_hw_find_clk(struct rk_mpp_hw *hw, const char *id);

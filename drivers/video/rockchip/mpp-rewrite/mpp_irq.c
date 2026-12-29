@@ -69,7 +69,7 @@ void rk_mpp_hw_deactivate_aux_irqs(struct rk_mpp_hw *hw)
 	if (!hw->irq.aux_count)
 		return;
 
-	if (atomic_read(&hw->power.count) > 0 && hw->ops->quiesce_aux_irqs)
+	if (rk_mpp_hw_powered(hw) && hw->ops->quiesce_aux_irqs)
 		hw->ops->quiesce_aux_irqs(hw);
 	WRITE_ONCE(hw->irq.aux_active, false);
 	for (i = 0; i < hw->irq.aux_count; i++) {

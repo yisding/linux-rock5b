@@ -323,9 +323,9 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 	refcount_set(&core0->admit.refs, 2);
 	refcount_set(&core1->admit.refs, 3);
 	refcount_set(&core2->admit.refs, 4);
-	atomic_set(&core0->power.count, 1);
-	atomic_set(&core1->power.count, 2);
-	atomic_set(&core2->power.count, 3);
+	core0->io.count = 1;
+	core1->io.count = 2;
+	core2->io.count = 3;
 
 	from->rkvdec2.ccu_powered = true;
 	KUNIT_EXPECT_EQ(test,
@@ -357,8 +357,8 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 1), core1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&core0->admit.refs), 2U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&core1->admit.refs), 3U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core0->power.count), 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core1->power.count), 2);
+	KUNIT_EXPECT_EQ(test, core0->io.count, 1U);
+	KUNIT_EXPECT_EQ(test, core1->io.count, 2U);
 
 	cores[0] = core2;
 	lease1 = rk_mpp_cluster_power_lease_kunit(test, cores, 1);
@@ -373,7 +373,7 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 0), core0);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 1), core1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&core2->admit.refs), 4U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&core2->power.count), 3);
+	KUNIT_EXPECT_EQ(test, core2->io.count, 3U);
 }
 
 static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)

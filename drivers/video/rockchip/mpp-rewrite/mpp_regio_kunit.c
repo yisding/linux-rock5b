@@ -53,7 +53,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	image = &job->reg_image;
 	image->regs = regs;
 	hw->regs[0] = (void __iomem *)mmio;
-	atomic_set(&hw->power.count, 1);
+	hw->io.count = 1;
 
 	/* RKVDEC2: only the start word is sent, and the image ends there. */
 	job->client_type = RK_MPP_DEVICE_RKVDEC;

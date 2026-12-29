@@ -64,7 +64,7 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, ccu_regs);
 	ccu->regs[0] = (void __iomem *)ccu_regs;
 	ccu->reg_size[0] = RK_MPP_RKVDEC_CCU_CORE_ERR_BASE + sizeof(*ccu_regs);
-	atomic_set(&ccu->power.count, 1);
+	ccu->io.count = 1;
 	job = rk_mpp_kunit_alloc_job(test, NULL, hw);
 	job->rkvdec2.ccu = ccu;
 	hw->core_mask = 0x00030000;

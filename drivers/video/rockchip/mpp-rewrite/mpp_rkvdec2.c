@@ -557,7 +557,7 @@ int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw, bool *checked)
 
 	if (checked)
 		*checked = false;
-	if (atomic_read(&hw->power.count) <= 0)
+	if (!rk_mpp_hw_powered(hw))
 		return -EOPNOTSUPP;
 	if (checked)
 		*checked = true;

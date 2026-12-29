@@ -53,7 +53,6 @@ VISIBLE_IF_KUNIT void rk_mpp_hw_state_init(struct rk_mpp_hw *hw, bool coordinato
 	if (coordinator)
 		lockdep_set_class(&hw->run_lock, &rk_mpp_ccu_run_lock_key);
 	atomic_set(&hw->irq.disable_depth, 0);
-	atomic_set(&hw->power.count, 0);
 	INIT_LIST_HEAD(&hw->iommu.fault_link);
 	INIT_LIST_HEAD(&hw->power.reset_domain_link);
 }
@@ -647,7 +646,7 @@ static bool rk_mpp_hw_has_work(struct rk_mpp_hw *hw)
 
 	return !rk_mpp_hw_is_idle(hw) ||
 	       atomic_read(&hw->admit.queued) > 0 ||
-	       atomic_read(&hw->power.count) > 0;
+	       rk_mpp_hw_powered(hw);
 }
 
 static int rk_mpp_hw_suspend(struct device *dev)
