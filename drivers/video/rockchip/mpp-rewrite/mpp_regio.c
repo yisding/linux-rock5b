@@ -9,6 +9,7 @@
 #include "mpp.h"
 #include "mpp_av1_regs.h"
 #include "mpp_image.h"
+#include "mpp_job.h"
 #include "mpp_power.h"
 #include "mpp_regio.h"
 #include "mpp_rkvdec2.h"

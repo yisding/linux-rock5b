@@ -89,19 +89,6 @@ enum rk_mpp_device_type {
 	RK_MPP_DEVICE_BUTT	= 30,
 };
 
-struct rk_mpp_import {
-	struct list_head link;
-	struct rk_mpp_service *srv;
-	int fd;
-	struct device *dev;
-	u64 dma_group_id;	/* the group @iova is valid in, 0 without one */
-	struct dma_buf *dmabuf;
-	struct dma_buf_attachment *attach;
-	struct sg_table *sgt;
-	dma_addr_t iova;
-	refcount_t refs;
-};
-
 /* A row buffer: the address register it belongs to, and its size. */
 struct rk_mpp_rcb_desc {
 	u32 index;
@@ -112,9 +99,14 @@ struct rk_mpp_activation;
 struct rk_mpp_backend_ops;
 struct rk_mpp_hw;
 struct rk_mpp_hw_match;
+struct rk_mpp_import;
 struct rk_mpp_job;
+struct rk_mpp_job_req;
+struct rk_mpp_reg_image;
 struct rk_mpp_reg_layout;
+struct rk_mpp_reg_result;
 struct rk_mpp_service;
+struct rk_mpp_session;
 
 #include "mpp_debug.h"
 #include "mpp_hw.h"
@@ -124,80 +116,10 @@ struct rk_mpp_service;
 #include "mpp_reset.h"
 #include "mpp_topology.h"
 
-enum rk_mpp_job_state {
-	RK_MPP_JOB_STAGED,
-	RK_MPP_JOB_ACTIVE,
-	RK_MPP_JOB_DONE,
-};
-
-enum rk_mpp_activation_slot_state {
-	RK_MPP_ACTIVATION_UNINSTALLED,
-	RK_MPP_ACTIVATION_SLOTTED,
-	RK_MPP_ACTIVATION_CLAIMED,
-	RK_MPP_ACTIVATION_SUPERSEDED,
-	RK_MPP_ACTIVATION_RETIRED,
-	RK_MPP_ACTIVATION_QUARANTINED,
-};
-
-enum rk_mpp_activation_resource_state {
-	RK_MPP_ACTIVATION_RESOURCES_PRISTINE,
-	RK_MPP_ACTIVATION_RESOURCES_OWNED,
-	RK_MPP_ACTIVATION_RESOURCES_HANDED_OFF,
-	RK_MPP_ACTIVATION_RESOURCES_DRAINED,
-	RK_MPP_ACTIVATION_RESOURCES_QUARANTINED,
-};
-
-enum rk_mpp_activation_closure_state {
-	RK_MPP_ACTIVATION_CLOSURE_NONE,
-	RK_MPP_ACTIVATION_CLOSURE_PENDING,
-	RK_MPP_ACTIVATION_CLOSURE_RETIRED,
-	RK_MPP_ACTIVATION_CLOSURE_QUARANTINED,
-};
-
-enum rk_mpp_activation_retirement_scope {
-	RK_MPP_ACTIVATION_RETIREMENT_NONE,
-	RK_MPP_ACTIVATION_RETIREMENT_CORE,
-	RK_MPP_ACTIVATION_RETIREMENT_CCU_GROUP,
-};
-
-enum rk_mpp_activation_terminal_observation {
-	RK_MPP_ACTIVATION_OBSERVATION_NONE,
-	RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED,
-	RK_MPP_ACTIVATION_OBSERVATION_IRQ_ACCEPTED,
-	RK_MPP_ACTIVATION_OBSERVATION_CCU_DONE_ACCEPTED,
-	RK_MPP_ACTIVATION_OBSERVATION_COUNT,
-};
-
-enum rk_mpp_end_reason {
-	RK_MPP_END_NONE,
-	RK_MPP_END_START_FAILURE,
-	RK_MPP_END_IRQ,
-	RK_MPP_END_CCU_DONE,
-	RK_MPP_END_TIMEOUT,
-	RK_MPP_END_IOMMU_FAULT,
-	RK_MPP_END_SESSION_RESET,
-	RK_MPP_END_SESSION_CLOSE,
-	RK_MPP_END_REMOVE,
-	RK_MPP_END_SHUTDOWN,
-	RK_MPP_END_CCU_DEPENDENT_ABORT,
-	RK_MPP_END_RETRY_REPLACED,
-	RK_MPP_END_COUNT,
-};
-
 struct rk_mpp_rkvenc_dchs_entry {
 	struct rk_mpp_job *job;
 	u64 val;
 	u8 txid_orig;
-};
-
-struct rk_mpp_reg_region_desc {
-	u32 abi_offset;
-	u32 size;
-};
-
-struct rk_mpp_reg_layout {
-	u32 region_count;
-	struct rk_mpp_reg_region_desc regions[RK_MPP_MAX_REGIONS];
 };
 
 struct rk_mpp_hw_match {
@@ -214,147 +136,6 @@ struct rk_mpp_hw_match {
 	u8 aux_irq_count;
 	u32 expected_hw_id;
 	const struct rk_mpp_backend_ops *ops;
-};
-
-struct rk_mpp_activation_recovery_record {
-	struct rk_mpp_cluster_recovery_result result;
-	int status;
-	bool valid;
-};
-
-/*
- * Immutable backend observation for a terminal that needed no recovery.
- * This fixes the attempt's terminal identity and policy decision; it is not
- * a reset, isolation, DMA-quiescence, or future-reuse proof.  RKVDEC records
- * its advisory BUS_IDLE poll separately so a later reclaimability gate cannot
- * mistake an accepted completion for a successful drain.
- */
-struct rk_mpp_activation_observation_record {
-	enum rk_mpp_activation_terminal_observation kind;
-	u32 hw_status;
-	int bus_idle_status;
-	bool bus_idle_checked;
-	bool valid;
-};
-
-/*
- * Immutable proof for a retry predecessor. The group record proves that the
- * old HARD-CCU descriptor chain and its DMA translations are retired. The
- * later per-core record decides whether the already-published successor may
- * restart; its failure does not invalidate the earlier retirement proof.
- */
-struct rk_mpp_activation_closure {
-	enum rk_mpp_activation_closure_state state;
-	struct rk_mpp_activation_recovery_record group;
-	struct rk_mpp_activation_recovery_record core;
-	struct rk_mpp_activation_recovery_record terminal;
-	enum rk_mpp_activation_retirement_scope terminal_scope;
-	struct rk_mpp_activation_observation_record observation;
-};
-
-/*
- * One dereference-capable activation owner. A nonempty value owns exactly one
- * activation reference and one reference to the containing job. The copied
- * generation is immutable attempt identity, not a second generation owner.
- */
-struct rk_mpp_activation_ref {
-	struct rk_mpp_activation *activation;
-	u64 generation;
-};
-
-/*
- * Exact active-slot reference ownership. A nonempty token owns the one
- * activation/job reference pair transferred out of hw->active_ref. It may only
- * restore that pair, release it after cleanup, or transfer it to the service
- * quarantine list. Retry predecessor tokens use the separate owning type above
- * because their closure rules differ from ordinary terminal claims.
- */
-struct rk_mpp_activation_claim_token {
-	struct rk_mpp_activation_ref ref;
-	enum rk_mpp_end_reason reason;
-};
-
-/*
- * One refcounted hold over the member-core power references selected for an
- * RKVDEC CCU chain.  A job owns one reference to the lease; when that job
- * leaves a nonempty coordinator chain, ownership moves to the next listed
- * job without changing the physical power references.  The final owner drops
- * every power and hardware reference exactly once.
- *
- * The coordinator's per-job power reference remains separate: every job that
- * publishes a descriptor owns that reference until its own teardown, while
- * this lease covers only the member cores that must remain powered for the
- * lifetime of the shared chain.
- */
-struct rk_mpp_cluster_power_lease {
-	refcount_t power_lease_refs;
-	struct rk_mpp_cluster *power_lease_cluster;
-	u32 power_lease_core_count;
-	struct rk_mpp_hw *power_lease_cores[];
-};
-
-/*
- * Every backend lease whose lifetime is bounded by one hardware attempt.
- * The logical register image and imports remain job-owned because a retry
- * consumes the same immutable request.  Publication moves this whole record
- * from a hard-CCU predecessor to its successor under the retry transaction;
- * terminal drain clears it before the activation's storage is released.
- *
- * rkvdec_ccu_node deliberately remains in struct rk_mpp_job: the coordinator
- * list stores the stable logical job identity while the listed bit below says
- * which exact activation owns that membership.
- */
-struct rk_mpp_activation_resources {
-	struct rk_mpp_hw *rkvdec_ccu;
-	u32 rkvdec_stream_addr;
-	void *rkvdec_link_vaddr;
-	dma_addr_t rkvdec_link_iova;
-	u32 rkvdec_link_index;
-	u32 rkvdec_ccu_core_work;
-	u32 rkvdec_ccu_cfg_addr;
-	u32 rkvdec_ccu_link_mode;
-	u32 rkvdec_ccu_ctrl;
-	u32 rkvdec_ccu_work;
-	u32 rkvdec_ccu_cfg_done;
-	u32 rkvenc_dchs_core_id;
-	u32 rkvenc_dchs_value;
-	struct rk_mpp_cluster_power_lease *rkvdec_ccu_power_lease;
-	bool rkvdec_link_active;
-	bool rkvdec_ccu_listed;
-	bool rkvdec_ccu_desc_valid;
-	bool rkvdec_ccu_powered;
-	bool rkvdec_ccu_started;
-	bool rkvenc_dchs_active;
-	bool rkvenc_dchs_override_valid;
-	u64 hw_start_ns;
-	u64 hw_elapsed_ns;
-};
-
-/*
- * Attempt identity owned by one admitted job. The list/base reference keeps
- * storage alive, while every dereference-capable external owner carries a
- * typed activation reference paired with a containing-job reference. The
- * first object is embedded in the job and every hard-CCU retry allocates a
- * distinct successor, so a timeout worker never observes reused storage.
- */
-struct rk_mpp_activation {
-	refcount_t refs;
-	struct list_head job_link;
-	struct list_head quarantine_link;
-	struct rk_mpp_job *job;
-	struct rk_mpp_hw *selected_hw;
-	enum rk_mpp_activation_slot_state slot_state;
-	enum rk_mpp_activation_resource_state resource_state;
-	enum rk_mpp_end_reason transition_reason;
-	/* The strongest reason reported so far; written under session->lock. */
-	enum rk_mpp_end_reason outcome_reason;
-	int outcome_result;
-	bool outcome_finalized;
-	u64 generation;
-	unsigned long watchdog_deadline;
-	bool watchdog_deadline_valid;
-	struct rk_mpp_activation_closure closure;
-	struct rk_mpp_activation_resources resources;
 };
 
 /**
@@ -522,169 +303,6 @@ struct rk_mpp_service {
 	u32 core_select_seq;
 	bool debug_ready;
 };
-
-struct rk_mpp_session {
-	struct rk_mpp_service *srv;
-	struct mutex lock;
-	struct mutex explicit_map_lock; /* serializes DMA mappings and affinity */
-	struct list_head imports;
-	struct list_head active_jobs;
-	wait_queue_head_t wait;
-	/*
-	 * Bumped (then wait is woken) after every poll-visible state change.
-	 * Poll paths snapshot it before their locked check and sleep on it
-	 * changing, so the wait_event predicate never has to take
-	 * session->lock with the task state already set to !TASK_RUNNING.
-	 */
-	atomic64_t poll_seq;
-	refcount_t refs;
-	u32 client_type;
-	u16 trans_table[RK_MPP_MAX_REG_TRANS_NUM];
-	u32 trans_count;
-	u32 id;
-	u32 next_job_id;
-	u32 active_job_count;
-	u64 state_seq;
-	/*
-	 * Scheduler scan stamp, written and read only under srv->sched_lock.
-	 * Set to the current scan's sched_scan_stamp when a queued job of
-	 * this session is passed over, so the same scan cannot start a later
-	 * job of the session ahead of it.
-	 */
-	u64 sched_defer_stamp;
-	struct device *explicit_map_dev;
-	struct rk_mpp_rcb_desc rcb_descs[RK_MPP_MAX_RCB_ELEMS];
-	u32 rcb_count;
-	u64 codec_info[RK_MPP_CODEC_INFO_MAX];
-	bool initialized;
-};
-
-struct rk_mpp_job_req {
-	struct rk_mpp_request req;
-	void *payload;
-};
-
-struct rk_mpp_reg_offset {
-	u32 index;
-	u32 offset;
-};
-
-/* The address the kernel put in one register, and what keeps it valid. */
-struct rk_mpp_reg_binding {
-	u32 index;
-	u32 offset;
-	struct rk_mpp_import *import;	/* owned; NULL for the core's RCB memory */
-	dma_addr_t iova;
-};
-
-struct rk_mpp_reg_region {
-	u32 *regs;
-	u32 reg_words;
-	u32 reg_bytes;
-};
-
-struct rk_mpp_reg_image {
-	union {
-		struct rk_mpp_reg_region regions[RK_MPP_MAX_REGIONS];
-		/*
-		 * Region zero is the complete RKVENC2/RKVDEC2 image.  Keep the
-		 * direct names while those mature single-region backends move
-		 * incrementally to the region helpers.
-		 */
-		struct {
-			u32 *regs;
-			u32 reg_words;
-			u32 reg_bytes;
-		};
-	};
-	struct rk_mpp_request read_reqs[RK_MPP_MAX_REG_REQS];
-	u32 read_req_count;
-	struct rk_mpp_reg_offset offsets[RK_MPP_MAX_REG_TRANS_NUM];
-	u32 offset_count;
-	struct rk_mpp_reg_binding *bindings;
-	u32 binding_count;
-	u32 binding_capacity;
-	struct rk_mpp_rcb_desc rcb_descs[RK_MPP_MAX_RCB_ELEMS];
-	u32 rcb_count;
-	bool translated;
-	/*
-	 * Register index that failed translation or offset apply, or -1.
-	 * The deepest helper that rejects a register records the index here
-	 * so the single translate-fail event names the offending register
-	 * instead of the image size.  First failure wins; the helpers return
-	 * immediately, so later indices cannot be more relevant.
-	 */
-	s32 fail_index;
-};
-
-struct rk_mpp_reg_result {
-	struct rk_mpp_reg_region regions[RK_MPP_MAX_REGIONS];
-	u32 rkvdec_perf_sel[RK_MPP_RKVDEC_PERF_SEL_NUM];
-};
-
-
-struct rk_mpp_job {
-	struct list_head link;
-	struct list_head session_link;
-	struct list_head sched_link;
-	/*
-	 * Private to a running abort sweep.  It must not reuse sched_link:
-	 * list_empty(&job->sched_link) is what rk_mpp_job_dequeue() uses to
-	 * decide it owns the queue reference, so parking an already-unqueued
-	 * job back on sched_link would let a concurrent dequeue drop a
-	 * reference the sweep owns.
-	 */
-	struct list_head abort_link;
-	struct list_head rkvdec_ccu_node;
-	struct list_head activations;
-	struct rk_mpp_session *session;
-	struct rk_mpp_activation first_activation;
-	struct rk_mpp_activation *activation;
-	enum rk_mpp_job_state state;
-	refcount_t refs;
-	u64 session_seq;
-	u32 id;
-	u32 client_type;
-	u32 req_cnt;
-	u32 set_cnt;
-	u32 poll_cnt;
-	u32 flags;
-	int result;
-	bool poll_irq;
-	bool canceled;
-	bool rkvenc_slice_mode;
-	bool rkvenc_slice_done;
-	u32 rkvenc_slice_carry; /* length of records the fifo had no room for */
-	bool rkvenc_bs_overflow; /* under the core's run_lock */
-	bool av1_afbc_enabled;
-	bool session_initialized;
-	u64 queued_ns;
-	spinlock_t rkvenc_slice_lock;
-	DECLARE_KFIFO(rkvenc_slice_fifo, u32, RK_MPP_RKVENC_MAX_SLICE_FIFO);
-	struct rk_mpp_request poll_req;
-	u16 trans_table[RK_MPP_MAX_REG_TRANS_NUM];
-	u32 trans_count;
-	u64 codec_info[RK_MPP_CODEC_INFO_MAX];
-	/* Built before rk_mpp_job_submit() queues the job; only read after. */
-	struct rk_mpp_reg_image reg_image;
-	struct rk_mpp_reg_result reg_result;
-	struct rk_mpp_job_req reqs[RK_MPP_MAX_MSG_NUM];
-};
-
-/* The core that @job was given to, or NULL. */
-static inline struct rk_mpp_hw *rk_mpp_job_hw(const struct rk_mpp_job *job)
-{
-	return READ_ONCE(READ_ONCE(job->activation)->selected_hw);
-}
-
-static __always_inline struct rk_mpp_activation_resources *
-rk_mpp_job_resources(const struct rk_mpp_job *job)
-{
-	struct rk_mpp_activation *activation =
-		READ_ONCE(job->activation);
-
-	return &activation->resources;
-}
 
 static inline bool rk_mpp_hw_usable(const struct rk_mpp_hw *hw)
 {

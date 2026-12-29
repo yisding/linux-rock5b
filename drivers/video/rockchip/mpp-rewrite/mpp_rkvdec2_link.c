@@ -9,6 +9,8 @@
 #include <kunit/visibility.h>
 
 #include "mpp.h"
+#include "mpp_image.h"
+#include "mpp_job.h"
 #include "mpp_rkvdec2_link.h"
 #include "mpp_rkvdec2_regs.h"
 

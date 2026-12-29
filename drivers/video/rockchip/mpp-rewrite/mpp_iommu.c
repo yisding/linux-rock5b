@@ -15,6 +15,7 @@
 #include "mpp_iommu.h"
 #include "mpp_power.h"
 #include "mpp_run.h"
+#include "mpp_session.h"
 #include "mpp_topology.h"
 
 static struct rk_mpp_dma_group *

@@ -6,6 +6,90 @@
 
 #define RK_MPP_MAX_REG_IMAGE_BYTES	RK_MPP_MAX_JOB_PAYLOAD
 
+/* A block of registers: its place in the offsets that userspace uses, its size. */
+struct rk_mpp_reg_region_desc {
+	u32 abi_offset;
+	u32 size;
+};
+
+/* The blocks of registers that one kind of core has. */
+struct rk_mpp_reg_layout {
+	u32 region_count;
+	struct rk_mpp_reg_region_desc regions[RK_MPP_MAX_REGIONS];
+};
+
+/* What userspace wants added to the address in register @index. */
+struct rk_mpp_reg_offset {
+	u32 index;
+	u32 offset;
+};
+
+/* The address the kernel put in one register, and what keeps it valid. */
+struct rk_mpp_reg_binding {
+	u32 index;
+	u32 offset;
+	struct rk_mpp_import *import;	/* owned; NULL for the core's RCB memory */
+	dma_addr_t iova;
+};
+
+/*
+ * The values for one block.  @reg_bytes is what userspace needs, @reg_words what
+ * is allocated; the words in between are zero.
+ */
+struct rk_mpp_reg_region {
+	u32 *regs;
+	u32 reg_words;
+	u32 reg_bytes;
+};
+
+/**
+ * struct rk_mpp_reg_image - every register value that a job wants written
+ * @regions: the values, by block.  Block 0 also has the names @regs, @reg_words
+ *	     and @reg_bytes: encoder and decoder have no other.
+ * @regs: values of block 0
+ * @reg_words: its allocated size
+ * @reg_bytes: how much of it the job uses
+ * @read_reqs: what userspace wants to read back
+ * @read_req_count: how many
+ * @offsets: offsets to add to addresses
+ * @offset_count: how many
+ * @bindings: the addresses that the kernel put in
+ * @binding_count: how many
+ * @binding_capacity: how many fit
+ * @rcb_descs: row buffers that the job wants
+ * @rcb_count: how many
+ * @translated: every file descriptor has been replaced by an address
+ * @fail_index: the register that made the job invalid, or -1.  The event of a
+ *		rejected job names it.
+ */
+struct rk_mpp_reg_image {
+	union {
+		struct rk_mpp_reg_region regions[RK_MPP_MAX_REGIONS];
+		struct {
+			u32 *regs;
+			u32 reg_words;
+			u32 reg_bytes;
+		};
+	};
+	struct rk_mpp_request read_reqs[RK_MPP_MAX_REG_REQS];
+	u32 read_req_count;
+	struct rk_mpp_reg_offset offsets[RK_MPP_MAX_REG_TRANS_NUM];
+	u32 offset_count;
+	struct rk_mpp_reg_binding *bindings;
+	u32 binding_count;
+	u32 binding_capacity;
+	struct rk_mpp_rcb_desc rcb_descs[RK_MPP_MAX_RCB_ELEMS];
+	u32 rcb_count;
+	bool translated;
+	s32 fail_index;
+};
+
+/* What was read back: the registers, and the decoder's performance counters. */
+struct rk_mpp_reg_result {
+	struct rk_mpp_reg_region regions[RK_MPP_MAX_REGIONS];
+	u32 rkvdec_perf_sel[RK_MPP_RKVDEC_PERF_SEL_NUM];
+};
+
 struct rk_mpp_trans_table {
 	const u16 *regs;
 	u32 count;

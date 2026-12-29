@@ -13,6 +13,9 @@
 #include <kunit/test.h>
 
 #include "mpp.h"
+#include "mpp_import.h"
+#include "mpp_job.h"
+#include "mpp_session.h"
 
 struct rk_mpp_kunit_vp9_cleanup {
 	struct rk_mpp_job *job;

@@ -24,6 +24,7 @@
 #include "mpp_rkvdec2_regs.h"
 #include "mpp_run.h"
 #include "mpp_sched.h"
+#include "mpp_session.h"
 #include "mpp_slot.h"
 #include "mpp_topology.h"
 

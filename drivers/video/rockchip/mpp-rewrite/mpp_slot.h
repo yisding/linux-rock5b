@@ -3,6 +3,7 @@
 #define __MPP_SLOT_H__
 
 #include "mpp.h"
+#include "mpp_activation.h"
 
 /**
  * struct rk_mpp_slot - the one job that a core can run, and its watchers

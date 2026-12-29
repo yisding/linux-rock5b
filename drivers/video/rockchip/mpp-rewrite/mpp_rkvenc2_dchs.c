@@ -7,8 +7,11 @@
  */
 
 #include "mpp.h"
+#include "mpp_image.h"
+#include "mpp_job.h"
 #include "mpp_rkvenc2_dchs.h"
 #include "mpp_rkvenc2_regs.h"
+#include "mpp_session.h"
 
 #define RK_MPP_RKVENC_MAX_DCHS_ID	4
 

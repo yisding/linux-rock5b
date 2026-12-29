@@ -15,6 +15,7 @@
 #include "mpp_poll.h"
 #include "mpp_regio.h"
 #include "mpp_rkvenc2_regs.h"
+#include "mpp_session.h"
 
 VISIBLE_IF_KUNIT int rk_mpp_poll_irq_check_size(s32 count_max, u32 req_size)
 {

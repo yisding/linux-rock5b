@@ -4,6 +4,33 @@
 
 #include "mpp.h"
 
+/**
+ * struct rk_mpp_import - a dma-buf that is mapped for a core's IOMMU group
+ * @link: in the session's list of imports
+ * @srv: the service
+ * @fd: the number that userspace names the buffer by.  It can come to mean
+ *	another buffer, so @dmabuf decides.
+ * @dev: the device the mapping was made with
+ * @dma_group_id: the group @iova is valid in, 0 without one
+ * @dmabuf: the buffer
+ * @attach: our attachment
+ * @sgt: the mapping
+ * @iova: its first address
+ * @refs: the session holds one, and so does every register with the address
+ */
+struct rk_mpp_import {
+	struct list_head link;
+	struct rk_mpp_service *srv;
+	int fd;
+	struct device *dev;
+	u64 dma_group_id;
+	struct dma_buf *dmabuf;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	dma_addr_t iova;
+	refcount_t refs;
+};
+
 struct device *
 rk_mpp_session_get_explicit_map_dev(struct rk_mpp_session *session);
 void rk_mpp_import_put(struct rk_mpp_import *import);

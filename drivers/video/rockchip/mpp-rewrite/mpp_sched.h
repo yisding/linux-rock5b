@@ -3,6 +3,7 @@
 #define __MPP_SCHED_H__
 
 #include "mpp.h"
+#include "mpp_job.h"
 
 int rk_mpp_job_select_hw(struct rk_mpp_job *job);
 int rk_mpp_job_submit(struct rk_mpp_job *job);

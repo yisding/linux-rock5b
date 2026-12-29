@@ -10,6 +10,7 @@
 #include "mpp_debug.h"
 #include "mpp_debugfs.h"
 #include "mpp_run.h"
+#include "mpp_session.h"
 #include "mpp_topology.h"
 
 #define RK_MPP_COUNTER(field) { #field, offsetof(struct rk_mpp_counters, field) }

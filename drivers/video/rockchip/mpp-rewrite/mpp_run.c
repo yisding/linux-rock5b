@@ -17,6 +17,7 @@
 #include "mpp_rkvdec2_hard_ccu.h"
 #include "mpp_rkvenc2_dchs.h"
 #include "mpp_run.h"
+#include "mpp_session.h"
 #include "mpp_slot.h"
 #include "mpp_topology.h"
 

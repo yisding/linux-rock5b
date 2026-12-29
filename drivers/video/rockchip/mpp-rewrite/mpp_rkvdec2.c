@@ -20,6 +20,7 @@
 #include "mpp_rkvdec2_link.h"
 #include "mpp_rkvdec2_regs.h"
 #include "mpp_run.h"
+#include "mpp_session.h"
 #include "mpp_topology.h"
 
 static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_backend_ops;

@@ -3,6 +3,7 @@
 #define __MPP_RKVDEC2_HARD_CCU_H__
 
 #include "mpp.h"
+#include "mpp_activation.h"
 #include "mpp_rkvdec2_link.h"
 
 #define RK_MPP_CLUSTER_MAX_DMA_GROUPS	(RK_MPP_RKVDEC_MAX_CCU_CORES + 1)

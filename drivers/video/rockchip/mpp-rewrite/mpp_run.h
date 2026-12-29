@@ -3,6 +3,7 @@
 #define __MPP_RUN_H__
 
 #include "mpp.h"
+#include "mpp_job.h"
 
 /**
  * struct rk_mpp_hw_activity - what a core is doing, for people to read

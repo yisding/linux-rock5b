@@ -14,8 +14,10 @@
 #include "mpp_debug.h"
 #include "mpp_image.h"
 #include "mpp_import.h"
+#include "mpp_job.h"
 #include "mpp_rkvdec2_regs.h"
 #include "mpp_rkvenc2_regs.h"
+#include "mpp_session.h"
 
 #define RK_MPP_RKVENC_MAX_RCB_ELEMS	4
 

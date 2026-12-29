@@ -11,6 +11,7 @@
 #include "mpp.h"
 #include "mpp_debug.h"
 #include "mpp_run.h"
+#include "mpp_session.h"
 
 #define RK_MPP_DEBUG_TRACE_LIFECYCLE	BIT(0)
 #define RK_MPP_DEBUG_TRACE_IRQ		BIT(1)
