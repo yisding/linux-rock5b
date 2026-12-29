@@ -63,6 +63,14 @@ static void rk_mpp_kunit_ignore_timeout(struct work_struct *work)
 {
 }
 
+/* For a core of which a case does not say what device or what kind it is. */
+static struct device rk_mpp_kunit_any_device = { .init_name = "kunit" };
+static const struct rk_mpp_hw_match rk_mpp_kunit_any_core = { .name = "kunit" };
+static const struct rk_mpp_hw_match rk_mpp_kunit_any_ccu = {
+	.name = "kunit-ccu",
+	.type = RK_MPP_DEVICE_BUTT,
+};
+
 /*
  * Build a fixture hardware object the way probe does.  Cases set only what
  * their scenario needs on top: back-pointers, register windows, match data,
@@ -77,6 +85,8 @@ int rk_mpp_kunit_hw_init(struct kunit *test, struct rk_mpp_hw *hw,
 
 	if (!slot)
 		return -ENOMEM;
+	hw->dev = &rk_mpp_kunit_any_device;
+	hw->match = coordinator ? &rk_mpp_kunit_any_ccu : &rk_mpp_kunit_any_core;
 	rk_mpp_hw_state_init(hw, coordinator);
 	rk_mpp_slot_init(hw, slot);
 	slot->timeout_work.work.func = rk_mpp_kunit_ignore_timeout;
@@ -209,11 +219,6 @@ struct device_node *rk_mpp_kunit_add_ccu_node(struct kunit *test,
 	return node;
 }
 
-struct rk_mpp_kunit_service {
-	struct rk_mpp_service service;
-	struct rk_mpp_debug_event events[RK_MPP_DEBUG_EVENT_COUNT];
-};
-
 void rk_mpp_kunit_cancel_service_work(void *data)
 {
 	struct rk_mpp_service *srv = data;
@@ -224,19 +229,17 @@ void rk_mpp_kunit_cancel_service_work(void *data)
 struct rk_mpp_service *
 rk_mpp_kunit_alloc_service(struct kunit *test)
 {
-	struct rk_mpp_kunit_service *ctx;
+	struct rk_mpp_service *srv;
 	int ret;
 
-	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, ctx);
-	rk_mpp_service_state_init(&ctx->service);
-	ctx->service.debug_events = ctx->events;
-	ret = kunit_add_action_or_reset(test,
-					rk_mpp_kunit_cancel_service_work,
-					&ctx->service);
+	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, srv);
+	rk_mpp_service_state_init(srv);
+	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_cancel_service_work,
+					srv);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 
-	return &ctx->service;
+	return srv;
 }
 
 void rk_mpp_kunit_vp9_cleanup(void *data)

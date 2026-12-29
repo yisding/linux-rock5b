@@ -16,7 +16,7 @@
 
 bool rk_mpp_hw_is_coordinator(const struct rk_mpp_hw *hw)
 {
-	return hw && hw->match && hw->match->type == RK_MPP_DEVICE_BUTT;
+	return hw->match->type == RK_MPP_DEVICE_BUTT;
 }
 
 /* The node of the coordinator that @hw belongs to or is. */

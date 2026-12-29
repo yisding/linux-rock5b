@@ -76,25 +76,19 @@ static u32 rk_mpp_debug_event_trace_bit(enum rk_mpp_debug_event_type type)
 	}
 }
 
-VISIBLE_IF_KUNIT void rk_mpp_debug_ring_push(struct rk_mpp_service *srv,
-					     struct rk_mpp_debug_event *event)
+static void rk_mpp_debug_ring_push(struct rk_mpp_service *srv,
+				   struct rk_mpp_debug_event *event)
 {
-	unsigned long flags;
-
-	if (WARN_ON_ONCE(!srv->debug_events))
-		return;
-
-	raw_spin_lock_irqsave(&srv->debug_lock, flags);
+	guard(raw_spinlock_irqsave)(&srv->debug_lock);
 	event->seq = ++srv->debug_event_next_seq;
 	srv->debug_events[srv->debug_event_head] = *event;
 	srv->debug_event_head = (srv->debug_event_head + 1) %
 				RK_MPP_DEBUG_EVENT_COUNT;
 	if (srv->debug_event_count < RK_MPP_DEBUG_EVENT_COUNT)
 		srv->debug_event_count++;
-	raw_spin_unlock_irqrestore(&srv->debug_lock, flags);
 }
 
-void
+static void
 rk_mpp_debug_record_values(struct rk_mpp_service *srv, struct rk_mpp_hw *hw,
 			   enum rk_mpp_debug_event_type type,
 			   u32 session_id, u32 job_id, u32 client_type,
@@ -110,26 +104,13 @@ rk_mpp_debug_record_values(struct rk_mpp_service *srv, struct rk_mpp_hw *hw,
 		.core_id = hw ? hw->core_id : -1,
 		.result = result,
 		.type = type,
+		.hw_name = "none",
+		.dev_name = "none",
 	};
 
-	if (!srv || !READ_ONCE(srv->debug_ready))
-		return;
-
 	if (hw) {
-		/*
-		 * A debug event must not fault on a core that is still being
-		 * set up: it may have no match data, no device, or a device
-		 * whose name is not set yet.
-		 */
-		const char *name = hw->dev ? dev_name(hw->dev) : NULL;
-
-		strscpy(event.hw_name, hw->match && hw->match->name ?
-			hw->match->name : "none", sizeof(event.hw_name));
-		strscpy(event.dev_name, name ?: "none",
-			sizeof(event.dev_name));
-	} else {
-		strscpy(event.hw_name, "none", sizeof(event.hw_name));
-		strscpy(event.dev_name, "none", sizeof(event.dev_name));
+		strscpy(event.hw_name, hw->match->name);
+		strscpy(event.dev_name, dev_name(hw->dev));
 	}
 
 	rk_mpp_debug_ring_push(srv, &event);
@@ -147,17 +128,13 @@ void rk_mpp_debug_record_job(struct rk_mpp_job *job,
 			     enum rk_mpp_debug_event_type type,
 			     int result, u32 irq_status, u64 data)
 {
-	struct rk_mpp_session *session;
+	struct rk_mpp_session *session = job->session;
 
-	if (!job || !job->session)
-		return;
-	session = job->session;
 	/* A completion elsewhere may drop the job's core; it needs this lock. */
-	mutex_lock(&session->lock);
+	guard(mutex)(&session->lock);
 	rk_mpp_debug_record_values(session->srv, rk_mpp_job_hw(job), type,
 				   session->id, job->id, job->client_type,
 				   result, irq_status, data);
-	mutex_unlock(&session->lock);
 }
 
 void rk_mpp_debug_record_active(struct rk_mpp_hw *hw,
@@ -180,9 +157,10 @@ void rk_mpp_count_spurious_irq(struct rk_mpp_hw *hw, u32 irq_status)
 				   hw->match->type, -ENOENT, irq_status, 0);
 }
 
-static int rk_mpp_debug_client_index(enum rk_mpp_device_type type)
+/* The row of @hw in the counters for each core.  A coordinator has none: -1. */
+static int rk_mpp_debug_client_index(const struct rk_mpp_hw *hw)
 {
-	switch (type) {
+	switch (hw->match->type) {
 	case RK_MPP_DEVICE_AV1DEC:
 		return RK_MPP_DEBUG_CLIENT_AV1;
 	case RK_MPP_DEVICE_RKVDEC:
@@ -190,20 +168,8 @@ static int rk_mpp_debug_client_index(enum rk_mpp_device_type type)
 	case RK_MPP_DEVICE_RKVENC:
 		return RK_MPP_DEBUG_CLIENT_RKVENC;
 	default:
-		return -EINVAL;
+		return -1;
 	}
-}
-
-VISIBLE_IF_KUNIT int rk_mpp_core_counter_index(const struct rk_mpp_hw *hw)
-{
-	if (!hw || !hw->match)
-		return -EINVAL;
-	if (rk_mpp_debug_client_index(hw->match->type) < 0)
-		return -EINVAL;
-	if (hw->core_id < 0 || hw->core_id >= RK_MPP_CORE_COUNTER_COUNT)
-		return -EINVAL;
-
-	return hw->core_id;
 }
 
 void
@@ -211,14 +177,10 @@ rk_mpp_count_core(atomic_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
 				   [RK_MPP_CORE_COUNTER_COUNT],
 		  const struct rk_mpp_hw *hw)
 {
-	int client = hw && hw->match ?
-		     rk_mpp_debug_client_index(hw->match->type) : -EINVAL;
-	int index = rk_mpp_core_counter_index(hw);
+	int client = rk_mpp_debug_client_index(hw);
 
-	if (client < 0 || index < 0)
-		return;
-
-	atomic_inc(&counters[client][index]);
+	if (client >= 0)
+		atomic_inc(&counters[client][hw->core_id]);
 }
 
 void rk_mpp_atomic64_max(atomic64_t *counter, u64 value)
@@ -239,20 +201,14 @@ rk_mpp_count_core_ns(atomic64_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
 					[RK_MPP_CORE_COUNTER_COUNT],
 		     const struct rk_mpp_hw *hw, u64 value, bool max)
 {
-	int client = hw && hw->match ?
-		     rk_mpp_debug_client_index(hw->match->type) : -EINVAL;
-	int index = rk_mpp_core_counter_index(hw);
-	atomic64_t *counter;
+	int client = rk_mpp_debug_client_index(hw);
 
-	if (client < 0 || index < 0)
+	if (client < 0)
 		return;
-
-	counter = &counters[client][index];
-
 	if (max)
-		rk_mpp_atomic64_max(counter, value);
+		rk_mpp_atomic64_max(&counters[client][hw->core_id], value);
 	else
-		atomic64_add(value, counter);
+		atomic64_add(value, &counters[client][hw->core_id]);
 }
 
 void rk_mpp_job_note_hw_done(struct rk_mpp_job *job)

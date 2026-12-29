@@ -244,7 +244,8 @@ struct rk_mpp_group_ops {
  * @regs: the register blocks
  * @reg_size: their sizes
  * @num_regs: how many there are
- * @core_id: number of the core among those of its kind
+ * @core_id: number of the core among those of its kind, always below
+ *	     RK_MPP_CORE_COUNTER_COUNT
  * @core_mask: the bit that means this core in the coordinator's registers
  * @hw_id: value of the version register
  * @run_lock: held to start or to end this core's job
@@ -322,7 +323,6 @@ struct rk_mpp_hw {
  * @rkvenc_dchs: the encoder jobs that take part in the handshake, by core
  * @counters: what debugfs shows
  * @next_session_id: number of the last session
- * @debug_ready: events are recorded
  * @debug_lock: guards the events.  Hard interrupt handlers take it, so it is
  *		raw, and nothing but copying one entry may happen under it.
  * @debug_events: the last events, as a ring
@@ -365,9 +365,8 @@ struct rk_mpp_service {
 	/* For people. */
 	struct rk_mpp_counters counters;
 	atomic_t next_session_id;
-	bool debug_ready;
 	raw_spinlock_t debug_lock;
-	struct rk_mpp_debug_event *debug_events;
+	struct rk_mpp_debug_event debug_events[RK_MPP_DEBUG_EVENT_COUNT];
 	u64 debug_event_next_seq;
 	u32 debug_event_head;
 	u32 debug_event_count;

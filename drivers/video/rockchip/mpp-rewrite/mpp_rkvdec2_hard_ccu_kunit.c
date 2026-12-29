@@ -779,6 +779,7 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	struct rk_mpp_hw *core2;
 	struct rk_mpp_hw *ccu;
 	atomic_t *refreshes;
+	u32 i;
 
 	srv = rk_mpp_kunit_alloc_service(test);
 	group0 = kunit_kzalloc(test, sizeof(*group0), GFP_KERNEL);
@@ -824,6 +825,8 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	hws[1] = core0;
 	hws[2] = core1;
 	hws[3] = core2;
+	for (i = 0; i < ARRAY_SIZE(hws); i++)
+		hws[i]->dev = NULL;
 	KUNIT_ASSERT_EQ(test, rk_mpp_iommu_refresh_group(hws, 4, &failed), 0);
 	KUNIT_EXPECT_PTR_EQ(test, failed, NULL);
 	/* core1 shares group0 with core0 but owns a separately reset MMU. */

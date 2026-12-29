@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Minimal Rockchip MPP service compatibility rewrite.
+ * Setting the driver up: the service, /dev/mpp_service, the order of it all.
  *
- * This is an ABI-first char device for /dev/mpp_service.  It deliberately
- * keeps the BSP userspace ABI while rebuilding the RK3588 execution paths on
- * top of public DMA/IOMMU APIs.
+ * Locking: none; module init and exit.
+ * Does not: probe devices (mpp_hw.c) or carry out ioctls (mpp_ioctl.c).
+ *
+ * The driver keeps the userspace ABI of Rockchip's BSP driver, but runs the
+ * RK3588 codecs on top of the public DMA and IOMMU interfaces.
  *
  * Provenance: an independent implementation written against the Rockchip BSP
  * driver as a behavioural reference. No BSP source is compiled, adapted, or
@@ -30,8 +32,6 @@
 
 static struct rk_mpp_service rk_mpp_srv;
 
-static struct rk_mpp_debug_event rk_mpp_debug_events[RK_MPP_DEBUG_EVENT_COUNT];
-
 struct rk_mpp_service *rk_mpp_service(void)
 {
 	return &rk_mpp_srv;
@@ -47,7 +47,6 @@ VISIBLE_IF_KUNIT void rk_mpp_service_state_init(struct rk_mpp_service *srv)
 	mutex_init(&srv->rkvenc_dchs_lock);
 	spin_lock_init(&srv->fault_lock);
 	raw_spin_lock_init(&srv->debug_lock);
-	WRITE_ONCE(srv->debug_ready, true);
 	INIT_LIST_HEAD(&srv->hw_list);
 	INIT_LIST_HEAD(&srv->dma_groups);
 	INIT_LIST_HEAD(&srv->fault_hws);
@@ -71,7 +70,6 @@ static void rk_mpp_unregister_hw(struct rk_mpp_service *srv)
 	platform_driver_unregister(&rk_mpp_hw_driver);
 	rk_mpp_dma_groups_destroy(srv);
 	flush_work(&srv->sched_work);
-	WRITE_ONCE(srv->debug_ready, false);
 }
 
 static int __init rk_mpp_init(void)
@@ -80,8 +78,6 @@ static int __init rk_mpp_init(void)
 	int ret;
 
 	rk_mpp_service_state_init(srv);
-	srv->debug_events = rk_mpp_debug_events;
-
 	ret = platform_driver_register(&rk_mpp_hw_driver);
 	if (ret)
 		return ret;

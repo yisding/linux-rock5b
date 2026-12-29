@@ -112,12 +112,10 @@ void rk_mpp_hw_assert_powered(const struct rk_mpp_hw *hw)
 {
 #if IS_ENABLED(CONFIG_ROCKCHIP_MPP_REWRITE_KUNIT_TEST) || \
 	IS_ENABLED(CONFIG_PROVE_LOCKING)
-	if (!hw)
-		return;
 	/* WARN bypasses pr_fmt, so spell the module prefix out to match. */
 	WARN_ONCE(!rk_mpp_hw_powered(hw),
 		  KBUILD_MODNAME ": MMIO to %s with clocks gated (power_count=0)\n",
-		  hw->dev ? dev_name(hw->dev) : "<unbound>");
+		  dev_name(hw->dev));
 #endif
 }
 

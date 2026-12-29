@@ -98,18 +98,13 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, completion_done(&hw->admit.released));
 
 	/*
-	 * Give the core an identity and the service an event ring, so the
-	 * completion below shows which core its DONE event names.
+	 * Give the core an identity, so the completion below shows which core
+	 * its DONE event names.
 	 */
 	hw_dev = rk_mpp_kunit_device(test, "kunit-done-core");
 	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
 	hw->dev = hw_dev;
 	hw->core_id = 1;
-	srv->debug_events = kunit_kcalloc(test, RK_MPP_DEBUG_EVENT_COUNT,
-					  sizeof(*srv->debug_events),
-					  GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, srv->debug_events);
-	WRITE_ONCE(srv->debug_ready, true);
 
 	/* The worker's submit fails on the canceled job; it completes it. */
 	rk_mpp_job_complete(active, RK_MPP_END_START_FAILURE, -ECANCELED);
