@@ -13,42 +13,83 @@
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 
+/* One table: guard entries, @page_count entries of an image, guard entries. */
 struct rk_rga2_mmu_table {
-	void *vaddr;
+	u32 *entries;
 	dma_addr_t dma;
 	size_t size;
 	u32 page_count;
-	bool guarded;
 };
 
 struct rk_rga2_mmu {
 	struct rk_rga2_mmu_table tables[RK_RGA2_MMU_CHANNEL_COUNT];
 };
 
-static void *rk_rga2_mmu_sink_page(const struct rk_rga_hw *hw, u32 channel,
-				   u32 side)
+/* Where the sink page of a channel is, in bytes from the first one. */
+static size_t rk_rga2_mmu_sink_offset(u32 channel, u32 side)
 {
-	return hw->rga2_mmu_sink +
-	       (size_t)(channel * RK_RGA2_MMU_SINK_SIDES + side) * PAGE_SIZE;
+	return (channel * RK_RGA2_MMU_SINK_SIDES + side) * PAGE_SIZE;
 }
 
-static dma_addr_t rk_rga2_mmu_sink_dma(const struct rk_rga_hw *hw, u32 channel,
-				       u32 side)
+/* The table entry for that page. */
+static u32 rk_rga2_mmu_sink_entry(const struct rk_rga_hw *hw, u32 channel,
+				  u32 side)
 {
-	return hw->rga2_mmu_sink_dma +
-	       (dma_addr_t)(channel * RK_RGA2_MMU_SINK_SIDES + side) * PAGE_SIZE;
+	return lower_32_bits(hw->rga2_mmu_sink_dma +
+			     rk_rga2_mmu_sink_offset(channel, side));
 }
 
-static void rk_rga2_mmu_check_sinks(struct rk_rga_run *run, u32 channel,
-				    const struct rk_rga2_mmu_table *table);
-
-static void rk_rga2_mmu_free_table(struct rk_rga_hw *hw,
-				   struct rk_rga2_mmu_table *table)
+/*
+ * Report and re-poison any sink page the engine wrote through a guard entry.
+ * Runs with the engine stopped; reads that strayed are harmless and unseen.
+ */
+static void rk_rga2_mmu_check_sinks(struct rk_rga_hw *hw,
+				    const struct rk_rga_run *run, u32 channel,
+				    u32 page_count)
 {
-	dma_free_coherent(hw->dev, table->size, table->vaddr, table->dma);
-	memset(table, 0, sizeof(*table));
+	static const char * const channel_names[] = {
+		[RK_RGA2_MMU_SRC0] = "src0",
+		[RK_RGA2_MMU_SRC1] = "src1",
+		[RK_RGA2_MMU_DST] = "dst",
+		[RK_RGA2_MMU_ELS] = "els",
+	};
+	const struct rga_req *task = &run->plan.req;
+
+	for (u32 side = 0; side < RK_RGA2_MMU_SINK_SIDES; side++) {
+		u8 *page = hw->rga2_mmu_sink +
+			   rk_rga2_mmu_sink_offset(channel, side);
+		u8 *first = memchr_inv(page, RK_RGA2_MMU_SINK_POISON,
+				       PAGE_SIZE);
+		u32 dirty = 0;
+		u32 last = 0;
+
+		if (!first)
+			continue;
+		for (u32 i = first - page; i < PAGE_SIZE; i++) {
+			if (page[i] != RK_RGA2_MMU_SINK_POISON) {
+				dirty++;
+				last = i;
+			}
+		}
+		atomic_inc(&hw->rga->stats.rga2_mmu_sink_hit_count);
+		dev_err_ratelimited(hw->dev,
+			"RGA2 MMU %s %s guard written: %u bytes at sink offset %#tx..%#x, table %u pages; mode %u src %ux%u+%u+%u vir %ux%u fmt %#x rot %#x dst %ux%u+%u+%u vir %ux%u fmt %#x rot %#x\n",
+			channel_names[channel], side ? "tail" : "head", dirty,
+			first - page, last, page_count,
+			task->render_mode,
+			task->src.act_w, task->src.act_h,
+			task->src.x_offset, task->src.y_offset,
+			task->src.vir_w, task->src.vir_h,
+			task->src.format, task->src.rotate_mode,
+			task->dst.act_w, task->dst.act_h,
+			task->dst.x_offset, task->dst.y_offset,
+			task->dst.vir_w, task->dst.vir_h,
+			task->dst.format, task->dst.rotate_mode);
+		memset(page, RK_RGA2_MMU_SINK_POISON, PAGE_SIZE);
+	}
 }
 
+/* Free every table of @run, also after rk_rga2_map_image() has failed. */
 void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
 	struct rk_rga2_mmu *mmu = run->mem.rga2_mmu;
@@ -57,121 +98,82 @@ void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 		return;
 
 	for (u32 i = 0; i < RK_RGA2_MMU_CHANNEL_COUNT; i++) {
-		if (!mmu->tables[i].vaddr)
+		struct rk_rga2_mmu_table *table = &mmu->tables[i];
+
+		if (!table->entries)
 			continue;
-		rk_rga2_mmu_check_sinks(run, i, &mmu->tables[i]);
-		rk_rga2_mmu_free_table(hw, &mmu->tables[i]);
+		rk_rga2_mmu_check_sinks(hw, run, i, table->page_count);
+		dma_free_coherent(hw->dev, table->size, table->entries,
+				  table->dma);
 	}
 	kfree(mmu);
 	run->mem.rga2_mmu = NULL;
 }
 
-static int rk_rga2_mmu_emit_run(dma_addr_t address, size_t length,
-				u32 *page_table, u32 capacity,
-				u32 *page_count)
+/* Append the pages in which @length bytes from @address on lie. */
+static int rk_rga2_mmu_append_range(u64 address, size_t length, u32 *page_table,
+				    u32 capacity, u32 *page_count)
 {
-	u64 base = (u64)address & PAGE_MASK;
-	u64 span;
-	u64 pages;
-	u64 new_count;
+	u32 count = *page_count;
+	u64 end;
 
-	if (!length ||
-	    check_add_overflow((u64)offset_in_page(address), (u64)length,
-			       &span))
+	if (!length || check_add_overflow(address, (u64)length, &end))
 		return -EINVAL;
-	pages = DIV_ROUND_UP_ULL(span, PAGE_SIZE);
-	if (check_add_overflow((u64)*page_count, pages, &new_count) ||
-	    new_count > capacity)
-		return -EOVERFLOW;
+	if (end - 1 > U32_MAX)
+		return -EOPNOTSUPP;
 
-	for (u64 i = 0; i < pages; i++) {
-		u64 pte;
-
-		if (check_add_overflow(base, i << PAGE_SHIFT, &pte) ||
-		    pte > U32_MAX - (PAGE_SIZE - 1))
-			return -EOPNOTSUPP;
+	for (u64 page = address & PAGE_MASK; page < end; page += PAGE_SIZE) {
+		if (count == capacity)
+			return -EOVERFLOW;
 		if (page_table)
-			page_table[*page_count + i] = (u32)pte;
+			page_table[count] = page;
+		count++;
 	}
-	*page_count = new_count;
+	*page_count = count;
 
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int rk_rga2_mmu_append_sgt(struct sg_table *sgt, size_t offset,
-					    size_t length, u32 *page_table,
-					    u32 capacity, u32 *page_count,
-					    u32 *head_offset)
+/*
+ * Append the first @length bytes of @sgt.  RGA2 sees pages that follow each
+ * other, so a gap between two pieces must be between two pages as well.
+ */
+VISIBLE_IF_KUNIT int rk_rga2_mmu_append_sgt(struct sg_table *sgt, size_t length,
+					    u32 *page_table, u32 capacity,
+					    u32 *page_count)
 {
 	struct scatterlist *sg;
-	dma_addr_t run_address = 0;
-	size_t run_length = 0;
-	size_t skip = offset;
-	size_t remaining = length;
+	size_t joined = 0;	/* bytes from @start on without a gap */
+	u64 start = 0;
 	unsigned int i;
 	int ret;
 
-	if (!sgt || !sgt->sgl || !length || !page_count || !head_offset)
-		return -EINVAL;
-
 	for_each_sgtable_dma_sg(sgt, sg, i) {
-		dma_addr_t address = sg_dma_address(sg);
-		size_t dma_len = sg_dma_len(sg);
-		size_t take;
-		u64 end;
+		size_t take = min_t(size_t, length, sg_dma_len(sg));
+		u64 address = sg_dma_address(sg);
 
-		if (!dma_len ||
-		    check_add_overflow((u64)address, (u64)dma_len, &end))
-			return -EOVERFLOW;
-		if (skip >= dma_len) {
-			skip -= dma_len;
-			continue;
+		if (joined && address != start + joined) {
+			if (!PAGE_ALIGNED(start + joined) ||
+			    !PAGE_ALIGNED(address))
+				return -EOPNOTSUPP;
+			ret = rk_rga2_mmu_append_range(start, joined,
+						       page_table, capacity,
+						       page_count);
+			if (ret)
+				return ret;
+			joined = 0;
 		}
-
-		address += skip;
-		dma_len -= skip;
-		skip = 0;
-		take = min(remaining, dma_len);
-		if (remaining == length)
-			*head_offset = offset_in_page(address);
-
-		if (!run_length) {
-			run_address = address;
-			run_length = take;
-		} else {
-			u64 run_end;
-
-			if (check_add_overflow((u64)run_address,
-					       (u64)run_length, &run_end))
-				return -EOVERFLOW;
-			if (run_end == address) {
-				if (check_add_overflow(run_length, take,
-						       &run_length))
-					return -EOVERFLOW;
-			} else {
-				if (!IS_ALIGNED(run_end, PAGE_SIZE) ||
-				    !IS_ALIGNED(address, PAGE_SIZE))
-					return -EOPNOTSUPP;
-				ret = rk_rga2_mmu_emit_run(run_address,
-						       run_length, page_table,
-						       capacity, page_count);
-				if (ret)
-					return ret;
-				run_address = address;
-				run_length = take;
-			}
-		}
-
-		remaining -= take;
-		if (!remaining)
-			break;
+		if (!joined)
+			start = address;
+		joined += take;
+		length -= take;
+		if (!length)
+			return rk_rga2_mmu_append_range(start, joined,
+							page_table, capacity,
+							page_count);
 	}
 
-	if (skip || remaining || !run_length)
-		return -EINVAL;
-
-	return rk_rga2_mmu_emit_run(run_address, run_length, page_table,
-				    capacity, page_count);
+	return -EINVAL;
 }
 
 /*
@@ -183,29 +185,20 @@ static int rk_rga2_mmu_append_mapping(const struct rk_rga_mapping *map,
 				      u32 capacity, u32 *page_count,
 				      u64 *address)
 {
-	u32 first_page = *page_count;
-	u32 head_offset;
-	int ret;
+	dma_addr_t start = map->rga2_mmu_required ? sg_dma_address(map->sgt->sgl) :
+					    map->iova;
 
 	if (length > map->import->size)
 		return -EINVAL;
-
-	if (map->iommu_mapped) {
-		head_offset = offset_in_page(map->iova);
-		ret = rk_rga2_mmu_emit_run(map->iova, length, page_table,
-					   capacity, page_count);
-	} else {
-		ret = rk_rga2_mmu_append_sgt(map->sgt, 0, length, page_table,
-					     capacity, page_count,
-					     &head_offset);
-	}
-	if (ret)
-		return ret;
-	if (first_page > U32_MAX >> PAGE_SHIFT)
+	if (*page_count > U32_MAX >> PAGE_SHIFT)
 		return -EOVERFLOW;
-	*address = ((u64)first_page << PAGE_SHIFT) + head_offset;
+	*address = ((u64)*page_count << PAGE_SHIFT) + offset_in_page(start);
 
-	return 0;
+	return map->rga2_mmu_required ?
+	       rk_rga2_mmu_append_sgt(map->sgt, length, page_table, capacity,
+				      page_count) :
+	       rk_rga2_mmu_append_range(start, length, page_table, capacity,
+					page_count);
 }
 
 /*
@@ -254,86 +247,65 @@ rk_rga2_mmu_channel(const struct rga_req *req, enum rk_rga_image which)
 	}
 }
 
-/* Allocate @table for @page_count entries of an image and its guards. */
-static int rk_rga2_mmu_alloc_table(struct rk_rga_hw *hw, u32 channel,
-				   struct rk_rga2_mmu_table *table,
-				   u32 page_count, u32 guard)
-{
-	u32 *entries;
-	size_t size;
-	u32 total;
-
-	if (!page_count || check_add_overflow(page_count, 2 * guard, &total) ||
-	    check_mul_overflow((size_t)total, sizeof(u32), &size))
-		return -EOVERFLOW;
-
-	entries = dma_alloc_coherent(hw->dev, size, &table->dma, GFP_KERNEL);
-	if (!entries)
-		return -ENOMEM;
-	table->vaddr = entries;
-	table->size = size;
-	table->page_count = page_count;
-	table->guarded = guard != 0;
-	/* A base of 0 would say that the channel has no table. */
-	if (!table->dma || !IS_ALIGNED(table->dma, 16) ||
-	    rk_rga_check_iova_span(table->dma, size, "RGA2 MMU table", true)) {
-		rk_rga2_mmu_free_table(hw, table);
-		return -EOVERFLOW;
-	}
-
-	/*
-	 * The image's entries start after the head guard, so its RGA2 virtual
-	 * addresses do too; anything the engine reaches below or above them
-	 * resolves to this channel's head or tail sink page.
-	 */
-	for (u32 i = 0; i < guard; i++) {
-		entries[i] = lower_32_bits(rk_rga2_mmu_sink_dma(hw, channel, 0));
-		entries[guard + page_count + i] =
-			lower_32_bits(rk_rga2_mmu_sink_dma(hw, channel, 1));
-	}
-
-	return 0;
-}
-
-/* Make the page table of @channel for one image. */
+/*
+ * Make the page table of @channel for one image.  After an error the end of the
+ * run frees what there is of it.
+ */
 static int rk_rga2_mmu_make_table(struct rk_rga_hw *hw, struct rk_rga_run *run,
 				  enum rk_rga2_mmu_channel channel,
 				  const struct rk_rga_img_layout *layout,
 				  const struct rk_rga_mapping *const planes[RK_RGA_PLANES],
 				  u64 base[RK_RGA_PLANES])
 {
-	u32 guard = hw->rga2_mmu_sink ? RK_RGA2_MMU_GUARD_ENTRIES : 0;
-	struct rk_rga2_mmu *mmu = run->mem.rga2_mmu;
+	const u32 guard = RK_RGA2_MMU_GUARD_ENTRIES;
 	struct rk_rga2_mmu_table *table;
 	u32 page_count = 0;
 	u32 filled = guard;
+	u32 total;
 	int ret;
 
-	if (!mmu) {
-		mmu = kzalloc(sizeof(*mmu), GFP_KERNEL);
-		if (!mmu)
-			return -ENOMEM;
-		run->mem.rga2_mmu = mmu;
-	}
-	table = &mmu->tables[channel];
-	if (WARN_ON_ONCE(table->vaddr))
+	if (!run->mem.rga2_mmu)
+		run->mem.rga2_mmu = kzalloc_obj(*run->mem.rga2_mmu, GFP_KERNEL);
+	if (!run->mem.rga2_mmu)
+		return -ENOMEM;
+	table = &run->mem.rga2_mmu->tables[channel];
+	if (WARN_ON_ONCE(table->entries))
 		return -EINVAL;
 
 	ret = rk_rga2_mmu_fill_img(layout, planes, NULL, U32_MAX, &page_count,
 				   base);
 	if (ret)
 		return ret;
-	ret = rk_rga2_mmu_alloc_table(hw, channel, table, page_count, guard);
+	if (check_add_overflow(page_count, 2 * guard, &total))
+		return -EOVERFLOW;
+
+	table->page_count = page_count;
+	table->size = array_size(total, sizeof(*table->entries));
+	table->entries = dma_alloc_coherent(hw->dev, table->size, &table->dma,
+					    GFP_KERNEL);
+	if (!table->entries)
+		return -ENOMEM;
+	/* A base of 0 would say that the channel has no table. */
+	if (!table->dma || !IS_ALIGNED(table->dma, 16) ||
+	    rk_rga_check_iova_span(table->dma, table->size, "RGA2 MMU table",
+				   true))
+		return -EOVERFLOW;
+
+	/*
+	 * The image's entries start after the head guard, so its RGA2 virtual
+	 * addresses do too; anything the engine reaches below or above them
+	 * resolves to this channel's head or tail sink page.
+	 */
+	memset32(table->entries, rk_rga2_mmu_sink_entry(hw, channel, 0), guard);
+	ret = rk_rga2_mmu_fill_img(layout, planes, table->entries,
+				   guard + page_count, &filled, base);
 	if (ret)
 		return ret;
-	ret = rk_rga2_mmu_fill_img(layout, planes, table->vaddr,
-				   guard + page_count, &filled, base);
-	if (!ret && filled != guard + page_count)
-		ret = -EINVAL;
-	if (ret) {
-		rk_rga2_mmu_free_table(hw, table);
-		return ret;
-	}
+	if (filled != guard + page_count)
+		return -EINVAL;
+	memset32(table->entries + filled,
+		 rk_rga2_mmu_sink_entry(hw, channel, 1), guard);
+
 	/* The entries are there before anything can tell RGA2 about them. */
 	dma_wmb();
 	run->plan.mmu_base[channel] = lower_32_bits(table->dma);
@@ -341,6 +313,7 @@ static int rk_rga2_mmu_make_table(struct rk_rga_hw *hw, struct rk_rga_run *run,
 	return 0;
 }
 
+/* Give an image a page table if the DMA addresses of its planes will not do. */
 int rk_rga2_map_image(struct rk_rga_hw *hw, struct rk_rga_run *run,
 		      enum rk_rga_image which,
 		      const struct rk_rga_img_layout *layout,
@@ -348,18 +321,15 @@ int rk_rga2_map_image(struct rk_rga_hw *hw, struct rk_rga_run *run,
 {
 	struct rga_req *req = &run->plan.req;
 	u64 base[RK_RGA_PLANES] = {};
-	bool required = false;
-	bool userptr = false;
+	bool scattered = false;
+	bool user = false;
 	int ret;
 
-	for (u32 p = 0; p < RK_RGA_PLANES; p++) {
-		if (planes[p] && planes[p]->rga2_mmu_required) {
-			required = true;
-			userptr |= planes[p]->userptr;
-		}
+	for (u32 p = 0; p < RK_RGA_PLANES && planes[p]; p++) {
+		scattered |= planes[p]->rga2_mmu_required;
+		user |= planes[p]->rga2_mmu_required && planes[p]->userptr;
 	}
-	/* The DMA addresses do as they are. */
-	if (!required)
+	if (!scattered)
 		return 0;
 
 	ret = rk_rga2_mmu_make_table(hw, run, rk_rga2_mmu_channel(req, which),
@@ -368,60 +338,8 @@ int rk_rga2_map_image(struct rk_rga_hw *hw, struct rk_rga_run *run,
 		ret = rk_rga_img_place(rk_rga_req_image(req, which), layout,
 				       rk_rga_run_task(run)->planes[which],
 				       base);
-	if (ret && userptr)
+	if (ret && user)
 		atomic_inc(&hw->rga->stats.userptr_rga2_mmu_prepare_failure_count);
 
 	return ret;
-}
-
-/*
- * Report and re-poison any sink page the engine wrote through a guard entry.
- * Runs with the engine stopped; reads that strayed are harmless and unseen.
- */
-static void rk_rga2_mmu_check_sinks(struct rk_rga_run *run, u32 channel,
-				    const struct rk_rga2_mmu_table *table)
-{
-	static const char * const channel_names[] = {
-		[RK_RGA2_MMU_SRC0] = "src0",
-		[RK_RGA2_MMU_SRC1] = "src1",
-		[RK_RGA2_MMU_DST] = "dst",
-		[RK_RGA2_MMU_ELS] = "els",
-	};
-	struct rk_rga_hw *hw = run->hw;
-	const struct rga_req *task = &run->plan.req;
-
-	if (!hw || !hw->rga2_mmu_sink || !table->guarded)
-		return;
-
-	for (u32 side = 0; side < RK_RGA2_MMU_SINK_SIDES; side++) {
-		u8 *page = rk_rga2_mmu_sink_page(hw, channel, side);
-		u8 *first = memchr_inv(page, RK_RGA2_MMU_SINK_POISON,
-				       PAGE_SIZE);
-		u32 dirty = 0;
-		u32 last = 0;
-
-		if (!first)
-			continue;
-		for (u32 i = first - page; i < PAGE_SIZE; i++) {
-			if (page[i] != RK_RGA2_MMU_SINK_POISON) {
-				dirty++;
-				last = i;
-			}
-		}
-		atomic_inc(&hw->rga->stats.rga2_mmu_sink_hit_count);
-		dev_err_ratelimited(hw->dev,
-			"RGA2 MMU %s %s guard written: %u bytes at sink offset %#tx..%#x, table %u pages; mode %u src %ux%u+%u+%u vir %ux%u fmt %#x rot %#x dst %ux%u+%u+%u vir %ux%u fmt %#x rot %#x\n",
-			channel_names[channel], side ? "tail" : "head", dirty,
-			first - page, last, table->page_count,
-			task->render_mode,
-			task->src.act_w, task->src.act_h,
-			task->src.x_offset, task->src.y_offset,
-			task->src.vir_w, task->src.vir_h,
-			task->src.format, task->src.rotate_mode,
-			task->dst.act_w, task->dst.act_h,
-			task->dst.x_offset, task->dst.y_offset,
-			task->dst.vir_w, task->dst.vir_h,
-			task->dst.format, task->dst.rotate_mode);
-		memset(page, RK_RGA2_MMU_SINK_POISON, PAGE_SIZE);
-	}
 }

@@ -126,10 +126,8 @@ u32 rk_rga2_pre_intr_read_line(const struct rga_pre_intr_info *intr);
 u32 rk_rga2_pre_intr_write_line(const struct rga_pre_intr_info *intr);
 u32 rk_rga2_pre_intr_int_enable(const struct rga_pre_intr_info *intr);
 u32 rk_rga2_pre_intr_sys_ctrl(const struct rga_pre_intr_info *intr);
-int rk_rga2_mmu_append_sgt(struct sg_table *sgt, size_t offset,
-			   size_t length, u32 *page_table,
-			   u32 capacity, u32 *page_count,
-			   u32 *head_offset);
+int rk_rga2_mmu_append_sgt(struct sg_table *sgt, size_t length,
+			   u32 *page_table, u32 capacity, u32 *page_count);
 int rk_rga2_mmu_fill_img(const struct rk_rga_img_layout *layout,
 			 const struct rk_rga_mapping *const planes[RK_RGA_PLANES],
 			 u32 *page_table, u32 capacity, u32 *page_count,

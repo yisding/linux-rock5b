@@ -12,7 +12,6 @@ static void rk_rga2_mmu_sgt_kunit(struct kunit *test)
 	dma_addr_t iova;
 	u32 page_table[3] = {};
 	u32 page_count = 0;
-	u32 head_offset = 0;
 
 	sg_init_table(sgl, ARRAY_SIZE(sgl));
 	sg_dma_address(&sgl[0]) = 0x1003;
@@ -20,13 +19,11 @@ static void rk_rga2_mmu_sgt_kunit(struct kunit *test)
 	sg_dma_address(&sgl[1]) = 0x9000;
 	sg_dma_len(&sgl[1]) = PAGE_SIZE;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga2_mmu_append_sgt(&sgt, 0,
-					       2 * PAGE_SIZE - 3,
+			rk_rga2_mmu_append_sgt(&sgt, 2 * PAGE_SIZE - 3,
 					       page_table,
 					       ARRAY_SIZE(page_table),
-					       &page_count, &head_offset),
+					       &page_count),
 			0);
-	KUNIT_EXPECT_EQ(test, head_offset, 3U);
 	KUNIT_EXPECT_EQ(test, page_count, 2U);
 	KUNIT_EXPECT_EQ(test, page_table[0], 0x1000U);
 	KUNIT_EXPECT_EQ(test, page_table[1], 0x9000U);
@@ -49,9 +46,9 @@ static void rk_rga2_mmu_sgt_kunit(struct kunit *test)
 	sg_dma_len(&sgl[1]) = 100;
 	page_count = 0;
 	KUNIT_EXPECT_EQ(test,
-			rk_rga2_mmu_append_sgt(&sgt, 0, 200, page_table,
+			rk_rga2_mmu_append_sgt(&sgt, 200, page_table,
 					       ARRAY_SIZE(page_table),
-					       &page_count, &head_offset),
+					       &page_count),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_check_dma_sgt(&sgt, "test", 200, &iova, false),
@@ -64,32 +61,31 @@ static void rk_rga2_mmu_sgt_kunit(struct kunit *test)
 	sg_dma_len(&sgl[0]) = PAGE_SIZE;
 	page_count = 0;
 	KUNIT_EXPECT_EQ(test,
-			rk_rga2_mmu_append_sgt(&sgt, 0, PAGE_SIZE, page_table,
+			rk_rga2_mmu_append_sgt(&sgt, PAGE_SIZE, page_table,
 					       ARRAY_SIZE(page_table),
-					       &page_count, &head_offset),
+					       &page_count),
 			-EOPNOTSUPP);
 }
 
 static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 {
 	struct scatterlist y_sg;
-	struct scatterlist uv_sg;
 	struct sg_table y_sgt = {
 		.sgl = &y_sg,
 		.nents = 1,
 		.orig_nents = 1,
 	};
-	struct sg_table uv_sgt = {
-		.sgl = &uv_sg,
-		.nents = 1,
-		.orig_nents = 1,
-	};
 	struct rk_rga_import y_import = { .size = 3 * PAGE_SIZE };
 	struct rk_rga_import uv_import = { .size = PAGE_SIZE / 2 };
-	const struct rk_rga_mapping y = { .import = &y_import, .sgt = &y_sgt };
+	const struct rk_rga_mapping y = {
+		.import = &y_import,
+		.sgt = &y_sgt,
+		.rga2_mmu_required = true,
+	};
+	/* In one piece itself, but in an image that needs a table. */
 	const struct rk_rga_mapping uv = {
 		.import = &uv_import,
-		.sgt = &uv_sgt,
+		.iova = 0x8005,
 	};
 	const struct rk_rga_mapping *planes[RK_RGA_PLANES] = { &y, &uv };
 	struct rk_rga_img_layout layout = {
@@ -104,9 +100,6 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 	sg_init_table(&y_sg, 1);
 	sg_dma_address(&y_sg) = 0x1003;
 	sg_dma_len(&y_sg) = 3 * PAGE_SIZE;
-	sg_init_table(&uv_sg, 1);
-	sg_dma_address(&uv_sg) = 0x8005;
-	sg_dma_len(&uv_sg) = PAGE_SIZE / 2;
 
 	KUNIT_ASSERT_EQ(test,
 			rk_rga2_mmu_fill_img(&layout, planes, page_table,
