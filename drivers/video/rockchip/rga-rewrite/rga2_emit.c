@@ -740,12 +740,12 @@ VISIBLE_IF_KUNIT void rk_rga2_emit_mmu(struct rk_rga_job *job,
 	struct rk_rga2_mmu_table *els;
 	u32 ctrl = 0;
 
-	if (!run->rga2_mmu)
+	if (!run->mem.rga2_mmu)
 		return;
-	src0 = &run->rga2_mmu[RK_RGA2_MMU_SRC0];
-	src1 = &run->rga2_mmu[RK_RGA2_MMU_SRC1];
-	dst = &run->rga2_mmu[RK_RGA2_MMU_DST];
-	els = &run->rga2_mmu[RK_RGA2_MMU_ELS];
+	src0 = &run->mem.rga2_mmu[RK_RGA2_MMU_SRC0];
+	src1 = &run->mem.rga2_mmu[RK_RGA2_MMU_SRC1];
+	dst = &run->mem.rga2_mmu[RK_RGA2_MMU_DST];
+	els = &run->mem.rga2_mmu[RK_RGA2_MMU_ELS];
 
 	/* RGA2 alpha mode reads destination through the src1 MMU channel. */
 	if (dst->vaddr && (plan->req.alpha_rop_flag & BIT(0)) &&

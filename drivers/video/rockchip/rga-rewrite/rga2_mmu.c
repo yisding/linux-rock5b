@@ -21,11 +21,11 @@ static void rk_rga2_mmu_check_sinks(struct rk_rga_run *run, u32 channel,
 
 void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
-	if (!run->rga2_mmu)
+	if (!run->mem.rga2_mmu)
 		return;
 
 	for (u32 i = 0; i < RK_RGA2_MMU_CHANNEL_COUNT; i++) {
-		struct rk_rga2_mmu_table *table = &run->rga2_mmu[i];
+		struct rk_rga2_mmu_table *table = &run->mem.rga2_mmu[i];
 
 		if (table->vaddr)
 			rk_rga2_mmu_check_sinks(run, i, table);
@@ -36,8 +36,8 @@ void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 			put_device(table->dev);
 		memset(table, 0, sizeof(*table));
 	}
-	kfree(run->rga2_mmu);
-	run->rga2_mmu = NULL;
+	kfree(run->mem.rga2_mmu);
+	run->mem.rga2_mmu = NULL;
 }
 
 struct rk_rga2_mmu_view {
@@ -52,7 +52,7 @@ static bool rk_rga2_import_requires_mmu(struct rk_rga_job *job,
 					struct rk_rga_import *import,
 					struct rk_rga_hw *hw)
 {
-	struct rk_rga_job_mapping *mapping;
+	struct rk_rga_mapping *mapping;
 
 	mapping = rk_rga_job_find_mapping(job, import, hw);
 
@@ -84,7 +84,7 @@ static int rk_rga2_get_mmu_view(struct rk_rga_job *job,
 				struct rk_rga_hw *hw,
 				struct rk_rga2_mmu_view *view)
 {
-	struct rk_rga_job_mapping *mapping;
+	struct rk_rga_mapping *mapping;
 
 	if (!import || !view)
 		return -EINVAL;
@@ -349,13 +349,14 @@ static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
 		return -EINVAL;
 	if (WARN_ON_ONCE(!run))
 		return -EUCLEAN;
-	if (!run->rga2_mmu) {
-		run->rga2_mmu = kcalloc(RK_RGA2_MMU_CHANNEL_COUNT,
-					sizeof(*run->rga2_mmu), GFP_KERNEL);
-		if (!run->rga2_mmu)
+	if (!run->mem.rga2_mmu) {
+		run->mem.rga2_mmu = kcalloc(RK_RGA2_MMU_CHANNEL_COUNT,
+					    sizeof(*run->mem.rga2_mmu),
+					    GFP_KERNEL);
+		if (!run->mem.rga2_mmu)
 			return -ENOMEM;
 	}
-	table = &run->rga2_mmu[channel];
+	table = &run->mem.rga2_mmu[channel];
 	if (table->vaddr)
 		return -EINVAL;
 

@@ -385,7 +385,7 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 
 static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 {
-	struct rk_rga_job_mapping mapping = {};
+	struct rk_rga_mapping mapping = {};
 	struct rk_rga_service *rga;
 	struct rk_rga_hw *hw;
 	struct rk_rga_job *job;
@@ -415,9 +415,9 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	rk_rga_job_init(job);
 	job->run->hw = hw;
 	job->rga = rga;
-	job->first_run.mappings = &mapping;
-	job->first_run.mapping_count = 1;
-	job->first_run.userptr_device_owned = true;
+	job->first_run.mem.maps = &mapping;
+	job->first_run.mem.count = 1;
+	job->first_run.mem.on_device = true;
 	mutex_lock(&hw->run_lock);
 	spin_lock_irq(&hw->job_lock);
 	KUNIT_ASSERT_TRUE(test, rk_rga_hw_install_active_locked(hw, job->run));
@@ -428,9 +428,9 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.run, job->run);
 	KUNIT_EXPECT_EQ(test, job->run->state, RK_RGA_RUN_QUARANTINED);
-	KUNIT_EXPECT_PTR_EQ(test, job->first_run.mappings, &mapping);
-	KUNIT_EXPECT_EQ(test, job->first_run.mapping_count, 1U);
-	KUNIT_EXPECT_TRUE(test, job->first_run.userptr_device_owned);
+	KUNIT_EXPECT_PTR_EQ(test, job->first_run.mem.maps, &mapping);
+	KUNIT_EXPECT_EQ(test, job->first_run.mem.count, 1U);
+	KUNIT_EXPECT_TRUE(test, job->first_run.mem.on_device);
 	KUNIT_EXPECT_EQ(test, hw->regs_live_count, 1U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 3);
 	KUNIT_EXPECT_FALSE(test, job->done);
@@ -441,9 +441,9 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 			    rk_rga_hw_take_active_locked(hw, &hw->timeout_ref),
 			    job->run);
 	spin_unlock_irq(&hw->job_lock);
-	job->first_run.mappings = NULL;
-	job->first_run.mapping_count = 0;
-	job->first_run.userptr_device_owned = false;
+	job->first_run.mem.maps = NULL;
+	job->first_run.mem.count = 0;
+	job->first_run.mem.on_device = false;
 	job->run->hw = NULL;
 	KUNIT_EXPECT_TRUE(test, rk_rga_run_retire(job->run));
 	KUNIT_EXPECT_TRUE(test, rk_rga_run_ref_put(&hw->timeout_ref));

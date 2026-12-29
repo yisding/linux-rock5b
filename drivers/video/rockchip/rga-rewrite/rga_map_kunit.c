@@ -11,7 +11,7 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 	struct rk_rga_hw *core_b;
 	struct rk_rga_import import_a = { };
 	struct rk_rga_import import_b = { };
-	struct rk_rga_job_mapping mappings[] = {
+	struct rk_rga_mapping mappings[] = {
 		{
 			.import = &import_a,
 			.dev = core_a_dev,
@@ -38,8 +38,8 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 
 	core_a = rk_rga_kunit_alloc_hw(test);
 	core_b = rk_rga_kunit_alloc_hw(test);
-	job->first_run.mappings = mappings;
-	job->first_run.mapping_count = ARRAY_SIZE(mappings);
+	job->first_run.mem.maps = mappings;
+	job->first_run.mem.count = ARRAY_SIZE(mappings);
 	core_a->dev = core_a_dev;
 	core_b->dev = core_b_dev;
 	mappings[0].hw = core_a;
@@ -68,7 +68,7 @@ static void rk_rga_iova_import_identity_kunit(struct kunit *test)
 						    RK_RGA2_MMU_SRC0),
 			0);
 	KUNIT_EXPECT_EQ(test, img.yrgb_addr, (__u64)0x70000000);
-	KUNIT_EXPECT_EQ(test, job->first_run.mapping_count, ARRAY_SIZE(mappings));
+	KUNIT_EXPECT_EQ(test, job->first_run.mem.count, ARRAY_SIZE(mappings));
 	KUNIT_EXPECT_EQ(test, refcount_read(&import_a.refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import_b.refs), 1);
 }
@@ -81,21 +81,21 @@ static void rk_rga_dma_mapping_hw_lifetime_kunit(struct kunit *test)
 	hw->regs_live_count = 1;
 	rk_rga_job_init_first_run(&job);
 
-	job.first_run.mappings = kcalloc(1, sizeof(*job.first_run.mappings),
+	job.first_run.mem.maps = kcalloc(1, sizeof(*job.first_run.mem.maps),
 					 GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job.first_run.mappings);
-	job.first_run.mapping_count = 1;
-	job.first_run.mappings[0].hw = hw;
-	job.first_run.userptr_device_owned = true;
+	KUNIT_ASSERT_NOT_NULL(test, job.first_run.mem.maps);
+	job.first_run.mem.count = 1;
+	job.first_run.mem.maps[0].hw = hw;
+	job.first_run.mem.on_device = true;
 	refcount_inc(&hw->refs);
 	job.run->hw = hw;
 	mutex_lock(&hw->run_lock);
-	rk_rga_run_release_mappings_powered(job.run, hw);
+	rk_rga_run_unmap(hw, job.run);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
-	KUNIT_EXPECT_PTR_EQ(test, job.first_run.mappings, NULL);
-	KUNIT_EXPECT_EQ(test, job.first_run.mapping_count, 0U);
-	KUNIT_EXPECT_FALSE(test, job.first_run.userptr_device_owned);
+	KUNIT_EXPECT_PTR_EQ(test, job.first_run.mem.maps, NULL);
+	KUNIT_EXPECT_EQ(test, job.first_run.mem.count, 0U);
+	KUNIT_EXPECT_FALSE(test, job.first_run.mem.on_device);
 }
 
 static struct kunit_case rk_rga_map_test_cases[] = {

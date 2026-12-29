@@ -87,7 +87,7 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 	struct rk_rga_import y = { .size = PAGE_SIZE };
 	struct rk_rga_import uv = { .size = PAGE_SIZE / 2 };
 	struct rk_rga_hw *hw;
-	struct rk_rga_job_mapping mappings[] = {
+	struct rk_rga_mapping mappings[] = {
 		{ .import = &y, .sgt = &y_sgt },
 		{ .import = &uv, .sgt = &uv_sgt },
 	};
@@ -114,8 +114,8 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 	hw->engine = &rk_rga2_engine;
 	mappings[0].hw = hw;
 	mappings[1].hw = hw;
-	job->first_run.mappings = mappings;
-	job->first_run.mapping_count = ARRAY_SIZE(mappings);
+	job->first_run.mem.maps = mappings;
+	job->first_run.mem.count = ARRAY_SIZE(mappings);
 
 	sg_init_table(&y_sg, 1);
 	sg_dma_address(&y_sg) = 0x1003;

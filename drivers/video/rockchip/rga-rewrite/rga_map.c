@@ -2,14 +2,37 @@
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 
+static void rk_rga_run_sync(struct rk_rga_hw *hw, struct rk_rga_run *run,
+			    bool for_device)
+{
+	for (u32 i = 0; i < run->mem.count; i++) {
+		struct rk_rga_mapping *mapping = &run->mem.maps[i];
+
+		if (mapping->userptr && mapping->dev == hw->dev && mapping->sgt)
+			rk_rga_sync_userptr_sgt(hw->dev, mapping->sgt,
+						mapping->userptr_view,
+						mapping->iommu_mapped,
+						for_device);
+	}
+}
+
 /*
- * Retire every selected-core mapping while the core -- and therefore its
- * shared IOMMU power domain -- is still powered. Callers must have stopped the
- * engine first. DMA-BUF unmap may perform bounce-buffer copyback, and USERPTR
- * copyback must likewise finish before completion is published.
+ * Give userspace pages to the engine.  DMA-BUF mappings need nothing here:
+ * their exporter did it when they were mapped.
  */
-void rk_rga_run_release_mappings_powered(struct rk_rga_run *run,
-					 struct rk_rga_hw *hw)
+void rk_rga_run_to_device(struct rk_rga_hw *hw, struct rk_rga_run *run)
+{
+	rk_rga_run_sync(hw, run, true);
+	run->mem.on_device = true;
+}
+
+/*
+ * Undo rk_rga_run_map() and rk_rga_run_to_device().  The engine must have
+ * stopped, and the core must still have power, which its IOMMU shares.  This
+ * is where copies go back to the user's pages (bounce buffers, shadow pages),
+ * so it comes before the job is reported as complete.
+ */
+void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
 	unsigned long flags;
 	bool powered;
@@ -21,17 +44,17 @@ void rk_rga_run_release_mappings_powered(struct rk_rga_run *run,
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	WARN_ON_ONCE(!powered);
 
-	if (run->userptr_device_owned) {
-		rk_rga_run_sync_userptr_for_cpu(run, hw->dev);
-		run->userptr_device_owned = false;
+	if (run->mem.on_device) {
+		rk_rga_run_sync(hw, run, false);
+		run->mem.on_device = false;
 	}
 
 	/* RGA2 page-table entries refer to the job mappings released below. */
 	if (hw->engine->unmap)
 		hw->engine->unmap(hw, run);
 
-	for (u32 i = 0; i < run->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &run->mappings[i];
+	for (u32 i = 0; i < run->mem.count; i++) {
+		struct rk_rga_mapping *mapping = &run->mem.maps[i];
 
 		if (mapping->sgt && mapping->userptr) {
 			rk_rga_unmap_userptr_sgt(mapping->import->rga,
@@ -55,9 +78,9 @@ void rk_rga_run_release_mappings_powered(struct rk_rga_run *run,
 		rk_rga_hw_put(mapping->hw);
 	}
 
-	kfree(run->mappings);
-	run->mappings = NULL;
-	run->mapping_count = 0;
+	kfree(run->mem.maps);
+	run->mem.maps = NULL;
+	run->mem.count = 0;
 }
 
 /*
@@ -96,7 +119,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 	struct rk_rga_stats *stats = &job->rga->stats;
 	struct rk_rga_extent *dmabuf_extents = NULL;
 	struct dma_buf_attachment *attach;
-	struct rk_rga_job_mapping *mappings;
+	struct rk_rga_mapping *mappings;
 	struct device *dev = hw->dev;
 	struct sg_table *sgt;
 	size_t bytes;
@@ -108,8 +131,8 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 
 	if (WARN_ON_ONCE(!run))
 		return -EUCLEAN;
-	for (u32 i = 0; i < run->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &run->mappings[i];
+	for (u32 i = 0; i < run->mem.count; i++) {
+		struct rk_rga_mapping *mapping = &run->mem.maps[i];
 
 		if (mapping->import == import && mapping->hw == hw) {
 			*iova = mapping->iova;
@@ -117,16 +140,16 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		}
 	}
 
-	if (check_add_overflow(run->mapping_count, 1U, &count))
+	if (check_add_overflow(run->mem.count, 1U, &count))
 		return -EOVERFLOW;
 	bytes = array_size(count, sizeof(*mappings));
 	if (bytes == SIZE_MAX)
 		return -EOVERFLOW;
 
-	mappings = krealloc(run->mappings, bytes, GFP_KERNEL);
+	mappings = krealloc(run->mem.maps, bytes, GFP_KERNEL);
 	if (!mappings)
 		return -ENOMEM;
-	run->mappings = mappings;
+	run->mem.maps = mappings;
 	refcount_inc(&hw->refs);
 	dma_dir = rk_rga_job_import_dma_dir(job, import);
 
@@ -158,7 +181,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		if (hw->engine->scattered && rga2_mmu)
 			atomic_inc(&stats->userptr_rga2_mmu_mapping_count);
 
-		run->mappings[run->mapping_count] = (struct rk_rga_job_mapping) {
+		run->mem.maps[run->mem.count] = (struct rk_rga_mapping) {
 			.import = import,
 			.hw = hw,
 			.dev = get_device(dev),
@@ -173,8 +196,8 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 			.iommu_mapped = iommu_mapped,
 			.rga2_mmu_required = rga2_mmu,
 		};
-		*iova = run->mappings[run->mapping_count].iova;
-		run->mapping_count = count;
+		*iova = run->mem.maps[run->mem.count].iova;
+		run->mem.count = count;
 
 		return 0;
 	}
@@ -238,8 +261,8 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		return ret;
 	}
 
-	for (u32 i = 0; i < run->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &run->mappings[i];
+	for (u32 i = 0; i < run->mem.count; i++) {
+		struct rk_rga_mapping *mapping = &run->mem.maps[i];
 
 		if (mapping->userptr || mapping->hw != hw ||
 		    mapping->import->dmabuf == import->dmabuf)
@@ -253,7 +276,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		}
 	}
 
-	run->mappings[run->mapping_count] = (struct rk_rga_job_mapping) {
+	run->mem.maps[run->mem.count] = (struct rk_rga_mapping) {
 		.import = import,
 		.hw = hw,
 		.dev = get_device(dev),
@@ -265,7 +288,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		.dma_dir = dma_dir,
 		.rga2_mmu_required = rga2_mmu,
 	};
-	run->mapping_count = count;
+	run->mem.count = count;
 
 	return 0;
 
@@ -277,17 +300,16 @@ err_unmap_dmabuf:
 	return ret;
 }
 
-struct rk_rga_job_mapping *
-rk_rga_job_find_mapping(struct rk_rga_job *job,
-			struct rk_rga_import *import,
-			struct rk_rga_hw *hw)
+struct rk_rga_mapping *rk_rga_job_find_mapping(struct rk_rga_job *job,
+					       struct rk_rga_import *import,
+					       struct rk_rga_hw *hw)
 {
 	struct rk_rga_run *run = rk_rga_job_run(job);
 
 	if (!run)
 		return NULL;
-	for (u32 i = 0; i < run->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &run->mappings[i];
+	for (u32 i = 0; i < run->mem.count; i++) {
+		struct rk_rga_mapping *mapping = &run->mem.maps[i];
 
 		if (mapping->import == import && mapping->hw == hw)
 			return mapping;
@@ -408,9 +430,10 @@ map_image:
 	return ret;
 }
 
-int rk_rga_job_prepare_hw_mappings(struct rk_rga_hw *hw,
-				   struct rk_rga_job *job)
+/* Map what the current task names and put the addresses into the task. */
+int rk_rga_run_map(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
+	struct rk_rga_job *job = run->job;
 	struct rga_req *task;
 	struct rk_rga_task_imports *task_imports;
 	int ret;

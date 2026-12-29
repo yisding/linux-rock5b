@@ -239,11 +239,6 @@ VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_drain(struct rk_rga_userptr_view *vi
 	}
 }
 
-VISIBLE_IF_KUNIT void
-rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
-			struct rk_rga_userptr_view *view, bool iommu_mapped,
-			bool for_device);
-
 VISIBLE_IF_KUNIT unsigned long
 rk_rga_userptr_unmap_attrs(const struct rk_rga_userptr_view *view)
 {
@@ -317,10 +312,9 @@ rk_rga_userptr_sync_needed(const struct rk_rga_userptr_view *view,
 	return view && view->cpu_owned == for_device;
 }
 
-VISIBLE_IF_KUNIT void
-rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
-			struct rk_rga_userptr_view *view, bool iommu_mapped,
-			bool for_device)
+void rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
+			     struct rk_rga_userptr_view *view,
+			     bool iommu_mapped, bool for_device)
 {
 	if (!rk_rga_userptr_sync_needed(view, for_device))
 		return;
@@ -343,31 +337,6 @@ rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
 		if (view->dma_dir != DMA_TO_DEVICE)
 			rk_rga_userptr_shadow_drain(view);
 		view->cpu_owned = true;
-	}
-}
-
-void rk_rga_run_sync_userptr_for_device(struct rk_rga_run *run,
-					struct device *dev)
-{
-	for (u32 i = 0; i < run->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &run->mappings[i];
-
-		if (mapping->userptr && mapping->dev == dev && mapping->sgt)
-			rk_rga_sync_userptr_sgt(dev, mapping->sgt,
-						mapping->userptr_view,
-						mapping->iommu_mapped, true);
-	}
-}
-
-void rk_rga_run_sync_userptr_for_cpu(struct rk_rga_run *run, struct device *dev)
-{
-	for (u32 i = 0; i < run->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &run->mappings[i];
-
-		if (mapping->userptr && mapping->dev == dev && mapping->sgt)
-			rk_rga_sync_userptr_sgt(mapping->dev, mapping->sgt,
-						mapping->userptr_view,
-						mapping->iommu_mapped, false);
 	}
 }
 

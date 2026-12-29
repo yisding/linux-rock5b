@@ -1012,7 +1012,7 @@ static void rk_rga2_mmu_emit_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, plan);
 	plan->req.alpha_rop_flag = task.alpha_rop_flag;
 	job->first_run.plan = plan;
-	job->first_run.rga2_mmu = tables;
+	job->first_run.mem.rga2_mmu = tables;
 
 	rk_rga2_emit_mmu(job, plan);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_CTRL1_OFFSET / 4],

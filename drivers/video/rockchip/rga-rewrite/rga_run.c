@@ -331,13 +331,13 @@ bool rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_run_ref *claim,
 
 	rk_rga_run_note_hw_done(run);
 	if (run->power_owned) {
-		rk_rga_run_release_mappings_powered(run, hw);
+		rk_rga_run_unmap(hw, run);
 		rk_rga_run_free_cmd(run);
 		rk_rga_hw_power_off(hw);
 		run->power_owned = false;
 	} else {
-		WARN_ON_ONCE(run->mappings || run->mapping_count ||
-			     run->rga2_mmu || run->userptr_device_owned);
+		WARN_ON_ONCE(run->mem.maps || run->mem.count ||
+			     run->mem.rga2_mmu || run->mem.on_device);
 		rk_rga_run_free_cmd(run);
 	}
 	if (WARN_ON_ONCE(!rk_rga_run_retire(run)) ||
@@ -627,15 +627,14 @@ int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 		return ret;
 	run->power_owned = true;
 
-	ret = rk_rga_job_prepare_hw_mappings(hw, job);
+	ret = rk_rga_run_map(hw, run);
 	if (ret)
 		return ret;
 	ret = rk_rga_task_plan_build(job, hw->engine);
 	if (ret)
 		return ret;
 
-	rk_rga_run_sync_userptr_for_device(run, hw->dev);
-	run->userptr_device_owned = true;
+	rk_rga_run_to_device(hw, run);
 
 	ret = rk_rga_run_alloc_cmd(run, hw);
 	if (ret)

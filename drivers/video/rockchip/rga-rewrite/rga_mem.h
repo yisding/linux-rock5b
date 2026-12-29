@@ -11,6 +11,7 @@ struct dma_buf;
 struct dma_buf_attachment;
 struct iommu_domain;
 struct page;
+struct rk_rga2_mmu_table;
 struct rk_rga_hw;
 struct rk_rga_img_imports;
 struct rk_rga_job;
@@ -76,7 +77,8 @@ struct rk_rga_import {
 	bool userptr_anon_backed;
 };
 
-struct rk_rga_job_mapping {
+/* One import mapped for one core. */
+struct rk_rga_mapping {
 	struct rk_rga_import *import;
 	struct rk_rga_hw *hw;
 	struct device *dev;
@@ -93,6 +95,14 @@ struct rk_rga_job_mapping {
 	bool userptr;
 	bool iommu_mapped;
 	bool rga2_mmu_required;
+};
+
+/* The memory of a run while it has a core. */
+struct rk_rga_run_mem {
+	struct rk_rga_mapping *maps;
+	u32 count;
+	bool on_device;			/* the engine owns the pages now */
+	struct rk_rga2_mmu_table *rga2_mmu;	/* RGA2: one per channel */
 };
 
 int rk_rga_check_iova_span(dma_addr_t iova, size_t size,
@@ -136,18 +146,15 @@ rk_rga_userptr_backing_overlaps(const struct rk_rga_import *a,
 				const struct rk_rga_import *b);
 void rk_rga_put_import_array(struct rk_rga_import **imports,
 			     u32 import_count);
-void rk_rga_run_sync_userptr_for_device(struct rk_rga_run *run,
-					struct device *dev);
-void rk_rga_run_sync_userptr_for_cpu(struct rk_rga_run *run,
-				     struct device *dev);
-void rk_rga_run_release_mappings_powered(struct rk_rga_run *run,
-					 struct rk_rga_hw *hw);
-struct rk_rga_job_mapping *
-rk_rga_job_find_mapping(struct rk_rga_job *job,
-			struct rk_rga_import *import,
-			struct rk_rga_hw *hw);
-int rk_rga_job_prepare_hw_mappings(struct rk_rga_hw *hw,
-				   struct rk_rga_job *job);
+void rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
+			     struct rk_rga_userptr_view *view,
+			     bool iommu_mapped, bool for_device);
+int rk_rga_run_map(struct rk_rga_hw *hw, struct rk_rga_run *run);
+void rk_rga_run_to_device(struct rk_rga_hw *hw, struct rk_rga_run *run);
+void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run);
+struct rk_rga_mapping *rk_rga_job_find_mapping(struct rk_rga_job *job,
+					       struct rk_rga_import *import,
+					       struct rk_rga_hw *hw);
 int rk_rga_map_userptr_sgt_iommu(struct rk_rga_import *import,
 				 struct device *dev,
 				 enum dma_data_direction dma_dir,
@@ -196,10 +203,6 @@ bool rk_rga_import_same_memory(const struct rk_rga_import *a,
 bool
 rk_rga_userptr_sync_needed(const struct rk_rga_userptr_view *view,
 			   bool for_device);
-void
-rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
-			struct rk_rga_userptr_view *view, bool iommu_mapped,
-			bool for_device);
 enum dma_data_direction
 rk_rga_job_import_dma_dir(const struct rk_rga_job *job,
 			  const struct rk_rga_import *import);

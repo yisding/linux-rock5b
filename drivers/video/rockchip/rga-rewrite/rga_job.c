@@ -9,11 +9,10 @@ VISIBLE_IF_KUNIT bool rk_rga_job_release_runs(struct rk_rga_job *job)
 
 	list_for_each_entry(run, &job->runs, job_link) {
 		if (WARN_ON_ONCE(refcount_read(&run->refs) != 1 || run->hw ||
-				 run->mappings || run->mapping_count ||
-				 run->rga2_mmu || run->cmd_vaddr ||
+				 run->mem.maps || run->mem.count ||
+				 run->mem.rga2_mmu || run->cmd_vaddr ||
 				 run->cmd_hw || run->cmd_dev ||
-				 run->userptr_device_owned ||
-				 run->power_owned ||
+				 run->mem.on_device || run->power_owned ||
 				 (run->state != RK_RGA_RUN_UNINSTALLED &&
 				  run->state != RK_RGA_RUN_RETIRED)))
 			return false;

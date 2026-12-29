@@ -120,8 +120,7 @@ struct rk_rga_run {
 	struct list_head job_link;	/* in job->runs */
 	struct rk_rga_job *job;
 	struct rk_rga_hw *hw;
-	struct rk_rga_job_mapping *mappings;
-	struct rk_rga2_mmu_table *rga2_mmu;
+	struct rk_rga_run_mem mem;
 	struct rk_rga_hw *cmd_hw;
 	struct rk_rga_task_plan *plan;
 	struct device *cmd_dev;
@@ -132,13 +131,11 @@ struct rk_rga_run {
 	u64 generation;
 	u64 start_ns;
 	u32 task_index;
-	u32 mapping_count;
 	struct rk_rga_irq irq;	/* the first error, or the last DONE */
 	enum rk_rga_run_state state;
 	bool irq_seen;
 	bool iommu_fault_seen;
 	bool iommu_fault_work_pending;
-	bool userptr_device_owned;
 	bool power_owned;
 };
 
