@@ -16,8 +16,6 @@
  * Stable construction-time view of one explicit CCU topology. The service
  * owns these slots and their OF-node references; hardware members only borrow
  * the cluster pointer. Topology publication remains under service hw_lock.
- * The existing coordinator ccu_recovery_lock remains the provisional
- * transition lock until all admission and recovery callers migrate together.
  *
  * Reset domains and DMA groups deliberately remain separate owners. The
  * explicit CCU identity currently gives every member one construction-time

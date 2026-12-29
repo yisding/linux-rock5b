@@ -237,9 +237,10 @@ struct rk_mpp_group_ops {
  * @av1: only on an AV1 core, see mpp_av1_afbc.h
  * @hard: only on a decoder core under hard CCU and on a decoder's coordinator,
  *	  see mpp_rkvdec2_hard_ccu.h
- * @ccu_recovery_lock: of a decoder's coordinator: held to stop one of its
- *		       cores, and under hard CCU to start a job on one; taken
- *		       before the core's run_lock
+ * @ccu_recovery_lock: of a decoder's coordinator; taken before a core's
+ *		       run_lock.  Under hard CCU it is held to start and to stop
+ *		       the chain.  Under soft CCU only some of the paths that
+ *		       stop a core take it, so nothing may rely on it there.
  */
 struct rk_mpp_hw {
 	struct device *dev;
