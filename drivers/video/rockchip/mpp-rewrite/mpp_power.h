@@ -56,8 +56,8 @@ struct rk_mpp_hw_io {
  * @normal_rates: the rate for each clock, 0 to leave it alone; or NULL
  * @resets: all reset lines of the device, or NULL
  * @reset_pulse_active: this core's reset is being pulsed.  Set and cleared
- *	under the lock of @reset_domain, and read by power_on() under the same
- *	lock, which must therefore never find it set.  If
+ *	under the lock of @reset_domain.  rk_mpp_hw_power_on() reads it under
+ *	the same lock and must never find it set: if
  *	reset_deassert_contended_count does not stay zero, that rule broke
  * @reset_domain: orders the resets of all devices with one coordinator.  Set
  *	before the first power-on, cleared after remove has drained everything

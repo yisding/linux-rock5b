@@ -580,7 +580,7 @@ retry_stop:
 	}
 	/*
 	 * A submitter already holding run_lock can arm timeout_work after
-	 * abort_active()'s initial cancellation but before its job is taken.
+	 * rk_mpp_hw_abort_active() stopped it but before its job is taken.
 	 * With online already false, no new submit can pass after this drain.
 	 */
 	rk_mpp_hw_disarm_watchdog_sync(hw);

@@ -508,7 +508,7 @@ static void rk_mpp_rkvdec2_leave_chain(struct rk_mpp_job *job,
 	 * accessible -- and it is already stopped, which is exactly what this
 	 * write would assert.  Mirror the guard rk_mpp_rkvdec2_force_stop_ccu()
 	 * applies before its own MMIO.  power.count is defence in depth: every
-	 * job that sets rkvdec_ccu_started holds a coordinator power reference
+	 * job that sets rkvdec2.hard.started holds a coordinator power reference
 	 * until after this point.
 	 */
 	if (!READ_ONCE(ccu->power.terminally_stopped) &&
@@ -1310,7 +1310,7 @@ rk_mpp_rkvdec2_prepare_ccu_retry_job(struct rk_mpp_job *job,
 	if (!hw)
 		return -EINVAL;
 	/*
-	 * recovery_lock is held by every caller. Do not synchronously wait for
+	 * ccu_recovery_lock is held by every caller. Do not synchronously wait for
 	 * a threaded hard-CCU IRQ that can itself be waiting on that mutex.
 	 */
 	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);

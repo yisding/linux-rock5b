@@ -1693,7 +1693,7 @@ rk_mpp_hw_recover_active(struct rk_mpp_hw *hw, bool iommu_fault,
 	int result;
 
 	/*
-	 * Synchronize this core's threaded IRQ before taking recovery_lock:
+	 * Synchronize this core's threaded IRQ before taking ccu_recovery_lock:
 	 * a hard-CCU IRQ thread takes that lock before it drains the active
 	 * activation.
 	 */
