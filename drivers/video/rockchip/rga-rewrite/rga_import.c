@@ -56,7 +56,7 @@ VISIBLE_IF_KUNIT void rk_rga_import_init(struct rk_rga_import *import,
 	refcount_set(&import->refs, 1);
 	import->rga = rga;
 	import->type = type;
-	atomic_inc(&rga->import_count);
+	atomic_inc(&rga->stats.import_count);
 	/*
 	 * Every caller zeroes the import first, but this field gates the
 	 * mixed-provenance alias check, so make the conservative default
@@ -81,7 +81,7 @@ static void rk_rga_import_destroy(struct rk_rga_import *import)
 		}
 		kvfree(import->userptr_extents);
 	}
-	atomic_dec(&rga->import_count);
+	atomic_dec(&rga->stats.import_count);
 	kfree(import);
 }
 

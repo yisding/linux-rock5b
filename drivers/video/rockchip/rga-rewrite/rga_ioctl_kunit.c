@@ -835,17 +835,17 @@ static void rk_rga_legacy_noop_ioctls_kunit(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test,
 			      rk_rga_kunit_session_init(test, &session));
-	base_count = atomic_read(&session.rga->ioctl_count);
+	base_count = atomic_read(&session.rga->stats.ioctl_count);
 
 	for (i = 0; i < ARRAY_SIZE(cmds); i++) {
 		KUNIT_EXPECT_EQ(test, rk_rga_ioctl(&file, cmds[i], 0), 0L);
-		KUNIT_EXPECT_EQ(test, atomic_read(&session.rga->ioctl_count),
+		KUNIT_EXPECT_EQ(test, atomic_read(&session.rga->stats.ioctl_count),
 				base_count + (int)i + 1);
 	}
 
 	file.private_data = NULL;
 	KUNIT_EXPECT_EQ(test, rk_rga_ioctl(&file, RGA_FLUSH, 0), -EINVAL);
-	KUNIT_EXPECT_EQ(test, atomic_read(&session.rga->ioctl_count),
+	KUNIT_EXPECT_EQ(test, atomic_read(&session.rga->stats.ioctl_count),
 			base_count + (int)ARRAY_SIZE(cmds));
 	idr_destroy(&session.imports);
 	idr_destroy(&session.requests);
@@ -977,7 +977,7 @@ static void rk_rga_release_buffer_ioctl_kunit(struct kunit *test)
 			idr_alloc(&session.imports, import_b, 12, 13,
 				  GFP_KERNEL),
 			12);
-	atomic_set(&rga->import_count, 2);
+	atomic_set(&rga->stats.import_count, 2);
 
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_ioctl_release_buffer((unsigned long)pool_user,
@@ -985,7 +985,7 @@ static void rk_rga_release_buffer_ioctl_kunit(struct kunit *test)
 			0L);
 	KUNIT_EXPECT_PTR_EQ(test, idr_find(&session.imports, 11), NULL);
 	KUNIT_EXPECT_PTR_EQ(test, idr_find(&session.imports, 12), NULL);
-	KUNIT_EXPECT_EQ(test, atomic_read(&rga->import_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.import_count), 0);
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_ioctl_release_buffer((unsigned long)pool_user,
 						    &session),

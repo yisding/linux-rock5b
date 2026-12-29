@@ -419,11 +419,12 @@ int rk_rga2_map_image(struct rk_rga_job *job, struct rga_img_info_t *img,
 		      const struct rk_rga_img_layout *layout,
 		      struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel)
 {
-	int ret = rk_rga2_prepare_img_mmu(job, img, imports, layout, hw,
-					  channel);
+	struct rk_rga_stats *stats = &job->rga->stats;
+	int ret;
 
+	ret = rk_rga2_prepare_img_mmu(job, img, imports, layout, hw, channel);
 	if (ret && rk_rga2_img_uses_userptr_mmu(job, imports, hw))
-		atomic_inc(&job->rga->userptr_rga2_mmu_prepare_failure_count);
+		atomic_inc(&stats->userptr_rga2_mmu_prepare_failure_count);
 
 	return ret;
 }
@@ -462,7 +463,7 @@ static void rk_rga2_mmu_check_sinks(struct rk_rga_task_exec *exec, u32 channel,
 				last = i;
 			}
 		}
-		atomic_inc(&hw->rga->rga2_mmu_sink_hit_count);
+		atomic_inc(&hw->rga->stats.rga2_mmu_sink_hit_count);
 		dev_err_ratelimited(hw->dev,
 			"RGA2 MMU %s %s guard written: %u bytes at sink offset %#tx..%#x, table %u pages; mode %u src %ux%u+%u+%u vir %ux%u fmt %#x rot %#x dst %ux%u+%u+%u vir %ux%u fmt %#x rot %#x\n",
 			channel_names[channel], side ? "tail" : "head", dirty,

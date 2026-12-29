@@ -42,7 +42,7 @@ static struct dma_fence *rk_rga_fence_alloc(struct rk_rga_service *rga)
 	__module_get(THIS_MODULE);
 	dma_fence_init(fence, &rk_rga_fence_ops, &rga->fence_lock,
 		       dma_fence_context_alloc(1), 1);
-	atomic_inc(&rga->release_fence_count);
+	atomic_inc(&rga->stats.release_fence_count);
 
 	return fence;
 }

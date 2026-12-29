@@ -85,7 +85,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4], 0U);
 		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->timeout_work));
 		KUNIT_EXPECT_EQ(test, exec->hw_start_ns, 0ULL);
-		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->started_job_count),
+		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.started_job_count),
 				0);
 
 		spin_lock_irq(&hw->job_lock);
@@ -99,7 +99,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4], 0U);
 		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->timeout_work));
 		KUNIT_EXPECT_EQ(test, exec->hw_start_ns, 0ULL);
-		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->started_job_count),
+		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.started_job_count),
 				0);
 		KUNIT_EXPECT_FALSE(test, hw->recovery_failed);
 
@@ -115,7 +115,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 				engines[i].sys_ctrl);
 		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
 		KUNIT_EXPECT_NE(test, exec->hw_start_ns, 0ULL);
-		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->started_job_count),
+		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.started_job_count),
 				2);
 		mutex_unlock(&hw->run_lock);
 	}
@@ -205,7 +205,7 @@ static void rk_rga_hw_irq_kunit(struct kunit *test)
 	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_FRM_DONE;
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &exec), IRQ_WAKE_THREAD);
 	KUNIT_EXPECT_EQ(test, exec.irq.error, -EFAULT);
-	KUNIT_EXPECT_EQ(test, atomic_read(&rga->irq_error_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.irq_error_count), 1);
 	exec.iommu_fault_seen = true;
 	KUNIT_EXPECT_EQ(test, rk_rga_task_exec_terminal_result(&exec, 0), -EIO);
 
@@ -213,13 +213,13 @@ static void rk_rga_hw_irq_kunit(struct kunit *test)
 	regs[RK_RGA3_INT_RAW / 4] = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &exec), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, NULL), IRQ_NONE);
-	KUNIT_EXPECT_EQ(test, atomic_read(&rga->irq_spurious_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.irq_spurious_count), 0);
 
 	/* An empty slot: every latch is cleared, an error alone included. */
 	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_RGA_MI_RD_BUS_ERR;
 	regs[RK_RGA3_INT_CLR / 4] = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, NULL), IRQ_HANDLED);
-	KUNIT_EXPECT_EQ(test, atomic_read(&rga->irq_spurious_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.irq_spurious_count), 1);
 	KUNIT_EXPECT_EQ(test, regs[RK_RGA3_INT_CLR / 4],
 			(u32)(RK_RGA3_INT_DONE_MASK | RK_RGA3_INT_ERROR_MASK));
 
@@ -250,14 +250,16 @@ static void rk_rga_report_error_kunit(struct kunit *test)
 	hw->rga = rga;
 
 	rk_rga2_engine.report_error(hw, &irq);
-	KUNIT_EXPECT_EQ(test, atomic_read(&rga->rga2_config_error_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.rga2_config_error_count),
+			0);
 
 	irq.intr = RK_RGA2_INT_CONFIG_ERR;
 	rk_rga2_engine.report_error(hw, &irq);
-	KUNIT_EXPECT_EQ(test, atomic_read(&rga->rga2_config_error_count), 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&rga->rga2_last_config_intr),
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.rga2_config_error_count),
+			1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.rga2_last_config_intr),
 			(int)RK_RGA2_INT_CONFIG_ERR);
-	KUNIT_EXPECT_EQ(test, atomic_read(&rga->rga2_last_parse_status),
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.rga2_last_parse_status),
 			(int)RK_RGA2_PARSE_SRC1_ODD_VIOLATION);
 }
 

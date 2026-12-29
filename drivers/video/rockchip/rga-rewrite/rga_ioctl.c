@@ -401,7 +401,7 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl(struct file *file, unsigned int cmd, unsigned
 	if (!session)
 		return -EINVAL;
 
-	atomic_inc(&session->rga->ioctl_count);
+	atomic_inc(&session->rga->stats.ioctl_count);
 
 	switch (cmd) {
 	case RGA_BLIT_SYNC:

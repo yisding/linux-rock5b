@@ -155,7 +155,7 @@ void rk_rga_unmap_userptr_iommu(struct rk_rga_service *rga,
 		       &base, iova_size, unmapped);
 
 	rk_rga_free_iommu_iova(domain, base, iova_size);
-	atomic_dec(&rga->route_b_active_count);
+	atomic_dec(&rga->stats.route_b_active_count);
 }
 
 int rk_rga_map_userptr_sgt_iommu(struct rk_rga_import *import,

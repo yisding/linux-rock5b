@@ -198,9 +198,9 @@ static void rk_rga2_report_error(struct rk_rga_hw *hw,
 	if (!(irq->intr & RK_RGA2_INT_CONFIG_ERR))
 		return;
 
-	atomic_inc(&hw->rga->rga2_config_error_count);
-	atomic_set(&hw->rga->rga2_last_config_intr, irq->intr);
-	atomic_set(&hw->rga->rga2_last_parse_status, status);
+	atomic_inc(&hw->rga->stats.rga2_config_error_count);
+	atomic_set(&hw->rga->stats.rga2_last_config_intr, irq->intr);
+	atomic_set(&hw->rga->stats.rga2_last_parse_status, status);
 	dev_err_ratelimited(hw->dev,
 			    "RGA2 config error: intr=%#x parse_status=%#x\n",
 			    irq->intr, status);

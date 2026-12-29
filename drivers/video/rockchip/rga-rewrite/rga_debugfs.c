@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_drv.h"
 
-const char *rk_rga_debug_event_name(enum rk_rga_debug_event_type type)
+static const char *rk_rga_debug_event_name(enum rk_rga_debug_event_type type)
 {
 	switch (type) {
 	case RK_RGA_DEBUG_REJECT_VALIDATE:
@@ -66,12 +66,6 @@ void rk_rga_debug_record(struct rk_rga_service *rga,
 	raw_spin_unlock_irqrestore(&rga->debug_lock, flags);
 }
 
-void rk_rga_count_core(atomic_t counters[RK_RGA_CORE_COUNTER_COUNT],
-		       const struct rk_rga_hw *hw)
-{
-	atomic_inc(&counters[hw->index]);
-}
-
 void rk_rga_atomic64_max(atomic64_t *counter, u64 value)
 {
 	s64 old = atomic64_read(counter);
@@ -85,6 +79,57 @@ void rk_rga_atomic64_max(atomic64_t *counter, u64 value)
 	}
 }
 
+static int rk_rga_debug_events_show(struct seq_file *sf, void *unused)
+{
+	struct rk_rga_service *rga = sf->private;
+	struct rk_rga_debug_event *snapshot;
+	unsigned long flags;
+	u32 count;
+	u32 head;
+	u32 i;
+
+	if (!rga->debug_events)
+		return 0;
+
+	/*
+	 * Copy under the lock and format outside it: the ring is written from
+	 * hard-IRQ context, and seq_printf() into a userspace-sized buffer is
+	 * not something to do with a raw spinlock held.
+	 */
+	snapshot = kcalloc(RK_RGA_DEBUG_EVENT_COUNT, sizeof(*snapshot),
+			   GFP_KERNEL);
+	if (!snapshot)
+		return -ENOMEM;
+
+	raw_spin_lock_irqsave(&rga->debug_lock, flags);
+	count = rga->debug_event_count;
+	head = rga->debug_event_head;
+	memcpy(snapshot, rga->debug_events,
+	       RK_RGA_DEBUG_EVENT_COUNT * sizeof(*snapshot));
+	raw_spin_unlock_irqrestore(&rga->debug_lock, flags);
+
+	seq_puts(sf,
+		 "seq\ttime_ns\tevent\tresult\trga3\trga2\ttask\trender\tjob\tsession\thw\n");
+	for (i = 0; i < count; i++) {
+		u32 idx = (head + RK_RGA_DEBUG_EVENT_COUNT - count + i) %
+			  RK_RGA_DEBUG_EVENT_COUNT;
+		struct rk_rga_debug_event *e = &snapshot[idx];
+
+		seq_printf(sf,
+			   "%llu\t%llu\t%s\t%d\t%d\t%d\t%u\t%u\t%p\t%p\t%s\n",
+			   e->seq, e->timestamp_ns,
+			   rk_rga_debug_event_name(e->type), e->result,
+			   e->rga3_result, e->rga2_result, e->task_index,
+			   e->render_mode, e->job, e->session,
+			   e->hw_name[0] ? e->hw_name : "-");
+	}
+	kfree(snapshot);
+
+	return 0;
+}
+
+DEFINE_SHOW_ATTRIBUTE(rk_rga_debug_events);
+
 static int rk_rga_debugfs_atomic64_get(void *data, u64 *val)
 {
 	*val = atomic64_read(data);
@@ -94,70 +139,123 @@ static int rk_rga_debugfs_atomic64_get(void *data, u64 *val)
 DEFINE_DEBUGFS_ATTRIBUTE(rk_rga_debugfs_atomic64_fops,
 			 rk_rga_debugfs_atomic64_get, NULL, "%llu\n");
 
-void rk_rga_debugfs_create_atomic64(const char *name, atomic64_t *value)
-{
-	debugfs_create_file(name, 0444, rk_rga.debugfs_root, value,
-			    &rk_rga_debugfs_atomic64_fops);
+struct rk_rga_debugfs_counter {
+	const char *name;
+	size_t offset;		/* in struct rk_rga_stats */
+	bool is_64bit;		/* atomic64_t, else atomic_t */
+};
+
+#define RK_RGA_COUNTER_AS(_name, _field) {				\
+	.name = _name,							\
+	.offset = offsetof(struct rk_rga_stats, _field),		\
+	.is_64bit = sizeof_field(struct rk_rga_stats, _field) ==	\
+		    sizeof(atomic64_t),					\
 }
+#define RK_RGA_COUNTER(_field)	RK_RGA_COUNTER_AS(#_field, _field)
+/* The cores in the order of hw->index. */
+#define RK_RGA_CORE_COUNTERS(_prefix, _suffix, _field)			\
+	RK_RGA_COUNTER_AS(_prefix "_rga3_core0" _suffix, _field[0]),	\
+	RK_RGA_COUNTER_AS(_prefix "_rga3_core1" _suffix, _field[1]),	\
+	RK_RGA_COUNTER_AS(_prefix "_rga2_core0" _suffix, _field[2]),	\
+	RK_RGA_COUNTER_AS(_prefix "_rga2_core1" _suffix, _field[3])
 
-void rk_rga_count_core_ns(atomic64_t counters[RK_RGA_CORE_COUNTER_COUNT],
-			  const struct rk_rga_hw *hw, u64 value,
-			  bool max)
+static const struct rk_rga_debugfs_counter rk_rga_debugfs_counters[] = {
+	RK_RGA_COUNTER(ioctl_count),
+	RK_RGA_COUNTER(import_count),
+	RK_RGA_COUNTER(prepared_job_count),
+	RK_RGA_COUNTER(release_fence_count),
+	RK_RGA_COUNTER(completed_job_count),
+	RK_RGA_COUNTER(scheduled_job_count),
+	RK_RGA_CORE_COUNTERS("scheduled", "_count", scheduled_core_count),
+	RK_RGA_COUNTER(dispatched_job_count),
+	RK_RGA_CORE_COUNTERS("dispatched", "_count", dispatched_core_count),
+	RK_RGA_COUNTER(started_job_count),
+	RK_RGA_CORE_COUNTERS("started", "_count", started_core_count),
+	RK_RGA_COUNTER(hw_total_ns),
+	RK_RGA_CORE_COUNTERS("hw_total_ns", "", hw_total_core_ns),
+	RK_RGA_COUNTER(hw_max_ns),
+	RK_RGA_CORE_COUNTERS("hw_max_ns", "", hw_max_core_ns),
+	RK_RGA_COUNTER(cmd_alloc_count),
+	RK_RGA_COUNTER(power_cycle_count),
+	RK_RGA_COUNTER(irq_count),
+	RK_RGA_COUNTER(irq_thread_count),
+	RK_RGA_COUNTER(irq_error_count),
+	RK_RGA_COUNTER(irq_spurious_count),
+	RK_RGA_COUNTER(misaligned_base_reject_count),
+	RK_RGA_COUNTER(rga2_mmu_sink_hit_count),
+	RK_RGA_COUNTER(rga2_config_error_count),
+	RK_RGA_COUNTER(rga2_last_config_intr),
+	RK_RGA_COUNTER(rga2_last_parse_status),
+	RK_RGA_COUNTER(timeout_count),
+	RK_RGA_COUNTER(iommu_fault_count),
+	RK_RGA_COUNTER(iommu_refresh_count),
+	RK_RGA_COUNTER(recovery_failure_count),
+	RK_RGA_COUNTER(dmabuf_rga2_map_failure_count),
+	RK_RGA_COUNTER(dmabuf_rga2_reroute_count),
+	RK_RGA_COUNTER(userptr_rga2_map_attempt_count),
+	RK_RGA_COUNTER(userptr_rga2_map_failure_count),
+	RK_RGA_COUNTER(userptr_rga2_mmu_mapping_count),
+	RK_RGA_COUNTER(userptr_rga2_mmu_prepare_failure_count),
+	RK_RGA_COUNTER(shadow_head_active_count),
+	RK_RGA_COUNTER(shadow_tail_active_count),
+	RK_RGA_COUNTER(shadow_setup_failure_count),
+	RK_RGA_COUNTER(shadow_copy_to_bytes),
+	RK_RGA_COUNTER(shadow_copy_from_bytes),
+	RK_RGA_COUNTER(unsupported_count),
+};
+
+static void rk_rga_debugfs_create_counters(struct rk_rga_service *rga)
 {
-	if (max)
-		rk_rga_atomic64_max(&counters[hw->index], value);
-	else
-		atomic64_add(value, &counters[hw->index]);
-}
+	const struct rk_rga_debugfs_counter *counter;
 
-void
-rk_rga_debugfs_create_core_counts(const char *prefix,
-				  atomic_t counters[RK_RGA_CORE_COUNTER_COUNT])
-{
-	static const char * const core_names[RK_RGA_CORE_COUNTER_COUNT] = {
-		"rga3_core0",
-		"rga3_core1",
-		"rga2_core0",
-		"rga2_core1",
-	};
-	char name[48];
+	for (u32 i = 0; i < ARRAY_SIZE(rk_rga_debugfs_counters); i++) {
+		void *value;
 
-	for (u32 i = 0; i < ARRAY_SIZE(core_names); i++) {
-		snprintf(name, sizeof(name), "%s_%s_count", prefix,
-			 core_names[i]);
-		debugfs_create_atomic_t(name, 0444, rk_rga.debugfs_root,
-					&counters[i]);
+		counter = &rk_rga_debugfs_counters[i];
+		value = (void *)&rga->stats + counter->offset;
+		if (counter->is_64bit)
+			debugfs_create_file(counter->name, 0444,
+					    rga->debugfs_root, value,
+					    &rk_rga_debugfs_atomic64_fops);
+		else
+			debugfs_create_atomic_t(counter->name, 0444,
+						rga->debugfs_root, value);
 	}
 }
 
-void
-rk_rga_debugfs_create_core_times(const char *prefix,
-				 atomic64_t counters[RK_RGA_CORE_COUNTER_COUNT])
+static void rk_rga_debugfs_create_route_b(struct rk_rga_service *rga)
 {
-	static const char * const core_names[RK_RGA_CORE_COUNTER_COUNT] = {
-		"rga3_core0",
-		"rga3_core1",
-		"rga2_core0",
-		"rga2_core1",
-	};
-	char name[48];
+	struct dentry *dir = debugfs_create_dir("route_b", rga->debugfs_root);
 
-	for (u32 i = 0; i < ARRAY_SIZE(core_names); i++) {
-		snprintf(name, sizeof(name), "%s_%s", prefix,
-			 core_names[i]);
-		rk_rga_debugfs_create_atomic64(name, &counters[i]);
-	}
-}
-
-void rk_rga_debugfs_create_route_b(void)
-{
-	struct dentry *dir;
-
-	dir = debugfs_create_dir("route_b", rk_rga.debugfs_root);
 	debugfs_create_atomic_t("attempt", 0444, dir,
-				&rk_rga.route_b_attempt_count);
-	debugfs_create_atomic_t("ok", 0444, dir, &rk_rga.route_b_ok_count);
+				&rga->stats.route_b_attempt_count);
+	debugfs_create_atomic_t("ok", 0444, dir, &rga->stats.route_b_ok_count);
 	debugfs_create_atomic_t("active", 0444, dir,
-				&rk_rga.route_b_active_count);
-	debugfs_create_bool("force_remap", 0600, dir, &rk_rga.route_b_force_remap);
+				&rga->stats.route_b_active_count);
+	debugfs_create_bool("force_remap", 0600, dir,
+			    &rga->route_b_force_remap);
+}
+
+void rk_rga_debugfs_init(struct rk_rga_service *rga)
+{
+	/* The driver works without the ring: rk_rga_debug_record() checks. */
+	rga->debug_events = kcalloc(RK_RGA_DEBUG_EVENT_COUNT,
+				    sizeof(*rga->debug_events), GFP_KERNEL);
+
+	rga->debugfs_root = debugfs_create_dir("rk_rga_rewrite", NULL);
+	debugfs_create_file("events", 0444, rga->debugfs_root, rga,
+			    &rk_rga_debug_events_fops);
+	debugfs_create_u32("trace_mask", 0644, rga->debugfs_root,
+			   &rga->debug_trace_mask);
+	debugfs_create_u32("hw_count", 0444, rga->debugfs_root, &rga->hw_count);
+	rk_rga_debugfs_create_counters(rga);
+	rk_rga_debugfs_create_route_b(rga);
+}
+
+/* Nothing may record an event any more. */
+void rk_rga_debugfs_exit(struct rk_rga_service *rga)
+{
+	debugfs_remove_recursive(rga->debugfs_root);
+	kfree(rga->debug_events);
+	rga->debug_events = NULL;
 }

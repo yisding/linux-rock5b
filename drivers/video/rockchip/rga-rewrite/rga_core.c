@@ -54,7 +54,7 @@ int rk_rga_hw_power_on_internal(struct rk_rga_hw *hw, bool count_cycle)
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
 	if (count_cycle)
-		atomic_inc(&hw->rga->power_cycle_count);
+		atomic_inc(&hw->rga->stats.power_cycle_count);
 
 	return 0;
 }
@@ -168,7 +168,7 @@ VISIBLE_IF_KUNIT int rk_rga_hw_refresh_iommu(struct rk_rga_hw *hw)
 	ret = rockchip_iommu_restore(hw->dev);
 	if (ret)
 		return ret;
-	atomic_inc(&hw->rga->iommu_refresh_count);
+	atomic_inc(&hw->rga->stats.iommu_refresh_count);
 
 	return 0;
 }
@@ -188,7 +188,7 @@ void rk_rga_hw_mark_recovery_failed(struct rk_rga_hw *hw, int error)
 	if (!newly_failed)
 		return;
 
-	atomic_inc(&hw->rga->recovery_failure_count);
+	atomic_inc(&hw->rga->stats.recovery_failure_count);
 	dev_err(hw->dev,
 		"%s core %d quarantined after recovery reset failure: %d\n",
 		hw->engine->name, hw->index, error);

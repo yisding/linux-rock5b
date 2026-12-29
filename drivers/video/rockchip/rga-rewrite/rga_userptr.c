@@ -110,9 +110,9 @@ static void rk_rga_userptr_view_release(struct rk_rga_userptr_view *view)
 			__free_page(view->shadows[i].before);
 	}
 	if (view->shadow_head)
-		atomic_dec(&view->rga->shadow_head_active_count);
+		atomic_dec(&view->rga->stats.shadow_head_active_count);
 	if (view->shadow_tail)
-		atomic_dec(&view->rga->shadow_tail_active_count);
+		atomic_dec(&view->rga->stats.shadow_tail_active_count);
 	kvfree(view->pages);
 	kfree(view);
 }
@@ -183,9 +183,9 @@ static int rk_rga_userptr_view_create(struct rk_rga_import *import,
 	view->shadow_head = layout.head;
 	view->shadow_tail = layout.tail;
 	if (view->shadow_head)
-		atomic_inc(&view->rga->shadow_head_active_count);
+		atomic_inc(&view->rga->stats.shadow_head_active_count);
 	if (view->shadow_tail)
-		atomic_inc(&view->rga->shadow_tail_active_count);
+		atomic_inc(&view->rga->stats.shadow_tail_active_count);
 	*view_out = view;
 
 	return 0;
@@ -193,7 +193,7 @@ static int rk_rga_userptr_view_create(struct rk_rga_import *import,
 err_release:
 	rk_rga_userptr_view_release(view);
 err_count:
-	atomic_inc(&import->rga->shadow_setup_failure_count);
+	atomic_inc(&import->rga->stats.shadow_setup_failure_count);
 	return ret;
 }
 
@@ -208,7 +208,8 @@ VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_fill(struct rk_rga_userptr_view *vie
 			memcpy_page(shadow->before, shadow->offset,
 				    shadow->shadow, shadow->offset,
 				    shadow->length);
-		atomic64_add(shadow->length, &view->rga->shadow_copy_to_bytes);
+		atomic64_add(shadow->length,
+			     &view->rga->stats.shadow_copy_to_bytes);
 	}
 }
 
@@ -233,7 +234,8 @@ VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_drain(struct rk_rga_userptr_view *vi
 		kunmap_local(before);
 		kunmap_local(copy);
 		kunmap_local(original);
-		atomic64_add(shadow->length, &view->rga->shadow_copy_from_bytes);
+		atomic64_add(shadow->length,
+			     &view->rga->stats.shadow_copy_from_bytes);
 	}
 }
 
@@ -468,14 +470,14 @@ int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 	if (ret && ret != -EOPNOTSUPP && ret != -EOVERFLOW)
 		goto err_free_table;
 
-	atomic_inc(&import->rga->route_b_attempt_count);
+	atomic_inc(&import->rga->stats.route_b_attempt_count);
 	ret = rk_rga_map_userptr_sgt_iommu(import, dev, dma_dir, sgt, iova_out,
 					   domain_out, iova_size_out);
 	if (ret)
 		goto err_free_table;
 
-	atomic_inc(&import->rga->route_b_ok_count);
-	atomic_inc(&import->rga->route_b_active_count);
+	atomic_inc(&import->rga->stats.route_b_ok_count);
+	atomic_inc(&import->rga->stats.route_b_active_count);
 
 	*sgt_out = sgt;
 	*view_out = view;

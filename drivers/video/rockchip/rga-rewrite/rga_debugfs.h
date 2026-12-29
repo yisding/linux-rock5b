@@ -58,24 +58,65 @@ struct rk_rga_debug_event {
 	char hw_name[20];
 };
 
-const char *rk_rga_debug_event_name(enum rk_rga_debug_event_type type);
+/*
+ * What the driver did since it was loaded, one debugfs file each (see
+ * rga_debugfs.c).  Nothing in the driver decides anything by these.  An array
+ * has one entry per core, by hw->index.
+ */
+struct rk_rga_stats {
+	atomic_t ioctl_count;
+	atomic_t import_count;
+	atomic_t prepared_job_count;
+	atomic_t release_fence_count;
+	atomic_t completed_job_count;
+	atomic_t scheduled_job_count;
+	atomic_t scheduled_core_count[RK_RGA_CORE_COUNTER_COUNT];
+	atomic_t dispatched_job_count;
+	atomic_t dispatched_core_count[RK_RGA_CORE_COUNTER_COUNT];
+	atomic_t started_job_count;
+	atomic_t started_core_count[RK_RGA_CORE_COUNTER_COUNT];
+	atomic64_t hw_total_ns;
+	atomic64_t hw_max_ns;
+	atomic64_t hw_total_core_ns[RK_RGA_CORE_COUNTER_COUNT];
+	atomic64_t hw_max_core_ns[RK_RGA_CORE_COUNTER_COUNT];
+	atomic_t cmd_alloc_count;
+	atomic_t power_cycle_count;
+	atomic_t irq_count;
+	atomic_t irq_thread_count;
+	atomic_t irq_error_count;
+	atomic_t irq_spurious_count;
+	atomic_t rga2_config_error_count;
+	atomic_t rga2_mmu_sink_hit_count;
+	atomic_t misaligned_base_reject_count;
+	atomic_t rga2_last_config_intr;
+	atomic_t rga2_last_parse_status;
+	atomic_t timeout_count;
+	atomic_t iommu_fault_count;
+	atomic_t iommu_refresh_count;
+	atomic_t recovery_failure_count;
+	atomic_t unsupported_count;
+	atomic_t route_b_attempt_count;
+	atomic_t route_b_ok_count;
+	atomic_t route_b_active_count;
+	atomic_t dmabuf_rga2_map_failure_count;
+	atomic_t dmabuf_rga2_reroute_count;
+	atomic_t userptr_rga2_map_attempt_count;
+	atomic_t userptr_rga2_map_failure_count;
+	atomic_t userptr_rga2_mmu_mapping_count;
+	atomic_t userptr_rga2_mmu_prepare_failure_count;
+	atomic_t shadow_head_active_count;
+	atomic_t shadow_tail_active_count;
+	atomic_t shadow_setup_failure_count;
+	atomic64_t shadow_copy_to_bytes;
+	atomic64_t shadow_copy_from_bytes;
+};
+
 void rk_rga_debug_record(struct rk_rga_service *rga,
 			 enum rk_rga_debug_event_type type,
 			 struct rk_rga_job *job, u32 task_index,
 			 int result, int rga3_result, int rga2_result);
-void rk_rga_count_core(atomic_t counters[RK_RGA_CORE_COUNTER_COUNT],
-		       const struct rk_rga_hw *hw);
 void rk_rga_atomic64_max(atomic64_t *counter, u64 value);
-void rk_rga_debugfs_create_atomic64(const char *name, atomic64_t *value);
-void rk_rga_count_core_ns(atomic64_t counters[RK_RGA_CORE_COUNTER_COUNT],
-			  const struct rk_rga_hw *hw, u64 value,
-			  bool max);
-void
-rk_rga_debugfs_create_core_counts(const char *prefix,
-				  atomic_t counters[RK_RGA_CORE_COUNTER_COUNT]);
-void
-rk_rga_debugfs_create_core_times(const char *prefix,
-				 atomic64_t counters[RK_RGA_CORE_COUNTER_COUNT]);
-void rk_rga_debugfs_create_route_b(void);
+void rk_rga_debugfs_init(struct rk_rga_service *rga);
+void rk_rga_debugfs_exit(struct rk_rga_service *rga);
 
 #endif /* __RGA_DEBUGFS_H__ */

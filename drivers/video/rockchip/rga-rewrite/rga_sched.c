@@ -235,8 +235,8 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 			continue;
 		}
 
-		atomic_inc(&rga->dispatched_job_count);
-		rk_rga_count_core(rga->dispatched_core_count, hw);
+		atomic_inc(&rga->stats.dispatched_job_count);
+		atomic_inc(&rga->stats.dispatched_core_count[hw->index]);
 		ret = rk_rga_backend_start(hw, job);
 		if (!ret) {
 			mutex_unlock(&hw->run_lock);
@@ -273,7 +273,7 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 							    RK_RGA_DEBUG_JOB_REROUTE,
 							    job, job->current_task,
 							    ret, 0, ret);
-					atomic_inc(&rga->dmabuf_rga2_reroute_count);
+					atomic_inc(&rga->stats.dmabuf_rga2_reroute_count);
 					rk_rga_job_release_hw(job);
 					replace_ret = rk_rga_job_replace_exec(
 						job, job->current_task);
@@ -396,8 +396,8 @@ VISIBLE_IF_KUNIT int rk_rga_job_queue_on_hw(struct rk_rga_job *job, struct rk_rg
 	 */
 	refcount_inc(&hw->refs);
 	rk_rga_hw_enqueue_job_locked(hw, job);
-	atomic_inc(&hw->rga->scheduled_job_count);
-	rk_rga_count_core(hw->rga->scheduled_core_count, hw);
+	atomic_inc(&hw->rga->stats.scheduled_job_count);
+	atomic_inc(&hw->rga->stats.scheduled_core_count[hw->index]);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
 	rk_rga_hw_dispatch(hw);

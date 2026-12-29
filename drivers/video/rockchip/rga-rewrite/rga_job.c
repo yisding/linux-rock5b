@@ -374,7 +374,7 @@ void rk_rga_job_complete(struct rk_rga_job *job, int result)
 	rk_rga_fence_signal(job->release_fence, result);
 	wake_up_all(&job->wait);
 	if (rga)
-		atomic_inc(&rga->completed_job_count);
+		atomic_inc(&rga->stats.completed_job_count);
 	if (hw)
 		rk_rga_hw_put(hw);
 	rk_rga_job_unlink_session(job);
@@ -467,7 +467,7 @@ int rk_rga_job_submit(struct rk_rga_session *session,
 	int fd = -1;
 	int ret;
 
-	atomic_inc(&job->rga->prepared_job_count);
+	atomic_inc(&job->rga->stats.prepared_job_count);
 	ret = rk_rga_job_prepare_release_fence(job);
 	if (ret)
 		return ret;
@@ -480,7 +480,7 @@ int rk_rga_job_submit(struct rk_rga_session *session,
 	if (!ret) {
 		ret = rk_rga_job_validate_tasks(job);
 		if (ret == -EOPNOTSUPP)
-			atomic_inc(&job->rga->unsupported_count);
+			atomic_inc(&job->rga->stats.unsupported_count);
 		/* A blocked job is refused below, by way of its fence. */
 		if (acquire_pending)
 			ret = 0;

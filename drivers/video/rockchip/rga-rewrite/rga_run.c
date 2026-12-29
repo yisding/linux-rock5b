@@ -266,10 +266,9 @@ static void rk_rga_task_exec_note_hw_done(struct rk_rga_task_exec *exec)
 	job->total_hw_elapsed_ns += elapsed;
 	if (!rga)
 		return;
-	rk_rga_count_core_ns(rga->hw_total_core_ns, exec->hw, elapsed,
-			     false);
-	rk_rga_count_core_ns(rga->hw_max_core_ns, exec->hw, elapsed,
-			     true);
+	atomic64_add(elapsed, &rga->stats.hw_total_core_ns[exec->hw->index]);
+	rk_rga_atomic64_max(&rga->stats.hw_max_core_ns[exec->hw->index],
+			    elapsed);
 }
 
 void rk_rga_job_record_hw_stats(struct rk_rga_job *job)
@@ -281,8 +280,8 @@ void rk_rga_job_record_hw_stats(struct rk_rga_job *job)
 		return;
 
 	if (rga) {
-		atomic64_add(elapsed, &rga->hw_total_ns);
-		rk_rga_atomic64_max(&rga->hw_max_ns, elapsed);
+		atomic64_add(elapsed, &rga->stats.hw_total_ns);
+		rk_rga_atomic64_max(&rga->stats.hw_max_ns, elapsed);
 	}
 	job->total_hw_elapsed_ns = 0;
 }
@@ -392,7 +391,7 @@ static int rk_rga_task_exec_alloc_cmd(struct rk_rga_task_exec *exec,
 	}
 
 	if (job->rga)
-		atomic_inc(&job->rga->cmd_alloc_count);
+		atomic_inc(&job->rga->stats.cmd_alloc_count);
 
 	return 0;
 }
@@ -512,7 +511,7 @@ VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw,
 	if (!exec) {
 		/* It belongs to nothing that still runs. */
 		engine->clear_irq(hw);
-		atomic_inc(&hw->rga->irq_spurious_count);
+		atomic_inc(&hw->rga->stats.irq_spurious_count);
 		return IRQ_HANDLED;
 	}
 	if (!irq.done && !irq.error) {
@@ -530,7 +529,7 @@ VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw,
 	if (!exec->irq.error) {
 		exec->irq = irq;
 		if (irq.error)
-			atomic_inc(&hw->rga->irq_error_count);
+			atomic_inc(&hw->rga->stats.irq_error_count);
 	}
 
 	return IRQ_WAKE_THREAD;
@@ -610,8 +609,8 @@ VISIBLE_IF_KUNIT int rk_rga_task_exec_go(struct rk_rga_hw *hw,
 	/* Last, so that only what this run raises can end it. */
 	rk_rga_task_exec_forget_irq(hw, exec);
 	engine->start(hw, exec);
-	atomic_inc(&hw->rga->started_job_count);
-	rk_rga_count_core(hw->rga->started_core_count, hw);
+	atomic_inc(&hw->rga->stats.started_job_count);
+	atomic_inc(&hw->rga->stats.started_core_count[hw->index]);
 
 	return 0;
 
@@ -704,7 +703,7 @@ irqreturn_t rk_rga_irq_handler(int irq, void *data)
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
 	if (ret == IRQ_WAKE_THREAD)
-		atomic_inc(&hw->rga->irq_count);
+		atomic_inc(&hw->rga->stats.irq_count);
 
 	return ret;
 }
@@ -769,7 +768,7 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 	int reset_ret = 0;
 	int result;
 
-	atomic_inc(&hw->rga->irq_thread_count);
+	atomic_inc(&hw->rga->stats.irq_thread_count);
 	if (!rk_rga_hw_take_irq_ref(hw, &trigger))
 		return IRQ_HANDLED;
 	mutex_lock(&hw->run_lock);
@@ -950,7 +949,7 @@ rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
 		result = -EIO;
 		dev_err(hw->dev, "job failed on IOMMU fault\n");
 	} else {
-		atomic_inc(&hw->rga->timeout_count);
+		atomic_inc(&hw->rga->stats.timeout_count);
 		/*
 		 * If the blit finished while the watchdog held the IRQ line
 		 * masked, the latched completion was never delivered.  Report

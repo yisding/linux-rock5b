@@ -93,6 +93,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 				 dma_addr_t *iova)
 {
 	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	struct rk_rga_stats *stats = &job->rga->stats;
 	struct rk_rga_extent *dmabuf_extents = NULL;
 	struct dma_buf_attachment *attach;
 	struct rk_rga_job_mapping *mappings;
@@ -138,7 +139,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		bool rga2_mmu;
 
 		if (hw->engine->scattered)
-			atomic_inc(&job->rga->userptr_rga2_map_attempt_count);
+			atomic_inc(&stats->userptr_rga2_map_attempt_count);
 		ret = rk_rga_map_userptr_sgt(import, dev, dma_dir, &sgt,
 					     &view,
 					     &mapped_iova, &domain,
@@ -149,13 +150,13 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 			if (hw->engine->scattered) {
 				if (ret == -EIO)
 					rk_rga_job_exclude_rga2(job);
-				atomic_inc(&job->rga->userptr_rga2_map_failure_count);
+				atomic_inc(&stats->userptr_rga2_map_failure_count);
 			}
 			rk_rga_hw_put(hw);
 			return ret;
 		}
 		if (hw->engine->scattered && rga2_mmu)
-			atomic_inc(&job->rga->userptr_rga2_mmu_mapping_count);
+			atomic_inc(&stats->userptr_rga2_mmu_mapping_count);
 
 		exec->mappings[exec->mapping_count] = (struct rk_rga_job_mapping) {
 			.import = import,
@@ -189,7 +190,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		ret = PTR_ERR(sgt);
 		if (hw->engine->scattered && ret == -EIO) {
 			rk_rga_job_exclude_rga2(job);
-			atomic_inc(&job->rga->dmabuf_rga2_map_failure_count);
+			atomic_inc(&stats->dmabuf_rga2_map_failure_count);
 		}
 		dma_buf_detach(import->dmabuf, attach);
 		rk_rga_hw_put(hw);
@@ -300,7 +301,7 @@ static int rk_rga_check_mapped_base(struct rk_rga_job *job,
 {
 	if (IS_ALIGNED(iova, hw->engine->base_align))
 		return 0;
-	atomic_inc(&job->rga->misaligned_base_reject_count);
+	atomic_inc(&job->rga->stats.misaligned_base_reject_count);
 	return -EINVAL;
 }
 
@@ -402,7 +403,7 @@ map_image:
 	/* The plane addresses are final here, RGA2 MMU offsets included. */
 	ret = engine->check_bases(img, channel == RK_RGA2_MMU_DST);
 	if (ret)
-		atomic_inc(&job->rga->misaligned_base_reject_count);
+		atomic_inc(&job->rga->stats.misaligned_base_reject_count);
 
 	return ret;
 }

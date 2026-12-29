@@ -78,7 +78,7 @@ static int rk_rga_iommu_fault_handler(struct iommu_domain *domain,
 	struct rk_rga_hw *match = NULL;
 	unsigned long flags;
 
-	atomic_inc(&rga->iommu_fault_count);
+	atomic_inc(&rga->stats.iommu_fault_count);
 
 	spin_lock_irqsave(&rga->fault_lock, flags);
 	match = rk_rga_iommu_find_fault_hw(&rga->fault_hws, domain,
@@ -581,78 +581,17 @@ static struct platform_driver rk_rga_platform_driver = {
 	},
 };
 
-static int rk_rga_debug_events_show(struct seq_file *sf, void *unused)
-{
-	struct rk_rga_service *rga = sf->private;
-	struct rk_rga_debug_event *snapshot;
-	unsigned long flags;
-	u32 count;
-	u32 head;
-	u32 i;
-
-	if (!rga->debug_events)
-		return 0;
-
-	/*
-	 * Copy under the lock and format outside it: the ring is written from
-	 * hard-IRQ context, and seq_printf() into a userspace-sized buffer is
-	 * not something to do with a raw spinlock held.
-	 */
-	snapshot = kcalloc(RK_RGA_DEBUG_EVENT_COUNT, sizeof(*snapshot),
-			   GFP_KERNEL);
-	if (!snapshot)
-		return -ENOMEM;
-
-	raw_spin_lock_irqsave(&rga->debug_lock, flags);
-	count = rga->debug_event_count;
-	head = rga->debug_event_head;
-	memcpy(snapshot, rga->debug_events,
-	       RK_RGA_DEBUG_EVENT_COUNT * sizeof(*snapshot));
-	raw_spin_unlock_irqrestore(&rga->debug_lock, flags);
-
-	seq_puts(sf,
-		 "seq\ttime_ns\tevent\tresult\trga3\trga2\ttask\trender\tjob\tsession\thw\n");
-	for (i = 0; i < count; i++) {
-		u32 idx = (head + RK_RGA_DEBUG_EVENT_COUNT - count + i) %
-			  RK_RGA_DEBUG_EVENT_COUNT;
-		struct rk_rga_debug_event *e = &snapshot[idx];
-
-		seq_printf(sf,
-			   "%llu\t%llu\t%s\t%d\t%d\t%d\t%u\t%u\t%p\t%p\t%s\n",
-			   e->seq, e->timestamp_ns,
-			   rk_rga_debug_event_name(e->type), e->result,
-			   e->rga3_result, e->rga2_result, e->task_index,
-			   e->render_mode, e->job, e->session,
-			   e->hw_name[0] ? e->hw_name : "-");
-	}
-	kfree(snapshot);
-
-	return 0;
-}
-
-DEFINE_SHOW_ATTRIBUTE(rk_rga_debug_events);
-
-static int rk_rga_runtime_register(void)
+static int __init rk_rga_init(void)
 {
 	int ret;
 
 	rk_rga_service_state_init(&rk_rga);
-
-	/*
-	 * Allocated before the platform driver so a core probing immediately
-	 * can already record. A failure here is not fatal: rk_rga_debug_record()
-	 * tolerates a NULL ring and the driver simply runs without rejection
-	 * diagnostics.
-	 */
-	rk_rga.debug_events = kcalloc(RK_RGA_DEBUG_EVENT_COUNT,
-				      sizeof(*rk_rga.debug_events), GFP_KERNEL);
+	/* Before the platform driver, so that a probe can already record. */
+	rk_rga_debugfs_init(&rk_rga);
 
 	ret = platform_driver_register(&rk_rga_platform_driver);
-	if (ret) {
-		kfree(rk_rga.debug_events);
-		rk_rga.debug_events = NULL;
-		return ret;
-	}
+	if (ret)
+		goto err_debugfs;
 
 	rk_rga.miscdev.minor = MISC_DYNAMIC_MINOR;
 	rk_rga.miscdev.name = "rga";
@@ -660,154 +599,27 @@ static int rk_rga_runtime_register(void)
 
 	ret = misc_register(&rk_rga.miscdev);
 	if (ret)
-		goto err_unregister_platform;
-
-	rk_rga.debugfs_root = debugfs_create_dir("rk_rga_rewrite", NULL);
-	debugfs_create_file("events", 0444, rk_rga.debugfs_root, &rk_rga,
-			    &rk_rga_debug_events_fops);
-	debugfs_create_u32("trace_mask", 0644, rk_rga.debugfs_root,
-			   &rk_rga.debug_trace_mask);
-	debugfs_create_u32("hw_count", 0444, rk_rga.debugfs_root,
-			   &rk_rga.hw_count);
-	debugfs_create_atomic_t("ioctl_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.ioctl_count);
-	debugfs_create_atomic_t("import_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.import_count);
-	debugfs_create_atomic_t("prepared_job_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.prepared_job_count);
-	debugfs_create_atomic_t("release_fence_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.release_fence_count);
-	debugfs_create_atomic_t("completed_job_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.completed_job_count);
-	debugfs_create_atomic_t("scheduled_job_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.scheduled_job_count);
-	rk_rga_debugfs_create_core_counts("scheduled",
-					  rk_rga.scheduled_core_count);
-	debugfs_create_atomic_t("dispatched_job_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.dispatched_job_count);
-	rk_rga_debugfs_create_core_counts("dispatched",
-					  rk_rga.dispatched_core_count);
-	debugfs_create_atomic_t("started_job_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.started_job_count);
-	rk_rga_debugfs_create_core_counts("started",
-					  rk_rga.started_core_count);
-	rk_rga_debugfs_create_atomic64("hw_total_ns", &rk_rga.hw_total_ns);
-	rk_rga_debugfs_create_atomic64("hw_max_ns", &rk_rga.hw_max_ns);
-	rk_rga_debugfs_create_core_times("hw_total_ns",
-					 rk_rga.hw_total_core_ns);
-	rk_rga_debugfs_create_core_times("hw_max_ns",
-					 rk_rga.hw_max_core_ns);
-	debugfs_create_atomic_t("cmd_alloc_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.cmd_alloc_count);
-	debugfs_create_atomic_t("power_cycle_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.power_cycle_count);
-	debugfs_create_atomic_t("irq_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.irq_count);
-	debugfs_create_atomic_t("irq_thread_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.irq_thread_count);
-	debugfs_create_atomic_t("irq_error_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.irq_error_count);
-	debugfs_create_atomic_t("irq_spurious_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.irq_spurious_count);
-	debugfs_create_atomic_t("misaligned_base_reject_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.misaligned_base_reject_count);
-	debugfs_create_atomic_t("rga2_mmu_sink_hit_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.rga2_mmu_sink_hit_count);
-	debugfs_create_atomic_t("rga2_config_error_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.rga2_config_error_count);
-	debugfs_create_atomic_t("rga2_last_config_intr", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.rga2_last_config_intr);
-	debugfs_create_atomic_t("rga2_last_parse_status", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.rga2_last_parse_status);
-	debugfs_create_atomic_t("timeout_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.timeout_count);
-	debugfs_create_atomic_t("iommu_fault_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.iommu_fault_count);
-	debugfs_create_atomic_t("iommu_refresh_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.iommu_refresh_count);
-	debugfs_create_atomic_t("recovery_failure_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.recovery_failure_count);
-	rk_rga_debugfs_create_route_b();
-	debugfs_create_atomic_t("dmabuf_rga2_map_failure_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.dmabuf_rga2_map_failure_count);
-	debugfs_create_atomic_t("dmabuf_rga2_reroute_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.dmabuf_rga2_reroute_count);
-	debugfs_create_atomic_t("userptr_rga2_map_attempt_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.userptr_rga2_map_attempt_count);
-	debugfs_create_atomic_t("userptr_rga2_map_failure_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.userptr_rga2_map_failure_count);
-	debugfs_create_atomic_t("userptr_rga2_mmu_mapping_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.userptr_rga2_mmu_mapping_count);
-	debugfs_create_atomic_t("userptr_rga2_mmu_prepare_failure_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.userptr_rga2_mmu_prepare_failure_count);
-	debugfs_create_atomic_t("shadow_head_active_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.shadow_head_active_count);
-	debugfs_create_atomic_t("shadow_tail_active_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.shadow_tail_active_count);
-	debugfs_create_atomic_t("shadow_setup_failure_count", 0444,
-				rk_rga.debugfs_root,
-				&rk_rga.shadow_setup_failure_count);
-	rk_rga_debugfs_create_atomic64("shadow_copy_to_bytes",
-				       &rk_rga.shadow_copy_to_bytes);
-	rk_rga_debugfs_create_atomic64("shadow_copy_from_bytes",
-				       &rk_rga.shadow_copy_from_bytes);
-	debugfs_create_atomic_t("unsupported_count", 0444, rk_rga.debugfs_root,
-				&rk_rga.unsupported_count);
+		goto err_platform;
 
 	pr_info("registered /dev/rga (%s), hw_count=%u\n",
 		RK_RGA_REWRITE_VERSION, rk_rga.hw_count);
 
 	return 0;
 
-err_unregister_platform:
+err_platform:
 	platform_driver_unregister(&rk_rga_platform_driver);
-	kfree(rk_rga.debug_events);
-	rk_rga.debug_events = NULL;
+err_debugfs:
+	rk_rga_debugfs_exit(&rk_rga);
+
 	return ret;
-}
-
-static void rk_rga_runtime_unregister(void)
-{
-	debugfs_remove_recursive(rk_rga.debugfs_root);
-	misc_deregister(&rk_rga.miscdev);
-	platform_driver_unregister(&rk_rga_platform_driver);
-	/* After the driver is gone nothing can reach the ring. */
-	kfree(rk_rga.debug_events);
-	rk_rga.debug_events = NULL;
-}
-
-static int __init rk_rga_init(void)
-{
-	return rk_rga_runtime_register();
 }
 
 static void __exit rk_rga_exit(void)
 {
-	rk_rga_runtime_unregister();
+	misc_deregister(&rk_rga.miscdev);
+	platform_driver_unregister(&rk_rga_platform_driver);
+	/* Last: until here a job could still record an event. */
+	rk_rga_debugfs_exit(&rk_rga);
 }
 
 module_init(rk_rga_init);

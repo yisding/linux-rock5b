@@ -88,7 +88,7 @@ static void rk_rga_userptr_shadow_copy_kunit(struct kunit *test)
 
 	rk_rga_userptr_shadow_fill(&view);
 	KUNIT_EXPECT_EQ(test,
-			atomic64_read(&view.rga->shadow_copy_to_bytes), 31LL);
+			atomic64_read(&view.rga->stats.shadow_copy_to_bytes), 31LL);
 	copy = kmap_local_page(shadow->shadow);
 	KUNIT_EXPECT_EQ(test, copy[16], (u8)0x5a);
 	KUNIT_EXPECT_EQ(test, copy[17], (u8)0xa5);
@@ -103,7 +103,7 @@ static void rk_rga_userptr_shadow_copy_kunit(struct kunit *test)
 
 	rk_rga_userptr_shadow_drain(&view);
 	KUNIT_EXPECT_EQ(test,
-			atomic64_read(&view.rga->shadow_copy_from_bytes),
+			atomic64_read(&view.rga->stats.shadow_copy_from_bytes),
 			31LL);
 	original = kmap_local_page(shadow->original);
 	KUNIT_EXPECT_EQ(test, original[16], (u8)0xa5);
