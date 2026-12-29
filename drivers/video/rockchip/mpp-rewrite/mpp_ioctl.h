@@ -23,19 +23,30 @@ struct rk_mpp_codec_info_elem {
 	__u64 data;
 };
 
+/**
+ * struct rk_mpp_batch_state - what one ioctl collects before it submits it
+ * @jobs: the jobs, in the order of their first message
+ * @cur_job: the job that takes the next message; NULL to start a new one
+ * @session: the session that takes it
+ * @held_fd: keeps @session open if MPP_CMD_SET_SESSION_FD chose it
+ * @skip_group: MPP_CMD_SET_SESSION_FD chose no session: the messages up to the
+ *		next one are ignored
+ * @restart_unsafe: a command has acted that must not run twice
+ */
 struct rk_mpp_batch_state {
 	struct list_head jobs;
 	struct rk_mpp_job *cur_job;
-	u32 req_cnt;
+	struct rk_mpp_session *session;
+	struct fd held_fd;
 	bool skip_group;
-	bool restart_unsafe; /* a collected command must not run twice */
+	bool restart_unsafe;
 };
 
 /**
  * struct rk_mpp_command - what happens for one MPP_CMD_*
  * @cmd: its number
  * @run: carry it out.  NULL for MPP_CMD_SET_SESSION_FD: that one chooses the
- *	 session of the messages behind it, so rk_mpp_collect_msgs() does it.
+ *	 session of the messages behind it, see rk_mpp_switch_session().
  * @flags: the MPP_FLAGS_* it takes besides those that separate messages
  * @copies_payload: the kernel copies the data now.  Of the other messages that
  *		    belong to a job, userspace's buffer receives the result.
@@ -82,12 +93,10 @@ int rk_mpp_process_request(struct rk_mpp_session *session,
 bool
 rk_mpp_is_batch_server_wait_ioctl(void __user *msg_base,
 				  const struct rk_mpp_msg_v1 *first);
-int rk_mpp_switch_session(struct rk_mpp_session **session,
-			  struct fd *held_fd,
-			  const struct rk_mpp_msg_v1 *msg,
-			  bool *skip_group);
+int rk_mpp_switch_session(struct rk_mpp_batch_state *batch,
+			  const struct rk_mpp_msg_v1 *msg);
 int rk_mpp_collect_msgs(struct rk_mpp_session *session,
-			unsigned int cmd, void __user *arg);
+			struct rk_mpp_msg_v1 __user *umsg);
 #endif
 
 #endif /* __MPP_IOCTL_H__ */

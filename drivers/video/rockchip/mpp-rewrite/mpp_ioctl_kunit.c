@@ -426,8 +426,7 @@ static void rk_mpp_batch_refused_job_kunit(struct kunit *test)
 static void rk_mpp_switch_session_status_kunit(struct kunit *test)
 {
 	struct rk_mpp_session session = {};
-	struct rk_mpp_session *active = &session;
-	struct fd held_fd = {};
+	struct rk_mpp_batch_state batch = { .session = &session };
 	struct mpp_bat_msg bat = {
 		.fd = U32_MAX,
 		.ret = 1234,
@@ -436,19 +435,16 @@ static void rk_mpp_switch_session_status_kunit(struct kunit *test)
 	struct rk_mpp_msg_v1 msg = {};
 	void __user *user;
 	unsigned long uncopied;
-	bool skip_group = false;
 
 	user = rk_mpp_kunit_user_payload(test, &bat, sizeof(bat));
 	KUNIT_ASSERT_NOT_NULL(test, user);
 	msg.data_ptr = (uintptr_t)user;
 	msg.size = sizeof(bat);
 
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_switch_session(&active, &held_fd, &msg,
-					      &skip_group), 0);
-	KUNIT_EXPECT_PTR_EQ(test, active, &session);
-	KUNIT_EXPECT_PTR_EQ(test, fd_file(held_fd), NULL);
-	KUNIT_EXPECT_TRUE(test, skip_group);
+	KUNIT_EXPECT_EQ(test, rk_mpp_switch_session(&batch, &msg), 0);
+	KUNIT_EXPECT_PTR_EQ(test, batch.session, &session);
+	KUNIT_EXPECT_PTR_EQ(test, fd_file(batch.held_fd), NULL);
+	KUNIT_EXPECT_TRUE(test, batch.skip_group);
 	uncopied = copy_from_user(&out, user, sizeof(out));
 	KUNIT_EXPECT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test, out.ret, -EBADF);
@@ -462,14 +458,12 @@ static void rk_mpp_switch_session_status_kunit(struct kunit *test)
 	user = rk_mpp_kunit_user_payload(test, &bat, sizeof(bat));
 	KUNIT_ASSERT_NOT_NULL(test, user);
 	msg.data_ptr = (uintptr_t)user;
-	skip_group = false;
+	batch.skip_group = false;
 
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_switch_session(&active, &held_fd, &msg,
-					      &skip_group), 0);
-	KUNIT_EXPECT_PTR_EQ(test, active, &session);
-	KUNIT_EXPECT_PTR_EQ(test, fd_file(held_fd), NULL);
-	KUNIT_EXPECT_TRUE(test, skip_group);
+	KUNIT_EXPECT_EQ(test, rk_mpp_switch_session(&batch, &msg), 0);
+	KUNIT_EXPECT_PTR_EQ(test, batch.session, &session);
+	KUNIT_EXPECT_PTR_EQ(test, fd_file(batch.held_fd), NULL);
+	KUNIT_EXPECT_TRUE(test, batch.skip_group);
 	uncopied = copy_from_user(&out, user, sizeof(out));
 	KUNIT_EXPECT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test, out.ret, 77);
@@ -561,8 +555,7 @@ static void rk_mpp_batch_server_wait_collect_reject_kunit(struct kunit *test)
 	uncopied = copy_to_user(user, &layout, sizeof(layout));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_collect_msgs(&session, MPP_IOC_CFG_V1, user),
+	KUNIT_EXPECT_EQ(test, rk_mpp_collect_msgs(&session, user),
 			-EOPNOTSUPP);
 
 	uncopied = copy_from_user(&out, (u8 __user *)user +
@@ -602,8 +595,7 @@ static void rk_mpp_collect_msg_limit_kunit(struct kunit *test)
 	}
 	KUNIT_ASSERT_EQ(test, copy_to_user(user, layout, sizeof(*layout)), 0UL);
 
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_collect_msgs(&session, MPP_IOC_CFG_V1, user),
+	KUNIT_EXPECT_EQ(test, rk_mpp_collect_msgs(&session, user),
 			-EINVAL);
 }
 

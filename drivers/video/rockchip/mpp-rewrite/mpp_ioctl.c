@@ -22,7 +22,6 @@
 #include "mpp_session.h"
 #include "mpp_topology.h"
 
-#define RK_MPP_MAX_BATCH_REQS		RK_MPP_MAX_BATCH_WAIT_MSGS
 #define RK_MPP_TRANSPORT_FLAGS		(MPP_FLAGS_MULTI_MSG | \
 					 MPP_FLAGS_LAST_MSG)
 
@@ -750,33 +749,25 @@ rk_mpp_is_batch_server_wait_ioctl(void __user *msg_base,
 	return true;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_switch_session(struct rk_mpp_session **session,
-					   struct fd *held_fd,
-					   const struct rk_mpp_msg_v1 *msg,
-					   bool *skip_group)
+VISIBLE_IF_KUNIT int rk_mpp_switch_session(struct rk_mpp_batch_state *batch,
+					   const struct rk_mpp_msg_v1 *msg)
 {
-	struct mpp_bat_msg bat_msg;
-	struct mpp_bat_msg __user *ubatch;
+	struct mpp_bat_msg __user *ubat = u64_to_user_ptr(msg->data_ptr);
+	struct mpp_bat_msg bat;
 	struct fd f;
-	int ret = 0;
 
-	ubatch = (struct mpp_bat_msg __user *)(uintptr_t)msg->data_ptr;
-	if (copy_from_user(&bat_msg, ubatch, sizeof(bat_msg)))
+	if (copy_from_user(&bat, ubat, sizeof(bat)))
 		return -EFAULT;
 
-	*skip_group = false;
-
-	if (bat_msg.flag & MPP_BAT_MSG_DONE) {
-		*skip_group = true;
+	batch->cur_job = NULL;
+	batch->skip_group = true;
+	if (bat.flag & MPP_BAT_MSG_DONE)
 		return 0;
-	}
 
-	f = fdget(bat_msg.fd);
+	f = fdget(bat.fd);
 	if (!fd_file(f)) {
-		ret = -EBADF;
-		if (copy_to_user(&ubatch->ret, &ret, sizeof(ubatch->ret)))
+		if (put_user(-EBADF, &ubat->ret))
 			pr_debug("failed to write bad-fd result\n");
-		*skip_group = true;
 		return 0;
 	}
 
@@ -785,102 +776,82 @@ VISIBLE_IF_KUNIT int rk_mpp_switch_session(struct rk_mpp_session **session,
 		return -EINVAL;
 	}
 
-	if (fd_file(*held_fd))
-		fdput(*held_fd);
-	*held_fd = f;
-	*session = fd_file(f)->private_data;
+	fdput(batch->held_fd);
+	batch->held_fd = f;
+	batch->session = fd_file(f)->private_data;
+	batch->skip_group = false;
 
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_collect_msgs(struct rk_mpp_session *session,
-					 unsigned int cmd, void __user *arg)
+/* Copy one message in and refuse what can be told from the message alone. */
+static int rk_mpp_read_msg(const struct rk_mpp_msg_v1 __user *umsg,
+			   struct rk_mpp_msg_v1 *msg)
 {
-	struct rk_mpp_batch_state batch;
-	struct fd held_fd = {};
-	u32 msg_count = 0;
-	int ret = 0;
+	const struct rk_mpp_command *command;
 
-	if (cmd != MPP_IOC_CFG_V1)
-		return -EINVAL;
+	if (copy_from_user(msg, umsg, sizeof(*msg)))
+		return -EFAULT;
+	command = rk_mpp_find_command(msg->cmd);
+	if (!command)
+		return -EFAULT;
 
-	memset(&batch, 0, sizeof(batch));
-	INIT_LIST_HEAD(&batch.jobs);
+	return rk_mpp_check_msg_flags(command, msg->flags);
+}
 
-	for (;;) {
-		const struct rk_mpp_command *command;
-		struct rk_mpp_msg_v1 msg;
-		struct rk_mpp_request req;
-		void __user *msg_user = arg;
-		bool last;
+/* Run one message, or add it to a job, for the session that it is meant for. */
+static int rk_mpp_place_msg(struct rk_mpp_batch_state *batch,
+			    struct rk_mpp_msg_v1 __user *umsg,
+			    const struct rk_mpp_msg_v1 *msg)
+{
+	struct rk_mpp_request req;
 
-		if (msg_count >= RK_MPP_MAX_BATCH_MSGS) {
-			ret = -EINVAL;
-			break;
-		}
-		msg_count++;
-
-		if (copy_from_user(&msg, arg, sizeof(msg))) {
-			ret = -EFAULT;
-			break;
-		}
-		arg += sizeof(msg);
-
-		command = rk_mpp_find_command(msg.cmd);
-		if (!command) {
-			ret = -EFAULT;
-			break;
-		}
-		ret = rk_mpp_check_msg_flags(command, msg.flags);
-		if (ret)
-			break;
-
-		last = !(msg.flags & MPP_FLAGS_MULTI_MSG) ||
-		       (msg.flags & MPP_FLAGS_LAST_MSG);
-
-		if (msg.cmd == MPP_CMD_SET_SESSION_FD) {
-			if (rk_mpp_is_batch_server_wait_ioctl(msg_user, &msg)) {
-				ret = -EOPNOTSUPP;
-				break;
-			}
-			ret = rk_mpp_switch_session(&session, &held_fd, &msg,
-						    &batch.skip_group);
-			batch.cur_job = NULL;
-			if (ret)
-				break;
-			if (last)
-				break;
-			continue;
-		}
-
-		if (batch.skip_group) {
-			if (last)
-				break;
-			continue;
-		}
-
-		if (batch.req_cnt >= RK_MPP_MAX_BATCH_REQS) {
-			ret = -EINVAL;
-			break;
-		}
-		batch.req_cnt++;
-
-		rk_mpp_msg_v1_to_request(&msg, &req);
-
-		ret = rk_mpp_process_request(session, &req, &batch);
-		if (ret)
-			break;
-		if (last)
-			break;
+	if (msg->cmd == MPP_CMD_SET_SESSION_FD) {
+		if (rk_mpp_is_batch_server_wait_ioctl(umsg, msg))
+			return -EOPNOTSUPP;
+		return rk_mpp_switch_session(batch, msg);
 	}
+	if (batch->skip_group)
+		return 0;
+
+	rk_mpp_msg_v1_to_request(msg, &req);
+
+	return rk_mpp_process_request(batch->session, &req, batch);
+}
+
+static bool rk_mpp_msg_is_last(const struct rk_mpp_msg_v1 *msg)
+{
+	return !(msg->flags & MPP_FLAGS_MULTI_MSG) ||
+	       msg->flags & MPP_FLAGS_LAST_MSG;
+}
+
+VISIBLE_IF_KUNIT int rk_mpp_collect_msgs(struct rk_mpp_session *session,
+					 struct rk_mpp_msg_v1 __user *umsg)
+{
+	struct rk_mpp_batch_state batch = {
+		.jobs = LIST_HEAD_INIT(batch.jobs),
+		.session = session,
+	};
+	struct rk_mpp_msg_v1 msg;
+	u32 msg_count = 0;
+	int ret;
+
+	do {
+		if (msg_count++ >= RK_MPP_MAX_BATCH_MSGS) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = rk_mpp_read_msg(umsg, &msg);
+		if (!ret)
+			ret = rk_mpp_place_msg(&batch, umsg, &msg);
+		umsg++;
+	} while (!ret && !rk_mpp_msg_is_last(&msg));
 
 	if (!ret)
 		ret = rk_mpp_execute_jobs(&batch);
 
 	rk_mpp_batch_release_jobs(&batch);
-
-	if (fd_file(held_fd))
-		fdput(held_fd);
+	fdput(batch.held_fd);
 
 	return ret;
 }
@@ -893,6 +864,8 @@ long rk_mpp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return -EINVAL;
 
 	atomic_inc(&session->srv->counters.ioctl_count);
+	if (cmd != MPP_IOC_CFG_V1)
+		return -EINVAL;
 
-	return rk_mpp_collect_msgs(session, cmd, (void __user *)arg);
+	return rk_mpp_collect_msgs(session, (void __user *)arg);
 }
