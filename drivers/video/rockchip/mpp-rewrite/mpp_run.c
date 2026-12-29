@@ -776,9 +776,7 @@ rk_mpp_activation_finish_terminal_locked(struct rk_mpp_hw *hw,
 		return false;
 	if (group_scope) {
 		if (!ccu || group_status || !group->quiesced ||
-		    job->rkvdec2.ccu != ccu ||
-		    READ_ONCE(hw->admit.cluster) !=
-		    READ_ONCE(ccu->admit.cluster))
+		    job->rkvdec2.ccu != ccu)
 			return false;
 		lockdep_assert_held(&ccu->ccu_recovery_lock);
 		activation->closure.group.result = *group;
@@ -875,10 +873,7 @@ rk_mpp_activation_finish_observed_terminal_locked(struct rk_mpp_hw *hw,
 	case RK_MPP_ACTIVATION_OBSERVATION_CCU_DONE_ACCEPTED:
 		if (token->reason != RK_MPP_END_CCU_DONE || !hw_status ||
 		    !ccu || job->rkvdec2.ccu != ccu ||
-		    READ_ONCE(hw->admit.cluster) !=
-		    READ_ONCE(ccu->admit.cluster) || (!bus_idle_checked &&
-						      bus_idle_status !=
-						      -EOPNOTSUPP))
+		    (!bus_idle_checked && bus_idle_status != -EOPNOTSUPP))
 			return false;
 		lockdep_assert_held(&ccu->ccu_recovery_lock);
 		break;
@@ -974,8 +969,7 @@ rk_mpp_activation_claim_quarantine(struct rk_mpp_hw *hw,
 	if (!job || list_empty(&activation->job_link))
 		return false;
 	owned_ccu = job->rkvdec2.ccu;
-	group_scope = ccu && ccu == owned_ccu &&
-		READ_ONCE(hw->admit.cluster) == READ_ONCE(ccu->admit.cluster);
+	group_scope = ccu && ccu == owned_ccu;
 	if (group_scope)
 		lockdep_assert_held(&ccu->ccu_recovery_lock);
 	error = quarantine_error ?: core_status ?: group_status ?: -EUCLEAN;
@@ -1053,8 +1047,8 @@ rk_mpp_hw_restore_or_quarantine(struct rk_mpp_hw *hw,
 
 /*
  * A quarantined activation may still have live DMA on its core.  That DMA can
- * reach only what the core shares with its cluster and its IOMMU group, so
- * those devices must stay bound with it; every other one may go.
+ * reach only what the core shares with the cores of its coordinator and with its
+ * IOMMU group, so those devices must stay bound with it; every other one may go.
  */
 static bool
 rk_mpp_activation_involves_hw(const struct rk_mpp_activation *activation,
@@ -1065,7 +1059,7 @@ rk_mpp_activation_involves_hw(const struct rk_mpp_activation *activation,
 	if (activation->job->rkvdec2.ccu == hw || !owner || owner == hw)
 		return true;
 
-	return (hw->admit.cluster && READ_ONCE(owner->admit.cluster) == hw->admit.cluster) ||
+	return rk_mpp_hw_same_ccu(owner, hw) ||
 	       (hw->iommu.group && READ_ONCE(owner->iommu.group) == hw->iommu.group);
 }
 
@@ -1549,8 +1543,7 @@ out_unlock_core:
 		rk_mpp_rkvdec2_drain_ccu_done_jobs(ccu);
 		if (!ccu_stop_ret && !reset_ret && ccu_recovery.reusable &&
 		    recovery.reusable) {
-			rk_mpp_cluster_prepare_resend_chain(READ_ONCE(ccu->admit.cluster),
-							    ccu);
+			rk_mpp_hard_ccu_relink_unfinished(ccu);
 			restart_ret =
 				rk_mpp_rkvdec2_restart_ccu_unfinished_jobs(ccu, &ccu_recovery);
 		}
@@ -1871,8 +1864,7 @@ rk_mpp_hw_recover_active(struct rk_mpp_hw *hw, bool iommu_fault,
 		rk_mpp_rkvdec2_drain_ccu_done_jobs(ccu);
 		if (!iommu_fault && !ccu_stop_ret && !reset_ret &&
 		    ccu_recovery.reusable && recovery.reusable) {
-			rk_mpp_cluster_prepare_resend_chain(READ_ONCE(ccu->admit.cluster),
-							    ccu);
+			rk_mpp_hard_ccu_relink_unfinished(ccu);
 			restart_ret =
 				rk_mpp_rkvdec2_restart_ccu_unfinished_jobs(ccu, &ccu_recovery);
 		}

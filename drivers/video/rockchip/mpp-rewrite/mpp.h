@@ -281,8 +281,6 @@ struct rk_mpp_hw {
  *	     @core_select_seq
  * @reset_domains: reset lines that several cores share.  Entries are only added.
  * @reset_domain_count: how many
- * @clusters: cores with a common coordinator.  Entries are only added.
- * @cluster_count: how many
  * @hw_list: all cores and coordinators
  * @hw_support: one bit for each client type that a core serves
  * @bound_hw_count: how many devices are bound
@@ -327,8 +325,6 @@ struct rk_mpp_service {
 	struct mutex hw_lock;
 	struct rk_mpp_reset_domain reset_domains[RK_MPP_MAX_RESET_DOMAINS];
 	u32 reset_domain_count;
-	struct rk_mpp_cluster clusters[RK_MPP_MAX_CLUSTERS];
-	u32 cluster_count;
 	struct list_head hw_list;
 	u32 hw_support;
 	u32 bound_hw_count;

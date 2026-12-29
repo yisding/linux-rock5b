@@ -240,7 +240,7 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	};
 	struct rk_mpp_cluster_recovery_result bad_group = {};
 	struct rk_mpp_cluster_recovery_result unproved = {};
-	struct rk_mpp_cluster *cluster;
+	static struct device_node ccu_node;
 	struct rk_mpp_service *srv;
 	struct rk_mpp_session *session;
 	struct rk_mpp_hw *ccu;
@@ -270,8 +270,6 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
 	ccu_dev = rk_mpp_kunit_device(test, "kunit-phase3h-ccu");
 	hw_dev = rk_mpp_kunit_device(test, "kunit-phase3h-core");
-	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	job = rk_mpp_kunit_alloc_job(test, session, hw);
 	group_job = rk_mpp_kunit_alloc_job(test, session, hw);
 	quarantined_job = rk_mpp_kunit_alloc_job(test, session, hw);
@@ -285,10 +283,7 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvdec2_ccu);
 	ccu->dev = ccu_dev;
 	ccu->admit.online = true;
-	cluster->coordinator = ccu;
-	cluster->member_type = RK_MPP_DEVICE_RKVDEC;
-	WRITE_ONCE(hw->admit.cluster, cluster);
-	WRITE_ONCE(ccu->admit.cluster, cluster);
+	hw->ccu_node = &ccu_node;
 
 	spin_lock_irqsave(&hw->slot->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, job);
@@ -398,7 +393,7 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	hw->iommu.group = peer->iommu.group;
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_has_quarantined_activation(peer));
 	hw->iommu.group = NULL;
-	WRITE_ONCE(peer->admit.cluster, cluster);
+	peer->ccu_node = &ccu_node;
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_has_quarantined_activation(peer));
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.quarantine_count), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&quarantined_job->refs), 2);
@@ -433,7 +428,6 @@ static void rk_mpp_activation_observed_terminal_kunit(struct kunit *test)
 	struct rk_mpp_activation_claim_token ccu_claim = {};
 	struct rk_mpp_activation_claim_token decoder_claim = {};
 	struct rk_mpp_activation_claim_token irq_claim = {};
-	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_job *ccu_job;
@@ -449,14 +443,9 @@ static void rk_mpp_activation_observed_terminal_kunit(struct kunit *test)
 	irq_job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	decoder_job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	ccu_job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
-	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
 
-	cluster->coordinator = ccu;
-	WRITE_ONCE(hw->admit.cluster, cluster);
-	WRITE_ONCE(ccu->admit.cluster, cluster);
 	/* Every HARD-CCU owner takes recovery before a core run lock. */
 	mutex_lock(&ccu->ccu_recovery_lock);
 	mutex_lock(&hw->run_lock);

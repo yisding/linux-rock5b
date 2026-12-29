@@ -194,7 +194,6 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
-	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_hw *core;
 	struct rk_mpp_job *job0;
@@ -203,8 +202,6 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 	u32 *table0;
 	u32 *table1;
 
-	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	core = rk_mpp_kunit_alloc_hard_hw(test, false);
 	job0 = rk_mpp_kunit_alloc_job(test, NULL, core);
@@ -216,9 +213,6 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table1);
 
-	cluster->coordinator = ccu;
-	ccu->admit.cluster = cluster;
-	core->admit.cluster = cluster;
 	job0->rkvdec2.ccu = ccu;
 	job0->rkvdec2.hard.desc = table0;
 	job0->rkvdec2.hard.desc_iova = 0x1000;
@@ -226,52 +220,44 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 	job1->rkvdec2.hard.desc = table1;
 	job1->rkvdec2.hard.desc_iova = 0x2000;
 
-	core->admit.cluster = NULL;
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_add_ccu_job(cluster, job0),
-			-EXDEV);
-	KUNIT_EXPECT_TRUE(test, list_empty(&ccu->hard->jobs));
-	core->admit.cluster = cluster;
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_add_ccu_job(cluster, job0), 0);
+	rk_mpp_hard_ccu_add_job(job0);
 	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0U);
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_add_ccu_job(cluster, job1), 0);
+	rk_mpp_hard_ccu_add_job(job1);
 	KUNIT_EXPECT_TRUE(test, job0->rkvdec2.hard.listed);
 	KUNIT_EXPECT_TRUE(test, job1->rkvdec2.hard.listed);
 	scoped_guard(mutex, &ccu->ccu_recovery_lock)
 		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_has_ccu_chain(ccu));
 	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0x2000U);
 	KUNIT_EXPECT_EQ(test, table1[info->next_word], 0U);
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_first_done_job(cluster, ccu),
-			    NULL);
+	KUNIT_EXPECT_NULL(test, rk_mpp_hard_ccu_first_done(ccu));
 
 	table1[info->irq_status_word] = 0x1234;
-	done = rk_mpp_cluster_first_done_job(cluster, ccu);
+	done = rk_mpp_hard_ccu_first_done(ccu);
 	KUNIT_EXPECT_PTR_EQ(test, done, job1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job1->refs), 2);
 	refcount_dec(&job1->refs);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job1->refs), 1);
 
 	table0[info->irq_status_word] = 0x5678;
-	done = rk_mpp_cluster_first_done_job(cluster, ccu);
+	done = rk_mpp_hard_ccu_first_done(ccu);
 	KUNIT_EXPECT_PTR_EQ(test, done, job0);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job0->refs), 2);
 	refcount_dec(&job0->refs);
 
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_cluster_remove_ccu_job(cluster, job1, ccu));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hard_ccu_remove_job(job1));
 	KUNIT_EXPECT_FALSE(test, job1->rkvdec2.hard.listed);
 	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0U);
-	done = rk_mpp_cluster_first_done_job(cluster, ccu);
+	done = rk_mpp_hard_ccu_first_done(ccu);
 	KUNIT_EXPECT_PTR_EQ(test, done, job0);
 	refcount_dec(&job0->refs);
 
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_cluster_remove_ccu_job(cluster, job0, ccu));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hard_ccu_remove_job(job0));
 	KUNIT_EXPECT_FALSE(test, job0->rkvdec2.hard.listed);
 	KUNIT_EXPECT_TRUE(test, list_empty(&ccu->hard->jobs));
 
 	guard(mutex)(&ccu->ccu_recovery_lock);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_has_ccu_chain(ccu));
-	/* An encoder's coordinator is in a cluster too, but cannot chain. */
+	/* An encoder's coordinator cannot chain. */
 	ccu->hard = NULL;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_has_ccu_chain(ccu));
 }
@@ -299,7 +285,6 @@ static void rk_mpp_rkvdec2_ccu_job_done_kunit(struct kunit *test)
 
 static struct rk_mpp_cluster_power_lease *
 rk_mpp_cluster_power_lease_kunit(struct kunit *test,
-				 struct rk_mpp_cluster *cluster,
 				 struct rk_mpp_hw **cores, u32 count)
 {
 	struct rk_mpp_cluster_power_lease *lease;
@@ -309,7 +294,6 @@ rk_mpp_cluster_power_lease_kunit(struct kunit *test,
 			      GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, lease);
 	refcount_set(&lease->refs, 1);
-	lease->cluster = cluster;
 	lease->core_count = count;
 	for (i = 0; i < count; i++)
 		lease->cores[i] = cores[i];
@@ -321,7 +305,6 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 {
 	struct rk_mpp_cluster_power_lease *lease0;
 	struct rk_mpp_cluster_power_lease *lease1;
-	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_hw *core0;
 	struct rk_mpp_hw *core1;
@@ -331,8 +314,6 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 	struct rk_mpp_job *to;
 	bool acquired_now = true;
 
-	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
 	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
@@ -358,21 +339,18 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 	rk_mpp_rkvdec2_release_ccu_power(from, NULL);
 	KUNIT_EXPECT_FALSE(test, from->rkvdec2.ccu_powered);
 
-	cluster->coordinator = ccu;
-	ccu->admit.cluster = cluster;
 	list_add_tail(&to->rkvdec2.hard.node, &ccu->hard->jobs);
 	cores[0] = core0;
 	cores[1] = core1;
-	lease0 = rk_mpp_cluster_power_lease_kunit(test, cluster, cores,
+	lease0 = rk_mpp_cluster_power_lease_kunit(test, cores,
 						  ARRAY_SIZE(cores));
 	from->rkvdec2.power_lease = lease0;
 
-	rk_mpp_cluster_transfer_power_lease(cluster, from, ccu);
+	rk_mpp_cluster_transfer_power_lease(from, ccu);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_power_lease_core_count(from), 0U);
 	KUNIT_EXPECT_PTR_EQ(test, from->rkvdec2.power_lease, NULL);
 	KUNIT_EXPECT_PTR_EQ(test, to->rkvdec2.power_lease, lease0);
-	KUNIT_EXPECT_PTR_EQ(test, lease0->cluster, cluster);
 	KUNIT_EXPECT_EQ(test, refcount_read(&lease0->refs), 1U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_power_lease_core_count(to), 2U);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 0), core0);
@@ -383,9 +361,9 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&core1->power.count), 2);
 
 	cores[0] = core2;
-	lease1 = rk_mpp_cluster_power_lease_kunit(test, cluster, cores, 1);
+	lease1 = rk_mpp_cluster_power_lease_kunit(test, cores, 1);
 	from->rkvdec2.power_lease = lease1;
-	rk_mpp_cluster_transfer_power_lease(cluster, from, ccu);
+	rk_mpp_cluster_transfer_power_lease(from, ccu);
 
 	KUNIT_EXPECT_PTR_EQ(test, from->rkvdec2.power_lease, lease1);
 	KUNIT_EXPECT_PTR_EQ(test, to->rkvdec2.power_lease, lease0);
@@ -401,7 +379,6 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)
 {
 	struct rk_mpp_cluster_power_lease *lease;
-	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_hw *core0;
 	struct rk_mpp_hw *core1;
@@ -409,18 +386,12 @@ static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)
 	struct rk_mpp_job *from;
 	struct rk_mpp_job *to;
 
-	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
 	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
 	from = rk_mpp_kunit_alloc_job(test, NULL, core0);
 	to = rk_mpp_kunit_alloc_job(test, NULL, core1);
 
-	cluster->coordinator = ccu;
-	ccu->admit.cluster = cluster;
-	core0->admit.cluster = cluster;
-	core1->admit.cluster = cluster;
 	list_add_tail(&from->rkvdec2.hard.node, &ccu->hard->jobs);
 	list_add_tail(&to->rkvdec2.hard.node, &ccu->hard->jobs);
 	from->rkvdec2.ccu = ccu;
@@ -428,7 +399,7 @@ static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)
 	from->rkvdec2.hard.listed = true;
 	cores[0] = core0;
 	cores[1] = core1;
-	lease = rk_mpp_cluster_power_lease_kunit(test, cluster, cores,
+	lease = rk_mpp_cluster_power_lease_kunit(test, cores,
 						 ARRAY_SIZE(cores));
 	from->rkvdec2.power_lease = lease;
 
@@ -452,7 +423,6 @@ static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
-	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_job *job0;
 	struct rk_mpp_job *job1;
@@ -460,10 +430,7 @@ static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
 	u32 *table0;
 	u32 *table1;
 	u32 *table2;
-	unsigned long flags;
 
-	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	job0 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job1 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
@@ -478,8 +445,6 @@ static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table2);
 
-	cluster->coordinator = ccu;
-	ccu->admit.cluster = cluster;
 	job0->rkvdec2.hard.desc = table0;
 	job0->rkvdec2.hard.desc_iova = 0x1000;
 	job1->rkvdec2.hard.desc = table1;
@@ -498,11 +463,7 @@ static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
 	table2[info->next_word] = 0x4000;
 	table1[info->irq_status_word] = 0x80;
 
-	spin_lock_irqsave(&ccu->hard->lock, flags);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_cluster_relink_unfinished_locked(cluster, ccu),
-			2U);
-	spin_unlock_irqrestore(&ccu->hard->lock, flags);
+	rk_mpp_hard_ccu_relink_unfinished(ccu);
 
 	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0x3000U);
 	KUNIT_EXPECT_EQ(test, table1[info->next_word], 0x3000U);
@@ -513,7 +474,6 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
-	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_job **jobs = NULL;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_job *job0;
@@ -524,8 +484,6 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 	u32 *table2;
 	u32 count = 0;
 
-	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	job0 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job1 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
@@ -540,8 +498,6 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table2);
 
-	cluster->coordinator = ccu;
-	ccu->admit.cluster = cluster;
 	job0->rkvdec2.hard.desc = table0;
 	job1->rkvdec2.hard.desc = table1;
 	job2->rkvdec2.hard.desc = table2;
@@ -552,8 +508,7 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 	list_add_tail(&job2->rkvdec2.hard.node, &ccu->hard->jobs);
 
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_cluster_collect_unfinished_jobs(cluster, ccu,
-							       &jobs, &count),
+			rk_mpp_hard_ccu_collect_unfinished(ccu, &jobs, &count),
 			0);
 	KUNIT_ASSERT_EQ(test, count, 2U);
 	KUNIT_ASSERT_NOT_NULL(test, jobs);
@@ -1246,7 +1201,6 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv;
-	struct rk_mpp_cluster *cluster;
 	struct device_node *ccu_node;
 	struct rk_mpp_session *session;
 	struct device *ccu_dev;
@@ -1260,8 +1214,6 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	int ret;
 
 	srv = rk_mpp_kunit_alloc_service(test);
-	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	ccu_node = kunit_kzalloc(test, sizeof(*ccu_node), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_node);
 	session = rk_mpp_kunit_alloc_session(test, srv);
@@ -1346,9 +1298,6 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	 * job.  An idle coordinator, like a SOFT or direct core, is left to the
 	 * plain per-core abort and its peers keep their queued work.
 	 */
-	cluster->coordinator = ccu;
-	cluster->member_type = RK_MPP_DEVICE_RKVDEC;
-	WRITE_ONCE(ccu->admit.cluster, cluster);
 	mutex_lock(&srv->hw_lock);
 	ccu->admit.online = true;
 	list_add_tail(&ccu->admit.link, &srv->hw_list);
@@ -1362,7 +1311,6 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	list_del_init(&ccu->admit.link);
 	ccu->admit.online = false;
 	mutex_unlock(&srv->hw_lock);
-	WRITE_ONCE(ccu->admit.cluster, NULL);
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&ccu->ccu_recovery_lock));
 	KUNIT_EXPECT_EQ(test, refcount_read(&ccu->admit.refs), 1);
 	KUNIT_EXPECT_FALSE(test, list_empty(&queued->sched_link));
@@ -1645,7 +1593,6 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	struct rk_mpp_cluster_reset_result result;
 	struct rk_mpp_kunit_reset_trace *trace;
 	struct rk_mpp_reset_domain *domain;
-	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_service *srv;
 	struct rk_mpp_hw *core0;
 	struct rk_mpp_hw *core1;
@@ -1657,8 +1604,6 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	srv = rk_mpp_kunit_alloc_service(test);
 	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, domain);
-	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, trace);
 	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
@@ -1672,7 +1617,6 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	rk_mpp_reset_domain_init(domain, identity);
 	domain->backend_ops = &rk_mpp_kunit_reset_ops;
 	domain->backend_data = trace;
-	rk_mpp_cluster_init(cluster, identity);
 	ccu_dev->of_node = identity;
 
 	core0->srv = srv;
@@ -1698,18 +1642,9 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 			rk_mpp_reset_domain_register_member(domain, core1), 0);
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_reset_domain_register_member(domain, ccu), 0);
-	mutex_lock(&srv->hw_lock);
-	ret = rk_mpp_cluster_register_member_locked(cluster, core0);
-	if (!ret)
-		ret = rk_mpp_cluster_register_member_locked(cluster, core1);
-	if (!ret)
-		ret = rk_mpp_cluster_register_member_locked(cluster, ccu);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_ASSERT_EQ(test, ret, 0);
 
 	cores[0].hw = core0;
 	cores[1].hw = core1;
-	request.cluster = cluster;
 	request.ccu = ccu;
 	request.cores = cores;
 	request.count = ARRAY_SIZE(cores);
@@ -1771,7 +1706,7 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, core1->io.reset_epoch, 2ULL);
 	KUNIT_EXPECT_EQ(test, ccu->io.reset_epoch, 2ULL);
 
-	WRITE_ONCE(core1->admit.cluster, NULL);
+	WRITE_ONCE(core1->power.reset_domain, NULL);
 	memset(trace, 0, sizeof(*trace));
 	trace->fail_at = U32_MAX;
 	mutex_lock(&ccu->ccu_recovery_lock);
@@ -1782,7 +1717,7 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -EXDEV);
 	KUNIT_EXPECT_EQ(test, domain->reset_domain_epoch, 2ULL);
 	KUNIT_EXPECT_EQ(test, trace->count, 0U);
-	WRITE_ONCE(core1->admit.cluster, cluster);
+	WRITE_ONCE(core1->power.reset_domain, domain);
 }
 
 static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {

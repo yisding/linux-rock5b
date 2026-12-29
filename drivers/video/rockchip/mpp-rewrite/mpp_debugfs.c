@@ -204,18 +204,6 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 			   hw->ccu_mode ?: "none");
 	}
 
-	seq_puts(s, "\n# clusters: node coordinator members cores core_type reset_domain dma_groups\n");
-	for (i = 0; i < srv->cluster_count; i++) {
-		struct rk_mpp_cluster *cluster = &srv->clusters[i];
-		const char *coordinator = cluster->coordinator ?
-			dev_name(cluster->coordinator->dev) : "-";
-
-		seq_printf(s, "%pOF %s %u %u %u %u %u\n", cluster->node,
-			   coordinator, cluster->member_count,
-			   cluster->core_count, cluster->member_type,
-			   !!cluster->reset_domain,
-			   rk_mpp_cluster_dma_group_count_locked(cluster));
-	}
 	mutex_unlock(&srv->hw_lock);
 
 	seq_puts(s, "\n# queue: device core session job client requests registers flags canceled queued_ms\n");

@@ -56,7 +56,6 @@ VISIBLE_IF_KUNIT void rk_mpp_hw_state_init(struct rk_mpp_hw *hw, bool coordinato
 	atomic_set(&hw->power.count, 0);
 	INIT_LIST_HEAD(&hw->iommu.fault_link);
 	INIT_LIST_HEAD(&hw->power.reset_domain_link);
-	INIT_LIST_HEAD(&hw->admit.cluster_link);
 }
 
 const struct of_device_id rk_mpp_hw_of_match[] = {
@@ -458,14 +457,8 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 					       hw->core_mask);
 	if (ret)
 		goto err_unlock_identity;
-	ret = rk_mpp_hw_init_cluster_locked(hw);
-	if (ret)
-		goto err_unlock_identity;
 	hw->admit.online = true;
 	list_add_tail(&hw->admit.link, &srv->hw_list);
-	WARN_ON_ONCE(hw->admit.cluster &&
-		     !rk_mpp_cluster_contains_published_view_locked(srv,
-								    hw->admit.cluster));
 	group_ready = rk_mpp_hw_group_ready_locked(hw);
 	rk_mpp_refresh_hw_support_locked(srv);
 	mutex_unlock(&srv->hw_lock);
@@ -633,9 +626,6 @@ retry_stop:
 		devm_free_irq(&pdev->dev, aux->irq, aux);
 		aux->registered = false;
 	}
-	mutex_lock(&srv->hw_lock);
-	WARN_ON_ONCE(rk_mpp_cluster_unregister_member_locked(hw));
-	mutex_unlock(&srv->hw_lock);
 	rk_mpp_dma_group_unregister(hw);
 }
 

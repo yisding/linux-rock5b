@@ -217,7 +217,6 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 	struct rk_mpp_service *srv = job->session->srv;
 	struct rk_mpp_hw *core = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
-	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *hw;
 	u32 count = 0;
 	u32 i;
@@ -228,10 +227,6 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 	if (READ_ONCE(job->rkvdec2.power_lease))
 		return 0;
 
-	cluster = READ_ONCE(ccu->admit.cluster);
-	if (!cluster || READ_ONCE(core->admit.cluster) != cluster)
-		return -EXDEV;
-
 	mutex_lock(&srv->hw_lock);
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (!rk_mpp_hw_usable(hw) ||
@@ -241,10 +236,6 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 			continue;
 		if (count >= ARRAY_SIZE(cores)) {
 			ret = -EOPNOTSUPP;
-			goto err_put_locked;
-		}
-		if (READ_ONCE(hw->admit.cluster) != cluster) {
-			ret = -EXDEV;
 			goto err_put_locked;
 		}
 		rk_mpp_hw_get(hw);
@@ -260,7 +251,6 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 		goto err_put;
 	}
 	refcount_set(&lease->refs, 1);
-	lease->cluster = cluster;
 
 	/*
 	 * Hold a chain-owned power reference for every work-mask core, including
@@ -333,21 +323,17 @@ rk_mpp_rkvdec2_link_regs_ready(struct rk_mpp_hw *hw,
 					 info->irq_base, sizeof(u32));
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job)
+VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_rkvdec2_link_info *link_info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
-	struct rk_mpp_cluster *cluster;
 	void __iomem *ccu_regs;
 	void __iomem *link;
 
 	if (!hw || !ccu || !rk_mpp_rkvdec2_link_regs_ready(hw, link_info))
 		return -EOPNOTSUPP;
-	cluster = READ_ONCE(ccu->admit.cluster);
-	if (rk_mpp_cluster_validate_job(cluster, job))
-		return -EXDEV;
 	if (!hw->core_mask)
 		return -EINVAL;
 
@@ -385,7 +371,7 @@ VISIBLE_IF_KUNIT int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job)
  * the interconnect (silent dual-core mpi_dec_mt START wedge, 2026-07-29;
  * mpi_dec_h265 first-submit wedge through the then-unlocked cache and
  * task-register window, 2026-07-30). The caller holds ccu->run_lock from
- * before rk_mpp_cluster_arm_soft_ccu() until the doorbell has rung.
+ * before rk_mpp_rkvdec2_soft_ccu_arm() until the doorbell has rung.
  */
 static int rk_mpp_rkvdec2_soft_ccu_announce(struct rk_mpp_job *job)
 {
@@ -394,8 +380,6 @@ static int rk_mpp_rkvdec2_soft_ccu_announce(struct rk_mpp_job *job)
 
 	lockdep_assert_held(&hw->run_lock);
 	lockdep_assert_held(&ccu->run_lock);
-	if (rk_mpp_cluster_validate_job(READ_ONCE(ccu->admit.cluster), job))
-		return -EXDEV;
 	if (READ_ONCE(job->canceled))
 		return -ECANCELED;
 	if (!rk_mpp_hw_usable(ccu) || !rk_mpp_hw_usable(hw))
@@ -754,7 +738,7 @@ int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job)
 		ret = rk_mpp_rkvdec2_stage_link_table(job);
 		if (ret)
 			goto err_power_off;
-		ret = rk_mpp_cluster_start_ccu_job(job);
+		ret = rk_mpp_hard_ccu_start_job(job);
 		if (ret)
 			goto err_power_off;
 		mutex_unlock(&hw->run_lock);
@@ -794,7 +778,7 @@ int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job)
 		 * cache and task-register writes land on a core the CCU
 		 * already tracks as work-pending.
 		 */
-		ret = rk_mpp_cluster_arm_soft_ccu(job);
+		ret = rk_mpp_rkvdec2_soft_ccu_arm(job);
 		if (ret)
 			goto err_unlock_soft_ccu;
 	} else if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {

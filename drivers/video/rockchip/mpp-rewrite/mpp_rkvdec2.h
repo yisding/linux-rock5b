@@ -16,7 +16,6 @@
  * struct rk_mpp_cluster_power_lease - keeps all cores of a decoder powered
  * @refs: reference count.  One job at a time holds the lease; when that job
  *	  leaves the chain, the next one in it takes over.
- * @cluster: the cores and their coordinator
  * @core_count: how many cores
  * @cores: them.  The lease holds one power reference and one device reference
  *	   on each.
@@ -26,7 +25,6 @@
  */
 struct rk_mpp_cluster_power_lease {
 	refcount_t refs;
-	struct rk_mpp_cluster *cluster;
 	u32 core_count;
 	struct rk_mpp_hw *cores[];
 };
@@ -93,7 +91,7 @@ rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 		    struct rk_mpp_cluster_recovery_result *result);
 u32 rk_mpp_rkvdec2_ccu_timeout_threshold(u32 width, u32 height,
 					 u32 bitdepth);
-int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job);
+int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_job *job);
 int rk_mpp_rkvdec2_publish_and_start_core(struct rk_mpp_job *job,
 					  u64 generation,
 					  u32 start_value);

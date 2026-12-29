@@ -77,7 +77,6 @@ struct rk_mpp_rkvdec2_stop_core {
 };
 
 struct rk_mpp_cluster_reset_request {
-	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_rkvdec2_stop_core *cores;
 	u32 count;
@@ -107,11 +106,9 @@ rk_mpp_rkvdec2_ccu_job_error(const struct rk_mpp_job *job,
 bool
 rk_mpp_rkvdec2_ccu_job_done(const struct rk_mpp_job *job,
 			    const struct rk_mpp_rkvdec2_link_info *info);
-u32
-rk_mpp_cluster_prepare_resend_chain(struct rk_mpp_cluster *cluster,
-				    struct rk_mpp_hw *ccu);
+void rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu);
 int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job);
-int rk_mpp_cluster_start_ccu_job(struct rk_mpp_job *job);
+int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job);
 int
 rk_mpp_rkvdec2_restart_ccu_unfinished_jobs(struct rk_mpp_hw *ccu,
 					   const struct rk_mpp_cluster_recovery_result *group);
@@ -146,27 +143,16 @@ rk_mpp_activation_alloc_successor(struct rk_mpp_job *job);
 void
 rk_mpp_activation_free_unpublished(struct rk_mpp_activation *activation);
 void rk_mpp_rkvdec2_prepare_core_for_ccu(struct rk_mpp_hw *hw);
-u32
-rk_mpp_cluster_relink_unfinished_locked(struct rk_mpp_cluster *cluster,
-					struct rk_mpp_hw *ccu);
 int
-rk_mpp_cluster_collect_unfinished_jobs(struct rk_mpp_cluster *cluster,
-				       struct rk_mpp_hw *ccu,
-				       struct rk_mpp_job ***jobs_out,
-				       u32 *count_out);
-int rk_mpp_cluster_add_ccu_job(struct rk_mpp_cluster *cluster,
-			       struct rk_mpp_job *job);
-bool
-rk_mpp_cluster_remove_ccu_job(struct rk_mpp_cluster *cluster,
-			      struct rk_mpp_job *job,
-			      struct rk_mpp_hw *ccu);
+rk_mpp_hard_ccu_collect_unfinished(struct rk_mpp_hw *ccu,
+				   struct rk_mpp_job ***jobs_out,
+				   u32 *count_out);
+void rk_mpp_hard_ccu_add_job(struct rk_mpp_job *job);
+bool rk_mpp_hard_ccu_remove_job(struct rk_mpp_job *job);
 void
-rk_mpp_cluster_transfer_power_lease(struct rk_mpp_cluster *cluster,
-				    struct rk_mpp_job *from,
+rk_mpp_cluster_transfer_power_lease(struct rk_mpp_job *from,
 				    struct rk_mpp_hw *ccu);
-struct rk_mpp_job *
-rk_mpp_cluster_first_done_job(struct rk_mpp_cluster *cluster,
-			      struct rk_mpp_hw *ccu);
+struct rk_mpp_job *rk_mpp_hard_ccu_first_done(struct rk_mpp_hw *ccu);
 u32 rk_mpp_rkvdec2_ccu_link_mode(struct rk_mpp_job *job, bool add_mode);
 int rk_mpp_rkvdec2_fill_ccu_descriptor(struct rk_mpp_job *job,
 				       u32 core_work);

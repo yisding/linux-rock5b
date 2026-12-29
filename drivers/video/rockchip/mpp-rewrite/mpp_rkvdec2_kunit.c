@@ -86,7 +86,6 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
-	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_job *job;
@@ -95,16 +94,11 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	u32 *core_regs;
 	u32 *link;
 
-	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
 	job = rk_mpp_kunit_alloc_job(test, NULL, hw);
 	hw->core_mask = 0x00030000;
 	job->rkvdec2.ccu = ccu;
-	cluster->coordinator = ccu;
-	hw->admit.cluster = cluster;
-	ccu->admit.cluster = cluster;
 
 	link = kunit_kcalloc(test, 0x60 / sizeof(*link), sizeof(*link),
 			     GFP_KERNEL);
@@ -129,7 +123,7 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	/* The submit path holds both run locks across arm -> start. */
 	mutex_lock(&hw->run_lock);
 	mutex_lock(&ccu->run_lock);
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_arm_soft_ccu(job), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_soft_ccu_arm(job), 0);
 	KUNIT_EXPECT_EQ(test,
 			link[info->irq_base / sizeof(*link)] &
 			(RK_MPP_RKVDEC_LINK_CORE_WORK_MODE |
@@ -187,7 +181,7 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 
 	hw->core_mask = 0;
 	mutex_lock(&ccu->run_lock);
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_arm_soft_ccu(job), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_soft_ccu_arm(job), -EINVAL);
 	mutex_unlock(&ccu->run_lock);
 }
 

@@ -71,7 +71,6 @@ const struct file_operations rk_mpp_fops = {
 static void rk_mpp_unregister_hw(struct rk_mpp_service *srv)
 {
 	platform_driver_unregister(&rk_mpp_hw_driver);
-	rk_mpp_clusters_destroy(srv);
 	rk_mpp_reset_domains_destroy(srv);
 	rk_mpp_dma_groups_destroy(srv);
 	flush_work(&srv->sched_work);

@@ -3,7 +3,6 @@
 
 #include "mpp.h"
 #include "mpp_fixtures_kunit.h"
-#include "mpp_reset.h"
 #include "mpp_rkvdec2.h"
 #include "mpp_rkvenc2.h"
 #include "mpp_topology.h"
@@ -182,222 +181,45 @@ static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
 	rk_mpp_hw_put(selected);
 }
 
-static void rk_mpp_cluster_registry_kunit(struct kunit *test)
+static void rk_mpp_hw_same_ccu_kunit(struct kunit *test)
 {
-	struct rk_mpp_cluster *clusters[RK_MPP_MAX_CLUSTERS];
-	struct device_node *identities[RK_MPP_MAX_CLUSTERS + 1];
-	struct device_node *identity;
-	struct rk_mpp_cluster *cluster;
-	struct rk_mpp_service *srv;
-	bool added;
-	u32 i;
-
-	srv = rk_mpp_kunit_alloc_service(test);
-	for (i = 0; i < ARRAY_SIZE(identities); i++) {
-		identities[i] = kunit_kzalloc(test, 1, GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, identities[i]);
-	}
-
-	for (i = 0; i < ARRAY_SIZE(clusters); i++) {
-		mutex_lock(&srv->hw_lock);
-		clusters[i] = rk_mpp_cluster_get_locked(srv, identities[i],
-							&added);
-		mutex_unlock(&srv->hw_lock);
-		KUNIT_ASSERT_FALSE(test, IS_ERR(clusters[i]));
-		KUNIT_EXPECT_TRUE(test, added);
-	}
-	KUNIT_EXPECT_EQ(test, srv->cluster_count,
-			(u32)RK_MPP_MAX_CLUSTERS);
-
-	mutex_lock(&srv->hw_lock);
-	cluster = rk_mpp_cluster_get_locked(srv, identities[0], &added);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_EXPECT_PTR_EQ(test, cluster, clusters[0]);
-	KUNIT_EXPECT_FALSE(test, added);
-
-	mutex_lock(&srv->hw_lock);
-	identity = identities[RK_MPP_MAX_CLUSTERS];
-	cluster = rk_mpp_cluster_get_locked(srv, identity, &added);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_EXPECT_TRUE(test, IS_ERR(cluster));
-	KUNIT_EXPECT_EQ(test, PTR_ERR(cluster), -ENOSPC);
-	KUNIT_EXPECT_EQ(test, srv->cluster_count,
-			(u32)RK_MPP_MAX_CLUSTERS);
-}
-
-static void rk_mpp_cluster_membership_kunit(struct kunit *test)
-{
-	struct rk_mpp_dma_group *dma0;
-	struct rk_mpp_dma_group *dma1;
-	struct rk_mpp_reset_domain *other_domain;
-	struct rk_mpp_reset_domain *domain;
-	struct device_node *identity;
-	struct rk_mpp_cluster *cluster;
-	struct rk_mpp_service *srv;
-	struct rk_mpp_hw *wrong_domain;
-	struct rk_mpp_hw *wrong_type;
-	struct rk_mpp_hw *duplicate;
+	static struct device_node nodes[2];
 	struct rk_mpp_hw *core0;
 	struct rk_mpp_hw *core1;
+	struct rk_mpp_hw *other;
 	struct rk_mpp_hw *ccu;
 	struct device *ccu_dev;
-	struct device *duplicate_dev;
-	u32 dma_group_count;
-	int core0_ret;
-	int core1_ret;
-	int duplicate_ret;
-	int ret;
 
-	srv = rk_mpp_kunit_alloc_service(test);
-	identity = kunit_kzalloc(test, sizeof(*identity), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, identity);
-	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cluster);
-	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, domain);
-	other_domain = kunit_kzalloc(test, sizeof(*other_domain), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, other_domain);
-	dma0 = kunit_kzalloc(test, sizeof(*dma0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dma0);
-	dma1 = kunit_kzalloc(test, sizeof(*dma1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dma1);
 	core0 = rk_mpp_kunit_alloc_hw(test, false);
 	core1 = rk_mpp_kunit_alloc_hw(test, false);
+	other = rk_mpp_kunit_alloc_hw(test, false);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	duplicate = rk_mpp_kunit_alloc_hw(test, false);
-	wrong_type = rk_mpp_kunit_alloc_hw(test, false);
-	wrong_domain = rk_mpp_kunit_alloc_hw(test, false);
 	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_dev);
-	duplicate_dev = kunit_kzalloc(test, sizeof(*duplicate_dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, duplicate_dev);
-
-	rk_mpp_cluster_init(cluster, identity);
-	rk_mpp_reset_domain_init(domain, identity);
-	rk_mpp_reset_domain_init(other_domain, identity);
-	ccu_dev->of_node = identity;
-	duplicate_dev->of_node = identity;
-
-	core0->srv = srv;
-	rk_mpp_kunit_set_match(core0, &rk_mpp_rkvdec2_core);
-	core0->ccu_node = identity;
-	core0->power.reset_domain = domain;
-	core0->iommu.group = dma0;
-	core1->srv = srv;
-	rk_mpp_kunit_set_match(core1, &rk_mpp_rkvdec2_core);
-	core1->ccu_node = identity;
-	core1->power.reset_domain = domain;
-	core1->iommu.group = dma1;
-	ccu->srv = srv;
+	ccu_dev->of_node = &nodes[0];
 	ccu->dev = ccu_dev;
-	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvdec2_ccu);
-	ccu->power.reset_domain = domain;
-	ccu->admit.online = true;
-	INIT_LIST_HEAD(&ccu->admit.link);
-	duplicate->srv = srv;
-	duplicate->dev = duplicate_dev;
-	rk_mpp_kunit_set_match(duplicate, &rk_mpp_rkvdec2_ccu);
-	duplicate->power.reset_domain = domain;
-	wrong_type->srv = srv;
-	rk_mpp_kunit_set_match(wrong_type, &rk_mpp_rkvenc2_core);
-	wrong_type->ccu_node = identity;
-	wrong_type->power.reset_domain = domain;
-	wrong_domain->srv = srv;
-	rk_mpp_kunit_set_match(wrong_domain, &rk_mpp_rkvdec2_core);
-	wrong_domain->ccu_node = identity;
-	wrong_domain->power.reset_domain = other_domain;
+	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvenc2_ccu);
+	rk_mpp_kunit_set_match(core0, &rk_mpp_rkvenc2_core);
+	rk_mpp_kunit_set_match(core1, &rk_mpp_rkvenc2_core);
 
-	/* Core-first and coordinator-first probe orders share the same view. */
-	mutex_lock(&srv->hw_lock);
-	ret = rk_mpp_cluster_register_member_locked(cluster, core0);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, cluster->member_count, 1U);
-	KUNIT_EXPECT_EQ(test, cluster->core_count, 1U);
-	KUNIT_EXPECT_PTR_EQ(test, cluster->reset_domain, domain);
-
-	mutex_lock(&srv->hw_lock);
-	ret = rk_mpp_cluster_register_member_locked(cluster, core1);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	mutex_lock(&srv->hw_lock);
-	dma_group_count = rk_mpp_cluster_dma_group_count_locked(cluster);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_EXPECT_EQ(test, dma_group_count, 2U);
-
-	mutex_lock(&srv->hw_lock);
-	ret = rk_mpp_cluster_register_member_locked(cluster, ccu);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_PTR_EQ(test, cluster->coordinator, ccu);
-	KUNIT_EXPECT_EQ(test, cluster->member_count, 3U);
-
-	mutex_lock(&srv->hw_lock);
-	ret = rk_mpp_cluster_register_member_locked(cluster, duplicate);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_EXPECT_EQ(test, ret, -EEXIST);
-	mutex_lock(&srv->hw_lock);
-	ret = rk_mpp_cluster_register_member_locked(cluster, wrong_type);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_EXPECT_EQ(test, ret, -EXDEV);
-	mutex_lock(&srv->hw_lock);
-	ret = rk_mpp_cluster_register_member_locked(cluster, wrong_domain);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_EXPECT_EQ(test, ret, -EXDEV);
-
-	/* A draining, unpublished coordinator may overlap its replacement. */
-	WRITE_ONCE(ccu->admit.online, false);
-	mutex_lock(&srv->hw_lock);
-	ret = rk_mpp_cluster_register_member_locked(cluster, duplicate);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_PTR_EQ(test, cluster->coordinator, duplicate);
-	KUNIT_EXPECT_EQ(test, cluster->member_count, 4U);
-	mutex_lock(&srv->hw_lock);
-	ret = rk_mpp_cluster_unregister_member_locked(ccu);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_PTR_EQ(test, cluster->coordinator, duplicate);
-	KUNIT_EXPECT_EQ(test, cluster->member_count, 3U);
-
-	mutex_lock(&srv->hw_lock);
-	duplicate_ret = rk_mpp_cluster_unregister_member_locked(duplicate);
-	core1_ret = rk_mpp_cluster_unregister_member_locked(core1);
-	core0_ret = rk_mpp_cluster_unregister_member_locked(core0);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_EXPECT_EQ(test, duplicate_ret, 0);
-	KUNIT_EXPECT_EQ(test, core1_ret, 0);
-	KUNIT_EXPECT_EQ(test, core0_ret, 0);
-	KUNIT_EXPECT_TRUE(test, list_empty(&cluster->members));
-	KUNIT_EXPECT_EQ(test, cluster->member_count, 0U);
-	KUNIT_EXPECT_PTR_EQ(test, cluster->reset_domain, NULL);
-
-	/* Rebuild the same stable slot in coordinator-first probe order. */
-	mutex_lock(&srv->hw_lock);
-	duplicate_ret =
-		rk_mpp_cluster_register_member_locked(cluster, duplicate);
-	core0_ret = rk_mpp_cluster_register_member_locked(cluster, core0);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_ASSERT_EQ(test, duplicate_ret, 0);
-	KUNIT_ASSERT_EQ(test, core0_ret, 0);
-	KUNIT_EXPECT_PTR_EQ(test, cluster->coordinator, duplicate);
-	KUNIT_EXPECT_EQ(test, cluster->member_count, 2U);
-
-	mutex_lock(&srv->hw_lock);
-	core0_ret = rk_mpp_cluster_unregister_member_locked(core0);
-	duplicate_ret = rk_mpp_cluster_unregister_member_locked(duplicate);
-	mutex_unlock(&srv->hw_lock);
-	KUNIT_EXPECT_EQ(test, core0_ret, 0);
-	KUNIT_EXPECT_EQ(test, duplicate_ret, 0);
-	KUNIT_EXPECT_TRUE(test, list_empty(&cluster->members));
+	/* Two cores that stand alone have nothing in common. */
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_same_ccu(core0, core1));
+	core0->ccu_node = &nodes[0];
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_same_ccu(core0, core1));
+	core1->ccu_node = &nodes[0];
+	other->ccu_node = &nodes[1];
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_same_ccu(core0, core1));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_same_ccu(core0, ccu));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_same_ccu(ccu, core1));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_same_ccu(core0, other));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_same_ccu(other, ccu));
 }
 
 static struct kunit_case rk_mpp_topology_test_cases[] = {
 	KUNIT_CASE(rk_mpp_core_identity_kunit),
 	KUNIT_CASE(rk_mpp_job_hw_available_kunit),
 	KUNIT_CASE(rk_mpp_hw_select_rotation_kunit),
-	KUNIT_CASE(rk_mpp_cluster_registry_kunit),
-	KUNIT_CASE(rk_mpp_cluster_membership_kunit),
+	KUNIT_CASE(rk_mpp_hw_same_ccu_kunit),
 	{}
 };
 
