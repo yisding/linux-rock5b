@@ -290,7 +290,7 @@ static void rk_mpp_av1_post_offset_provenance_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 
 	hw->dev = dev;
-	job->activation->selected_hw = hw;
+	job->hw = hw;
 	job->client_type = RK_MPP_DEVICE_AV1DEC;
 	job->reg_image.regs = regs;
 	job->reg_image.reg_words = 512;
@@ -347,8 +347,6 @@ static void rk_mpp_reg_offsets_kunit(struct kunit *test)
 
 	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job);
-	/* The overflow rejection reports through the job's activation. */
-	rk_mpp_activation_init(job);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_store_reg_offsets(job, &job_req), 0);
 	KUNIT_EXPECT_EQ(test, job->reg_image.offset_count,
@@ -374,7 +372,6 @@ static void rk_mpp_reg_offsets_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[1], U32_MAX);
 	kfree(job->reg_image.regs);
 	memset(job, 0, sizeof(*job));
-	rk_mpp_activation_init(job);
 
 	job_req.req.size = 0;
 	job_req.payload = NULL;
@@ -696,7 +693,7 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 	list_add_tail(&import->link, &session->imports);
 	hw->dev = dev;
 	job->client_type = RK_MPP_DEVICE_RKVDEC;
-	job->activation->selected_hw = hw;
+	job->hw = hw;
 	job->trans_count = 1;
 	job->reg_image.regs = regs;
 	job->reg_image.reg_words = 200;
@@ -747,12 +744,11 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 		offset_jobs[i] = kunit_kzalloc(test, sizeof(*offset_jobs[i]),
 					       GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, offset_jobs[i]);
-		rk_mpp_activation_init(offset_jobs[i]);
 		regs = kunit_kcalloc(test, 200, sizeof(*regs), GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, regs);
 		offset_jobs[i]->session = session;
 		offset_jobs[i]->client_type = RK_MPP_DEVICE_RKVDEC;
-		offset_jobs[i]->activation->selected_hw = hw;
+		offset_jobs[i]->hw = hw;
 		offset_jobs[i]->flags = MPP_FLAGS_REG_FD_NO_TRANS;
 		offset_jobs[i]->reg_image.regs = regs;
 		offset_jobs[i]->reg_image.reg_words = 200;

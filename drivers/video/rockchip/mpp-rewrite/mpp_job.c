@@ -85,37 +85,6 @@ static unsigned int rk_mpp_end_priority(enum rk_mpp_end_reason reason,
 	}
 }
 
-VISIBLE_IF_KUNIT bool
-rk_mpp_activation_note_reason(struct rk_mpp_activation *activation,
-			      enum rk_mpp_end_reason reason, int result)
-{
-	int previous = activation->outcome_result;
-
-	if (activation->outcome_finalized || reason <= RK_MPP_END_NONE ||
-	    reason >= RK_MPP_END_COUNT)
-		return false;
-
-	/* The same reason again: an error replaces success or a lesser error. */
-	if (reason == activation->outcome_reason) {
-		if (!previous || (result && result < previous))
-			activation->outcome_result = result;
-		return true;
-	}
-
-	if (rk_mpp_end_priority(reason, result) >
-	    rk_mpp_end_priority(activation->outcome_reason, previous)) {
-		activation->outcome_reason = reason;
-		activation->outcome_result = result;
-	}
-
-	return true;
-}
-
-void rk_mpp_activation_init(struct rk_mpp_job *job)
-{
-	job->activation = &job->first_activation;
-}
-
 void rk_mpp_job_get(struct rk_mpp_job *job)
 {
 	refcount_inc(&job->refs);
@@ -161,7 +130,6 @@ void rk_mpp_job_init(struct rk_mpp_job *job,
 		     struct rk_mpp_session *session)
 {
 	job->session = session;
-	rk_mpp_activation_init(job);
 	job->state = RK_MPP_JOB_STAGED;
 	/* Zero is a valid register index, so "none" cannot be the kzalloc value. */
 	job->reg_image.fail_index = -1;
@@ -193,7 +161,7 @@ void rk_mpp_job_drop_hw(struct rk_mpp_job *job)
 	struct rk_mpp_hw *hw;
 
 	scoped_guard(mutex, &job->session->lock)
-		hw = xchg(&job->activation->selected_hw, NULL);
+		hw = xchg(&job->hw, NULL);
 	rk_mpp_hw_put(hw);
 }
 
@@ -201,9 +169,26 @@ void rk_mpp_job_drop_hw(struct rk_mpp_job *job)
 bool rk_mpp_job_note_end_locked(struct rk_mpp_job *job,
 				enum rk_mpp_end_reason reason, int result)
 {
-	lockdep_assert_held(&job->session->lock);
+	struct rk_mpp_outcome *outcome = &job->outcome;
 
-	return rk_mpp_activation_note_reason(job->activation, reason, result);
+	lockdep_assert_held(&job->session->lock);
+	if (outcome->fixed)
+		return false;
+
+	/* The same reason again: an error replaces success or a lesser error. */
+	if (reason == outcome->reason) {
+		if (!outcome->result || (result && result < outcome->result))
+			outcome->result = result;
+		return true;
+	}
+
+	if (rk_mpp_end_priority(reason, result) >
+	    rk_mpp_end_priority(outcome->reason, outcome->result)) {
+		outcome->reason = reason;
+		outcome->result = result;
+	}
+
+	return true;
 }
 
 /*
@@ -216,7 +201,7 @@ bool rk_mpp_job_result_fixed_locked(struct rk_mpp_job *job)
 {
 	lockdep_assert_held(&job->session->lock);
 
-	return job->activation->outcome_finalized;
+	return job->outcome.fixed;
 }
 
 /* Choose between @result and what was noted before, for good. */
@@ -227,8 +212,8 @@ VISIBLE_IF_KUNIT bool rk_mpp_job_fix_result(struct rk_mpp_job *job,
 	guard(mutex)(&job->session->lock);
 	if (!rk_mpp_job_note_end_locked(job, reason, *result))
 		return false;
-	job->activation->outcome_finalized = true;
-	*result = job->activation->outcome_result;
+	job->outcome.fixed = true;
+	*result = job->outcome.result;
 
 	return true;
 }

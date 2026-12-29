@@ -132,7 +132,7 @@ rk_mpp_kunit_alloc_job(struct kunit *test, struct rk_mpp_session *session,
 	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job);
 	rk_mpp_job_init(job, session);
-	job->activation->selected_hw = hw;
+	job->hw = hw;
 
 	return job;
 }

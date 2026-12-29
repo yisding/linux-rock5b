@@ -3,7 +3,6 @@
 #define __MPP_RKVDEC2_HARD_CCU_H__
 
 #include "mpp.h"
-#include "mpp_activation.h"
 #include "mpp_rkvdec2_link.h"
 
 #define RK_MPP_RKVDEC_LINK_ADD_CFG_NUM	1

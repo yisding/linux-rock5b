@@ -190,13 +190,12 @@ static void rk_mpp_rkvenc2_dchs_independent_cores_kunit(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, hws[i]);
 		jobs[i] = kunit_kzalloc(test, sizeof(*jobs[i]), GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, jobs[i]);
-		rk_mpp_activation_init(jobs[i]);
 
 		hws[i]->ccu_node = ccu_node;
 		hws[i]->core_id = i;
 		jobs[i]->session = session;
 		jobs[i]->client_type = RK_MPP_DEVICE_RKVENC;
-		jobs[i]->activation->selected_hw = hws[i];
+		jobs[i]->hw = hws[i];
 		jobs[i]->id = 200 + i;
 		jobs[i]->reg_image.reg_words = reg_words;
 		jobs[i]->reg_image.regs =

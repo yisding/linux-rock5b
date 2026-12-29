@@ -9,21 +9,21 @@
 #include "mpp_session.h"
 #include "mpp_topology.h"
 
+/* Two things end @job, one after the other.  Return: what userspace gets */
 static int
-rk_mpp_kunit_outcome(struct kunit *test, enum rk_mpp_end_reason a, int result_a,
+rk_mpp_kunit_outcome(struct kunit *test, struct rk_mpp_job *job,
+		     enum rk_mpp_end_reason a, int result_a,
 		     enum rk_mpp_end_reason b, int result_b)
 {
-	struct rk_mpp_activation activation = {};
+	guard(mutex)(&job->session->lock);
+	job->outcome = (struct rk_mpp_outcome) {};
+	KUNIT_EXPECT_TRUE(test, rk_mpp_job_note_end_locked(job, a, result_a));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_job_note_end_locked(job, b, result_b));
 
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_activation_note_reason(&activation, a, result_a));
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_activation_note_reason(&activation, b, result_b));
-
-	return activation.outcome_result;
+	return job->outcome.result;
 }
 
-static void rk_mpp_activation_reason_arbitration_kunit(struct kunit *test)
+static void rk_mpp_job_outcome_kunit(struct kunit *test)
 {
 	static const enum rk_mpp_end_reason reasons[] = {
 		RK_MPP_END_START_FAILURE,
@@ -40,6 +40,11 @@ static void rk_mpp_activation_reason_arbitration_kunit(struct kunit *test)
 		-ENODEV, -EIO, -ETIMEDOUT, -EIO,
 		-ECANCELED, -ECANCELED, -ENODEV, -ESHUTDOWN, -EIO,
 	};
+	struct rk_mpp_job *job =
+		rk_mpp_kunit_alloc_job(test,
+				       rk_mpp_kunit_alloc_session(test, NULL),
+				       NULL);
+	int result = 0;
 	u32 i;
 	u32 j;
 
@@ -47,28 +52,42 @@ static void rk_mpp_activation_reason_arbitration_kunit(struct kunit *test)
 	for (i = 0; i < ARRAY_SIZE(reasons); i++) {
 		for (j = 0; j < ARRAY_SIZE(reasons); j++)
 			KUNIT_EXPECT_EQ(test,
-					rk_mpp_kunit_outcome(test, reasons[i],
+					rk_mpp_kunit_outcome(test, job,
+							     reasons[i],
 							     results[i],
 							     reasons[j],
 							     results[j]),
-					rk_mpp_kunit_outcome(test, reasons[j],
+					rk_mpp_kunit_outcome(test, job,
+							     reasons[j],
 							     results[j],
 							     reasons[i],
 							     results[i]));
 	}
 
 	/* A clean completion loses to cancellation, a failed one does not. */
-	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_outcome(test, RK_MPP_END_IRQ, 0,
-						   RK_MPP_END_SESSION_CLOSE,
-						   -ECANCELED), -ECANCELED);
-	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_outcome(test, RK_MPP_END_IRQ, -EIO,
-						   RK_MPP_END_SESSION_CLOSE,
-						   -ECANCELED), -EIO);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_outcome(test, job, RK_MPP_END_IRQ, 0,
+					     RK_MPP_END_SESSION_CLOSE,
+					     -ECANCELED), -ECANCELED);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_outcome(test, job, RK_MPP_END_IRQ, -EIO,
+					     RK_MPP_END_SESSION_CLOSE,
+					     -ECANCELED), -EIO);
 	/* One reason reported twice keeps its error. */
-	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_outcome(test, RK_MPP_END_IRQ, 0,
-						   RK_MPP_END_IRQ, -EIO), -EIO);
-	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_outcome(test, RK_MPP_END_IRQ, -EIO,
-						   RK_MPP_END_IRQ, 0), -EIO);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_outcome(test, job, RK_MPP_END_IRQ, 0,
+					     RK_MPP_END_IRQ, -EIO), -EIO);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_kunit_outcome(test, job, RK_MPP_END_IRQ, -EIO,
+					     RK_MPP_END_IRQ, 0), -EIO);
+
+	/* Once the result is fixed, nothing else counts. */
+	KUNIT_EXPECT_TRUE(test, rk_mpp_job_fix_result(job, RK_MPP_END_IRQ,
+						      &result));
+	KUNIT_EXPECT_EQ(test, result, -EIO);
+	KUNIT_EXPECT_FALSE(test,
+			   rk_mpp_job_fix_result(job, RK_MPP_END_IOMMU_FAULT,
+						 &result));
 }
 
 struct rk_mpp_kunit_done_watch {
@@ -150,7 +169,7 @@ static void rk_mpp_job_hw_pin_kunit(struct kunit *test)
 }
 
 static struct kunit_case rk_mpp_job_test_cases[] = {
-	KUNIT_CASE(rk_mpp_activation_reason_arbitration_kunit),
+	KUNIT_CASE(rk_mpp_job_outcome_kunit),
 	KUNIT_CASE(rk_mpp_job_release_before_done_kunit),
 	KUNIT_CASE(rk_mpp_job_hw_pin_kunit),
 	{}

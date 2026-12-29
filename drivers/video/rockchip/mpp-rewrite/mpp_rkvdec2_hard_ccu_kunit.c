@@ -740,7 +740,7 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	list_add_tail(&core0->admit.link, &srv->hw_list);
 	list_add_tail(&core1->admit.link, &srv->hw_list);
 
-	queued->activation->selected_hw = core0;
+	queued->hw = core0;
 	queued->state = RK_MPP_JOB_ACTIVE;
 	queued->result = -EINPROGRESS;
 	refcount_set(&queued->refs, 2);
@@ -748,7 +748,7 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	list_add_tail(&queued->sched_link, &srv->queued_jobs);
 	atomic_set(&core0->admit.queued, 1);
 
-	active->activation->selected_hw = core1;
+	active->hw = core1;
 	active->state = RK_MPP_JOB_ACTIVE;
 	active->result = -EINPROGRESS;
 	list_add_tail(&active->session_link, &session->active_jobs);

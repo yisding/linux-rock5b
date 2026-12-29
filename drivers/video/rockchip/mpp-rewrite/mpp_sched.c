@@ -50,8 +50,7 @@ int rk_mpp_job_select_hw(struct rk_mpp_job *job)
 		if (job->state != RK_MPP_JOB_STAGED)
 			ret = -ECANCELED;
 		else if (!rk_mpp_job_hw(job))
-			WRITE_ONCE(job->activation->selected_hw,
-				   no_free_ptr(selected));
+			WRITE_ONCE(job->hw, no_free_ptr(selected));
 	}
 	rk_mpp_hw_put(selected);
 

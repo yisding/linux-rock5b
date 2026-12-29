@@ -3,7 +3,6 @@
 #define __MPP_JOB_H__
 
 #include "mpp.h"
-#include "mpp_activation.h"
 #include "mpp_av1.h"
 #include "mpp_image.h"
 #include "mpp_rkvdec2.h"
@@ -21,6 +20,35 @@ enum rk_mpp_job_state {
 	RK_MPP_JOB_DONE,
 };
 
+/*
+ * What ended a job.  When several things do, rk_mpp_end_priority() says which one
+ * userspace hears about.
+ */
+enum rk_mpp_end_reason {
+	RK_MPP_END_NONE,
+	RK_MPP_END_START_FAILURE,
+	RK_MPP_END_IRQ,
+	RK_MPP_END_TIMEOUT,
+	RK_MPP_END_IOMMU_FAULT,
+	RK_MPP_END_SESSION_RESET,
+	RK_MPP_END_SESSION_CLOSE,
+	RK_MPP_END_REMOVE,
+	RK_MPP_END_SHUTDOWN,
+	RK_MPP_END_CCU_DEPENDENT_ABORT,
+};
+
+/**
+ * struct rk_mpp_outcome - how a job ended, as far as we know
+ * @reason: the strongest reason so far
+ * @result: what userspace gets for it
+ * @fixed: the job is being completed, so nothing changes any more
+ */
+struct rk_mpp_outcome {
+	enum rk_mpp_end_reason reason;
+	int result;
+	bool fixed;
+};
+
 /* A message that belongs to a job, and the kernel's copy of its data. */
 struct rk_mpp_job_req {
 	struct rk_mpp_request req;
@@ -36,8 +64,9 @@ struct rk_mpp_job_req {
  *		afterwards.
  * @abort_link: list of whoever aborts the job.  Not @sched_link: see there.
  * @session: the session it belongs to; holds a reference
- * @first_activation: where the job is with its core
- * @activation: points to it.  Use rk_mpp_job_hw() for the core.
+ * @hw: the core it was given to; holds a reference.  Changes under
+ *	session->lock; rk_mpp_job_hw() reads it.
+ * @outcome: under session->lock
  * @state: under session->lock
  * @refs: reference count
  * @session_seq: session->state_seq when the job was built
@@ -72,8 +101,8 @@ struct rk_mpp_job {
 	struct list_head sched_link;
 	struct list_head abort_link;
 	struct rk_mpp_session *session;
-	struct rk_mpp_activation first_activation;
-	struct rk_mpp_activation *activation;
+	struct rk_mpp_hw *hw;
+	struct rk_mpp_outcome outcome;
 	enum rk_mpp_job_state state;
 	refcount_t refs;
 	u64 session_seq;
@@ -105,11 +134,10 @@ struct rk_mpp_job {
 /* The core that @job was given to, or NULL. */
 static inline struct rk_mpp_hw *rk_mpp_job_hw(const struct rk_mpp_job *job)
 {
-	return READ_ONCE(READ_ONCE(job->activation)->selected_hw);
+	return READ_ONCE(job->hw);
 }
 
 int rk_mpp_job_alloc_result(struct rk_mpp_job *job);
-void rk_mpp_activation_init(struct rk_mpp_job *job);
 void rk_mpp_job_get(struct rk_mpp_job *job);
 void rk_mpp_job_put(struct rk_mpp_job *job);
 void rk_mpp_job_init(struct rk_mpp_job *job,
@@ -124,8 +152,6 @@ void rk_mpp_job_complete(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
 
 #if IS_ENABLED(CONFIG_KUNIT)
 void rk_mpp_reg_result_release(struct rk_mpp_reg_result *result);
-bool rk_mpp_activation_note_reason(struct rk_mpp_activation *activation,
-				   enum rk_mpp_end_reason reason, int result);
 bool rk_mpp_job_fix_result(struct rk_mpp_job *job,
 			   enum rk_mpp_end_reason reason, int *result);
 #endif

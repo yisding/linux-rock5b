@@ -338,7 +338,6 @@ static void rk_mpp_batch_refused_job_kunit(struct kunit *test)
 		jobs[i]->session = sessions[!!i];
 		jobs[i]->session_initialized = true;
 		refcount_set(&jobs[i]->refs, 2);
-		rk_mpp_activation_init(jobs[i]);
 	}
 	refused = jobs[0];
 	poller = jobs[1];
