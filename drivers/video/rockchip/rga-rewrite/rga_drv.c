@@ -89,6 +89,25 @@ static void rk_rga_hw_unhook_faults(struct rk_rga_hw *hw)
 	rockchip_iommu_sync_fault_handler(hw->dev);
 }
 
+/*
+ * Mask the line for as long as a core is asleep or shut down.  A core whose
+ * resume fails goes to sleep again without having been awake, and the one good
+ * resume after that has to undo it all, so the line is masked only once.
+ */
+static void rk_rga_hw_mask_line(struct rk_rga_hw *hw)
+{
+	if (!hw->irq_masked_for_sleep)
+		disable_irq(hw->irq);
+	hw->irq_masked_for_sleep = true;
+}
+
+static void rk_rga_hw_unmask_line(struct rk_rga_hw *hw)
+{
+	if (hw->irq_masked_for_sleep)
+		enable_irq(hw->irq);
+	hw->irq_masked_for_sleep = false;
+}
+
 static const struct of_device_id rk_rga_of_match[] = {
 	{ .compatible = "rockchip,rga2", .data = &rk_rga2_engine },
 	{ .compatible = "rockchip,rga2_core0", .data = &rk_rga2_engine },
@@ -140,7 +159,6 @@ static int rk_rga_hw_detect_version(struct rk_rga_hw *hw, u32 *raw_version)
 VISIBLE_IF_KUNIT void rk_rga_hw_state_init(struct rk_rga_hw *hw)
 {
 	refcount_set(&hw->refs, 1);
-	atomic_set(&hw->irq_disable_depth, 0);
 	init_waitqueue_head(&hw->idle);
 	spin_lock_init(&hw->job_lock);
 	mutex_init(&hw->run_lock);
@@ -228,7 +246,6 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 					dev_name(dev), hw);
 	if (ret)
 		return ret;
-	hw->irq_registered = true;
 
 	pm_runtime_enable(dev);
 	ret = rk_rga_hw_detect_version(hw, &raw_version);
@@ -312,11 +329,10 @@ static void rk_rga_hw_remove(struct platform_device *pdev)
 	 * The line may be shared with the IOMMU, so leave it as it was found.
 	 * The handler ignores what a dead core still raises.
 	 */
-	rk_rga_hw_restore_irq_depth(hw);
+	rk_rga_hw_unmask_line(hw);
 	if (hw->recovery_failed)
 		enable_irq(hw->irq);
 	devm_free_irq(&pdev->dev, hw->irq, hw);
-	hw->irq_registered = false;
 	pm_runtime_disable(&pdev->dev);
 }
 
@@ -340,7 +356,7 @@ static void rk_rga_hw_set_suspended(struct rk_rga_hw *hw, bool suspended)
 	hw->suspended = suspended;
 }
 
-static int rk_rga_hw_suspend(struct device *dev)
+VISIBLE_IF_KUNIT int rk_rga_hw_suspend(struct device *dev)
 {
 	struct rk_rga_hw *hw = dev_get_drvdata(dev);
 	int ret;
@@ -373,14 +389,11 @@ static int rk_rga_hw_suspend(struct device *dev)
 	}
 
 	rk_rga_hw_unhook_faults(hw);
-	hw->suspend_fault_handler_unregistered = true;
-	hw->suspend_irq_disabled = rk_rga_hw_disable_irq(hw);
+	rk_rga_hw_mask_line(hw);
 	ret = pm_runtime_force_suspend(dev);
 	if (ret) {
-		rk_rga_hw_enable_irq(hw, hw->suspend_irq_disabled);
-		hw->suspend_irq_disabled = false;
+		rk_rga_hw_unmask_line(hw);
 		rk_rga_hw_hook_faults(hw);
-		hw->suspend_fault_handler_unregistered = false;
 		goto restore_admission;
 	}
 
@@ -393,34 +406,31 @@ restore_admission:
 	return ret;
 }
 
-static int rk_rga_hw_resume(struct device *dev)
+/*
+ * A core that does not come back stays shut until a later resume succeeds.  What
+ * parked on it would wait for that without end, so it fails.
+ */
+VISIBLE_IF_KUNIT int rk_rga_hw_resume(struct device *dev)
 {
 	struct rk_rga_hw *hw = dev_get_drvdata(dev);
-	unsigned long flags;
 	int ret;
 
 	if (!hw)
 		return 0;
 
 	ret = pm_runtime_force_resume(dev);
-	if (ret) {
-		rk_rga_hw_fail_resume(hw);
-		return ret;
-	}
-	if (hw->suspend_fault_handler_unregistered) {
+	if (!ret) {
 		rk_rga_hw_hook_faults(hw);
-		hw->suspend_fault_handler_unregistered = false;
+		rk_rga_hw_unmask_line(hw);
 	}
-	rk_rga_hw_enable_irq(hw, hw->suspend_irq_disabled);
-	hw->suspend_irq_disabled = false;
-	spin_lock_irqsave(&hw->job_lock, flags);
-	hw->resume_failed = false;
-	hw->suspended = false;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	/* Starts the work that parked while the core slept. */
+	scoped_guard(spinlock_irqsave, &hw->job_lock) {
+		hw->resume_failed = ret;
+		hw->suspended = false;
+	}
+	/* Starts what parked while the core slept, or fails it. */
 	rk_rga_sched_dispatch(hw);
 
-	return 0;
+	return ret;
 }
 
 static void rk_rga_hw_shutdown(struct platform_device *pdev)
@@ -449,7 +459,7 @@ static void rk_rga_hw_shutdown(struct platform_device *pdev)
 		}
 	} while (ret);
 
-	rk_rga_hw_disable_irq(hw);
+	rk_rga_hw_mask_line(hw);
 	rk_rga_hw_unhook_faults(hw);
 	cancel_delayed_work_sync(&hw->recover_work);
 }

@@ -228,17 +228,14 @@ struct rk_rga_hw {
 	struct delayed_work recover_work;	/* the deadline or a fault */
 	struct list_head job_queue;
 	struct rk_rga_job *active;	/* the slot, with the queue's reference */
-	atomic_t irq_disable_depth;
 	u32 queued_jobs;
 	/* job_lock-held count of clock-live power holders; gates IRQ MMIO */
 	unsigned int regs_live_count;
-	bool irq_registered;
 	bool recovery_failed;		/* dead, see rk_rga_hw_mark_dead() */
 	bool removing;
 	bool suspended;
 	bool resume_failed;
-	bool suspend_fault_handler_unregistered;
-	bool suspend_irq_disabled;
+	bool irq_masked_for_sleep;	/* only for the PM and driver callbacks */
 };
 
 struct rk_rga_session {
@@ -422,7 +419,6 @@ void rk_rga_sched_run_done(struct rk_rga_hw *hw, struct rk_rga_job *job,
 int rk_rga_sched_queue_ref(struct rk_rga_job *job, bool take_ref);
 int rk_rga_sched_queue(struct rk_rga_job *job);
 void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result);
-void rk_rga_hw_fail_resume(struct rk_rga_hw *hw);
 int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result);
 void rk_rga_session_abort_hw_jobs(struct rk_rga_session *session,
 				  int result);
@@ -446,9 +442,6 @@ int rk_rga_hw_power_on_internal(struct rk_rga_hw *hw, bool count_cycle);
 int rk_rga_hw_power_on(struct rk_rga_hw *hw);
 void rk_rga_hw_power_off(struct rk_rga_hw *hw);
 int rk_rga_hw_reset_controls(struct rk_rga_hw *hw);
-bool rk_rga_hw_disable_irq(struct rk_rga_hw *hw);
-void rk_rga_hw_enable_irq(struct rk_rga_hw *hw, bool disabled);
-void rk_rga_hw_restore_irq_depth(struct rk_rga_hw *hw);
 int rk_rga_hw_gate_locked(const struct rk_rga_hw *hw);
 bool rk_rga_hw_accepting_jobs(struct rk_rga_hw *hw);
 int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw);
@@ -458,6 +451,8 @@ int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw);
 void rk_rga_service_state_init(struct rk_rga_service *rga);
 int rk_rga_hw_read_version(struct rk_rga_hw *hw, u32 *raw_version);
 void rk_rga_hw_state_init(struct rk_rga_hw *hw);
+int rk_rga_hw_suspend(struct device *dev);
+int rk_rga_hw_resume(struct device *dev);
 
 /* rga_ioctl.c */
 void rk_rga_session_init(struct rk_rga_session *session,

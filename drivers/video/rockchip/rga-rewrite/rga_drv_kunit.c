@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
 #include <kunit/platform_device.h>
+#include <linux/pm_domain.h>
 
 static void rk_rga_hw_version_kunit(struct kunit *test)
 {
@@ -76,9 +77,74 @@ static void rk_rga_engine_init_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hw->dev->bus_dma_limit, (u64)SZ_1G);
 }
 
+static int rk_rga_kunit_resume_result;
+
+static int rk_rga_kunit_runtime_suspend(struct device *dev)
+{
+	return 0;
+}
+
+static int rk_rga_kunit_runtime_resume(struct device *dev)
+{
+	return rk_rga_kunit_resume_result;
+}
+
+/* Power that does not have to come back. */
+static struct dev_pm_domain rk_rga_kunit_pm_domain = {
+	.ops = {
+		.runtime_suspend = rk_rga_kunit_runtime_suspend,
+		.runtime_resume = rk_rga_kunit_runtime_resume,
+	},
+};
+
+/*
+ * The interrupt line is masked once for as long as a core sleeps, whatever
+ * happens in between.  Otherwise a good resume leaves it masked, and every job
+ * from then on ends by its deadline.
+ */
+static void rk_rga_resume_failed_then_good_kunit(struct kunit *test)
+{
+	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
+
+	hw->regs_live_count = 0;
+	rk_rga_kunit_add_line(test, hw);
+	rk_rga_kunit_add_device(test, hw);
+	dev_set_drvdata(hw->dev, hw);
+	dev_pm_domain_set(hw->dev, &rk_rga_kunit_pm_domain);
+	/* One user and the PM core: a device in use has to be resumed. */
+	rk_rga_kunit_resume_result = 0;
+	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(hw->dev), 0);
+	pm_runtime_get_noresume(hw->dev);
+
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_suspend(hw->dev), 0);
+	KUNIT_EXPECT_TRUE(test, rk_rga_kunit_line_masked(hw));
+	KUNIT_EXPECT_TRUE(test, rk_rga_hw_accepting_jobs(hw));
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_resume(hw->dev), 0);
+	KUNIT_EXPECT_FALSE(test, rk_rga_kunit_line_masked(hw));
+
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_suspend(hw->dev), 0);
+	rk_rga_kunit_resume_result = -EIO;
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_resume(hw->dev), -EIO);
+	KUNIT_EXPECT_TRUE(test, rk_rga_kunit_line_masked(hw));
+	KUNIT_EXPECT_FALSE(test, rk_rga_hw_accepting_jobs(hw));
+
+	/* The core is not dead: the next sleep can bring it back. */
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_suspend(hw->dev), 0);
+	KUNIT_EXPECT_FALSE(test, rk_rga_hw_accepting_jobs(hw));
+	rk_rga_kunit_resume_result = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_resume(hw->dev), 0);
+	KUNIT_EXPECT_TRUE(test, rk_rga_hw_accepting_jobs(hw));
+	KUNIT_EXPECT_FALSE(test, rk_rga_kunit_line_masked(hw));
+
+	pm_runtime_put_noidle(hw->dev);
+	pm_runtime_put_noidle(hw->dev);
+	dev_pm_domain_set(hw->dev, NULL);
+}
+
 static struct kunit_case rk_rga_drv_test_cases[] = {
 	KUNIT_CASE(rk_rga_hw_version_kunit),
 	KUNIT_CASE(rk_rga_engine_init_kunit),
+	KUNIT_CASE(rk_rga_resume_failed_then_good_kunit),
 	{ }
 };
 

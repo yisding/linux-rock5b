@@ -467,22 +467,6 @@ void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result)
 }
 
 /*
- * A core that did not come back from system sleep keeps its dispatch gate
- * closed until a later resume succeeds.  Work parked on it while it slept
- * would wait behind that gate forever, so stop parking and fail what is
- * queued.
- */
-void rk_rga_hw_fail_resume(struct rk_rga_hw *hw)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	hw->resume_failed = true;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	rk_rga_hw_abort_queued_jobs(hw, -EIO);
-}
-
-/*
  * End everything on a core that is going away, so nothing is queued or started
  * on it any more.  A nonzero return means that the engine could not be stopped
  * and still has its job.

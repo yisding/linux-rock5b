@@ -110,34 +110,6 @@ int rk_rga_hw_reset_controls(struct rk_rga_hw *hw)
 	return reset_control_deassert(hw->resets);
 }
 
-/* For as long as a core sleeps or is shut down. */
-bool rk_rga_hw_disable_irq(struct rk_rga_hw *hw)
-{
-	if (!hw->irq_registered)
-		return false;
-
-	atomic_inc(&hw->irq_disable_depth);
-	disable_irq(hw->irq);
-	return true;
-}
-
-void rk_rga_hw_enable_irq(struct rk_rga_hw *hw, bool disabled)
-{
-	if (!disabled)
-		return;
-
-	atomic_dec(&hw->irq_disable_depth);
-	enable_irq(hw->irq);
-}
-
-void rk_rga_hw_restore_irq_depth(struct rk_rga_hw *hw)
-{
-	while (atomic_read(&hw->irq_disable_depth) > 0) {
-		atomic_dec(&hw->irq_disable_depth);
-		enable_irq(hw->irq);
-	}
-}
-
 /*
  * May a job start on @hw?  0: yes.  -EAGAIN: it is asleep, and jobs wait for it.
  * Any other error: never, and that is what a job gets.

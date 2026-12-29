@@ -448,7 +448,8 @@ static void rk_rga_queue_on_suspended_hw_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dma_fence_get_status(fence), 0);
 
 	/* A core that does not come back fails what it parked. */
-	rk_rga_hw_fail_resume(hw);
+	hw->resume_failed = true;
+	rk_rga_sched_dispatch(hw);
 	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&job->node));
