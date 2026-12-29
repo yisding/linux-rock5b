@@ -190,8 +190,8 @@ Kernel-translated jobs
   Address-table register values normally encode the fd in the low 10 bits and
   an embedded byte offset in the high 22 bits.  ``REG_NO_OFFSET`` makes the
   entire ``u32`` a plain fd; offsets then come only from
-  ``SET_REG_ADDR_OFFSET``.  The driver maps fds on the selected core's DMA
-  device, writes IOVAs into the private image, and retains every mapping
+  ``SET_REG_ADDR_OFFSET``.  The driver maps fds in the selected core's IOMMU
+  domain, writes IOVAs into the private image, and retains every mapping
   through completion.
 
 Explicit-IOVA jobs
@@ -203,8 +203,11 @@ Explicit-IOVA jobs
   Rebinding the same platform device restores selection without invalidating
   its cached mappings.
 
-The import cache is keyed by fd, DMA device, and DMA-BUF object.  Reusing an
-integer fd for a different object cannot return the old mapping.
+The import cache is keyed by fd, IOMMU domain, and DMA-BUF object.  Cores that
+share a domain share the mapping, so a buffer has one IOVA whichever of them runs
+the job.  The RKVDEC2 cores depend on it: they pair a reference with the frame
+still producing it by address.  Without an IOMMU the key is the DMA device.
+Reusing an integer fd for a different object cannot return the old mapping.
 ``RELEASE_FD`` is serialized with translation and cannot invalidate an IOVA
 already retained by a job.  Releasing the last cached explicit mapping clears
 the session affinity; reset and close also clear it.  Translation/release

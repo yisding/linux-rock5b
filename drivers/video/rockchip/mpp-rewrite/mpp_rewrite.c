@@ -240,6 +240,8 @@ struct rk_mpp_import {
 	struct rk_mpp_service *srv;
 	int fd;
 	struct device *dev;
+	/* Where @iova is valid; only compared, @dev keeps it alive. */
+	struct iommu_domain *iommu_domain;
 	struct dma_buf *dmabuf;
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;
@@ -3574,15 +3576,34 @@ static void rk_mpp_session_release_imports(struct rk_mpp_session *session)
 	mutex_unlock(&session->explicit_map_lock);
 }
 
+/*
+ * Does @import's IOVA name the same memory on @hw?
+ *
+ * Cores that share an IOMMU domain must share the mapping too, not only be able
+ * to.  Two decoder cores working on consecutive frames of one stream keep the
+ * second from reading reference rows the first has not written yet, and the
+ * hardware pairs the two by the reference's address.  Mapped once per core, the
+ * frame would be written at one IOVA and read at another, the pair would never
+ * match, and the reader would run ahead of the writer.
+ */
+static bool rk_mpp_import_visible_to(const struct rk_mpp_import *import,
+				     const struct rk_mpp_hw *hw)
+{
+	if (import->dev == hw->dev)
+		return true;
+
+	return hw->iommu_domain && import->iommu_domain == hw->iommu_domain;
+}
+
 static struct rk_mpp_import *
 rk_mpp_find_import_locked(struct rk_mpp_session *session, int fd,
-			  struct device *dev, struct dma_buf *dmabuf)
+			  const struct rk_mpp_hw *hw, struct dma_buf *dmabuf)
 {
 	struct rk_mpp_import *import;
 
 	list_for_each_entry(import, &session->imports, link) {
-		if (import->fd == fd && import->dev == dev &&
-		    import->dmabuf == dmabuf)
+		if (import->fd == fd && import->dmabuf == dmabuf &&
+		    rk_mpp_import_visible_to(import, hw))
 			return import;
 	}
 
@@ -3758,14 +3779,14 @@ static int rk_mpp_job_iova_at_offset(const struct rk_mpp_job *job, u32 index,
 
 static struct rk_mpp_import *
 rk_mpp_find_iova_import_locked(struct rk_mpp_session *session,
-			       struct device *dev, u32 iova)
+			       const struct rk_mpp_hw *hw, u32 iova)
 {
 	struct rk_mpp_import *import;
 
 	list_for_each_entry(import, &session->imports, link) {
 		dma_addr_t offset;
 
-		if (import->dev != dev || !import->dmabuf ||
+		if (!rk_mpp_import_visible_to(import, hw) || !import->dmabuf ||
 		    (dma_addr_t)iova < import->iova)
 			continue;
 
@@ -3777,8 +3798,9 @@ rk_mpp_find_iova_import_locked(struct rk_mpp_session *session,
 	return NULL;
 }
 
+/* Map @fd for @map_hw, or reuse a mapping made for a core sharing its domain. */
 static struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
-					      int fd, struct device *map_dev,
+					      int fd, struct rk_mpp_hw *map_hw,
 					      u64 state_seq)
 {
 	struct rk_mpp_import *import;
@@ -3792,7 +3814,7 @@ static struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 	int ret;
 	LIST_HEAD(stale_imports);
 
-	dev = get_device(map_dev);
+	dev = get_device(map_hw->dev);
 	if (!dev)
 		return ERR_PTR(-ENODEV);
 
@@ -3809,7 +3831,7 @@ static struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 		put_device(dev);
 		return ERR_PTR(-ECANCELED);
 	}
-	existing = rk_mpp_find_import_locked(session, fd, dev, dmabuf);
+	existing = rk_mpp_find_import_locked(session, fd, map_hw, dmabuf);
 	if (existing)
 		refcount_inc(&existing->refs);
 	rk_mpp_collect_stale_imports_locked(session, fd, dmabuf,
@@ -3861,6 +3883,7 @@ static struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 
 	import->fd = fd;
 	import->dev = dev;
+	import->iommu_domain = map_hw->iommu_domain;
 	import->dmabuf = dmabuf;
 	import->attach = attach;
 	import->sgt = sgt;
@@ -3871,7 +3894,7 @@ static struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 	mutex_lock(&session->lock);
 	stale_state = session->state_seq != state_seq;
 	if (!stale_state) {
-		existing = rk_mpp_find_import_locked(session, fd, dev, dmabuf);
+		existing = rk_mpp_find_import_locked(session, fd, map_hw, dmabuf);
 		if (existing)
 			refcount_inc(&existing->refs);
 		rk_mpp_collect_stale_imports_locked(session, fd, dmabuf,
@@ -3977,8 +4000,7 @@ static int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
 	for (i = 0; i < count; i++) {
 		struct rk_mpp_import *import;
 
-		import = rk_mpp_import_fd(session, data[i], map_hw->dev,
-					  state_seq);
+		import = rk_mpp_import_fd(session, data[i], map_hw, state_seq);
 		if (IS_ERR(import)) {
 			ret = PTR_ERR(import);
 			ret = ret == -ECANCELED ? ret : -EINVAL;
@@ -5661,7 +5683,7 @@ static int rk_mpp_job_hold_explicit_iova(struct rk_mpp_job *job, u32 index,
 	iova = *word;
 	mutex_lock(&job->session->explicit_map_lock);
 	mutex_lock(&job->session->lock);
-	import = rk_mpp_find_iova_import_locked(job->session, hw->dev, iova);
+	import = rk_mpp_find_iova_import_locked(job->session, hw, iova);
 	if (import)
 		refcount_inc(&import->refs);
 	mutex_unlock(&job->session->lock);
@@ -5736,7 +5758,8 @@ static int rk_mpp_job_translate_reg(struct rk_mpp_job *job, u32 index,
 	if (!job->current_activation->selected_hw)
 		return -ENODEV;
 	mutex_lock(&job->session->explicit_map_lock);
-	import = rk_mpp_import_fd(job->session, fd, job->current_activation->selected_hw->dev,
+	import = rk_mpp_import_fd(job->session, fd,
+				  job->current_activation->selected_hw,
 				  job->session_seq);
 	mutex_unlock(&job->session->explicit_map_lock);
 	if (IS_ERR(import))
@@ -18339,6 +18362,60 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->import_count), 0);
 }
 
+/*
+ * The core that writes a frame and the core that reads it as a reference must
+ * be given the same address, or the hardware cannot hold the reader back.
+ */
+static void rk_mpp_rkvdec2_reference_iova_kunit(struct kunit *test)
+{
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_hw *writer = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_hw *reader = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_import *written;
+	struct rk_mpp_import *read;
+	struct iommu_domain *domain;
+	struct dma_buf *dmabuf = NULL;
+	int fd;
+
+	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, domain);
+	writer->dev = rk_mpp_kunit_device(test, "kunit-writer");
+	writer->iommu_domain = domain;
+	reader->dev = rk_mpp_kunit_device(test, "kunit-reader");
+	reader->iommu_domain = domain;
+	fd = rk_mpp_kunit_dmabuf_fd(test, PAGE_SIZE, &dmabuf);
+	KUNIT_ASSERT_GT(test, fd, 0);
+	KUNIT_ASSERT_NOT_NULL(test, dmabuf);
+
+	written = kzalloc(sizeof(*written), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, written);
+	get_dma_buf(dmabuf);
+	written->fd = fd;
+	written->srv = srv;
+	written->dev = get_device(writer->dev);
+	written->iommu_domain = domain;
+	written->dmabuf = dmabuf;
+	written->iova = 0x80000000;
+	refcount_set(&written->refs, 1);
+	atomic_set(&srv->import_count, 1);
+	list_add_tail(&written->link, &session->imports);
+
+	/* The fixture's dma-buf cannot be mapped, so only reuse succeeds. */
+	read = rk_mpp_import_fd(session, fd, reader, session->state_seq);
+	KUNIT_EXPECT_PTR_EQ(test, read, written);
+	if (!IS_ERR(read))
+		rk_mpp_import_put(read);
+
+	/* A core in another domain cannot use that address. */
+	reader->iommu_domain = NULL;
+	read = rk_mpp_import_fd(session, fd, reader, session->state_seq);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(read));
+
+	rk_mpp_session_release_imports(session);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->import_count), 0);
+}
+
 static u32 rk_mpp_kunit_hw_word(const struct rk_mpp_hw *hw, u32 region,
 				u32 word)
 {
@@ -23201,12 +23278,20 @@ static void rk_mpp_import_cache_identity_kunit(struct kunit *test)
 		struct rk_mpp_import import2;
 		struct rk_mpp_import import3;
 		struct rk_mpp_import import4;
+		struct iommu_domain domain;
+		struct iommu_domain other_domain;
 	} *fixture;
 	struct rk_mpp_import *found;
+	struct rk_mpp_hw *hw0;
+	struct rk_mpp_hw *hw1;
 	LIST_HEAD(stale_imports);
 
 	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	hw0 = rk_mpp_kunit_alloc_hw(test, false);
+	hw0->dev = &fixture->dev0;
+	hw1 = rk_mpp_kunit_alloc_hw(test, false);
+	hw1->dev = &fixture->dev1;
 	INIT_LIST_HEAD(&fixture->session.imports);
 
 	fixture->import0.fd = 7;
@@ -23237,15 +23322,29 @@ static void rk_mpp_import_cache_identity_kunit(struct kunit *test)
 	list_add_tail(&fixture->import3.link, &fixture->session.imports);
 	list_add_tail(&fixture->import4.link, &fixture->session.imports);
 
-	found = rk_mpp_find_import_locked(&fixture->session, 7,
-					  &fixture->dev0, &fixture->dmabuf0);
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw0,
+					  &fixture->dmabuf0);
 	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import0);
-	found = rk_mpp_find_import_locked(&fixture->session, 7,
-					  &fixture->dev0, &fixture->dmabuf1);
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw0,
+					  &fixture->dmabuf1);
 	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import1);
-	found = rk_mpp_find_import_locked(&fixture->session, 7,
-					  &fixture->dev0, &fixture->dmabuf2);
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw0,
+					  &fixture->dmabuf2);
 	KUNIT_EXPECT_PTR_EQ(test, found, NULL);
+
+	/* Cores in one IOMMU domain share a mapping; others have their own. */
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
+					  &fixture->dmabuf0);
+	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import4);
+	fixture->import0.iommu_domain = &fixture->domain;
+	hw1->iommu_domain = &fixture->domain;
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
+					  &fixture->dmabuf0);
+	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import0);
+	hw1->iommu_domain = &fixture->other_domain;
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
+					  &fixture->dmabuf0);
+	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import4);
 
 	rk_mpp_collect_stale_imports_locked(&fixture->session, 7,
 					    &fixture->dmabuf1,
@@ -24789,6 +24888,7 @@ static struct kunit_case rk_mpp_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_link_info_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_vp9_translate_validate_kunit),
+	KUNIT_CASE(rk_mpp_rkvdec2_reference_iova_kunit),
 	KUNIT_CASE(rk_mpp_job_write_regs_owned_words_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_link_irq_decode_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_fill_link_table_kunit),
