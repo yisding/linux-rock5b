@@ -246,7 +246,7 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_has_ccu_chain(ccu));
 }
 
-static void rk_mpp_rkvdec2_ccu_job_done_kunit(struct kunit *test)
+static void rk_mpp_hard_ccu_frame_status_kunit(struct kunit *test)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
@@ -258,13 +258,12 @@ static void rk_mpp_rkvdec2_ccu_job_done_kunit(struct kunit *test)
 			      GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table);
 
-	KUNIT_EXPECT_FALSE(test, rk_mpp_rkvdec2_ccu_job_done(NULL, info));
-	KUNIT_EXPECT_FALSE(test, rk_mpp_rkvdec2_ccu_job_done(job, info));
+	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_frame_status(job), 0U);
 
 	job->rkvdec2.hard.desc = table;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_rkvdec2_ccu_job_done(job, info));
+	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_frame_status(job), 0U);
 	table[info->irq_status_word] = 0x40;
-	KUNIT_EXPECT_TRUE(test, rk_mpp_rkvdec2_ccu_job_done(job, info));
+	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_frame_status(job), 0x40U);
 }
 
 static void rk_mpp_core_hold_kunit(struct kunit *test)
@@ -1551,7 +1550,7 @@ static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE(rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_link_table_ownership_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_ccu_running_list_kunit),
-	KUNIT_CASE(rk_mpp_rkvdec2_ccu_job_done_kunit),
+	KUNIT_CASE(rk_mpp_hard_ccu_frame_status_kunit),
 	KUNIT_CASE(rk_mpp_core_hold_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_ccu_relink_unfinished_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_ccu_collect_unfinished_kunit),

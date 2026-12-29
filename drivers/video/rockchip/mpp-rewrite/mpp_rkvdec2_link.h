@@ -37,19 +37,8 @@ rk_mpp_rkvdec2_fill_link_table(const struct rk_mpp_reg_image *image,
 			       const struct rk_mpp_rkvdec2_link_info *info,
 			       u32 *table, dma_addr_t table_iova,
 			       dma_addr_t next_iova);
-u32
-rk_mpp_rkvdec2_link_table_irq_status(const struct rk_mpp_rkvdec2_link_info *info,
-				     const u32 *table, u32 fallback);
-int rk_mpp_rkvdec2_read_ccu_link_table(struct rk_mpp_job *job,
-				       const struct rk_mpp_rkvdec2_link_info *info,
-				       u32 fallback_irq_status);
-
-#if IS_ENABLED(CONFIG_KUNIT)
-int __maybe_unused
-rk_mpp_rkvdec2_read_link_table(struct rk_mpp_reg_result *result,
-			       const struct rk_mpp_reg_image *image,
-			       const struct rk_mpp_rkvdec2_link_info *info,
-			       const u32 *table, u32 irq_status);
-#endif
+int rk_mpp_rkvdec2_read_link_table(struct rk_mpp_job *job,
+				   const struct rk_mpp_rkvdec2_link_info *info,
+				   const u32 *table);
 
 #endif /* __MPP_RKVDEC2_LINK_H__ */

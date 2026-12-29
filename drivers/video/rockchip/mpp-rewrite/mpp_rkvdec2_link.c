@@ -137,18 +137,14 @@ rk_mpp_rkvdec2_fill_link_table(const struct rk_mpp_reg_image *image,
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int __maybe_unused
-rk_mpp_rkvdec2_read_link_table(struct rk_mpp_reg_result *result,
-			       const struct rk_mpp_reg_image *image,
-			       const struct rk_mpp_rkvdec2_link_info *info,
-			       const u32 *table, u32 irq_status)
+/* Copy what the hardware wrote into the descriptor @table to the results of @job. */
+int rk_mpp_rkvdec2_read_link_table(struct rk_mpp_job *job,
+				   const struct rk_mpp_rkvdec2_link_info *info,
+				   const u32 *table)
 {
-	struct rk_mpp_reg_region *region = &result->regions[0];
+	const struct rk_mpp_reg_region *region = &job->reg_result.regions[0];
 	u32 i;
 	int ret;
-
-	if (!table || !region->regs || region->reg_words < image->reg_words)
-		return -EINVAL;
 
 	for (i = 0; i < info->read_part_count; i++) {
 		const struct rk_mpp_rkvdec2_link_part *part =
@@ -156,43 +152,12 @@ rk_mpp_rkvdec2_read_link_table(struct rk_mpp_reg_result *result,
 
 		ret = rk_mpp_rkvdec2_link_reg_part_check(part,
 							 info->table_words,
-							 image->reg_words);
+							 region->reg_words);
 		if (ret)
 			return ret;
 		memcpy(&region->regs[part->reg_word], &table[part->table_word],
 		       part->word_count * sizeof(u32));
 	}
 
-	if (image->reg_words <= RK_MPP_RKVDEC_LINK_STATUS_WORD)
-		return -EINVAL;
-
-	region->regs[RK_MPP_RKVDEC_LINK_STATUS_WORD] = irq_status;
-
 	return 0;
-}
-
-u32
-rk_mpp_rkvdec2_link_table_irq_status(const struct rk_mpp_rkvdec2_link_info *info,
-				     const u32 *table, u32 fallback)
-{
-	if (!table || info->irq_status_word >= info->table_words)
-		return fallback;
-
-	return table[info->irq_status_word] ?: fallback;
-}
-
-int rk_mpp_rkvdec2_read_ccu_link_table(struct rk_mpp_job *job,
-				       const struct rk_mpp_rkvdec2_link_info *info,
-				       u32 fallback_irq_status)
-{
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	const u32 *table = job->rkvdec2.hard.desc;
-	u32 irq_status;
-
-	irq_status =
-		rk_mpp_rkvdec2_link_table_irq_status(info, table,
-						     fallback_irq_status);
-
-	return rk_mpp_rkvdec2_read_link_table(&job->reg_result, image, info, table,
-					      irq_status);
 }

@@ -64,7 +64,6 @@ static void rk_mpp_rkvdec2_fill_link_table_kunit(struct kunit *test)
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_reg_image *image;
-	struct rk_mpp_reg_result *result;
 	u32 *regs;
 	u32 *readback;
 	u32 *table;
@@ -75,8 +74,6 @@ static void rk_mpp_rkvdec2_fill_link_table_kunit(struct kunit *test)
 
 	image = kunit_kzalloc(test, sizeof(*image), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, image);
-	result = kunit_kzalloc(test, sizeof(*result), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, result);
 	image->reg_words = 360;
 	regs = kunit_kcalloc(test, image->reg_words, sizeof(*regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
@@ -88,12 +85,8 @@ static void rk_mpp_rkvdec2_fill_link_table_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, table);
 	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	image->regs = regs;
-	job->reg_image = *image;
-	result->regions[0].regs = readback;
-	result->regions[0].reg_words = image->reg_words;
-	result->regions[0].reg_bytes = image->reg_words * sizeof(*readback);
-	job->reg_result = *result;
-	job->rkvdec2.hard.desc = table;
+	job->reg_result.regions[0].regs = readback;
+	job->reg_result.regions[0].reg_words = image->reg_words;
 
 	for (i = 0; i < image->reg_words; i++)
 		regs[i] = 0xa5000000 | i;
@@ -130,32 +123,20 @@ static void rk_mpp_rkvdec2_fill_link_table_kunit(struct kunit *test)
 		table[190 + i] = 0xbb000000 | i;
 
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_rkvdec2_read_link_table(result, image, info, table,
-						       0x1234),
-			0);
-	KUNIT_EXPECT_EQ(test, readback[RK_MPP_RKVDEC_LINK_STATUS_WORD],
-			0x1234U);
+			rk_mpp_rkvdec2_read_link_table(job, info, table), 0);
+	/* The word that says how the frame ended comes along. */
+	KUNIT_EXPECT_EQ(test, info->irq_status_word, (u16)180);
+	KUNIT_EXPECT_EQ(test, readback[RK_MPP_RKVDEC_INT_STA_WORD],
+			0x11111111U);
 	KUNIT_EXPECT_EQ(test, readback[258], 0xbb000000U);
 	KUNIT_EXPECT_EQ(test, readback[285], 0xbb00001bU);
-	KUNIT_EXPECT_EQ(test, regs[RK_MPP_RKVDEC_LINK_STATUS_WORD],
-			0xa5000000U | RK_MPP_RKVDEC_LINK_STATUS_WORD);
-
-	readback[RK_MPP_RKVDEC_LINK_STATUS_WORD] = 0;
-	table[info->irq_status_word] = 0x2222;
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_read_ccu_link_table(job, info,
-								 0x1234),
-			0);
-	KUNIT_EXPECT_EQ(test, readback[RK_MPP_RKVDEC_LINK_STATUS_WORD],
-			0x2222U);
-	KUNIT_EXPECT_FALSE(test, rk_mpp_rkvdec2_ccu_job_error(job, info));
-	job->rkvdec2.hard.started = true;
-	readback[RK_MPP_RKVDEC_LINK_STATUS_WORD] = info->err_mask;
-	KUNIT_EXPECT_TRUE(test, rk_mpp_rkvdec2_ccu_job_error(job, info));
+	KUNIT_EXPECT_EQ(test, regs[RK_MPP_RKVDEC_INT_STA_WORD],
+			0xa5000000U | RK_MPP_RKVDEC_INT_STA_WORD);
 
 	image->reg_words = 285;
+	job->reg_result.regions[0].reg_words = 285;
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_rkvdec2_read_link_table(result, image, info, table,
-						       0x1234),
+			rk_mpp_rkvdec2_read_link_table(job, info, table),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_rkvdec2_fill_link_table(image, info, table,

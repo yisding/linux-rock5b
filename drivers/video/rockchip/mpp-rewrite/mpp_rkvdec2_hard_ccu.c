@@ -48,19 +48,6 @@ static bool rk_mpp_rkvdec2_hard_ccu_can_serve(struct rk_mpp_hw *core)
 	return true;
 }
 
-bool
-rk_mpp_rkvdec2_ccu_job_error(const struct rk_mpp_job *job,
-			     const struct rk_mpp_rkvdec2_link_info *info)
-{
-	const struct rk_mpp_reg_region *region = &job->reg_result.regions[0];
-
-	if (!job->rkvdec2.hard.started ||
-	    region->reg_words <= RK_MPP_RKVDEC_LINK_STATUS_WORD)
-		return false;
-
-	return region->regs[RK_MPP_RKVDEC_LINK_STATUS_WORD] & info->err_mask;
-}
-
 static bool rk_mpp_rkvdec2_ccu_regs_ready(struct rk_mpp_hw *ccu);
 
 /* The coordinator picks the core, so any of them may interrupt from now on. */
@@ -201,20 +188,17 @@ static bool rk_mpp_hard_ccu_has_jobs(struct rk_mpp_hw *ccu)
 	return !list_empty(&ccu->hard->jobs);
 }
 
-bool
-rk_mpp_rkvdec2_ccu_job_done(const struct rk_mpp_job *job,
-			    const struct rk_mpp_rkvdec2_link_info *info)
+/* How the hardware says that @job ended.  0: it did not get there yet. */
+VISIBLE_IF_KUNIT u32 rk_mpp_hard_ccu_frame_status(const struct rk_mpp_job *job)
 {
-	const u32 *table;
+	const u32 *table = job->rkvdec2.hard.desc;
 	u32 status;
 
-	if (!job || !info)
-		return false;
-	table = job->rkvdec2.hard.desc;
-	if (!table || info->irq_status_word >= info->table_words)
-		return false;
+	if (!table)
+		return 0;
 
-	status = READ_ONCE(table[info->irq_status_word]);
+	status = READ_ONCE(table[rk_mpp_rkvdec2_vdpu381_link_info.irq_status_word]);
+	/* The rest of the results are there as well. */
 	if (status)
 		dma_rmb();
 
@@ -234,7 +218,7 @@ rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu)
 	list_for_each_entry(job, &ccu->hard->jobs, rkvdec2.hard.node) {
 		u32 *table = job->rkvdec2.hard.desc;
 
-		if (!table || rk_mpp_rkvdec2_ccu_job_done(job, info))
+		if (!table || rk_mpp_hard_ccu_frame_status(job))
 			continue;
 
 		if (prev) {
@@ -269,8 +253,7 @@ rk_mpp_hard_ccu_collect_unfinished(struct rk_mpp_hw *ccu,
 
 	guard(spinlock_irqsave)(&ccu->hard->lock);
 	list_for_each_entry(job, &ccu->hard->jobs, rkvdec2.hard.node) {
-		if (rk_mpp_rkvdec2_ccu_job_done(job,
-						&rk_mpp_rkvdec2_vdpu381_link_info))
+		if (rk_mpp_hard_ccu_frame_status(job))
 			continue;
 		if (WARN_ON_ONCE(count == RK_MPP_RKVDEC_MAX_CCU_CORES))
 			break;
@@ -331,13 +314,11 @@ static void rk_mpp_hard_ccu_pass_on_hold(struct rk_mpp_job *from,
 VISIBLE_IF_KUNIT struct rk_mpp_job *
 rk_mpp_hard_ccu_first_done(struct rk_mpp_hw *ccu)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_job *job;
 
 	guard(spinlock_irqsave)(&ccu->hard->lock);
 	list_for_each_entry(job, &ccu->hard->jobs, rkvdec2.hard.node) {
-		if (rk_mpp_rkvdec2_ccu_job_done(job, info)) {
+		if (rk_mpp_hard_ccu_frame_status(job)) {
 			rk_mpp_job_get(job);
 			return job;
 		}
@@ -1197,7 +1178,6 @@ static int rk_mpp_hard_ccu_finish_job(struct rk_mpp_hw *ccu,
 {
 	const struct rk_mpp_rkvdec2_link_info *link_info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
-	const struct rk_mpp_reg_region *region = &job->reg_result.regions[0];
 	struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ, .job = job };
 	bool decode_error;
 	u32 status;
@@ -1208,13 +1188,9 @@ static int rk_mpp_hard_ccu_finish_job(struct rk_mpp_hw *ccu,
 		return -ENOENT;
 	rk_mpp_hw_disarm_watchdog(hw);
 
-	status = rk_mpp_rkvdec2_link_table_irq_status(link_info,
-						      job->rkvdec2.hard.desc,
-						      end.irq_status);
-	end.result = rk_mpp_rkvdec2_read_ccu_link_table(job, link_info,
-							end.irq_status);
-	if (!end.result && region->reg_words > RK_MPP_RKVDEC_LINK_STATUS_WORD)
-		status = region->regs[RK_MPP_RKVDEC_LINK_STATUS_WORD];
+	status = rk_mpp_hard_ccu_frame_status(job);
+	end.result = rk_mpp_rkvdec2_read_link_table(job, link_info,
+						    job->rkvdec2.hard.desc);
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, end.result, status, 0);
 
 	decode_error = status & link_info->err_mask;
@@ -1333,9 +1309,10 @@ static int rk_mpp_hard_ccu_stop(struct rk_mpp_hw *ccu, struct rk_mpp_job *job,
 
 	if ((end->reason != RK_MPP_END_TIMEOUT &&
 	     end->reason != RK_MPP_END_IOMMU_FAULT) ||
-	    !rk_mpp_rkvdec2_ccu_job_done(job, link_info))
+	    !rk_mpp_hard_ccu_frame_status(job))
 		return 0;
-	ret = rk_mpp_rkvdec2_read_ccu_link_table(job, link_info, 0);
+	ret = rk_mpp_rkvdec2_read_link_table(job, link_info,
+					     job->rkvdec2.hard.desc);
 	if (end->reason != RK_MPP_END_TIMEOUT)
 		return 0;
 
@@ -1344,7 +1321,7 @@ static int rk_mpp_hard_ccu_stop(struct rk_mpp_hw *ccu, struct rk_mpp_job *job,
 		dev_err_ratelimited(rk_mpp_job_hw(job)->dev,
 				    "client %u job %u hard-CCU readback failed: %d\n",
 				    job->client_type, job->id, ret);
-	else if (rk_mpp_rkvdec2_ccu_job_error(job, link_info))
+	else if (rk_mpp_hard_ccu_frame_status(job) & link_info->err_mask)
 		ccu->hard->peer_result = -EIO;
 
 	return 0;
