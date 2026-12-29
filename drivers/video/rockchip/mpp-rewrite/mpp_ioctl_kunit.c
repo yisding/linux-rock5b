@@ -562,7 +562,7 @@ static void rk_mpp_batch_session_switch_split_kunit(struct kunit *test)
 	struct rk_mpp_job *iter;
 	int ret;
 
-	/* Job release proves the dispatch lease under the service lock. */
+	/* Job release takes the lock of the service. */
 	srv = rk_mpp_kunit_alloc_service(test);
 	session0 = rk_mpp_kunit_alloc_session(test, srv);
 	session1 = rk_mpp_kunit_alloc_session(test, srv);
@@ -620,7 +620,7 @@ static void rk_mpp_batch_session_snapshot_kunit(struct kunit *test)
 	struct rk_mpp_job *job1;
 	int ret;
 
-	/* Job release proves the dispatch lease under the service lock. */
+	/* Job release takes the lock of the service. */
 	srv = rk_mpp_kunit_alloc_service(test);
 	session = rk_mpp_kunit_alloc_session(test, srv);
 	batch = kunit_kzalloc(test, sizeof(*batch), GFP_KERNEL);

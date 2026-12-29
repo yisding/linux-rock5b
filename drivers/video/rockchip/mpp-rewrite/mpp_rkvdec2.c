@@ -113,24 +113,6 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_ccu_timeout_threshold(u32 width, u32 height,
 	return RK_MPP_RKVDEC_CCU_TIMEOUT_100MS;
 }
 
-u32 rk_mpp_cluster_power_lease_core_count(const struct rk_mpp_job *job)
-{
-	struct rk_mpp_cluster_power_lease *lease = READ_ONCE(job->rkvdec2.power_lease);
-
-	return lease ? lease->core_count : 0;
-}
-
-struct rk_mpp_hw *
-rk_mpp_cluster_power_lease_core(const struct rk_mpp_job *job, u32 index)
-{
-	struct rk_mpp_cluster_power_lease *lease = READ_ONCE(job->rkvdec2.power_lease);
-
-	if (WARN_ON_ONCE(!lease || index >= lease->core_count))
-		return NULL;
-
-	return lease->cores[index];
-}
-
 int rk_mpp_rkvdec2_acquire_ccu_power(struct rk_mpp_job *job,
 				     struct rk_mpp_hw *ccu,
 				     bool *acquired_now)
@@ -162,70 +144,20 @@ void rk_mpp_rkvdec2_release_ccu_power(struct rk_mpp_job *job,
 	job->rkvdec2.ccu_powered = false;
 }
 
-static void
-rk_mpp_cluster_power_lease_put(struct rk_mpp_cluster_power_lease *lease)
+/*
+ * Keep every core in @core_mask powered, the one that @job runs on included:
+ * the power reference that a job has on its own core ends with the job, but the
+ * hold can outlive it.  @job must not have a hold yet.
+ */
+int rk_mpp_core_hold_acquire(struct rk_mpp_job *job, u32 core_mask)
 {
-	u32 i;
-
-	if (!lease || !refcount_dec_and_test(&lease->refs))
-		return;
-
-	for (i = 0; i < lease->core_count; i++) {
-		struct rk_mpp_hw *hw = lease->cores[i];
-
-		rk_mpp_hw_power_off(hw);
-		rk_mpp_hw_put(hw);
-	}
-	kfree(lease);
-}
-
-void rk_mpp_cluster_power_lease_release(struct rk_mpp_job *job)
-{
-	struct rk_mpp_cluster_power_lease *lease;
-
-	lease = xchg(&job->rkvdec2.power_lease, NULL);
-	rk_mpp_cluster_power_lease_put(lease);
-}
-
-bool
-rk_mpp_cluster_power_lease_move(struct rk_mpp_job *from,
-				struct rk_mpp_job *to)
-{
-	struct rk_mpp_cluster_power_lease *lease;
-
-	if (!from || !to || from == to)
-		return false;
-	lease = READ_ONCE(from->rkvdec2.power_lease);
-	if (!lease || READ_ONCE(to->rkvdec2.power_lease))
-		return false;
-
-	if (WARN_ON_ONCE(!refcount_inc_not_zero(&lease->refs)))
-		return false;
-
-	WRITE_ONCE(to->rkvdec2.power_lease, lease);
-	WRITE_ONCE(from->rkvdec2.power_lease, NULL);
-	refcount_dec(&lease->refs);
-
-	return true;
-}
-
-int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
-				       u32 core_mask)
-{
-	struct rk_mpp_cluster_power_lease *lease;
-	struct rk_mpp_hw *cores[RK_MPP_RKVDEC_MAX_CCU_CORES];
 	struct rk_mpp_service *srv = job->session->srv;
 	struct rk_mpp_hw *core = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
+	struct rk_mpp_core_hold hold = {};
 	struct rk_mpp_hw *hw;
-	u32 count = 0;
-	u32 i;
-	int ret;
-
-	if (!srv || !ccu || !ccu->dev)
-		return 0;
-	if (READ_ONCE(job->rkvdec2.power_lease))
-		return 0;
+	u32 powered = 0;
+	int ret = 0;
 
 	mutex_lock(&srv->hw_lock);
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
@@ -234,61 +166,45 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 		    hw->iommu.domain != core->iommu.domain ||
 		    (hw->core_mask & core_mask) != hw->core_mask)
 			continue;
-		if (count >= ARRAY_SIZE(cores)) {
+		if (hold.count == ARRAY_SIZE(hold.cores)) {
 			ret = -EOPNOTSUPP;
-			goto err_put_locked;
+			break;
 		}
 		rk_mpp_hw_get(hw);
-		cores[count++] = hw;
+		hold.cores[hold.count++] = hw;
 	}
 	mutex_unlock(&srv->hw_lock);
-	if (!count)
-		return 0;
-
-	lease = kzalloc(struct_size(lease, cores, count), GFP_KERNEL);
-	if (!lease) {
-		ret = -ENOMEM;
+	if (ret)
 		goto err_put;
-	}
-	refcount_set(&lease->refs, 1);
 
-	/*
-	 * Hold a chain-owned power reference for every work-mask core, including
-	 * the submitter.  Its per-job reference is released at completion, while
-	 * this refcounted lease follows the remaining HARD-CCU chain.
-	 */
-	for (i = 0; i < count; i++) {
-		ret = rk_mpp_hw_power_on(cores[i]);
+	for (; powered < hold.count; powered++) {
+		ret = rk_mpp_hw_power_on(hold.cores[powered]);
 		if (ret)
 			goto err_power_off;
-		lease->cores[i] = cores[i];
-		lease->core_count++;
 	}
-	WRITE_ONCE(job->rkvdec2.power_lease, lease);
+	job->rkvdec2.hold = hold;
 
 	return 0;
 
 err_power_off:
-	i = lease->core_count;
-	while (i--) {
-		rk_mpp_hw_power_off(lease->cores[i]);
-		rk_mpp_hw_put(lease->cores[i]);
-	}
-	for (i = lease->core_count; i < count; i++)
-		rk_mpp_hw_put(cores[i]);
-	kfree(lease);
-	return ret;
-
+	while (powered--)
+		rk_mpp_hw_power_off(hold.cores[powered]);
 err_put:
-	while (count--)
-		rk_mpp_hw_put(cores[count]);
+	while (hold.count--)
+		rk_mpp_hw_put(hold.cores[hold.count]);
 	return ret;
+}
 
-err_put_locked:
-	while (count--)
-		rk_mpp_hw_put(cores[count]);
-	mutex_unlock(&srv->hw_lock);
-	return ret;
+void rk_mpp_core_hold_release(struct rk_mpp_job *job)
+{
+	struct rk_mpp_core_hold *hold = &job->rkvdec2.hold;
+	u32 i;
+
+	for (i = 0; i < hold->count; i++) {
+		rk_mpp_hw_power_off(hold->cores[i]);
+		rk_mpp_hw_put(hold->cores[i]);
+	}
+	hold->count = 0;
 }
 
 void rk_mpp_rkvdec2_configure_cache(struct rk_mpp_hw *hw)
@@ -441,19 +357,17 @@ static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_job *job)
 	 * inside the next session's first-frame window — and the coordinator
 	 * poke at the gated register file stalls the interconnect
 	 * (mpi_dec_mt_h264 -> mpi_dec_h265 first-submit wedge, 2026-07-30;
-	 * mpi_dec_h265 alone passes on a fresh boot). The refcounted cluster
-	 * lease is attached to one listed job at a time
-	 * and released with the final job's coordinator reference in the common
-	 * CCU-release path.
+	 * mpi_dec_h265 alone passes on a fresh boot). So every job holds all of
+	 * them until rk_mpp_rkvdec2_release().
 	 */
-	if (!rk_mpp_cluster_power_lease_core_count(job)) {
+	if (!job->rkvdec2.hold.count) {
 		u32 ccu_cores = 0;
 
 		ret = rk_mpp_rkvdec2_ccu_core_mask(job->session->srv, ccu,
 						   hw, &ccu_cores);
 		if (ret)
 			return ret;
-		ret = rk_mpp_cluster_power_lease_acquire(job, ccu_cores);
+		ret = rk_mpp_core_hold_acquire(job, ccu_cores);
 		if (ret)
 			return ret;
 	}
@@ -663,7 +577,7 @@ void rk_mpp_rkvdec2_release(struct rk_mpp_job *job)
 
 	job->rkvdec2.ccu = NULL;
 	rk_mpp_rkvdec2_release_ccu_power(job, ccu);
-	rk_mpp_cluster_power_lease_release(job);
+	rk_mpp_core_hold_release(job);
 	rk_mpp_hw_put(ccu);
 }
 

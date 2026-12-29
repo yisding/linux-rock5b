@@ -164,7 +164,7 @@ VISIBLE_IF_KUNIT void rk_mpp_job_release_activation_storage(struct rk_mpp_job *j
 static bool rk_mpp_job_is_referenced(const struct rk_mpp_job *job)
 {
 	return job->rkvenc2.dchs_active ||
-	       job->rkvdec2.ccu || job->rkvdec2.power_lease ||
+	       job->rkvdec2.ccu || job->rkvdec2.hold.count ||
 	       job->rkvdec2.hard.listed || job->rkvdec2.hard.has_desc;
 }
 
@@ -315,8 +315,8 @@ rk_mpp_activation_drain_resources(struct rk_mpp_activation *activation)
 }
 
 /*
- * Sole successful terminal tail.  It fixes the result first, drains every
- * activation-owned backend lease, releases the exact selected-core and
+ * Sole successful terminal tail.  It fixes the result first, gives back what
+ * the backend holds for the activation, releases the exact selected-core and
  * dispatch identities, and only then publishes DONE.  Quarantine never calls
  * this function, so it cannot accidentally report a leak-free completion.
  */

@@ -13,34 +13,33 @@
 #define RK_MPP_CCU_STOP_TIMEOUT_US	1000
 
 /**
- * struct rk_mpp_cluster_power_lease - keeps all cores of a decoder powered
- * @refs: reference count.  One job at a time holds the lease; when that job
- *	  leaves the chain, the next one in it takes over.
- * @core_count: how many cores
- * @cores: them.  The lease holds one power reference and one device reference
- *	   on each.
+ * struct rk_mpp_core_hold - keeps all cores of a decoder powered
+ * @cores: the cores, with one power reference and one device reference on each
+ * @count: how many; 0 if the job has no hold
+ *
+ * In a hard-CCU chain one job has it.  When that job leaves the chain, the next
+ * one takes over, under the lock of the chain.
  *
  * The coordinator's own power is not part of it: every job holds that for
  * itself.
  */
-struct rk_mpp_cluster_power_lease {
-	refcount_t refs;
-	u32 core_count;
-	struct rk_mpp_hw *cores[];
+struct rk_mpp_core_hold {
+	struct rk_mpp_hw *cores[RK_MPP_RKVDEC_MAX_CCU_CORES];
+	u32 count;
 };
 
 /**
  * struct rk_mpp_rkvdec2_job - what a decoder job needs besides its registers
  * @ccu: the coordinator, if the core has one; holds a reference
  * @ccu_powered: the job holds a power reference on @ccu
- * @power_lease: power for the other cores, or NULL
+ * @hold: power for all cores of the coordinator
  * @stream_addr: address of the bitstream, to tell how much was decoded
  * @hard: only under hard CCU
  */
 struct rk_mpp_rkvdec2_job {
 	struct rk_mpp_hw *ccu;
 	bool ccu_powered;
-	struct rk_mpp_cluster_power_lease *power_lease;
+	struct rk_mpp_core_hold hold;
 	u32 stream_addr;
 	struct rk_mpp_hard_ccu_job hard;
 };
@@ -48,20 +47,13 @@ struct rk_mpp_rkvdec2_job {
 extern const struct rk_mpp_hw_match rk_mpp_rkvdec2_core;
 extern const struct rk_mpp_hw_match rk_mpp_rkvdec2_ccu;
 extern const struct rk_mpp_codec rk_mpp_rkvdec2_codec;
-u32 rk_mpp_cluster_power_lease_core_count(const struct rk_mpp_job *job);
-struct rk_mpp_hw *
-rk_mpp_cluster_power_lease_core(const struct rk_mpp_job *job, u32 index);
 int rk_mpp_rkvdec2_acquire_ccu_power(struct rk_mpp_job *job,
 				     struct rk_mpp_hw *ccu,
 				     bool *acquired_now);
 void rk_mpp_rkvdec2_release_ccu_power(struct rk_mpp_job *job,
 				      struct rk_mpp_hw *ccu);
-void rk_mpp_cluster_power_lease_release(struct rk_mpp_job *job);
-bool
-rk_mpp_cluster_power_lease_move(struct rk_mpp_job *from,
-				struct rk_mpp_job *to);
-int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
-				       u32 core_mask);
+int rk_mpp_core_hold_acquire(struct rk_mpp_job *job, u32 core_mask);
+void rk_mpp_core_hold_release(struct rk_mpp_job *job);
 void rk_mpp_rkvdec2_configure_cache(struct rk_mpp_hw *hw);
 bool
 rk_mpp_rkvdec2_link_regs_ready(struct rk_mpp_hw *hw,

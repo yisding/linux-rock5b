@@ -174,21 +174,6 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(2, used));
 }
 
-static void rk_mpp_rkvdec2_link_table_ccu_ref_kunit(struct kunit *test)
-{
-	struct rk_mpp_hw *ccu;
-	struct rk_mpp_job *job;
-
-	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
-	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
-
-	job->rkvdec2.ccu = ccu;
-
-	rk_mpp_rkvdec2_hard_ccu_release(job);
-
-	KUNIT_EXPECT_PTR_EQ(test, job->rkvdec2.ccu, NULL);
-	KUNIT_EXPECT_TRUE(test, completion_done(&ccu->admit.released));
-}
 
 static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 {
@@ -283,140 +268,128 @@ static void rk_mpp_rkvdec2_ccu_job_done_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, rk_mpp_rkvdec2_ccu_job_done(job, info));
 }
 
-static struct rk_mpp_cluster_power_lease *
-rk_mpp_cluster_power_lease_kunit(struct kunit *test,
-				 struct rk_mpp_hw **cores, u32 count)
+static void rk_mpp_core_hold_kunit(struct kunit *test)
 {
-	struct rk_mpp_cluster_power_lease *lease;
+	static const char * const names[] = {
+		"mpp-hold-ccu", "mpp-hold-core0", "mpp-hold-core1",
+	};
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_hw *hws[ARRAY_SIZE(names)];
+	struct rk_mpp_hw **cores = &hws[1];
+	struct device_node *ccu_node;
+	struct rk_mpp_job *jobs[2];
+	struct rk_mpp_hw *ccu;
+	bool acquired_now;
+	int ret;
 	u32 i;
 
-	lease = kunit_kzalloc(test, struct_size(lease, cores, count),
-			      GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, lease);
-	refcount_set(&lease->refs, 1);
-	lease->core_count = count;
-	for (i = 0; i < count; i++)
-		lease->cores[i] = cores[i];
+	ccu_node = kunit_kzalloc(test, sizeof(*ccu_node), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ccu_node);
+	/* Unregistering the device prints its node, so make it a complete one. */
+	of_node_init(ccu_node);
+	ccu_node->full_name = "ccu";
 
-	return lease;
-}
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		hws[i] = rk_mpp_kunit_alloc_hard_hw(test, !i);
+		hws[i]->dev = rk_mpp_kunit_device(test, names[i]);
+		hws[i]->srv = srv;
+		hws[i]->admit.online = true;
+		pm_runtime_set_active(hws[i]->dev);
+		pm_runtime_enable(hws[i]->dev);
+		pm_runtime_get_noresume(hws[i]->dev);
+		ret = kunit_add_action_or_reset(test,
+						rk_mpp_kunit_pm_runtime_disable,
+						hws[i]->dev);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		list_add_tail(&hws[i]->admit.link, &srv->hw_list);
+	}
+	ccu = hws[0];
+	ccu->dev->of_node = ccu_node;
+	for (i = 0; i < 2; i++) {
+		cores[i]->ccu_node = ccu_node;
+		cores[i]->core_mask = 0x00010001 << i;
+		jobs[i] = rk_mpp_kunit_alloc_job(test, session, cores[i]);
+		rk_mpp_hw_get(ccu);
+		jobs[i]->rkvdec2.ccu = ccu;
+	}
 
-static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
-{
-	struct rk_mpp_cluster_power_lease *lease0;
-	struct rk_mpp_cluster_power_lease *lease1;
-	struct rk_mpp_hw *ccu;
-	struct rk_mpp_hw *core0;
-	struct rk_mpp_hw *core1;
-	struct rk_mpp_hw *core2;
-	struct rk_mpp_hw *cores[2];
-	struct rk_mpp_job *from;
-	struct rk_mpp_job *to;
-	bool acquired_now = true;
-
-	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
-	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
-	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
-	core2 = rk_mpp_kunit_alloc_hard_hw(test, false);
-	from = rk_mpp_kunit_alloc_job(test, NULL, NULL);
-	to = rk_mpp_kunit_alloc_job(test, NULL, NULL);
-	refcount_set(&core0->admit.refs, 2);
-	refcount_set(&core1->admit.refs, 3);
-	refcount_set(&core2->admit.refs, 4);
-	core0->io.count = 1;
-	core1->io.count = 2;
-	core2->io.count = 3;
-
-	from->rkvdec2.ccu_powered = true;
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_rkvdec2_acquire_ccu_power(from, NULL,
-							 &acquired_now),
-			0);
+	/* A job holds the coordinator once, however often it asks. */
+	KUNIT_ASSERT_EQ(test,
+			rk_mpp_rkvdec2_acquire_ccu_power(jobs[0], ccu,
+							 &acquired_now), 0);
+	KUNIT_EXPECT_TRUE(test, acquired_now);
+	KUNIT_ASSERT_EQ(test,
+			rk_mpp_rkvdec2_acquire_ccu_power(jobs[0], ccu,
+							 &acquired_now), 0);
 	KUNIT_EXPECT_FALSE(test, acquired_now);
-	KUNIT_EXPECT_TRUE(test, from->rkvdec2.ccu_powered);
-	rk_mpp_rkvdec2_release_ccu_power(from, NULL);
-	KUNIT_EXPECT_FALSE(test, from->rkvdec2.ccu_powered);
-	rk_mpp_rkvdec2_release_ccu_power(from, NULL);
-	KUNIT_EXPECT_FALSE(test, from->rkvdec2.ccu_powered);
+	KUNIT_EXPECT_EQ(test, ccu->io.count, 1U);
 
-	list_add_tail(&to->rkvdec2.hard.node, &ccu->hard->jobs);
-	cores[0] = core0;
-	cores[1] = core1;
-	lease0 = rk_mpp_cluster_power_lease_kunit(test, cores,
-						  ARRAY_SIZE(cores));
-	from->rkvdec2.power_lease = lease0;
+	/* The second core does not turn on, so the first one is let go. */
+	cores[1]->power.terminally_stopped = true;
+	KUNIT_EXPECT_EQ(test, rk_mpp_core_hold_acquire(jobs[0], 0x00030003),
+			-EIO);
+	KUNIT_EXPECT_EQ(test, jobs[0]->rkvdec2.hold.count, 0U);
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, cores[i]->io.count, 0U);
+		KUNIT_EXPECT_EQ(test, refcount_read(&cores[i]->admit.refs), 1U);
+	}
+	cores[1]->power.terminally_stopped = false;
 
-	rk_mpp_cluster_transfer_power_lease(from, ccu);
+	KUNIT_ASSERT_EQ(test, rk_mpp_core_hold_acquire(jobs[0], 0x00030003), 0);
+	KUNIT_ASSERT_EQ(test, jobs[0]->rkvdec2.hold.count, 2U);
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_PTR_EQ(test, jobs[0]->rkvdec2.hold.cores[i],
+				    cores[i]);
+		KUNIT_EXPECT_EQ(test, cores[i]->io.count, 1U);
+		KUNIT_EXPECT_EQ(test, refcount_read(&cores[i]->admit.refs), 2U);
+	}
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_power_lease_core_count(from), 0U);
-	KUNIT_EXPECT_PTR_EQ(test, from->rkvdec2.power_lease, NULL);
-	KUNIT_EXPECT_PTR_EQ(test, to->rkvdec2.power_lease, lease0);
-	KUNIT_EXPECT_EQ(test, refcount_read(&lease0->refs), 1U);
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_power_lease_core_count(to), 2U);
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 0), core0);
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 1), core1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&core0->admit.refs), 2U);
-	KUNIT_EXPECT_EQ(test, refcount_read(&core1->admit.refs), 3U);
-	KUNIT_EXPECT_EQ(test, core0->io.count, 1U);
-	KUNIT_EXPECT_EQ(test, core1->io.count, 2U);
+	/* The job that stays in the chain takes over the very same references. */
+	for (i = 0; i < 2; i++) {
+		rk_mpp_hard_ccu_add_job(jobs[i]);
+		jobs[i]->rkvdec2.hard.started = true;
+	}
+	rk_mpp_rkvdec2_hard_ccu_release(jobs[0]);
+	KUNIT_EXPECT_PTR_EQ(test, jobs[0]->rkvdec2.ccu, NULL);
+	KUNIT_EXPECT_FALSE(test, jobs[0]->rkvdec2.ccu_powered);
+	KUNIT_EXPECT_FALSE(test, jobs[0]->rkvdec2.hard.started);
+	KUNIT_EXPECT_FALSE(test, jobs[0]->rkvdec2.hard.listed);
+	KUNIT_EXPECT_EQ(test, jobs[0]->rkvdec2.hold.count, 0U);
+	KUNIT_EXPECT_EQ(test, ccu->io.count, 0U);
+	KUNIT_EXPECT_EQ(test, refcount_read(&ccu->admit.refs), 2U);
+	KUNIT_ASSERT_EQ(test, jobs[1]->rkvdec2.hold.count, 2U);
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_PTR_EQ(test, jobs[1]->rkvdec2.hold.cores[i],
+				    cores[i]);
+		KUNIT_EXPECT_EQ(test, cores[i]->io.count, 1U);
+		KUNIT_EXPECT_EQ(test, refcount_read(&cores[i]->admit.refs), 2U);
+	}
 
-	cores[0] = core2;
-	lease1 = rk_mpp_cluster_power_lease_kunit(test, cores, 1);
-	from->rkvdec2.power_lease = lease1;
-	rk_mpp_cluster_transfer_power_lease(from, ccu);
+	/* One that has a hold needs no second one. */
+	rk_mpp_hw_get(ccu);
+	jobs[0]->rkvdec2.ccu = ccu;
+	KUNIT_ASSERT_EQ(test, rk_mpp_core_hold_acquire(jobs[0], 0x00010001), 0);
+	KUNIT_EXPECT_EQ(test, jobs[0]->rkvdec2.hold.count, 1U);
+	KUNIT_EXPECT_EQ(test, cores[0]->io.count, 2U);
+	rk_mpp_hard_ccu_add_job(jobs[0]);
+	jobs[0]->rkvdec2.hard.started = true;
+	rk_mpp_rkvdec2_hard_ccu_release(jobs[0]);
+	KUNIT_EXPECT_EQ(test, jobs[0]->rkvdec2.hold.count, 0U);
+	KUNIT_EXPECT_EQ(test, jobs[1]->rkvdec2.hold.count, 2U);
+	KUNIT_EXPECT_EQ(test, cores[0]->io.count, 1U);
 
-	KUNIT_EXPECT_PTR_EQ(test, from->rkvdec2.power_lease, lease1);
-	KUNIT_EXPECT_PTR_EQ(test, to->rkvdec2.power_lease, lease0);
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_power_lease_core_count(from), 1U);
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(from, 0), core2);
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_power_lease_core_count(to), 2U);
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 0), core0);
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 1), core1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&core2->admit.refs), 4U);
-	KUNIT_EXPECT_EQ(test, core2->io.count, 3U);
-}
-
-static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)
-{
-	struct rk_mpp_cluster_power_lease *lease;
-	struct rk_mpp_hw *ccu;
-	struct rk_mpp_hw *core0;
-	struct rk_mpp_hw *core1;
-	struct rk_mpp_hw *cores[2];
-	struct rk_mpp_job *from;
-	struct rk_mpp_job *to;
-
-	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
-	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
-	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
-	from = rk_mpp_kunit_alloc_job(test, NULL, core0);
-	to = rk_mpp_kunit_alloc_job(test, NULL, core1);
-
-	list_add_tail(&from->rkvdec2.hard.node, &ccu->hard->jobs);
-	list_add_tail(&to->rkvdec2.hard.node, &ccu->hard->jobs);
-	from->rkvdec2.ccu = ccu;
-	from->rkvdec2.hard.started = true;
-	from->rkvdec2.hard.listed = true;
-	cores[0] = core0;
-	cores[1] = core1;
-	lease = rk_mpp_cluster_power_lease_kunit(test, cores,
-						 ARRAY_SIZE(cores));
-	from->rkvdec2.power_lease = lease;
-
-	rk_mpp_rkvdec2_hard_ccu_release(from);
-
-	KUNIT_EXPECT_PTR_EQ(test, from->rkvdec2.ccu, NULL);
-	KUNIT_EXPECT_FALSE(test, from->rkvdec2.hard.started);
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_power_lease_core_count(from), 0U);
-	KUNIT_EXPECT_PTR_EQ(test, from->rkvdec2.power_lease, NULL);
-	KUNIT_EXPECT_FALSE(test, from->rkvdec2.hard.listed);
-	KUNIT_EXPECT_PTR_EQ(test, to->rkvdec2.power_lease, lease);
-	KUNIT_EXPECT_EQ(test, refcount_read(&lease->refs), 1U);
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_power_lease_core_count(to), 2U);
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 0),
-			    rk_mpp_job_hw(from));
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 1), core1);
-	KUNIT_EXPECT_TRUE(test, completion_done(&ccu->admit.released));
+	/* The last one lets everything go, and only once. */
+	for (i = 0; i < 2; i++)
+		rk_mpp_rkvdec2_hard_ccu_release(jobs[1]);
+	KUNIT_EXPECT_PTR_EQ(test, jobs[1]->rkvdec2.ccu, NULL);
+	KUNIT_EXPECT_EQ(test, jobs[1]->rkvdec2.hold.count, 0U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ccu->hard->jobs));
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		KUNIT_EXPECT_EQ(test, hws[i]->io.count, 0U);
+		KUNIT_EXPECT_EQ(test, refcount_read(&hws[i]->admit.refs), 1U);
+		list_del_init(&hws[i]->admit.link);
+	}
 }
 
 static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
@@ -1610,8 +1583,8 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	job = rk_mpp_kunit_alloc_job(test, NULL, cores[0]);
 	job->rkvdec2.ccu = ccu;
 	job->rkvdec2.hard.core_work = cores[0]->core_mask;
-	job->rkvdec2.power_lease =
-		rk_mpp_cluster_power_lease_kunit(test, cores, ARRAY_SIZE(cores));
+	memcpy(job->rkvdec2.hold.cores, cores, sizeof(cores));
+	job->rkvdec2.hold.count = ARRAY_SIZE(cores);
 	list_add_tail(&job->rkvdec2.hard.node, &ccu->hard->jobs);
 
 	/* Both are stopped and reset, and the coordinator after them. */
@@ -1667,11 +1640,9 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE(rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_link_table_ownership_kunit),
-	KUNIT_CASE(rk_mpp_rkvdec2_link_table_ccu_ref_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_ccu_running_list_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_ccu_job_done_kunit),
-	KUNIT_CASE(rk_mpp_rkvdec2_ccu_power_transfer_kunit),
-	KUNIT_CASE(rk_mpp_rkvdec2_release_power_transfer_kunit),
+	KUNIT_CASE(rk_mpp_core_hold_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_ccu_relink_unfinished_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_ccu_collect_unfinished_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_ccu_descriptor_kunit),

@@ -116,9 +116,6 @@ rk_mpp_hard_ccu_collect_unfinished(struct rk_mpp_hw *ccu,
 				   u32 *count_out);
 void rk_mpp_hard_ccu_add_job(struct rk_mpp_job *job);
 bool rk_mpp_hard_ccu_remove_job(struct rk_mpp_job *job);
-void
-rk_mpp_cluster_transfer_power_lease(struct rk_mpp_job *from,
-				    struct rk_mpp_hw *ccu);
 struct rk_mpp_job *rk_mpp_hard_ccu_first_done(struct rk_mpp_hw *ccu);
 u32 rk_mpp_rkvdec2_ccu_link_mode(struct rk_mpp_job *job, bool add_mode);
 int rk_mpp_rkvdec2_fill_ccu_descriptor(struct rk_mpp_job *job,

@@ -94,36 +94,27 @@ rk_mpp_rkvdec2_ccu_job_error(const struct rk_mpp_job *job,
 
 static bool rk_mpp_rkvdec2_ccu_regs_ready(struct rk_mpp_hw *ccu);
 
-static int rk_mpp_cluster_publish_register_leases(struct rk_mpp_job *job)
+/* The coordinator picks the core, so any of them may interrupt from now on. */
+static int rk_mpp_hard_ccu_open_windows(struct rk_mpp_job *job)
 {
-	u32 count = rk_mpp_cluster_power_lease_core_count(job);
+	const struct rk_mpp_core_hold *hold = &job->rkvdec2.hold;
 	u32 i;
 	int ret;
 
-	if (!count)
+	if (!hold->count)
 		return -ENODEV;
 
-	for (i = 0; i < count; i++) {
-		struct rk_mpp_hw *hw = rk_mpp_cluster_power_lease_core(job, i);
-
-		if (!hw) {
-			ret = -ENODEV;
-			goto err_invalidate;
-		}
-		ret = rk_mpp_hw_open_window(hw, 0);
+	for (i = 0; i < hold->count; i++) {
+		ret = rk_mpp_hw_open_window(hold->cores[i], 0);
 		if (ret)
-			goto err_invalidate;
+			goto err_close;
 	}
 
 	return 0;
 
-err_invalidate:
-	while (i--) {
-		struct rk_mpp_hw *hw =
-			rk_mpp_cluster_power_lease_core(job, i);
-
-		rk_mpp_hw_close_window(hw);
-	}
+err_close:
+	while (i--)
+		rk_mpp_hw_close_window(hold->cores[i]);
 
 	return ret;
 }
@@ -377,22 +368,19 @@ VISIBLE_IF_KUNIT bool rk_mpp_hard_ccu_remove_job(struct rk_mpp_job *job)
 	return false;
 }
 
-VISIBLE_IF_KUNIT void
-rk_mpp_cluster_transfer_power_lease(struct rk_mpp_job *from,
-				    struct rk_mpp_hw *ccu)
+/* @from has left the chain.  The next job in it keeps the cores powered now. */
+static void rk_mpp_hard_ccu_pass_on_hold(struct rk_mpp_job *from,
+					 struct rk_mpp_hw *ccu)
 {
 	struct rk_mpp_job *to;
-	unsigned long flags;
 
-	if (!ccu || !rk_mpp_cluster_power_lease_core_count(from))
+	guard(spinlock_irqsave)(&ccu->hard->lock);
+	to = list_first_entry_or_null(&ccu->hard->jobs, struct rk_mpp_job,
+				      rkvdec2.hard.node);
+	if (!to || to->rkvdec2.hold.count)
 		return;
-
-	spin_lock_irqsave(&ccu->hard->lock, flags);
-	to = list_first_entry_or_null(&ccu->hard->jobs,
-				      struct rk_mpp_job, rkvdec2.hard.node);
-	if (to)
-		rk_mpp_cluster_power_lease_move(from, to);
-	spin_unlock_irqrestore(&ccu->hard->lock, flags);
+	to->rkvdec2.hold = from->rkvdec2.hold;
+	from->rkvdec2.hold.count = 0;
 }
 
 /* The first job whose descriptor says that it is done; the caller puts it. */
@@ -438,7 +426,7 @@ static void rk_mpp_rkvdec2_leave_chain(struct rk_mpp_job *job,
 
 	guard(mutex)(&ccu->run_lock);
 	if (!rk_mpp_hard_ccu_remove_job(job)) {
-		rk_mpp_cluster_transfer_power_lease(job, ccu);
+		rk_mpp_hard_ccu_pass_on_hold(job, ccu);
 		return;
 	}
 	/*
@@ -911,6 +899,7 @@ int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
+	const struct rk_mpp_core_hold *hold = &job->rkvdec2.hold;
 	void __iomem *ccu_regs;
 	u32 ccu_en;
 	u32 i;
@@ -955,9 +944,9 @@ int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 	}
 
 	if (!add_mode) {
-		if (!rk_mpp_cluster_power_lease_core_count(job)) {
-			ret = rk_mpp_cluster_power_lease_acquire(job,
-				job->rkvdec2.hard.core_work);
+		if (!hold->count) {
+			ret = rk_mpp_core_hold_acquire(job,
+						       job->rkvdec2.hard.core_work);
 			if (ret)
 				goto err_unlock_ccu;
 			cores_powered_now = true;
@@ -965,14 +954,11 @@ int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 
 		rk_mpp_rkvdec2_configure_cache(hw);
 		rk_mpp_rkvdec2_prepare_core_for_ccu(hw);
-		for (i = 0; i < rk_mpp_cluster_power_lease_core_count(job); i++) {
-			struct rk_mpp_hw *core =
-				rk_mpp_cluster_power_lease_core(job, i);
-
-			if (core == hw)
+		for (i = 0; i < hold->count; i++) {
+			if (hold->cores[i] == hw)
 				continue;
-			rk_mpp_rkvdec2_configure_cache(core);
-			rk_mpp_rkvdec2_prepare_core_for_ccu(core);
+			rk_mpp_rkvdec2_configure_cache(hold->cores[i]);
+			rk_mpp_rkvdec2_prepare_core_for_ccu(hold->cores[i]);
 		}
 
 		writel_relaxed(job->rkvdec2.hard.core_work,
@@ -998,7 +984,7 @@ int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 	 */
 	rk_mpp_iommu_flush(hw);
 	if (!add_mode) {
-		ret = rk_mpp_cluster_publish_register_leases(job);
+		ret = rk_mpp_hard_ccu_open_windows(job);
 		if (ret)
 			goto err_unlock_ccu;
 	}
@@ -1015,7 +1001,7 @@ err_unlock_ccu:
 	mutex_unlock(&ccu->run_lock);
 err_power_off:
 	if (cores_powered_now)
-		rk_mpp_cluster_power_lease_release(job);
+		rk_mpp_core_hold_release(job);
 	if (ccu_powered_now)
 		rk_mpp_rkvdec2_release_ccu_power(job, ccu);
 	return ret;
@@ -1331,6 +1317,7 @@ rk_mpp_hard_ccu_collect_stop_cores(struct rk_mpp_hw *ccu,
 				   struct rk_mpp_hw **cores,
 				   u32 *count, u32 *core_work)
 {
+	const struct rk_mpp_core_hold *hold;
 	struct rk_mpp_job *job;
 	unsigned long flags;
 	bool complete = true;
@@ -1343,10 +1330,10 @@ rk_mpp_hard_ccu_collect_stop_cores(struct rk_mpp_hw *ccu,
 		*core_work |= job->rkvdec2.hard.core_work;
 		complete &= rk_mpp_rkvdec2_add_stop_core(cores, count,
 							 rk_mpp_job_hw(job));
-		for (i = 0; i < rk_mpp_cluster_power_lease_core_count(job); i++)
-			complete &= rk_mpp_rkvdec2_add_stop_core(
-				cores, count,
-				rk_mpp_cluster_power_lease_core(job, i));
+		hold = &job->rkvdec2.hold;
+		for (i = 0; i < hold->count; i++)
+			complete &= rk_mpp_rkvdec2_add_stop_core(cores, count,
+								 hold->cores[i]);
 	}
 	spin_unlock_irqrestore(&ccu->hard->lock, flags);
 
