@@ -408,8 +408,7 @@ int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 		goto err_free_table;
 
 	force_iommu = READ_ONCE(import->rga->route_b_force_remap);
-	ret = rk_rga_check_dma_sgt(sgt, "userptr", import->size, iova_out,
-				   false);
+	ret = rk_rga_check_dma_sgt(sgt, import->size, iova_out, false);
 	if (!ret && !force_iommu) {
 		dma_sync_sgtable_for_cpu(dev, sgt, dma_dir);
 		view->cpu_owned = true;
@@ -419,7 +418,7 @@ int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 	}
 	if (!force_iommu && allow_rga2_mmu &&
 	    (ret == -EOPNOTSUPP || ret == -EOVERFLOW) &&
-	    !rk_rga_check_dma_sgt_coverage(sgt, import->size, iova_out)) {
+	    rk_rga_dma_sgt_covers(sgt, import->size)) {
 		/*
 		 * Keep the RGA2 DMA mapping alive. Its mapped DMA entries may
 		 * include SWIOTLB storage, and the internal RGA MMU page table

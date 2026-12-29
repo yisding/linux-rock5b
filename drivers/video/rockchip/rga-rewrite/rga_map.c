@@ -200,11 +200,11 @@ rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
 	 * diagnostic until that fallback has also failed so a successful job does
 	 * not leave a misleading "reject dma-buf remap" line in dmesg.
 	 */
-	ret = rk_rga_check_dma_sgt(sgt, "dma-buf remap", import->size, &iova,
+	ret = rk_rga_check_dma_sgt(sgt, import->size, &iova,
 				   !hw->engine->scattered);
 	if (ret && hw->engine->scattered &&
 	    (ret == -EOPNOTSUPP || ret == -EOVERFLOW) &&
-	    !rk_rga_check_dma_sgt_coverage(sgt, import->size, &iova)) {
+	    rk_rga_dma_sgt_covers(sgt, import->size)) {
 		/*
 		 * RGA2's internal MMU can consume a discontinuous selected-device
 		 * DMA mapping. Keep the attachment mapped so its page table can use
@@ -216,8 +216,7 @@ rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
 	}
 	if (ret) {
 		if (hw->engine->scattered)
-			rk_rga_check_dma_sgt(sgt, "dma-buf remap",
-					     import->size, &iova, true);
+			rk_rga_check_dma_sgt(sgt, import->size, &iova, true);
 		dma_buf_unmap_attachment_unlocked(attach, sgt,
 						  dma_dir);
 		dma_buf_detach(import->dmabuf, attach);

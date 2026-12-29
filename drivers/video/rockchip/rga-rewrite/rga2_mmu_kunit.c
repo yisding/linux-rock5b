@@ -34,8 +34,7 @@ static void rk_rga2_mmu_sgt_kunit(struct kunit *test)
 	sg_dma_address(&sgl[1]) = 0x2000;
 	sg_dma_len(&sgl[1]) = PAGE_SIZE;
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_check_dma_sgt(&sgt, "test", 2 * PAGE_SIZE,
-					     &iova, false),
+			rk_rga_check_dma_sgt(&sgt, 2 * PAGE_SIZE, &iova, false),
 			0);
 	KUNIT_EXPECT_EQ(test, iova, (dma_addr_t)0x1000);
 
@@ -51,7 +50,7 @@ static void rk_rga2_mmu_sgt_kunit(struct kunit *test)
 					       &page_count),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_check_dma_sgt(&sgt, "test", 200, &iova, false),
+			rk_rga_check_dma_sgt(&sgt, 200, &iova, false),
 			-EOPNOTSUPP);
 
 	sgt.nents = 1;

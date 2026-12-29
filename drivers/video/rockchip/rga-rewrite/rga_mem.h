@@ -173,12 +173,9 @@ int rk_rga_import_userptr(struct rk_rga_service *rga,
 /* rga_dma.c */
 int rk_rga_check_iova_span(dma_addr_t iova, size_t size,
 			   const char *source, bool log_errors);
-int rk_rga_check_dma_sgt(struct sg_table *sgt, const char *source,
-			 size_t required_size, dma_addr_t *iova_out,
-			 bool log_errors);
-int rk_rga_check_dma_sgt_coverage(struct sg_table *sgt,
-				  size_t required_size,
-				  dma_addr_t *first_out);
+int rk_rga_check_dma_sgt(struct sg_table *sgt, size_t size, dma_addr_t *iova,
+			 bool log);
+bool rk_rga_dma_sgt_covers(struct sg_table *sgt, size_t size);
 void rk_rga_reset_sgt_dma_state(struct sg_table *sgt);
 unsigned int rk_rga_dma_max_segment_size(struct device *dev);
 
