@@ -31,6 +31,58 @@ static const struct rk_mpp_aux_irq_desc rk_mpp_av1_aux_irqs[] = {
 	},
 };
 
+static const u16 rk_mpp_av1_vcd_regs[] = {
+	65, 67, 69, 71, 73, 75, 77, 79, 81, 83, 85, 87, 89, 91,
+	93, 95, 97, 99, 101, 103, 105, 107, 109, 111, 113, 115,
+	117, 133, 135, 137, 139, 141, 143, 145, 147, 167, 169, 171,
+	173, 175, 177, 179, 183, 190, 192, 194, 196, 198, 200, 202,
+	204, 224, 226, 228, 230, 232, 234, 236, 238, 326, 328, 339,
+	341, 348, 350, 505, 507,
+};
+
+static const u16 rk_mpp_av1_cache_regs[] = {
+	13, 18, 23, 28, 33, 38, 43, 48, 53, 58, 63, 68, 73, 78, 83,
+	88, 134, 135, 138, 139, 142, 143, 146, 147,
+};
+
+static const u16 rk_mpp_av1_afbc_regs[] = {
+	32, 33, 34, 35, 48, 49, 50, 51, 96, 97, 98, 99,
+};
+
+/* One table for each block of rk_mpp_av1_codec.layout. */
+static const struct rk_mpp_trans_table rk_mpp_av1_tables[] = {
+	RK_MPP_TRANS_TABLE(rk_mpp_av1_vcd_regs,
+			   RK_MPP_AV1_VCD_ABI_OFFSET / sizeof(u32)),
+	RK_MPP_TRANS_TABLE(rk_mpp_av1_cache_regs,
+			   RK_MPP_AV1_CACHE_ABI_OFFSET / sizeof(u32)),
+	RK_MPP_TRANS_TABLE(rk_mpp_av1_afbc_regs,
+			   RK_MPP_AV1_AFBC_ABI_OFFSET / sizeof(u32)),
+};
+
+const struct rk_mpp_codec rk_mpp_av1_codec = {
+	.layout = {
+		.region_count = 3,
+		.regions = {
+			{ RK_MPP_AV1_VCD_ABI_OFFSET, RK_MPP_AV1_VCD_MIN_REG_SIZE },
+			{ RK_MPP_AV1_CACHE_ABI_OFFSET, RK_MPP_AV1_CACHE_MIN_REG_SIZE },
+			{ RK_MPP_AV1_AFBC_ABI_OFFSET, RK_MPP_AV1_AFBC_MIN_REG_SIZE },
+		},
+	},
+	.tables = rk_mpp_av1_tables,
+	.table_count = ARRAY_SIZE(rk_mpp_av1_tables),
+	.rcb_limit = RK_MPP_MAX_RCB_ELEMS,
+};
+
+/* VCD words, besides the output address, that size the AFBC output. */
+static const u16 rk_mpp_av1_afbc_geometry_regs[] = {
+	RK_MPP_AV1_DIMENSIONS_WORD,
+	RK_MPP_AV1_BIT_DEPTH_WORD,
+	RK_MPP_AV1_PADDING_WORD,
+};
+
+const struct rk_mpp_trans_table rk_mpp_av1_afbc_geometry =
+	RK_MPP_TRANS_TABLE(rk_mpp_av1_afbc_geometry_regs, 0);
+
 const struct rk_mpp_hw_match rk_mpp_av1_core = {
 	.name = "av1dec",
 	.alias = "av1dec",
@@ -38,7 +90,7 @@ const struct rk_mpp_hw_match rk_mpp_av1_core = {
 	.requires_clocks = true,
 	.reset_requires_terminal_isolation = true,
 	.min_reg_size = RK_MPP_AV1_VCD_MIN_REG_SIZE,
-	.reg_layout = &rk_mpp_av1_reg_layout,
+	.codec = &rk_mpp_av1_codec,
 	.aux_irqs = rk_mpp_av1_aux_irqs,
 	.aux_irq_count = ARRAY_SIZE(rk_mpp_av1_aux_irqs),
 	.expected_hw_id = RK_MPP_AV1_HW_ID,

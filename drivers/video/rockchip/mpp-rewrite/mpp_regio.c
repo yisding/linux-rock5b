@@ -254,21 +254,23 @@ static int rk_mpp_job_write_owned_word(struct rk_mpp_job *job, u32 index,
 static int rk_mpp_job_write_owned_regs(struct rk_mpp_job *job,
 				       struct rk_mpp_owned_write *owned)
 {
+	const struct rk_mpp_codec *codec = rk_mpp_codec_for_type(job->client_type);
 	const struct rk_mpp_reg_image *image = &job->reg_image;
 	u32 pp_config = 0;
 	int ret;
+
+	if (!codec)
+		return -EINVAL;
 
 	ret = rk_mpp_job_walk_custom_addresses(job, rk_mpp_job_write_owned_word,
 					       owned);
 	if (ret)
 		return ret;
 
-	if (job->client_type == RK_MPP_DEVICE_RKVDEC) {
-		rk_mpp_job_write_owned_word(job, RK_MPP_RKVDEC_REG_FMT, owned);
-	} else if (job->client_type == RK_MPP_DEVICE_RKVENC) {
-		rk_mpp_job_write_owned_word(job, RK_MPP_RKVENC_FMT_WORD, owned);
-		rk_mpp_job_write_owned_word(job, RK_MPP_RKVENC_DCHS_WORD, owned);
-	}
+	ret = rk_mpp_job_walk_table(job, &codec->owned,
+				    rk_mpp_job_write_owned_word, owned);
+	if (ret)
+		return ret;
 
 	ret = rk_mpp_job_walk_codec_addresses(job, rk_mpp_job_write_owned_word,
 					      owned);

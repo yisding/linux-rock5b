@@ -49,6 +49,7 @@ struct rk_mpp_rkvdec2_job {
 
 extern const struct rk_mpp_hw_match rk_mpp_rkvdec2_core;
 extern const struct rk_mpp_hw_match rk_mpp_rkvdec2_ccu;
+extern const struct rk_mpp_codec rk_mpp_rkvdec2_codec;
 u32 rk_mpp_cluster_power_lease_core_count(const struct rk_mpp_job *job);
 struct rk_mpp_hw *
 rk_mpp_cluster_power_lease_core(const struct rk_mpp_job *job, u32 index);

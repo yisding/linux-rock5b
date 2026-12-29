@@ -35,6 +35,7 @@ struct rk_mpp_rkvenc2_job {
 
 extern const struct rk_mpp_hw_match rk_mpp_rkvenc2_core;
 extern const struct rk_mpp_hw_match rk_mpp_rkvenc2_ccu;
+extern const struct rk_mpp_codec rk_mpp_rkvenc2_codec;
 
 #if IS_ENABLED(CONFIG_KUNIT)
 bool rk_mpp_job_rkvenc_slice_mode(struct rk_mpp_job *job);

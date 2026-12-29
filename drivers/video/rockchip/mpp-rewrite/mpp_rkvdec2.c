@@ -25,6 +25,49 @@
 
 static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_backend_ops;
 
+/*
+ * The registers that hold a buffer address.  They match the vendor driver's
+ * trans_tbl_* tables in mpp_rkvdec2.c element for element: a driver that
+ * translates other registers programs the hardware wrongly.  H.264, H.265 and
+ * AVS2 use the same ones.
+ */
+static const u16 rk_mpp_rkvdec_h26x_regs[] = {
+	128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
+	141, 142, 161, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172,
+	173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185,
+	186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198,
+	199,
+};
+
+static const u16 rk_mpp_rkvdec_vp9d_regs[] = {
+	128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
+	141, 142, 160, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172,
+	180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192,
+	193, 194, 195, 196, 197, 198, 199,
+};
+
+static const struct rk_mpp_trans_table rk_mpp_rkvdec_tables[] = {
+	[RK_MPP_RKVDEC_FMT_H265D] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_h26x_regs, 0),
+	[RK_MPP_RKVDEC_FMT_H264D] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_h26x_regs, 0),
+	[RK_MPP_RKVDEC_FMT_VP9D] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_vp9d_regs, 0),
+	[RK_MPP_RKVDEC_FMT_AVS2] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_h26x_regs, 0),
+};
+
+static const u16 rk_mpp_rkvdec_owned_regs[] = { RK_MPP_RKVDEC_REG_FMT };
+
+const struct rk_mpp_codec rk_mpp_rkvdec2_codec = {
+	.layout = {
+		.region_count = 1,
+		.regions = { { 0, RK_MPP_RKVDEC2_MIN_REG_SIZE } },
+	},
+	.tables = rk_mpp_rkvdec_tables,
+	.table_count = ARRAY_SIZE(rk_mpp_rkvdec_tables),
+	.format_word = RK_MPP_RKVDEC_REG_FMT,
+	.table_per_format = true,
+	.owned = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_owned_regs, 0),
+	.rcb_limit = RK_MPP_MAX_RCB_ELEMS,
+};
+
 const struct rk_mpp_hw_match rk_mpp_rkvdec2_core = {
 	.name = "rkvdec2",
 	.alias = "rkvdec",
@@ -33,7 +76,7 @@ const struct rk_mpp_hw_match rk_mpp_rkvdec2_core = {
 	.requires_clocks = true,
 	.requires_core_mask = true,
 	.min_reg_size = RK_MPP_RKVDEC2_MIN_REG_SIZE,
-	.reg_layout = &rk_mpp_rkvdec2_reg_layout,
+	.codec = &rk_mpp_rkvdec2_codec,
 	.expected_hw_id = RK_MPP_RKVDEC2_HW_ID,
 	.ops = &rk_mpp_rkvdec2_backend_ops,
 };

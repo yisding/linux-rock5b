@@ -96,6 +96,7 @@ struct rk_mpp_rcb_desc {
 
 struct rk_mpp_activation;
 struct rk_mpp_backend_ops;
+struct rk_mpp_codec;
 struct rk_mpp_hw;
 struct rk_mpp_hw_match;
 struct rk_mpp_import;
@@ -130,7 +131,7 @@ struct rk_mpp_hw_match {
 	bool requires_core_mask;
 	bool reset_requires_terminal_isolation;
 	resource_size_t min_reg_size;
-	const struct rk_mpp_reg_layout *reg_layout;
+	const struct rk_mpp_codec *codec;
 	const struct rk_mpp_aux_irq_desc *aux_irqs;
 	u8 aux_irq_count;
 	u32 expected_hw_id;

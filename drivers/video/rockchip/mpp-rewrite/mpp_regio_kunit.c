@@ -77,7 +77,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 					     sizeof(u32)), stale);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_kunit_hw_word(hw, 0, RK_MPP_RKVDEC_REG_FMT), 0U);
-	table = &rk_mpp_rkvdec_tables[RK_MPP_RKVDEC_FMT_H265D];
+	table = &rk_mpp_rkvdec2_codec.tables[RK_MPP_RKVDEC_FMT_H265D];
 	for (i = 0; i < table->count; i++)
 		KUNIT_EXPECT_EQ(test,
 				rk_mpp_kunit_hw_word(hw, 0, table->regs[i]),

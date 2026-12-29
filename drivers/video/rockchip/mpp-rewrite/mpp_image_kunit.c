@@ -2,12 +2,14 @@
 /* KUnit tests for mpp_image.c. */
 
 #include "mpp.h"
+#include "mpp_av1.h"
 #include "mpp_av1_regs.h"
 #include "mpp_fixtures_kunit.h"
 #include "mpp_hw.h"
 #include "mpp_image.h"
 #include "mpp_rkvdec2.h"
 #include "mpp_rkvdec2_regs.h"
+#include "mpp_rkvenc2.h"
 #include "mpp_rkvenc2_regs.h"
 #include "mpp_run.h"
 #include "mpp_session.h"
@@ -23,23 +25,23 @@ static void rk_mpp_av1_reg_layout_kunit(struct kunit *test)
 	u32 offset = U32_MAX;
 
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_mmio_layout(&rk_mpp_av1_reg_layout, 3,
+			rk_mpp_validate_mmio_layout(&rk_mpp_av1_codec.layout, 3,
 						    sizes),
 			0);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_mmio_layout(&rk_mpp_av1_reg_layout, 2,
+			rk_mpp_validate_mmio_layout(&rk_mpp_av1_codec.layout, 2,
 						    sizes),
 			-EINVAL);
 
 	sizes[1]--;
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_mmio_layout(&rk_mpp_av1_reg_layout, 3,
+			rk_mpp_validate_mmio_layout(&rk_mpp_av1_codec.layout, 3,
 						    sizes),
 			-EINVAL);
 	sizes[1]++;
 
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_reg_region_for_span(&rk_mpp_av1_reg_layout, 0,
+			rk_mpp_reg_region_for_span(&rk_mpp_av1_codec.layout, 0,
 						   sizeof(u32), &region,
 						   &offset),
 			0);
@@ -47,7 +49,7 @@ static void rk_mpp_av1_reg_layout_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, offset, 0U);
 
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_reg_region_for_span(&rk_mpp_av1_reg_layout,
+			rk_mpp_reg_region_for_span(&rk_mpp_av1_codec.layout,
 						   RK_MPP_AV1_CACHE_ABI_OFFSET +
 						   0x34, sizeof(u32),
 						   &region, &offset),
@@ -56,7 +58,7 @@ static void rk_mpp_av1_reg_layout_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, offset, 0x34U);
 
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_reg_region_for_span(&rk_mpp_av1_reg_layout,
+			rk_mpp_reg_region_for_span(&rk_mpp_av1_codec.layout,
 						   RK_MPP_AV1_AFBC_ABI_OFFSET +
 						   0x34c, sizeof(u32),
 						   &region, &offset),
@@ -65,24 +67,24 @@ static void rk_mpp_av1_reg_layout_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, offset, 0x34cU);
 
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_reg_region_for_span(&rk_mpp_av1_reg_layout,
+			rk_mpp_reg_region_for_span(&rk_mpp_av1_codec.layout,
 						   1, sizeof(u32),
 						   &region, &offset),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_reg_region_for_span(&rk_mpp_av1_reg_layout,
+			rk_mpp_reg_region_for_span(&rk_mpp_av1_codec.layout,
 						   0x7fc, 2 * sizeof(u32),
 						   &region, &offset),
 			-ERANGE);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_reg_region_for_span(&rk_mpp_av1_reg_layout,
+			rk_mpp_reg_region_for_span(&rk_mpp_av1_codec.layout,
 						   RK_MPP_AV1_AFBC_ABI_OFFSET +
 						   RK_MPP_AV1_AFBC_MIN_REG_SIZE,
 						   sizeof(u32),
 						   &region, &offset),
 			-ERANGE);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_reg_region_for_span(&rk_mpp_av1_reg_layout,
+			rk_mpp_reg_region_for_span(&rk_mpp_av1_codec.layout,
 						   U32_MAX - 3,
 						   2 * sizeof(u32),
 						   &region, &offset),
@@ -146,16 +148,70 @@ static void rk_mpp_av1_lazy_regions_kunit(struct kunit *test)
 		kfree(job->reg_image.regions[i].regs);
 }
 
+static void rk_mpp_kunit_check_table(struct kunit *test,
+				     const struct rk_mpp_codec *codec,
+				     const struct rk_mpp_trans_table *table)
+{
+	u32 region_index;
+	u32 region_offset;
+	u32 i;
+
+	for (i = 0; i < table->count; i++) {
+		u32 index = table->base_words + table->regs[i];
+
+		KUNIT_EXPECT_EQ(test,
+				rk_mpp_reg_region_for_span(&codec->layout,
+							   index * sizeof(u32),
+							   sizeof(u32),
+							   &region_index,
+							   &region_offset), 0);
+	}
+}
+
+/* Every register that a codec names lies in one of its blocks. */
+static void rk_mpp_codec_tables_kunit(struct kunit *test)
+{
+	static const struct rk_mpp_codec * const codecs[] = {
+		&rk_mpp_av1_codec, &rk_mpp_rkvdec2_codec, &rk_mpp_rkvenc2_codec,
+	};
+	u32 i, j;
+
+	for (i = 0; i < ARRAY_SIZE(codecs); i++) {
+		const struct rk_mpp_codec *codec = codecs[i];
+
+		KUNIT_ASSERT_GT(test, codec->table_count, 0U);
+		for (j = 0; j < codec->table_count; j++) {
+			KUNIT_EXPECT_GT(test, codec->tables[j].count, 0U);
+			rk_mpp_kunit_check_table(test, codec, &codec->tables[j]);
+		}
+		rk_mpp_kunit_check_table(test, codec, &codec->owned);
+		KUNIT_EXPECT_LT(test, codec->format_word,
+				codec->layout.regions[0].size / (u32)sizeof(u32));
+		KUNIT_EXPECT_LE(test, codec->rcb_limit,
+				(u32)RK_MPP_MAX_RCB_ELEMS);
+	}
+
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_codec_for_type(RK_MPP_DEVICE_AV1DEC),
+			    &rk_mpp_av1_codec);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_codec_for_type(RK_MPP_DEVICE_RKVDEC),
+			    &rk_mpp_rkvdec2_codec);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_codec_for_type(RK_MPP_DEVICE_RKVENC),
+			    &rk_mpp_rkvenc2_codec);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_codec_for_type(0), NULL);
+}
+
 static void rk_mpp_av1_dynamic_metadata_kunit(struct kunit *test)
 {
-	const u32 av1_binding_count = ARRAY_SIZE(rk_mpp_av1_vcd_regs) +
-				      ARRAY_SIZE(rk_mpp_av1_cache_regs) +
-				      ARRAY_SIZE(rk_mpp_av1_afbc_regs);
+	const struct rk_mpp_codec *codec = &rk_mpp_av1_codec;
 	struct rk_mpp_import *imports;
 	struct rk_mpp_job *job;
+	u32 av1_binding_count = 0;
 	u32 binding_index = 0;
 	u32 region_index;
 
+	KUNIT_ASSERT_EQ(test, codec->table_count, codec->layout.region_count);
+	for (region_index = 0; region_index < codec->table_count; region_index++)
+		av1_binding_count += codec->tables[region_index].count;
 	KUNIT_ASSERT_GT(test, av1_binding_count,
 			(u32)RK_MPP_MAX_REG_TRANS_NUM);
 	KUNIT_EXPECT_EQ(test, av1_binding_count, 103U);
@@ -165,11 +221,9 @@ static void rk_mpp_av1_dynamic_metadata_kunit(struct kunit *test)
 				GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, imports);
 
-	for (region_index = 0;
-	     region_index < ARRAY_SIZE(rk_mpp_av1_tables);
-	     region_index++) {
+	for (region_index = 0; region_index < codec->table_count; region_index++) {
 		const struct rk_mpp_trans_table *table =
-			&rk_mpp_av1_tables[region_index];
+			&codec->tables[region_index];
 		u32 i;
 
 		for (i = 0; i < table->count; i++) {
@@ -179,7 +233,7 @@ static void rk_mpp_av1_dynamic_metadata_kunit(struct kunit *test)
 			u32 index = table->base_words + table->regs[i];
 			int ret;
 
-			ret = rk_mpp_reg_region_for_span(&rk_mpp_av1_reg_layout,
+			ret = rk_mpp_reg_region_for_span(&rk_mpp_av1_codec.layout,
 							 index * sizeof(u32),
 							 sizeof(u32),
 							 &mapped_region,
@@ -590,7 +644,7 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 
 	job->reg_image.translated = false;
 	job->reg_image.regs[RK_MPP_RKVDEC_REG_FMT] =
-		ARRAY_SIZE(rk_mpp_rkvdec_tables);
+		rk_mpp_rkvdec2_codec.table_count;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_translate_reg_image(job), -EINVAL);
 
 	kunit_release_action(test, rk_mpp_kunit_vp9_cleanup, cleanup);
@@ -936,6 +990,7 @@ static void rk_mpp_rkvdec_rcb_width_gate_kunit(struct kunit *test)
 
 static struct kunit_case rk_mpp_image_test_cases[] = {
 	KUNIT_CASE(rk_mpp_av1_reg_layout_kunit),
+	KUNIT_CASE(rk_mpp_codec_tables_kunit),
 	KUNIT_CASE(rk_mpp_av1_lazy_regions_kunit),
 	KUNIT_CASE(rk_mpp_av1_dynamic_metadata_kunit),
 	KUNIT_CASE(rk_mpp_av1_post_offset_provenance_kunit),

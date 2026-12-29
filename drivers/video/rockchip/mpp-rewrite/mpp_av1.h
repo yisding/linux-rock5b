@@ -13,6 +13,8 @@ struct rk_mpp_av1_job {
 };
 
 extern const struct rk_mpp_hw_match rk_mpp_av1_core;
+extern const struct rk_mpp_codec rk_mpp_av1_codec;
+extern const struct rk_mpp_trans_table rk_mpp_av1_afbc_geometry;
 
 #if IS_ENABLED(CONFIG_KUNIT)
 int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u64 generation,

@@ -24,6 +24,37 @@
 
 static const struct rk_mpp_backend_ops rk_mpp_rkvenc2_backend_ops;
 
+static const u16 rk_mpp_rkvenc_pic_regs[] = {
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+	12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+};
+
+static const u16 rk_mpp_rkvenc_osd_regs[] = {
+	20, 21, 22, 23, 24, 25, 26, 27,
+};
+
+/* H.264 and H.265 encoding use the same address registers. */
+static const struct rk_mpp_trans_table rk_mpp_rkvenc_tables[] = {
+	RK_MPP_TRANS_TABLE(rk_mpp_rkvenc_pic_regs, RK_MPP_RKVENC_PIC_BASE_WORDS),
+	RK_MPP_TRANS_TABLE(rk_mpp_rkvenc_osd_regs, RK_MPP_RKVENC_OSD_BASE_WORDS),
+};
+
+static const u16 rk_mpp_rkvenc_owned_regs[] = {
+	RK_MPP_RKVENC_FMT_WORD, RK_MPP_RKVENC_DCHS_WORD,
+};
+
+const struct rk_mpp_codec rk_mpp_rkvenc2_codec = {
+	.layout = {
+		.region_count = 1,
+		.regions = { { 0, RK_MPP_RKVENC2_MIN_REG_SIZE } },
+	},
+	.tables = rk_mpp_rkvenc_tables,
+	.table_count = ARRAY_SIZE(rk_mpp_rkvenc_tables),
+	.format_word = RK_MPP_RKVENC_FMT_WORD,
+	.owned = RK_MPP_TRANS_TABLE(rk_mpp_rkvenc_owned_regs, 0),
+	.rcb_limit = 4,
+};
+
 const struct rk_mpp_hw_match rk_mpp_rkvenc2_core = {
 	.name = "rkvenc2",
 	.alias = "rkvenc",
@@ -31,7 +62,7 @@ const struct rk_mpp_hw_match rk_mpp_rkvenc2_core = {
 	.type = RK_MPP_DEVICE_RKVENC,
 	.requires_clocks = true,
 	.min_reg_size = RK_MPP_RKVENC2_MIN_REG_SIZE,
-	.reg_layout = &rk_mpp_rkvenc2_reg_layout,
+	.codec = &rk_mpp_rkvenc2_codec,
 	.expected_hw_id = RK_MPP_RKVENC2_HW_ID,
 	.ops = &rk_mpp_rkvenc2_backend_ops,
 };

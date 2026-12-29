@@ -341,8 +341,8 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 		hw->reg_size[i] = resource_size(res);
 		hw->num_regs++;
 	}
-	if (match->reg_layout)
-		ret = rk_mpp_validate_mmio_layout(match->reg_layout,
+	if (match->codec)
+		ret = rk_mpp_validate_mmio_layout(&match->codec->layout,
 						  hw->num_regs,
 						  hw->reg_size);
 	else

@@ -10,7 +10,6 @@
 #include <kunit/visibility.h>
 
 #include "mpp.h"
-#include "mpp_av1_regs.h"
 #include "mpp_debug.h"
 #include "mpp_image.h"
 #include "mpp_import.h"
@@ -19,59 +18,27 @@
 #include "mpp_rkvenc2_regs.h"
 #include "mpp_session.h"
 
-#define RK_MPP_RKVENC_MAX_RCB_ELEMS	4
-
-const struct rk_mpp_reg_layout rk_mpp_rkvenc2_reg_layout = {
-	.region_count = 1,
-	.regions = {
-		{
-			.abi_offset = 0,
-			.size = RK_MPP_RKVENC2_MIN_REG_SIZE,
-		},
-	},
-};
-
-const struct rk_mpp_reg_layout rk_mpp_rkvdec2_reg_layout = {
-	.region_count = 1,
-	.regions = {
-		{
-			.abi_offset = 0,
-			.size = RK_MPP_RKVDEC2_MIN_REG_SIZE,
-		},
-	},
-};
-
-const struct rk_mpp_reg_layout rk_mpp_av1_reg_layout = {
-	.region_count = 3,
-	.regions = {
-		{
-			.abi_offset = RK_MPP_AV1_VCD_ABI_OFFSET,
-			.size = RK_MPP_AV1_VCD_MIN_REG_SIZE,
-		},
-		{
-			.abi_offset = RK_MPP_AV1_CACHE_ABI_OFFSET,
-			.size = RK_MPP_AV1_CACHE_MIN_REG_SIZE,
-		},
-		{
-			.abi_offset = RK_MPP_AV1_AFBC_ABI_OFFSET,
-			.size = RK_MPP_AV1_AFBC_MIN_REG_SIZE,
-		},
-	},
-};
+/* What is particular to the client's kind of core; NULL for an unknown one. */
+const struct rk_mpp_codec *rk_mpp_codec_for_type(u32 client_type)
+{
+	switch (client_type) {
+	case RK_MPP_DEVICE_AV1DEC:
+		return &rk_mpp_av1_codec;
+	case RK_MPP_DEVICE_RKVDEC:
+		return &rk_mpp_rkvdec2_codec;
+	case RK_MPP_DEVICE_RKVENC:
+		return &rk_mpp_rkvenc2_codec;
+	default:
+		return NULL;
+	}
+}
 
 static const struct rk_mpp_reg_layout *
 rk_mpp_reg_layout_for_type(u32 client_type)
 {
-	switch (client_type) {
-	case RK_MPP_DEVICE_AV1DEC:
-		return &rk_mpp_av1_reg_layout;
-	case RK_MPP_DEVICE_RKVDEC:
-		return &rk_mpp_rkvdec2_reg_layout;
-	case RK_MPP_DEVICE_RKVENC:
-		return &rk_mpp_rkvenc2_reg_layout;
-	default:
-		return NULL;
-	}
+	const struct rk_mpp_codec *codec = rk_mpp_codec_for_type(client_type);
+
+	return codec ? &codec->layout : NULL;
 }
 
 VISIBLE_IF_KUNIT int
@@ -107,101 +74,6 @@ rk_mpp_reg_region_for_span(const struct rk_mpp_reg_layout *layout,
 	}
 
 	return -ERANGE;
-}
-
-/*
- * Per-codec register indices that carry a buffer address and therefore need fd
- * to IOVA translation. These are a property of the VDPU381 register file, not
- * a design choice: the sets match the vendor driver's trans_tbl_* tables in
- * mpp_rkvdec2.c element for element, because any driver that translated a
- * different set would program the hardware wrongly. Its H.264, H.265 and AVS2
- * tables hold the same registers, so they are one table here. The format
- * selector that chooses between them is RK_MPP_RKVDEC_REG_FMT.
- */
-static const u16 rk_mpp_rkvdec_h26x_regs[] = {
-	128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
-	141, 142, 161, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172,
-	173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185,
-	186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198,
-	199,
-};
-
-static const u16 rk_mpp_rkvdec_vp9d_regs[] = {
-	128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
-	141, 142, 160, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172,
-	180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192,
-	193, 194, 195, 196, 197, 198, 199,
-};
-
-#define RK_MPP_TRANS_TABLE(_regs, _base_words)				\
-	{ .regs = _regs, .count = ARRAY_SIZE(_regs), .base_words = _base_words }
-
-VISIBLE_IF_KUNIT const struct rk_mpp_trans_table rk_mpp_rkvdec_tables[] = {
-	[RK_MPP_RKVDEC_FMT_H265D] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_h26x_regs, 0),
-	[RK_MPP_RKVDEC_FMT_H264D] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_h26x_regs, 0),
-	[RK_MPP_RKVDEC_FMT_VP9D] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_vp9d_regs, 0),
-	[RK_MPP_RKVDEC_FMT_AVS2] = RK_MPP_TRANS_TABLE(rk_mpp_rkvdec_h26x_regs, 0),
-};
-
-VISIBLE_IF_KUNIT const u16 rk_mpp_av1_vcd_regs[] = {
-	65, 67, 69, 71, 73, 75, 77, 79, 81, 83, 85, 87, 89, 91,
-	93, 95, 97, 99, 101, 103, 105, 107, 109, 111, 113, 115,
-	117, 133, 135, 137, 139, 141, 143, 145, 147, 167, 169, 171,
-	173, 175, 177, 179, 183, 190, 192, 194, 196, 198, 200, 202,
-	204, 224, 226, 228, 230, 232, 234, 236, 238, 326, 328, 339,
-	341, 348, 350, 505, 507,
-};
-
-VISIBLE_IF_KUNIT const u16 rk_mpp_av1_cache_regs[] = {
-	13, 18, 23, 28, 33, 38, 43, 48, 53, 58, 63, 68, 73, 78, 83,
-	88, 134, 135, 138, 139, 142, 143, 146, 147,
-};
-
-VISIBLE_IF_KUNIT const u16 rk_mpp_av1_afbc_regs[] = {
-	32, 33, 34, 35, 48, 49, 50, 51, 96, 97, 98, 99,
-};
-
-/* VCD words, besides the output address, that size the AFBC output. */
-static const u16 rk_mpp_av1_afbc_geometry_regs[] = {
-	RK_MPP_AV1_DIMENSIONS_WORD,
-	RK_MPP_AV1_BIT_DEPTH_WORD,
-	RK_MPP_AV1_PADDING_WORD,
-};
-
-const struct rk_mpp_trans_table rk_mpp_av1_afbc_geometry =
-	RK_MPP_TRANS_TABLE(rk_mpp_av1_afbc_geometry_regs, 0);
-
-/* One table for each register region of rk_mpp_av1_reg_layout. */
-VISIBLE_IF_KUNIT const struct rk_mpp_trans_table rk_mpp_av1_tables[] = {
-	RK_MPP_TRANS_TABLE(rk_mpp_av1_vcd_regs,
-			   RK_MPP_AV1_VCD_ABI_OFFSET / sizeof(u32)),
-	RK_MPP_TRANS_TABLE(rk_mpp_av1_cache_regs,
-			   RK_MPP_AV1_CACHE_ABI_OFFSET / sizeof(u32)),
-	RK_MPP_TRANS_TABLE(rk_mpp_av1_afbc_regs,
-			   RK_MPP_AV1_AFBC_ABI_OFFSET / sizeof(u32)),
-};
-
-static const u16 rk_mpp_rkvenc_pic_regs[] = {
-	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-	12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-};
-
-static const u16 rk_mpp_rkvenc_osd_regs[] = {
-	20, 21, 22, 23, 24, 25, 26, 27,
-};
-
-/* H.264 and H.265 encoding use the same address registers. */
-static const struct rk_mpp_trans_table rk_mpp_rkvenc_tables[] = {
-	RK_MPP_TRANS_TABLE(rk_mpp_rkvenc_pic_regs, RK_MPP_RKVENC_PIC_BASE_WORDS),
-	RK_MPP_TRANS_TABLE(rk_mpp_rkvenc_osd_regs, RK_MPP_RKVENC_OSD_BASE_WORDS),
-};
-
-static u32 rk_mpp_session_rcb_limit(const struct rk_mpp_session *session)
-{
-	if (session->client_type == RK_MPP_DEVICE_RKVENC)
-		return RK_MPP_RKVENC_MAX_RCB_ELEMS;
-
-	return RK_MPP_MAX_RCB_ELEMS;
 }
 
 VISIBLE_IF_KUNIT int rk_mpp_request_check_reg_span(const struct rk_mpp_request *req)
@@ -462,6 +334,7 @@ static int rk_mpp_job_store_rcb_info(struct rk_mpp_job *job,
 	struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_session *session = job->session;
 	const struct rk_mpp_request *req = &job_req->req;
+	const struct rk_mpp_codec *codec;
 	u32 count;
 	u32 limit;
 
@@ -472,7 +345,8 @@ static int rk_mpp_job_store_rcb_info(struct rk_mpp_job *job,
 	if (req->size % sizeof(image->rcb_descs[0]))
 		return -EINVAL;
 
-	limit = rk_mpp_session_rcb_limit(session);
+	codec = rk_mpp_codec_for_type(session->client_type);
+	limit = codec ? codec->rcb_limit : RK_MPP_MAX_RCB_ELEMS;
 	count = req->size / sizeof(image->rcb_descs[0]);
 	if (count > limit)
 		return -EINVAL;
@@ -912,36 +786,30 @@ int rk_mpp_job_walk_custom_addresses(struct rk_mpp_job *job,
 int rk_mpp_job_walk_codec_addresses(struct rk_mpp_job *job,
 				    rk_mpp_reg_fn fn, void *ctx)
 {
+	const struct rk_mpp_codec *codec = rk_mpp_codec_for_type(job->client_type);
 	const struct rk_mpp_reg_image *image = &job->reg_image;
-	const struct rk_mpp_trans_table *table;
-	u32 table_count = 1;
-	u32 fmt = 0;
+	bool has_format;
+	u32 format = 0;
+	u32 i;
 	int ret;
 
-	switch (job->client_type) {
-	case RK_MPP_DEVICE_AV1DEC:
-		table = rk_mpp_av1_tables;
-		table_count = ARRAY_SIZE(rk_mpp_av1_tables);
-		break;
-	case RK_MPP_DEVICE_RKVDEC:
-		if (image->reg_words > RK_MPP_RKVDEC_REG_FMT)
-			fmt = image->regs[RK_MPP_RKVDEC_REG_FMT] & 0x3ff;
-		if (fmt >= ARRAY_SIZE(rk_mpp_rkvdec_tables))
-			return -EINVAL;
-		table = &rk_mpp_rkvdec_tables[fmt];
-		break;
-	case RK_MPP_DEVICE_RKVENC:
-		if (image->reg_words <= RK_MPP_RKVENC_FMT_WORD)
-			return -EINVAL;
-		table = rk_mpp_rkvenc_tables;
-		table_count = ARRAY_SIZE(rk_mpp_rkvenc_tables);
-		break;
-	default:
+	if (!codec)
 		return -EINVAL;
+
+	has_format = image->reg_words > codec->format_word;
+	if (codec->table_per_format) {
+		if (has_format)
+			format = image->regs[codec->format_word] & 0x3ff;
+		if (format >= codec->table_count)
+			return -EINVAL;
+		return rk_mpp_job_walk_table(job, &codec->tables[format],
+					     fn, ctx);
 	}
 
-	for (; table_count; table_count--, table++) {
-		ret = rk_mpp_job_walk_table(job, table, fn, ctx);
+	if (codec->format_word && !has_format)
+		return -EINVAL;
+	for (i = 0; i < codec->table_count; i++) {
+		ret = rk_mpp_job_walk_table(job, &codec->tables[i], fn, ctx);
 		if (ret)
 			return ret;
 	}

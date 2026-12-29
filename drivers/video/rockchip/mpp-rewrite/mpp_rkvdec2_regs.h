@@ -4,6 +4,14 @@
 
 #include "mpp.h"
 
+/* The values of RK_MPP_RKVDEC_REG_FMT. */
+enum rk_mpp_rkvdec_fmt {
+	RK_MPP_RKVDEC_FMT_H265D	= 0,
+	RK_MPP_RKVDEC_FMT_H264D	= 1,
+	RK_MPP_RKVDEC_FMT_VP9D	= 2,
+	RK_MPP_RKVDEC_FMT_AVS2	= 3,
+};
+
 #define RK_MPP_RKVDEC_LINK_REGION	1
 #define RK_MPP_RKVDEC_LINK_IRQ_RAW	BIT(9)
 #define RK_MPP_RKVDEC_LINK_IRQ_CLEAR_MASK	GENMASK(11, 8)

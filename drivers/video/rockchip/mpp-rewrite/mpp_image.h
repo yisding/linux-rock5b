@@ -18,6 +18,44 @@ struct rk_mpp_reg_layout {
 	struct rk_mpp_reg_region_desc regions[RK_MPP_MAX_REGIONS];
 };
 
+/*
+ * A list of registers, as word numbers from @base_words on; used for the ones
+ * that hold a buffer address.
+ */
+struct rk_mpp_trans_table {
+	const u16 *regs;
+	u32 count;
+	u32 base_words;
+};
+
+#define RK_MPP_TRANS_TABLE(_regs, _base_words)				\
+	{ .regs = _regs, .count = ARRAY_SIZE(_regs), .base_words = _base_words }
+
+/**
+ * struct rk_mpp_codec - what the common code has to know about a kind of core
+ * @layout: its blocks of registers
+ * @tables: the registers that hold a buffer address.  All of them apply, unless
+ *	    @table_per_format is set.
+ * @table_count: how many tables
+ * @format_word: the register that says what codec the job is for; 0 if the core
+ *		 has none
+ * @table_per_format: @format_word is the number of the only table that applies.
+ *		      A job that does not set it gets table 0; without this
+ *		      member such a job is refused.
+ * @owned: more registers that the kernel writes for every job, also when
+ *	   userspace leaves them out
+ * @rcb_limit: how many row buffers a job may name
+ */
+struct rk_mpp_codec {
+	struct rk_mpp_reg_layout layout;
+	const struct rk_mpp_trans_table *tables;
+	u32 table_count;
+	u32 format_word;
+	bool table_per_format;
+	struct rk_mpp_trans_table owned;
+	u32 rcb_limit;
+};
+
 /* What userspace wants added to the address in register @index. */
 struct rk_mpp_reg_offset {
 	u32 index;
@@ -90,25 +128,9 @@ struct rk_mpp_reg_result {
 	u32 rkvdec_perf_sel[RK_MPP_RKVDEC_PERF_SEL_NUM];
 };
 
-struct rk_mpp_trans_table {
-	const u16 *regs;
-	u32 count;
-	u32 base_words;
-};
-
-enum rk_mpp_rkvdec_fmt {
-	RK_MPP_RKVDEC_FMT_H265D	= 0,
-	RK_MPP_RKVDEC_FMT_H264D	= 1,
-	RK_MPP_RKVDEC_FMT_VP9D	= 2,
-	RK_MPP_RKVDEC_FMT_AVS2	= 3,
-};
-
 typedef int (*rk_mpp_reg_fn)(struct rk_mpp_job *job, u32 index, void *ctx);
 
-extern const struct rk_mpp_reg_layout rk_mpp_rkvenc2_reg_layout;
-extern const struct rk_mpp_reg_layout rk_mpp_rkvdec2_reg_layout;
-extern const struct rk_mpp_reg_layout rk_mpp_av1_reg_layout;
-extern const struct rk_mpp_trans_table rk_mpp_av1_afbc_geometry;
+const struct rk_mpp_codec *rk_mpp_codec_for_type(u32 client_type);
 int rk_mpp_job_request_reg_region(struct rk_mpp_job *job,
 				  const struct rk_mpp_request *req,
 				  u32 *region_index, u32 *region_offset);
@@ -135,11 +157,6 @@ int
 rk_mpp_reg_region_for_span(const struct rk_mpp_reg_layout *layout,
 			   u32 offset, u32 size, u32 *region_index,
 			   u32 *region_offset);
-extern const struct rk_mpp_trans_table rk_mpp_rkvdec_tables[4];
-extern const u16 rk_mpp_av1_vcd_regs[67];
-extern const u16 rk_mpp_av1_cache_regs[24];
-extern const u16 rk_mpp_av1_afbc_regs[12];
-extern const struct rk_mpp_trans_table rk_mpp_av1_tables[3];
 int rk_mpp_request_check_reg_span(const struct rk_mpp_request *req);
 int rk_mpp_job_ensure_reg_bytes(struct rk_mpp_job *job, u32 reg_bytes);
 int rk_mpp_job_store_reg_write(struct rk_mpp_job *job,
