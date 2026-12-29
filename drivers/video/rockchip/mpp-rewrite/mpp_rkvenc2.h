@@ -24,7 +24,7 @@ struct rk_mpp_rkvenc2_job {
 	bool slice_mode;
 	bool slice_done;
 	u32 slice_carry;
-	spinlock_t slice_lock;
+	spinlock_t slice_lock; /* slice_done, slice_carry, slice_fifo */
 	DECLARE_KFIFO(slice_fifo, u32, RK_MPP_RKVENC_MAX_SLICE_FIFO);
 	bool bs_overflow;
 	bool dchs_active;

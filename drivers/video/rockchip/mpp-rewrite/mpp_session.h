@@ -37,8 +37,8 @@
  */
 struct rk_mpp_session {
 	struct rk_mpp_service *srv;
-	struct mutex lock;
-	struct mutex explicit_map_lock;
+	struct mutex lock; /* everything without a lock of its own */
+	struct mutex explicit_map_lock; /* explicit_map_dev, importing */
 	struct list_head imports;
 	struct list_head active_jobs;
 	wait_queue_head_t wait;

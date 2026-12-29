@@ -2,7 +2,7 @@
 /*
  * The job a core is running: installing it, the watchdog, and every way it can end.
  *
- * Locking: run_lock serialises start and end; hw->lock covers what interrupts read.
+ * Locking: run_lock serialises start and end; slot->lock covers what interrupts read.
  * Does not: contain anything specific to one codec.
  */
 
@@ -37,17 +37,12 @@ rk_mpp_activation_job(const struct rk_mpp_activation *activation)
 }
 
 /*
- * Phase-3 activation slot owner. Callers retain the existing hw->lock,
- * run_lock, job-reference, timeout, IRQ-status, and fault-state ordering.
- * The active and timeout slots name exact activation records while each
- * existing reference continues to pin the containing job; when both slots
- * name the same record, they own two independent job references. Hard-CCU
- * retry publishes a fresh record and retains every predecessor until final
- * job release, so a detached timeout never observes reused storage. A claim
- * token owns the active slot's transferred job reference until exact restore,
- * proof-backed retirement, or fail-closed quarantine. The common completion
- * tail drains activation resources and closes reason arbitration before
- * publishing the logical job result.
+ * slot->active and slot->timeout name one attempt each, and each holds its own
+ * reference on that attempt and on the job.  A resend makes a new attempt and
+ * keeps the old ones until the job is freed, so a watchdog that fires late never
+ * sees an attempt whose memory is used again.  Whoever ends a job moves the
+ * reference out of slot->active into a claim token, which has to be put back,
+ * completed, or handed to the quarantine.
  */
 struct rk_mpp_activation *
 rk_mpp_hw_active_activation_locked(const struct rk_mpp_hw *hw)

@@ -50,9 +50,8 @@ VISIBLE_IF_KUNIT void rk_mpp_hw_state_init(struct rk_mpp_hw *hw, bool coordinato
 	mutex_init(&hw->ccu_recovery_lock);
 	raw_spin_lock_init(&hw->irq.aux_lock);
 	raw_spin_lock_init(&hw->io.lock);
-	if (coordinator) {
+	if (coordinator)
 		lockdep_set_class(&hw->run_lock, &rk_mpp_ccu_run_lock_key);
-	}
 	atomic_set(&hw->irq.disable_depth, 0);
 	atomic_set(&hw->power.count, 0);
 	INIT_LIST_HEAD(&hw->iommu.fault_link);
@@ -447,11 +446,10 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 		goto err_unregister_fault_handler;
 
 	mutex_lock(&srv->hw_lock);
-	if (match->alias) {
+	if (match->alias)
 		alias_id = of_alias_get_id(dev->of_node, match->alias);
-	} else {
+	else
 		alias_id = -ENODEV;
-	}
 	ret = rk_mpp_alloc_core_id_locked(srv, match, alias_id);
 	if (ret < 0)
 		goto err_unlock_identity;

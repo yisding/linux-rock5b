@@ -33,7 +33,7 @@ struct rk_mpp_irq_register_lease {
  * in the middle of a register access when they stop.  hw->power.count could not
  * do that: it says whether the core is powered, but not for how long.
  *
- * Writing the four @irq members takes hw->lock as well.
+ * Writing the four @irq members takes slot->lock as well.
  */
 struct rk_mpp_hw_io {
 	raw_spinlock_t lock;

@@ -67,7 +67,7 @@ struct rk_mpp_reset_domain {
 	struct device_node *node;
 	const struct rk_mpp_reset_backend_ops *backend_ops;
 	void *backend_data;
-	struct mutex lock;
+	struct mutex lock; /* everything below, and each reset pulse */
 	struct list_head members;
 	struct rk_mpp_hw *reset_domain_responsible;
 	enum rk_mpp_reset_domain_state reset_domain_state;

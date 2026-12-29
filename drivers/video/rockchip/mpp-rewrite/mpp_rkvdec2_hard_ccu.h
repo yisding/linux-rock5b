@@ -21,7 +21,7 @@
  * @node_count: how many there are
  */
 struct rk_mpp_hard_ccu_hw {
-	spinlock_t lock;
+	spinlock_t lock; /* jobs, nodes_used */
 	struct list_head jobs;
 	void *nodes;
 	dma_addr_t nodes_iova;

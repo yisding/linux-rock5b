@@ -116,12 +116,34 @@ struct rk_mpp_session;
 #include "mpp_reset.h"
 #include "mpp_topology.h"
 
+/*
+ * The encoder job that uses a channel between the two encoder cores, its session
+ * and register value, and the transmit number that userspace gave it.
+ */
 struct rk_mpp_rkvenc_dchs_entry {
 	struct rk_mpp_job *job;
 	u64 val;
 	u8 txid_orig;
 };
 
+/**
+ * struct rk_mpp_hw_match - what a device tree compatible stands for
+ * @name: for logs
+ * @alias: name of the device tree alias that numbers the cores
+ * @ccu_compatible: compatible of the coordinator; NULL if there is none
+ * @type: the client type it serves; RK_MPP_DEVICE_BUTT for a coordinator
+ * @requires_clocks: probe fails without clocks
+ * @requires_core_mask: probe fails without rockchip,core-mask
+ * @reset_requires_terminal_isolation: a reset does not prove that the core has
+ *				       stopped using memory, so a core that had
+ *				       to be reset is cut off from it for good
+ * @min_reg_size: how large the first register block must be
+ * @codec: its registers, as userspace sees them; NULL for a coordinator
+ * @aux_irqs: interrupts besides the first
+ * @aux_irq_count: how many
+ * @expected_hw_id: value of the version register
+ * @ops: its hooks; NULL if it needs none
+ */
 struct rk_mpp_hw_match {
 	const char *name;
 	const char *alias;
@@ -215,6 +237,9 @@ struct rk_mpp_group_ops {
  * @av1: only on an AV1 core, see mpp_av1_afbc.h
  * @hard: only on a decoder core under hard CCU and on a decoder's coordinator,
  *	  see mpp_rkvdec2_hard_ccu.h
+ * @ccu_recovery_lock: of a decoder's coordinator: held to stop one of its
+ *		       cores, and under hard CCU to start a job on one; taken
+ *		       before the core's run_lock
  */
 struct rk_mpp_hw {
 	struct device *dev;
@@ -231,7 +256,7 @@ struct rk_mpp_hw {
 	u32 core_mask;
 	u32 hw_id;
 
-	struct mutex run_lock;
+	struct mutex run_lock; /* start and end of a job */
 	struct rk_mpp_slot *slot;
 	struct rk_mpp_hw_io io;
 	struct rk_mpp_hw_power power;
@@ -243,65 +268,101 @@ struct rk_mpp_hw {
 	struct rk_mpp_av1_hw *av1;
 	struct rk_mpp_hard_ccu_hw *hard;
 
-	/* The decoder's coordinator. */
-	struct mutex ccu_recovery_lock; /* serializes shared-CCU recovery/admission */
+	struct mutex ccu_recovery_lock; /* all cores of this coordinator */
 };
 
+/**
+ * struct rk_mpp_service - the driver as a whole; there is one
+ * @miscdev: /dev/mpp_service
+ * @debugfs_root: debugfs directory
+ * @procfs_root: procfs directory
+ * @hw_lock: guards which cores are online and everything down to
+ *	     @core_select_seq
+ * @reset_domains: reset lines that several cores share.  Entries are only added.
+ * @reset_domain_count: how many
+ * @clusters: cores with a common coordinator.  Entries are only added.
+ * @cluster_count: how many
+ * @hw_list: all cores and coordinators
+ * @hw_support: one bit for each client type that a core serves
+ * @bound_hw_count: how many devices are bound
+ * @core_select_seq: where the search for an idle core starts, so that equal
+ *		     cores take turns
+ * @dma_group_lock: guards @dma_groups and @dma_group_seq
+ * @dma_groups: cores that share an IOMMU domain
+ * @dma_group_seq: number of the last group.  Numbers are never used again, so an
+ *		   address that was mapped for a group that is gone is recognized.
+ * @fault_lock: guards @fault_hws.  Interrupt handlers take it.
+ * @fault_hws: the cores that an IOMMU fault can hit
+ * @sched_lock: guards @queued_jobs and @sched_scan_stamp
+ * @queued_jobs: jobs that wait for a core, oldest first
+ * @sched_scan_stamp: number of the last search in @queued_jobs, see
+ *		      session->sched_defer_stamp
+ * @sched_work: starts queued jobs
+ * @quarantine_lock: guards @quarantined_activations
+ * @quarantined_activations: jobs whose core could not be stopped.  They keep
+ *			     their buffers for good.
+ * @rkvenc_dchs_lifecycle_lock: held from giving an encoder job its channel until
+ *				the job runs, and to end, reset or power off a
+ *				core that uses one; taken after run_lock
+ * @rkvenc_dchs_lock: guards @rkvenc_dchs
+ * @rkvenc_dchs: the channels between the two encoder cores
+ * @counters: what debugfs shows
+ * @next_session_id: number of the last session
+ * @debug_ready: events are recorded
+ * @debug_lock: guards the events.  Hard interrupt handlers take it, so it is
+ *		raw, and nothing but copying one entry may happen under it.
+ * @debug_events: the last events, as a ring
+ * @debug_event_next_seq: number of the last event
+ * @debug_event_head: where the next one goes
+ * @debug_event_count: how many there are
+ * @debug_trace_mask: kinds of events that are also logged
+ */
 struct rk_mpp_service {
 	struct miscdevice miscdev;
 	struct dentry *debugfs_root;
 	struct proc_dir_entry *procfs_root;
+
+	/* Which cores there are. */
 	struct mutex hw_lock;
-	/* Reset-domain slots are added under hw_lock and never compacted. */
 	struct rk_mpp_reset_domain reset_domains[RK_MPP_MAX_RESET_DOMAINS];
 	u32 reset_domain_count;
-	/* Cluster slots are added under hw_lock and never compacted. */
 	struct rk_mpp_cluster clusters[RK_MPP_MAX_CLUSTERS];
 	u32 cluster_count;
-	struct mutex dma_group_lock;
-	u64 dma_group_seq; /* last dma_group id handed out; dma_group_lock */
-	struct mutex sched_lock; /* protects queued_jobs and dispatch stamps */
-	struct mutex quarantine_lock; /* protects quarantined_activations */
-	/*
-	 * Lock order: core run_lock -> rkvenc_dchs_lifecycle_lock ->
-	 * rkvenc_dchs_lock. Serializes a consumer's DCHS patch-through-START
-	 * window against producer reset, completion, and power-off.
-	 */
-	struct mutex rkvenc_dchs_lifecycle_lock;
-	spinlock_t fault_lock; /* protects fault_hws in fault handler context */
-	spinlock_t rkvenc_dchs_lock;
-	/*
-	 * Protects the recent-event ring. Raw because hard IRQ handlers
-	 * append events (e.g. the AV1 AFBC ack path): every section under
-	 * this lock must remain a bounded slot copy — no allocation, no
-	 * callbacks, no unbounded work may ever move under it.
-	 */
-	raw_spinlock_t debug_lock;
 	struct list_head hw_list;
+	u32 hw_support;
+	u32 bound_hw_count;
+	u32 core_select_seq;
+
+	/* How they reach memory. */
+	struct mutex dma_group_lock;
 	struct list_head dma_groups;
+	u64 dma_group_seq;
+	spinlock_t fault_lock; /* fault_hws */
 	struct list_head fault_hws;
+
+	/* Jobs that are not on a core. */
+	struct mutex sched_lock;
 	struct list_head queued_jobs;
-	struct list_head quarantined_activations;
-	/*
-	 * Bumped at the start of every scheduler scan, under sched_lock.
-	 * Compared against each session's sched_defer_stamp so one scan can
-	 * mark a session whose head job could not start and refuse to start
-	 * any later job of that session behind it.
-	 */
 	u64 sched_scan_stamp;
 	struct work_struct sched_work;
+	struct mutex quarantine_lock; /* quarantined_activations */
+	struct list_head quarantined_activations;
+
+	/* Encoder jobs that hand rows to each other. */
+	struct mutex rkvenc_dchs_lifecycle_lock; /* order of the two cores */
+	spinlock_t rkvenc_dchs_lock; /* rkvenc_dchs */
+	struct rk_mpp_rkvenc_dchs_entry rkvenc_dchs[RK_MPP_RKVENC_MAX_DCHS_CORES];
+
+	/* For people. */
 	struct rk_mpp_counters counters;
 	atomic_t next_session_id;
+	bool debug_ready;
+	raw_spinlock_t debug_lock;
 	struct rk_mpp_debug_event *debug_events;
 	u64 debug_event_next_seq;
 	u32 debug_event_head;
 	u32 debug_event_count;
 	u32 debug_trace_mask;
-	struct rk_mpp_rkvenc_dchs_entry rkvenc_dchs[RK_MPP_RKVENC_MAX_DCHS_CORES];
-	u32 hw_support;
-	u32 bound_hw_count;
-	u32 core_select_seq;
-	bool debug_ready;
 };
 
 static inline bool rk_mpp_hw_usable(const struct rk_mpp_hw *hw)

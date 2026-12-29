@@ -115,7 +115,7 @@ struct rk_mpp_activation_ref {
 
 /*
  * Exact active-slot reference ownership. A nonempty token owns the one
- * activation/job reference pair transferred out of hw->active_ref. It may only
+ * activation/job reference pair transferred out of slot->active. It may only
  * restore that pair, release it after cleanup, or transfer it to the service
  * quarantine list. Retry predecessor tokens use the separate owning type above
  * because their closure rules differ from ordinary terminal claims.

@@ -23,7 +23,7 @@
  */
 struct rk_mpp_slot {
 	struct rk_mpp_hw *hw;
-	spinlock_t lock;
+	spinlock_t lock; /* everything but the works */
 	struct rk_mpp_activation_ref active;
 	struct rk_mpp_activation_ref timeout;
 	u64 last_generation;
