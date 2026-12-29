@@ -576,249 +576,169 @@ static void rk_rga3_librga_padding_kunit(struct kunit *test)
 	}
 }
 
+/* A row of headers in words: 16 bytes for each 16 of the 1280 pixels. */
+#define RK_RGA3_KUNIT_FBC_STRIDE	320
+
+static struct rga_img_info_t rk_rga3_kunit_img_720p(u64 addr, u32 format,
+						    bool compressed)
+{
+	struct rga_img_info_t img = rk_rga_kunit_img(addr, format, 1280, 720);
+
+	if (compressed)
+		img.rd_mode = RK_RGA_FBC_MODE;
+	else if (rk_rga_format_has(format, RK_RGA_FMT_YUV10))
+		rk_rga_kunit_img_10b_stride(&img);
+
+	return img;
+}
+
+/* The words that say where the source lies. */
+static void rk_rga3_kunit_expect_read(struct kunit *test, const u32 *cmd,
+				      const struct rga_img_info_t *img,
+				      u32 stride)
+{
+	KUNIT_EXPECT_EQ(test, FIELD_GET(RK_RGA3_WIN0_RD_MODE,
+					cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4]),
+			img->rd_mode == RK_RGA_FBC_MODE);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_VIR_STRIDE_OFFSET / 4], stride);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_UV_VIR_STRIDE_OFFSET / 4],
+			stride);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_Y_BASE_OFFSET / 4],
+			lower_32_bits(img->yrgb_addr));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_U_BASE_OFFSET / 4],
+			lower_32_bits(img->uv_addr));
+}
+
+/* And the destination.  @uv_stride is that of the pixels if it is compressed. */
+static void rk_rga3_kunit_expect_write(struct kunit *test, const u32 *cmd,
+				       const struct rga_img_info_t *img,
+				       u32 stride, u32 uv_stride)
+{
+	bool compressed = img->rd_mode == RK_RGA_FBC_MODE;
+	u32 ctrl = cmd[RK_RGA3_WR_CTRL_OFFSET / 4];
+	/* There the pixels follow the headers, one row for 16 lines. */
+	u32 headers = compressed ? stride * 4 * (720 / 16) : 0;
+
+	KUNIT_EXPECT_EQ(test, FIELD_GET(RK_RGA3_WR_MODE, ctrl), compressed);
+	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WR_FBCE_SPARSE_EN);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_VIR_STRIDE_OFFSET / 4], stride);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_PL_VIR_STRIDE_OFFSET / 4],
+			uv_stride);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_Y_BASE_OFFSET / 4],
+			lower_32_bits(img->yrgb_addr));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_U_BASE_OFFSET / 4],
+			lower_32_bits(img->uv_addr) + headers);
+}
+
+/* Compress, decompress, and both. */
 static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 {
-	struct rga_req task =
-		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
-					  RK_RGA_FORMAT_YCBCR_420_SP);
+	static const struct {
+		u32 format;
+		u32 raster_stride;	/* both in words */
+		u32 payload_stride;
+		u32 bus_format;
+		u32 read_format;
+		u32 write_format;
+		bool encoder_pix_swap;
+	} rows[] = {
+		{ RK_RGA_FORMAT_YCBCR_420_SP, 320, 480,
+		  RK_RGA3_BUS_SEMIPLANAR, 0x0, 0x0, false },
+		{ RK_RGA_FORMAT_YCBCR_420_SP_10B, 400, 640,
+		  RK_RGA3_BUS_SEMIPLANAR, 0x2, 0x2, false },
+		/* Only 32-bit pixels change their order when compressed. */
+		{ RK_RGA_FORMAT_RGBA_8888, 1280, 1280,
+		  RK_RGA3_BUS_PACKED, 0x8, 0x6, false },
+		{ RK_RGA_FORMAT_RGB_888, 960, 960,
+		  RK_RGA3_BUS_PACKED, 0x5, 0x5, true },
+	};
+	struct rga_req task = { .render_mode = RK_RGA_RENDER_BITBLT };
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
 	u32 *cmd = rk_rga_kunit_cmd(job);
-	u32 aligned_w;
-	u32 aligned_h;
-	u32 fbc_header_stride;
-	u32 fbc_payload_stride;
-	u32 fbc_header_size;
-	u32 raster_stride;
-	u32 ctrl;
 
-	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_YCBCR_420_SP,
-				    1280, 720);
-	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YCBCR_420_SP,
-				    1280, 720);
-	task.yuv2rgb_mode = 0;
-	task.dst.rd_mode = RK_RGA_FBC_MODE;
+	for (u32 i = 0; i < ARRAY_SIZE(rows) * 3; i++) {
+		const typeof(rows[0]) *row = &rows[i / 3];
+		bool src_fbc = i % 3 != 0;
+		bool dst_fbc = i % 3 != 1;
+		bool yuv10 = rk_rga_format_has(row->format, RK_RGA_FMT_YUV10);
+		u32 ctrl;
 
-	aligned_w = ALIGN((u32)task.dst.vir_w, 16);
-	aligned_h = ALIGN((u32)task.dst.vir_h, 16);
-	fbc_header_stride = aligned_w >> 2;
-	fbc_payload_stride = (aligned_w >> 3) * 3;
-	fbc_header_size = (fbc_header_stride * aligned_h) >> 2;
-	raster_stride = aligned_w >> 2;
+		task.src = rk_rga3_kunit_img_720p(0x10000000, row->format,
+						  src_fbc);
+		task.dst = rk_rga3_kunit_img_720p(0x20000000, row->format,
+						  dst_fbc);
+		task.src.is_10b_endian = yuv10;
+		KUNIT_EXPECT_EQ_MSG(test, rk_rga_kunit_emit(job),
+				    RK_RGA_CORE_RGA3_MASK, "case %u", i);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
+		rk_rga3_kunit_expect_read(test, cmd, &task.src,
+					  src_fbc ? RK_RGA3_KUNIT_FBC_STRIDE :
+						    row->raster_stride);
+		ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
+		KUNIT_EXPECT_EQ(test, FIELD_GET(RK_RGA3_WIN0_PIC_FORMAT, ctrl),
+				row->read_format);
+		KUNIT_EXPECT_EQ(test, FIELD_GET(RK_RGA3_WIN0_RD_FORMAT, ctrl),
+				row->bus_format);
+		KUNIT_EXPECT_EQ(test, FIELD_GET(RK_RGA3_WIN0_YUV10_COMPACT, ctrl),
+				yuv10);
+		/* The byte order is a matter of rows of samples. */
+		KUNIT_EXPECT_EQ(test, FIELD_GET(RK_RGA3_WIN0_ENDIAN_MODE, ctrl),
+				yuv10 && !src_fbc);
 
-	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WIN0_RD_MODE, 0U);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_VIR_STRIDE_OFFSET / 4],
-			raster_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_UV_VIR_STRIDE_OFFSET / 4],
-			raster_stride);
-	ctrl = cmd[RK_RGA3_WR_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WR_MODE,
-			FIELD_PREP(RK_RGA3_WR_MODE, 1));
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WR_FBCE_SPARSE_EN);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_VIR_STRIDE_OFFSET / 4],
-			fbc_header_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_PL_VIR_STRIDE_OFFSET / 4],
-			fbc_payload_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_Y_BASE_OFFSET / 4],
-			lower_32_bits(task.dst.yrgb_addr));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_U_BASE_OFFSET / 4],
-			lower_32_bits(task.dst.uv_addr + fbc_header_size));
+		if (dst_fbc)
+			rk_rga3_kunit_expect_write(test, cmd, &task.dst,
+						   RK_RGA3_KUNIT_FBC_STRIDE,
+						   row->payload_stride);
+		else
+			rk_rga3_kunit_expect_write(test, cmd, &task.dst,
+						   row->raster_stride,
+						   row->raster_stride);
+		ctrl = cmd[RK_RGA3_WR_CTRL_OFFSET / 4];
+		KUNIT_EXPECT_EQ(test, FIELD_GET(RK_RGA3_WR_PIC_FORMAT, ctrl),
+				row->write_format);
+		KUNIT_EXPECT_EQ(test, FIELD_GET(RK_RGA3_WR_FORMAT, ctrl),
+				row->bus_format);
+		KUNIT_EXPECT_EQ(test, FIELD_GET(RK_RGA3_WR_YUV10_COMPACT, ctrl),
+				yuv10);
+		if (dst_fbc)
+			KUNIT_EXPECT_EQ(test,
+					FIELD_GET(RK_RGA3_WR_PIX_SWAP, ctrl),
+					row->encoder_pix_swap);
+	}
+}
 
-	task.src = rk_rga_kunit_img(0x10000000,
-				    RK_RGA_FORMAT_YCBCR_420_SP_10B,
-				    1280, 720);
-	rk_rga_kunit_img_10b_stride(&task.src);
-	task.dst = rk_rga_kunit_img(0x20000000,
-				    RK_RGA_FORMAT_YCBCR_420_SP_10B,
-				    1280, 720);
-	task.dst.rd_mode = RK_RGA_FBC_MODE;
+/* A decoder's picture can start some lines down in its compressed frame. */
+static void rk_rga3_librga_afbc_window_emit_kunit(struct kunit *test)
+{
+	struct rga_req task = { .render_mode = RK_RGA_RENDER_BITBLT };
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	u32 *cmd = rk_rga_kunit_cmd(job);
 
-	fbc_payload_stride = aligned_w >> 1;
-	fbc_header_size = (fbc_header_stride * aligned_h) >> 2;
-	/* Raster 10-bit vir_w is the byte stride: programmed literally. */
-	raster_stride = ALIGN((u32)task.src.vir_w, 16) >> 2;
+	for (u32 dst_fbc = 0; dst_fbc < 2; dst_fbc++) {
+		task.src = rk_rga3_kunit_img_720p(0x10000000,
+						  RK_RGA_FORMAT_YCBCR_420_SP,
+						  true);
+		task.src.y_offset = 32;
+		task.src.vir_h = 752;
+		task.dst = rk_rga3_kunit_img_720p(0x20000000,
+						  RK_RGA_FORMAT_YCBCR_420_SP,
+						  dst_fbc);
+		KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job),
+				RK_RGA_CORE_RGA3_MASK);
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
-
-	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_YUV10_COMPACT);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_VIR_STRIDE_OFFSET / 4],
-			raster_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_UV_VIR_STRIDE_OFFSET / 4],
-			raster_stride);
-	ctrl = cmd[RK_RGA3_WR_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WR_YUV10_COMPACT);
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WR_MODE,
-			FIELD_PREP(RK_RGA3_WR_MODE, 1));
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WR_PIC_FORMAT,
-			FIELD_PREP(RK_RGA3_WR_PIC_FORMAT, 0x2));
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WR_FORMAT,
-			FIELD_PREP(RK_RGA3_WR_FORMAT, 1));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_VIR_STRIDE_OFFSET / 4],
-			fbc_header_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_PL_VIR_STRIDE_OFFSET / 4],
-			fbc_payload_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_U_BASE_OFFSET / 4],
-			lower_32_bits(task.dst.uv_addr + fbc_header_size));
-
-	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
-				    1280, 720);
-	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
-				    1280, 720);
-	task.dst.rd_mode = RK_RGA_FBC_MODE;
-
-	fbc_payload_stride = aligned_w;
-	fbc_header_size = (fbc_header_stride * aligned_h) >> 2;
-	raster_stride = aligned_w;
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
-
-	ctrl = cmd[RK_RGA3_WR_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WR_MODE,
-			FIELD_PREP(RK_RGA3_WR_MODE, 1));
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WR_PIC_FORMAT,
-			FIELD_PREP(RK_RGA3_WR_PIC_FORMAT, 0x6));
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WR_FORMAT,
-			FIELD_PREP(RK_RGA3_WR_FORMAT, 2));
-	KUNIT_EXPECT_FALSE(test, ctrl & RK_RGA3_WR_PIX_SWAP);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_VIR_STRIDE_OFFSET / 4],
-			raster_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_VIR_STRIDE_OFFSET / 4],
-			fbc_header_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_PL_VIR_STRIDE_OFFSET / 4],
-			fbc_payload_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_U_BASE_OFFSET / 4],
-			lower_32_bits(task.dst.uv_addr + fbc_header_size));
-
-	/* Only 32-bit pixels change their order when they are compressed. */
-	task.src.format = RK_RGA_FORMAT_RGB_888;
-	task.dst.format = RK_RGA_FORMAT_RGB_888;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
-	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA3_WR_CTRL_OFFSET / 4] &
-			  RK_RGA3_WR_PIX_SWAP);
-
-	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_YCBCR_420_SP,
-				    1280, 720);
-	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YCBCR_420_SP,
-				    1280, 720);
-	task.src.rd_mode = RK_RGA_FBC_MODE;
-	task.dst.rd_mode = RK_RGA_RASTER_MODE;
-
-	fbc_payload_stride = (aligned_w >> 3) * 3;
-	raster_stride = aligned_w >> 2;
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
-
-	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WIN0_RD_MODE,
-			FIELD_PREP(RK_RGA3_WIN0_RD_MODE, 1));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_VIR_STRIDE_OFFSET / 4],
-			fbc_header_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_UV_VIR_STRIDE_OFFSET / 4],
-			fbc_header_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_Y_BASE_OFFSET / 4],
-			lower_32_bits(task.src.yrgb_addr));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_U_BASE_OFFSET / 4],
-			lower_32_bits(task.src.uv_addr));
-	ctrl = cmd[RK_RGA3_WR_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WR_MODE, 0U);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_VIR_STRIDE_OFFSET / 4],
-			raster_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_PL_VIR_STRIDE_OFFSET / 4],
-			raster_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_Y_BASE_OFFSET / 4],
-			lower_32_bits(task.dst.yrgb_addr));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_U_BASE_OFFSET / 4],
-			lower_32_bits(task.dst.uv_addr));
-
-	task.src.x_offset = 0;
-	task.src.y_offset = 32;
-	task.src.vir_h = 752;
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
-
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_SRC_SIZE_OFFSET / 4],
-			1280U | (752U << 16));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_OFF_OFFSET / 4],
-			32U << 16);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_SIZE_OFFSET / 4],
-			1280U | (720U << 16));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_DST_SIZE_OFFSET / 4],
-			1280U | (720U << 16));
-
-	task.dst.rd_mode = RK_RGA_FBC_MODE;
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
-
-	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WIN0_RD_MODE,
-			FIELD_PREP(RK_RGA3_WIN0_RD_MODE, 1));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_VIR_STRIDE_OFFSET / 4],
-			fbc_header_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_UV_VIR_STRIDE_OFFSET / 4],
-			fbc_header_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_Y_BASE_OFFSET / 4],
-			lower_32_bits(task.src.yrgb_addr));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_U_BASE_OFFSET / 4],
-			lower_32_bits(task.src.uv_addr));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_SRC_SIZE_OFFSET / 4],
-			1280U | (752U << 16));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_OFF_OFFSET / 4],
-			32U << 16);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_DST_SIZE_OFFSET / 4],
-			1280U | (720U << 16));
-	ctrl = cmd[RK_RGA3_WR_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WR_MODE,
-			FIELD_PREP(RK_RGA3_WR_MODE, 1));
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WR_FBCE_SPARSE_EN);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_VIR_STRIDE_OFFSET / 4],
-			fbc_header_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_PL_VIR_STRIDE_OFFSET / 4],
-			fbc_payload_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_Y_BASE_OFFSET / 4],
-			lower_32_bits(task.dst.yrgb_addr));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_U_BASE_OFFSET / 4],
-			lower_32_bits(task.dst.uv_addr + fbc_header_size));
-
-	task.src = rk_rga_kunit_img(0x10000000,
-				    RK_RGA_FORMAT_YCBCR_420_SP_10B,
-				    1280, 720);
-	task.dst = rk_rga_kunit_img(0x20000000,
-				    RK_RGA_FORMAT_YCBCR_420_SP_10B,
-				    1280, 720);
-	task.src.rd_mode = RK_RGA_FBC_MODE;
-	task.src.is_10b_endian = 1;
-	task.dst.rd_mode = RK_RGA_RASTER_MODE;
-	rk_rga_kunit_img_10b_stride(&task.dst);
-
-	/* Raster 10-bit vir_w is the byte stride: programmed literally. */
-	raster_stride = ALIGN((u32)task.dst.vir_w, 16) >> 2;
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
-
-	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WIN0_RD_MODE,
-			FIELD_PREP(RK_RGA3_WIN0_RD_MODE, 1));
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_YUV10_COMPACT);
-	/* The byte order is a matter of rows of samples. */
-	KUNIT_EXPECT_FALSE(test, ctrl & RK_RGA3_WIN0_ENDIAN_MODE);
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WIN0_PIC_FORMAT,
-			FIELD_PREP(RK_RGA3_WIN0_PIC_FORMAT, 0x2));
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WIN0_RD_FORMAT,
-			FIELD_PREP(RK_RGA3_WIN0_RD_FORMAT, 1));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_VIR_STRIDE_OFFSET / 4],
-			fbc_header_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_UV_VIR_STRIDE_OFFSET / 4],
-			fbc_header_stride);
-	ctrl = cmd[RK_RGA3_WR_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_EQ(test, ctrl & RK_RGA3_WR_MODE, 0U);
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WR_YUV10_COMPACT);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_VIR_STRIDE_OFFSET / 4],
-			raster_stride);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_PL_VIR_STRIDE_OFFSET / 4],
-			raster_stride);
+		rk_rga3_kunit_expect_read(test, cmd, &task.src,
+					  RK_RGA3_KUNIT_FBC_STRIDE);
+		KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_SRC_SIZE_OFFSET / 4],
+				1280U | (752U << 16));
+		KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_OFF_OFFSET / 4],
+				32U << 16);
+		KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_SIZE_OFFSET / 4],
+				1280U | (720U << 16));
+		KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_DST_SIZE_OFFSET / 4],
+				1280U | (720U << 16));
+		rk_rga3_kunit_expect_write(test, cmd, &task.dst, 320,
+					   dst_fbc ? 480 : 320);
+	}
 }
 
 static void rk_rga3_librga_alpha_yuv_emit_kunit(struct kunit *test)
@@ -1884,6 +1804,7 @@ static struct kunit_case rk_rga_rga3_emit_test_cases[] = {
 	KUNIT_CASE(rk_rga3_librga_side_border_kunit),
 	KUNIT_CASE(rk_rga3_librga_padding_kunit),
 	KUNIT_CASE(rk_rga3_librga_afbc_copy_emit_kunit),
+	KUNIT_CASE(rk_rga3_librga_afbc_window_emit_kunit),
 	KUNIT_CASE(rk_rga3_librga_alpha_yuv_emit_kunit),
 	KUNIT_CASE(rk_rga3_librga_slt_alpha_emit_kunit),
 	KUNIT_CASE(rk_rga3_librga_global_alpha_emit_kunit),

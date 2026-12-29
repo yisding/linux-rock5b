@@ -929,146 +929,93 @@ static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, engines, 0U);
 }
 
+/* Cores 0 and 1 are RGA3, 2 and 3 are RGA2. */
 static void rk_rga_find_best_hw_kunit(struct kunit *test)
 {
-	struct rk_rga_job *active;
-	struct rk_rga_hw *busy;
-	struct rk_rga_hw *idle;
-	struct rk_rga_hw *rga2_idle;
-	struct rk_rga_hw *rga2_other;
-	struct rk_rga_hw *selected;
-	u32 rr_start;
+	static const struct {
+		u32 core_mask;
+		u32 start;
+		u8 load[4];
+		u32 best;
+	} rows[] = {
+		/* The core that has the least to do gets the task, */
+		{ RK_RGA_CORE_RGA3_MASK, 0, { 2, 0, 0, 0 }, 1 },
+		{ RK_RGA_CORE_RGA3_MASK, 0, { 1, 0, 0, 0 }, 1 },
+		{ RK_RGA_CORE_MASK, 0, { 2, 4, 0, 1 }, 2 },
+		/* if it is one of those that can run it, */
+		{ RK_RGA_CORE_RGA3_MASK, 0, { 2, 4, 0, 0 }, 0 },
+		{ BIT(0), 0, { 2, 0, 0, 0 }, 0 },
+		{ BIT(1), 0, { 0, 4, 0, 0 }, 1 },
+		/* RGA3 before RGA2, */
+		{ RK_RGA_CORE_MASK, 2, { 0, 0, 0, 0 }, 0 },
+		/* and among equals the next in turn. */
+		{ RK_RGA_CORE_RGA3_MASK, 0, { 0, 0, 0, 0 }, 0 },
+		{ RK_RGA_CORE_RGA3_MASK, 1, { 0, 0, 0, 0 }, 1 },
+		{ RK_RGA_CORE_RGA3_MASK, 2, { 0, 0, 0, 0 }, 0 },
+		{ RK_RGA_CORE_RGA2_MASK, 2, { 0, 0, 0, 0 }, 2 },
+		{ RK_RGA_CORE_RGA2_MASK, 3, { 0, 0, 0, 0 }, 3 },
+		{ RK_RGA_CORE_RGA2_MASK, 4, { 0, 0, 0, 0 }, 2 },
+	};
+	struct rk_rga_job *active = rk_rga_kunit_bare_job(test);
+	struct rk_rga_hw *hws[4];
 	LIST_HEAD(hw_list);
 
-	active = kunit_kzalloc(test, sizeof(*active), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, active);
-	busy = rk_rga_kunit_alloc_hw(test);
-	idle = rk_rga_kunit_alloc_hw(test);
-	rga2_idle = rk_rga_kunit_alloc_hw(test);
-	rga2_other = rk_rga_kunit_alloc_hw(test);
+	for (u32 i = 0; i < ARRAY_SIZE(hws); i++) {
+		hws[i] = rk_rga_kunit_alloc_hw(test);
+		hws[i]->engine = i < 2 ? &rk_rga3_engine : &rk_rga2_engine;
+		hws[i]->core_mask = BIT(i);
+		hws[i]->index = i;
+	}
 
-	rk_rga_job_init(active);
-	busy->engine = &rk_rga3_engine;
-	busy->core_mask = BIT(0);
-	busy->queued_jobs = 2;
-	idle->engine = &rk_rga3_engine;
-	idle->core_mask = BIT(1);
-	idle->index = 1;
-	rga2_idle->engine = &rk_rga2_engine;
-	rga2_idle->core_mask = BIT(2);
-	rga2_idle->index = 2;
-	rga2_other->engine = &rk_rga2_engine;
-	rga2_other->core_mask = BIT(3);
-	rga2_other->index = 3;
+	/* The order in which they probed does not matter. */
+	for (u32 last_first = 0; last_first < 2; last_first++) {
+		INIT_LIST_HEAD(&hw_list);
+		for (u32 i = 0; i < ARRAY_SIZE(hws); i++)
+			list_add_tail(&hws[last_first ? 3 - i : i]->node,
+				      &hw_list);
+		for (u32 r = 0; r < ARRAY_SIZE(rows); r++) {
+			for (u32 i = 0; i < ARRAY_SIZE(hws); i++) {
+				u8 load = rows[r].load[i];
 
-	list_add_tail(&busy->node, &hw_list);
-	list_add_tail(&idle->node, &hw_list);
-	list_add_tail(&rga2_idle->node, &hw_list);
+				hws[i]->active = load ? active : NULL;
+				hws[i]->queued_jobs = load ? load - 1 : 0;
+			}
+			KUNIT_EXPECT_PTR_EQ_MSG(test,
+						rk_rga_find_best_hw(&hw_list,
+								    rows[r].core_mask,
+								    rows[r].start),
+						hws[rows[r].best],
+						"row %u, order %u", r,
+						last_first);
+		}
+	}
 
+	list_del(&hws[3]->node);
+	KUNIT_EXPECT_NULL(test, rk_rga_find_best_hw(&hw_list, BIT(3), 0));
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, 0),
-			    idle);
+			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA2_MASK,
+						3), hws[2]);
+}
 
-	/* On equal load RGA3 wins, whichever type probed first. */
-	list_move(&rga2_idle->node, &hw_list);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_MASK, 0),
-			    idle);
-	list_move_tail(&rga2_idle->node, &hw_list);
+/* A core that takes no jobs is not found, one that sleeps is. */
+static void rk_rga_find_accepting_hw_kunit(struct kunit *test)
+{
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
+	LIST_HEAD(hw_list);
 
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, BIT(0), 0),
-			    busy);
+	hw->core_mask = BIT(0);
+	list_add_tail(&hw->node, &hw_list);
 
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, BIT(1), 0),
-			    idle);
-
-	idle->active = active;
-	idle->queued_jobs = 3;
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, 0),
-			    busy);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_MASK, 0),
-			    rga2_idle);
-
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, BIT(3), 0),
-			    NULL);
-
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), 0),
-			    rga2_idle);
-
-	busy->removing = true;
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, BIT(0), 0),
-			    NULL);
-	busy->removing = false;
-	busy->recovery_failed = true;
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, BIT(0), 0),
-			    NULL);
-	/* A core paused for system sleep still takes work, to park it. */
-	busy->recovery_failed = false;
-	busy->suspended = true;
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, BIT(0), 0),
-			    busy);
-	busy->resume_failed = true;
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, BIT(0), 0),
-			    NULL);
-	busy->suspended = false;
-	busy->resume_failed = false;
-
-	busy->recovery_failed = false;
-	idle->active = NULL;
-	idle->queued_jobs = 0;
-	busy->active = NULL;
-	busy->queued_jobs = 0;
-	busy->removing = false;
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, 0),
-			    busy);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, 1),
-			    idle);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_MASK, 2),
-			    busy);
-
-	list_add_tail(&rga2_other->node, &hw_list);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), 2),
-			    rga2_idle);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), 3),
-			    rga2_other);
-
-	rr_start = 0;
-	selected = rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, rr_start);
-	KUNIT_ASSERT_PTR_EQ(test, selected, busy);
-	rr_start = selected->index + 1;
-	selected = rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, rr_start);
-	KUNIT_ASSERT_PTR_EQ(test, selected, idle);
-	rr_start = selected->index + 1;
-	selected = rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, rr_start);
-	KUNIT_ASSERT_PTR_EQ(test, selected, busy);
-	rr_start = selected->index + 1;
-	selected = rk_rga_find_best_hw(&hw_list, RK_RGA_CORE_RGA3_MASK, rr_start);
-	KUNIT_ASSERT_PTR_EQ(test, selected, idle);
-
-	rr_start = 2;
-	selected = rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), rr_start);
-	KUNIT_ASSERT_PTR_EQ(test, selected, rga2_idle);
-	rr_start = selected->index + 1;
-	selected = rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), rr_start);
-	KUNIT_ASSERT_PTR_EQ(test, selected, rga2_other);
-	rr_start = selected->index + 1;
-	selected = rk_rga_find_best_hw(&hw_list, BIT(2) | BIT(3), rr_start);
-	KUNIT_EXPECT_PTR_EQ(test, selected, rga2_idle);
+	hw->removing = true;
+	KUNIT_EXPECT_NULL(test, rk_rga_find_best_hw(&hw_list, BIT(0), 0));
+	hw->removing = false;
+	hw->recovery_failed = true;
+	KUNIT_EXPECT_NULL(test, rk_rga_find_best_hw(&hw_list, BIT(0), 0));
+	hw->recovery_failed = false;
+	hw->suspended = true;
+	KUNIT_EXPECT_PTR_EQ(test, rk_rga_find_best_hw(&hw_list, BIT(0), 0), hw);
+	hw->resume_failed = true;
+	KUNIT_EXPECT_NULL(test, rk_rga_find_best_hw(&hw_list, BIT(0), 0));
 }
 
 static void rk_rga_core_slot_reprobe_kunit(struct kunit *test)
@@ -1183,6 +1130,7 @@ static struct kunit_case rk_rga_sched_test_cases[] = {
 	KUNIT_CASE(rk_rga_bitblt_engines_kunit),
 	KUNIT_CASE(rk_rga_task_core_invalid_mask_kunit),
 	KUNIT_CASE(rk_rga_find_best_hw_kunit),
+	KUNIT_CASE(rk_rga_find_accepting_hw_kunit),
 	KUNIT_CASE(rk_rga_core_slot_reprobe_kunit),
 	KUNIT_CASE(rk_rga_priority_enqueue_kunit),
 	{ }
