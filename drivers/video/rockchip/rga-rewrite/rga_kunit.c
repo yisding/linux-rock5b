@@ -99,6 +99,12 @@ struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 	return job;
 }
 
+/* The command words, zero until rk_rga_kunit_emit*(). */
+u32 *rk_rga_kunit_cmd(struct rk_rga_job *job)
+{
+	return rk_rga_job_run(job)->cmd_vaddr;
+}
+
 /* Plan the synthetic request as it stands now, emit it, drop the plan. */
 int rk_rga_kunit_emit_on(struct rk_rga_job *job,
 			 const struct rk_rga_engine *engine)

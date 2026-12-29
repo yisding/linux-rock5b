@@ -38,7 +38,7 @@ static void rk_rga_gstreamer_legacy_convert_profiles_kunit(struct kunit *test)
 {
 	struct rga_req task;
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->first_run.cmd_vaddr;
+	u32 *cmd = rk_rga_kunit_cmd(job);
 	u32 ctrl;
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_BGRX_8888,
@@ -104,7 +104,7 @@ rk_rga_gstreamer_legacy_convert_matrix_case(struct kunit *test,
 {
 	struct rga_req task;
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->first_run.cmd_vaddr;
+	u32 *cmd = rk_rga_kunit_cmd(job);
 	u32 ctrl;
 
 	task = rk_rga_ffmpeg_bitblt_task(profile->src_format,
@@ -317,7 +317,7 @@ rk_rga_rknn_preprocess_profile_case(struct kunit *test,
 		rk_rga_ffmpeg_bitblt_task(profile->src_format,
 					  profile->dst_format);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->first_run.cmd_vaddr;
+	u32 *cmd = rk_rga_kunit_cmd(job);
 	u16 src_w = profile->src_w ?: 80;
 	u16 src_h = profile->src_h ?: 80;
 	u16 src_vir_w = profile->src_vir_w ?: src_w;
@@ -419,7 +419,7 @@ static void rk_rga_gstreamer_legacy_rotation_extrema_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_BGRX_8888,
 					  RK_RGA_FORMAT_YCBCR_420_SP);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->first_run.cmd_vaddr;
+	u32 *cmd = rk_rga_kunit_cmd(job);
 	u32 ctrl;
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_BGRX_8888,
