@@ -38,6 +38,18 @@ struct rk_rga3_format {
 	bool yc_swap;
 };
 
+/**
+ * struct rk_rga3_axis - what one axis of the scaler has to do
+ * @factor: for the factor register
+ * @up: enlarge
+ * @bypass: leave the size alone
+ */
+struct rk_rga3_axis {
+	u32 factor;
+	bool up;
+	bool bypass;
+};
+
 struct rk_rga3_bitblt_profile {
 	struct rk_rga3_format src_fmt;
 	struct rk_rga3_format bg_fmt;
@@ -46,6 +58,8 @@ struct rk_rga3_bitblt_profile {
 	u32 bg_mode;
 	u32 dst_mode;
 	struct rk_rga_transform transform;
+	struct rk_rga3_axis x;	/* of the source; nothing else is scaled */
+	struct rk_rga3_axis y;
 	bool alpha_blend;
 	bool pattern_blend;
 	bool swap_layers;
@@ -73,6 +87,7 @@ void rk_rga3_emit(const struct rk_rga_plan *plan, u32 *cmd);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 int rk_rga3_hw_rd_mode(u32 user_mode, u32 *hw_mode);
+int rk_rga3_plan_axis(u32 src, u32 dst, struct rk_rga3_axis *axis);
 int rk_rga3_validate_image(const struct rga_img_info_t *img, bool write);
 int rk_rga3_validate_tile_image(const struct rga_img_info_t *img,
 				bool input);

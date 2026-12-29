@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
+#include <linux/prandom.h>
 
 static void rk_rga3_yuv422_rotate_policy_kunit(struct kunit *test)
 {
@@ -611,7 +612,110 @@ static void rk_rga3_old_format_kunit(struct kunit *test)
 		   supported);
 }
 
+static void rk_rga3_plan_axis_kunit(struct kunit *test)
+{
+	struct rk_rga3_axis axis;
+
+	KUNIT_EXPECT_EQ(test, rk_rga3_plan_axis(640, 640, &axis), 0);
+	KUNIT_EXPECT_TRUE(test, axis.bypass);
+	KUNIT_EXPECT_EQ(test, axis.factor, 0U);
+
+	/* An exact 8x is still allowed, one pixel more upwards is not. */
+	KUNIT_EXPECT_EQ(test, rk_rga3_plan_axis(80, 640, &axis), 0);
+	KUNIT_EXPECT_TRUE(test, axis.up);
+	KUNIT_EXPECT_EQ(test, axis.factor, 79U * 65536 / 639);
+	KUNIT_EXPECT_EQ(test, rk_rga3_plan_axis(80, 641, &axis), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga3_plan_axis(640, 80, &axis), 0);
+	KUNIT_EXPECT_FALSE(test, axis.up);
+	KUNIT_EXPECT_EQ(test, axis.factor, 79U * 65536 / 639 + 1);
+	KUNIT_EXPECT_EQ(test, rk_rga3_plan_axis(648, 80, &axis), -EOPNOTSUPP);
+
+	/* Without a remainder the step upwards is one smaller. */
+	KUNIT_EXPECT_EQ(test, rk_rga3_plan_axis(101, 201, &axis), 0);
+	KUNIT_EXPECT_EQ(test, axis.factor, 32767U);
+}
+
+static int rk_rga3_old_check_scale_axis(u32 src, u32 dst)
+{
+	if (src > dst && (src >> 3) > dst)
+		return -EOPNOTSUPP;
+	if (dst > src && (src << 3) < dst)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static void rk_rga3_old_scale_axis(u32 src, u32 dst, u32 *factor, bool *up,
+				   bool *bypass)
+{
+	u64 scaled;
+
+	if (src == dst) {
+		*factor = 0;
+		*up = false;
+		*bypass = true;
+		return;
+	}
+
+	*bypass = false;
+	if (src < dst) {
+		u64 rem;
+
+		scaled = (u64)RK_RGA3_FACTOR_MAX * (src - 1);
+		*factor = div64_u64_rem(scaled, dst - 1, &rem);
+		if (!rem)
+			(*factor)--;
+		*up = true;
+	} else {
+		scaled = (u64)RK_RGA3_FACTOR_MAX * (dst - 1);
+		*factor = div_u64(scaled, src - 1) + 1;
+		*up = false;
+	}
+}
+
+/* Temporary: the gate and the computation that rk_rga3_plan_axis() replaces. */
+static void rk_rga3_old_axis_expect(struct kunit *test, u32 src, u32 dst,
+				    u32 *accepted)
+{
+	int ret = rk_rga3_old_check_scale_axis(src, dst);
+	struct rk_rga3_axis new;
+	bool bypass;
+	u32 factor;
+	bool up;
+
+	KUNIT_ASSERT_EQ_MSG(test, rk_rga3_plan_axis(src, dst, &new), ret,
+			    "%u to %u", src, dst);
+	if (ret)
+		return;
+	(*accepted)++;
+	rk_rga3_old_scale_axis(src, dst, &factor, &up, &bypass);
+	KUNIT_ASSERT_TRUE_MSG(test, new.factor == factor && new.up == up &&
+			      new.bypass == bypass, "%u to %u", src, dst);
+}
+
+static void rk_rga3_old_axis_kunit(struct kunit *test)
+{
+	struct rnd_state rnd;
+	u32 accepted = 0;
+	u32 pairs = 0;
+
+	for (u32 src = 1; src <= 1024; src++) {
+		for (u32 dst = 1; dst <= 1024; dst++, pairs++)
+			rk_rga3_old_axis_expect(test, src, dst, &accepted);
+		cond_resched();
+	}
+	prandom_seed_state(&rnd, 72739);
+	for (u32 n = 0; n < 200000; n++, pairs++)
+		rk_rga3_old_axis_expect(test,
+					1 + prandom_u32_state(&rnd) % 8192,
+					1 + prandom_u32_state(&rnd) % 8192,
+					&accepted);
+	kunit_info(test, "%u of %u axes accepted\n", accepted, pairs);
+}
+
 static struct kunit_case rk_rga_rga3_validate_test_cases[] = {
+	KUNIT_CASE(rk_rga3_old_axis_kunit),
+	KUNIT_CASE(rk_rga3_plan_axis_kunit),
 	KUNIT_CASE(rk_rga3_old_format_kunit),
 	KUNIT_CASE(rk_rga3_format_table_kunit),
 	KUNIT_CASE(rk_rga3_yuv422_rotate_policy_kunit),

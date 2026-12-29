@@ -40,34 +40,6 @@ static u32 rk_rga3_bus_format(const struct rk_rga3_format *fmt)
 	return fmt->info->chroma ? 1 : 2;
 }
 
-static void rk_rga3_scale_axis(u32 src, u32 dst, u32 *factor, bool *up,
-			       bool *bypass)
-{
-	u64 scaled;
-
-	if (src == dst) {
-		*factor = 0;
-		*up = false;
-		*bypass = true;
-		return;
-	}
-
-	*bypass = false;
-	if (src < dst) {
-		u64 rem;
-
-		scaled = (u64)RK_RGA3_FACTOR_MAX * (src - 1);
-		*factor = div64_u64_rem(scaled, dst - 1, &rem);
-		if (!rem)
-			(*factor)--;
-		*up = true;
-	} else {
-		scaled = (u64)RK_RGA3_FACTOR_MAX * (dst - 1);
-		*factor = div_u64(scaled, src - 1) + 1;
-		*up = false;
-	}
-}
-
 static u32 rk_rga3_y2r_mode(u8 yuv2rgb_mode)
 {
 	switch (yuv2rgb_mode) {
@@ -106,15 +78,13 @@ static void rk_rga3_emit_read_window(u32 *cmd,
 				     const struct rk_rga3_format *rd_fmt,
 				     const struct rk_rga3_format *dst_fmt,
 				     u32 rd_mode,
-				     const struct rk_rga_transform *transform)
+				     const struct rk_rga_transform *transform,
+				     const struct rk_rga3_axis *x,
+				     const struct rk_rga3_axis *y)
 {
 	static const struct rk_rga_transform no_transform;
 	u32 dst_w = transform ? task->dst.act_w : img->act_w;
 	u32 dst_h = transform ? task->dst.act_h : img->act_h;
-	u32 hw_src_w = img->act_w;
-	u32 hw_src_h = img->act_h;
-	u32 x_factor;
-	u32 y_factor;
 	u32 stride;
 	u32 uv_stride;
 	u32 src_size;
@@ -124,18 +94,9 @@ static void rk_rga3_emit_read_window(u32 *cmd,
 	u32 width;
 	u32 height;
 	u32 reg = 0;
-	bool x_up;
-	bool y_up;
-	bool x_bypass;
-	bool y_bypass;
 
 	if (!transform)
 		transform = &no_transform;
-	if (transform->rot_90)
-		swap(hw_src_w, hw_src_h);
-
-	rk_rga3_scale_axis(hw_src_w, dst_w, &x_factor, &x_up, &x_bypass);
-	rk_rga3_scale_axis(hw_src_h, dst_h, &y_factor, &y_up, &y_bypass);
 	rk_rga3_strides(img, rd_fmt, rd_mode, &stride, &uv_stride);
 
 	width = img->act_w + img->x_offset;
@@ -159,10 +120,10 @@ static void rk_rga3_emit_read_window(u32 *cmd,
 	      FIELD_PREP(RK_RGA3_WIN0_ROT, transform->rot_90) |
 	      FIELD_PREP(RK_RGA3_WIN0_XMIRROR, transform->x_mirror) |
 	      FIELD_PREP(RK_RGA3_WIN0_YMIRROR, transform->y_mirror) |
-	      FIELD_PREP(RK_RGA3_WIN0_HOR_BY, x_bypass) |
-	      FIELD_PREP(RK_RGA3_WIN0_HOR_UP, x_up) |
-	      FIELD_PREP(RK_RGA3_WIN0_VER_BY, y_bypass) |
-	      FIELD_PREP(RK_RGA3_WIN0_VER_UP, y_up);
+	      FIELD_PREP(RK_RGA3_WIN0_HOR_BY, x->bypass) |
+	      FIELD_PREP(RK_RGA3_WIN0_HOR_UP, x->up) |
+	      FIELD_PREP(RK_RGA3_WIN0_VER_BY, y->bypass) |
+	      FIELD_PREP(RK_RGA3_WIN0_VER_UP, y->up);
 
 	if (rd_fmt->info->flags & RK_RGA_FMT_YUV10) {
 		if (rd_mode == 1 || rk_rga_img_yuv10_compact(img))
@@ -198,7 +159,7 @@ static void rk_rga3_emit_read_window(u32 *cmd,
 	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_DST_SIZE_OFFSET,
 			 dst_size);
 	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_SCL_FAC_OFFSET,
-			 x_factor | (y_factor << 16));
+			 x->factor | (y->factor << 16));
 	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_UV_VIR_STRIDE_OFFSET,
 			 uv_stride);
 }
@@ -412,6 +373,7 @@ static void rk_rga3_emit_copy_overlap(u32 *cmd, const struct rga_req *task,
 static void rk_rga3_emit_two_layers(u32 *cmd, const struct rga_req *task,
 				    const struct rk_rga3_bitblt_profile *profile)
 {
+	static const struct rk_rga3_axis unscaled = { .bypass = true };
 	struct rga_img_info_t bg = profile->pattern_blend ? task->pat :
 							    task->dst;
 
@@ -425,12 +387,12 @@ static void rk_rga3_emit_two_layers(u32 *cmd, const struct rga_req *task,
 
 	rk_rga3_emit_read_window(cmd, task, RK_RGA3_WIN0_RD_CTRL_OFFSET, &bg,
 				 &profile->bg_fmt, &profile->dst_fmt,
-				 profile->bg_mode, NULL);
+				 profile->bg_mode, NULL, &unscaled, &unscaled);
 
 	rk_rga3_emit_read_window(cmd, task, RK_RGA3_WIN1_RD_CTRL_OFFSET,
 				 &task->src, &profile->src_fmt,
 				 &profile->dst_fmt, profile->src_mode,
-				 &profile->transform);
+				 &profile->transform, &profile->x, &profile->y);
 }
 
 void rk_rga3_emit(const struct rk_rga_plan *plan, u32 *cmd)
@@ -445,7 +407,8 @@ void rk_rga3_emit(const struct rk_rga_plan *plan, u32 *cmd)
 		rk_rga3_emit_read_window(cmd, task, RK_RGA3_WIN0_RD_CTRL_OFFSET,
 					 &task->src, &profile->src_fmt,
 					 &profile->dst_fmt, profile->src_mode,
-					 &profile->transform);
+					 &profile->transform, &profile->x,
+					 &profile->y);
 
 	if (profile->alpha_blend)
 		rk_rga3_emit_alpha_overlap(cmd, task, profile);

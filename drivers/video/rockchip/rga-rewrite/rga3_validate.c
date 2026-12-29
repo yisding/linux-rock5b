@@ -24,32 +24,48 @@ VISIBLE_IF_KUNIT int rk_rga3_hw_rd_mode(u32 user_mode, u32 *hw_mode)
 }
 
 /*
- * RGA3's scaler covers 1/8x..8x per axis (BSP rga_hw_config.c rga3_data
- * max_upscale_factor / max_downscale_factor = 3); RGA2E covers 1/16x..16x.
- * Mirror the BSP rga_check_scale() policy gate so out-of-range requests drop
- * the RGA3 bit from the eligible type mask and fall back to an RGA2 core
- * instead of being programmed into WIN0/WIN1 SCL_FAC.  The comparisons are
- * strict so an exact 8x ratio stays on RGA3, matching the BSP.
+ * One axis of the scaler.  A ratio that the engine cannot run has no value.
+ *
+ * RGA3 covers 1/8x..8x.  As for RGA2 the limits are the vendor driver's, which
+ * let an exact 8x pass; what is beyond them is left to RGA2, which goes to 16x.
  */
-static int rk_rga3_check_scale_axis(u32 src, u32 dst)
+VISIBLE_IF_KUNIT int rk_rga3_plan_axis(u32 src, u32 dst,
+				       struct rk_rga3_axis *axis)
 {
-	if (src > dst && (src >> 3) > dst)
-		return -EOPNOTSUPP;
-	if (dst > src && (src << 3) < dst)
-		return -EOPNOTSUPP;
+	*axis = (struct rk_rga3_axis) { };
+	if (src == dst) {
+		axis->bypass = true;
+		return 0;
+	}
 
-	return 0;
+	if (src < dst) {
+		/* The last step must end short of the last source pixel. */
+		axis->up = true;
+		axis->factor = DIV_ROUND_UP(RK_RGA3_FACTOR_MAX * (src - 1),
+					    dst - 1) - 1;
+		return (src << 3) < dst ? -EOPNOTSUPP : 0;
+	}
+
+	axis->factor = RK_RGA3_FACTOR_MAX * (dst - 1) / (src - 1) + 1;
+
+	return (src >> 3) > dst ? -EOPNOTSUPP : 0;
 }
 
-static int rk_rga3_check_scale(const struct rga_req *task)
+/* The scaler runs after the turn, so @dst is the window on the canvas. */
+static int rk_rga3_plan_scaler(const struct rga_img_info_t *src,
+			       const struct rga_img_info_t *dst,
+			       struct rk_rga3_bitblt_profile *profile)
 {
+	bool rot_90 = profile->transform.rot_90;
 	int ret;
 
-	ret = rk_rga3_check_scale_axis(task->src.act_w, task->dst.act_w);
+	ret = rk_rga3_plan_axis(rot_90 ? src->act_h : src->act_w, dst->act_w,
+				&profile->x);
 	if (ret)
 		return ret;
 
-	return rk_rga3_check_scale_axis(task->src.act_h, task->dst.act_h);
+	return rk_rga3_plan_axis(rot_90 ? src->act_w : src->act_h, dst->act_h,
+				 &profile->y);
 }
 
 VISIBLE_IF_KUNIT int rk_rga3_validate_image(const struct rga_img_info_t *img, bool write)
@@ -411,7 +427,7 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 			return -EOPNOTSUPP;
 	}
 
-	ret = rk_rga3_check_scale(task);
+	ret = rk_rga3_plan_scaler(&task->src, &dst, profile);
 	if (ret)
 		return ret;
 
