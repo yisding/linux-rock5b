@@ -42,7 +42,7 @@ rk_mpp_rkvdec2_reset_soft_ccu_job(struct rk_mpp_job *job,
 				  struct rk_mpp_cluster_recovery_result *result);
 int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw, bool *checked);
 void rk_mpp_rkvdec2_read_perf_sel(struct rk_mpp_job *job,
-				  const struct mpp_request *req);
+				  const struct rk_mpp_request *req);
 void rk_mpp_rkvdec2_prepare_ccu_regs(struct rk_mpp_job *job);
 void rk_mpp_hw_read_rkvdec_ccu_mode(struct rk_mpp_hw *hw);
 

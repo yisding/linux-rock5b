@@ -170,7 +170,7 @@ int rk_mpp_session_poll_job(struct rk_mpp_session *session, u32 flags)
 	}
 }
 
-static int rk_mpp_poll_irq_validate_req(const struct mpp_request *req,
+static int rk_mpp_poll_irq_validate_req(const struct rk_mpp_request *req,
 					struct rk_mpp_rkvenc_poll_slice_cfg *cfg,
 					bool *copy_slices)
 {
@@ -193,7 +193,7 @@ static int rk_mpp_poll_irq_validate_req(const struct mpp_request *req,
 	return 0;
 }
 
-static int rk_mpp_poll_irq_put_slice(const struct mpp_request *req,
+static int rk_mpp_poll_irq_put_slice(const struct rk_mpp_request *req,
 				     s32 count_ret, u32 value)
 {
 	struct rk_mpp_rkvenc_poll_slice_cfg __user *ucfg = req->data;
@@ -225,8 +225,7 @@ static int rk_mpp_poll_irq_finish(struct rk_mpp_session *session, u32 flags,
 }
 
 int rk_mpp_session_poll_irq(struct rk_mpp_session *session,
-			    const struct mpp_request *req,
-			    u32 flags)
+			    const struct rk_mpp_request *req, u32 flags)
 {
 	struct rk_mpp_rkvenc_poll_slice_cfg cfg = {};
 	bool copy_slices = false;

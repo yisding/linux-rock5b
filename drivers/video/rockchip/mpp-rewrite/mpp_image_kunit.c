@@ -436,7 +436,7 @@ static void rk_mpp_reg_offset_dma_bounds_kunit(struct kunit *test)
 
 static void rk_mpp_request_check_reg_span_kunit(struct kunit *test)
 {
-	struct mpp_request req = {};
+	struct rk_mpp_request req = {};
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_reg_span(&req), 0);
 
@@ -467,7 +467,7 @@ static void rk_mpp_request_check_reg_span_kunit(struct kunit *test)
 
 static void rk_mpp_request_check_rkvdec_perf_span_kunit(struct kunit *test)
 {
-	struct mpp_request req = {};
+	struct rk_mpp_request req = {};
 	u32 max_size = RK_MPP_RKVDEC_PERF_SEL_NUM * sizeof(u32);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_rkvdec_perf_span(&req), 0);

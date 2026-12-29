@@ -25,13 +25,12 @@ extern const struct rk_mpp_reg_layout rk_mpp_rkvenc2_reg_layout;
 extern const struct rk_mpp_reg_layout rk_mpp_rkvdec2_reg_layout;
 extern const struct rk_mpp_reg_layout rk_mpp_av1_reg_layout;
 extern const struct rk_mpp_trans_table rk_mpp_av1_afbc_geometry;
-int
-rk_mpp_job_request_reg_region(struct rk_mpp_job *job,
-			      const struct mpp_request *req,
-			      u32 *region_index, u32 *region_offset);
+int rk_mpp_job_request_reg_region(struct rk_mpp_job *job,
+				  const struct rk_mpp_request *req,
+				  u32 *region_index, u32 *region_offset);
 bool rk_mpp_job_is_rkvdec_perf_read(struct rk_mpp_job *job,
-				    const struct mpp_request *req);
-int rk_mpp_request_check_rkvdec_perf_span(const struct mpp_request *req);
+				    const struct rk_mpp_request *req);
+int rk_mpp_request_check_rkvdec_perf_span(const struct rk_mpp_request *req);
 int rk_mpp_job_walk_table(struct rk_mpp_job *job,
 			  const struct rk_mpp_trans_table *table,
 			  rk_mpp_reg_fn fn, void *ctx);
@@ -57,7 +56,7 @@ extern const u16 rk_mpp_av1_vcd_regs[67];
 extern const u16 rk_mpp_av1_cache_regs[24];
 extern const u16 rk_mpp_av1_afbc_regs[12];
 extern const struct rk_mpp_trans_table rk_mpp_av1_tables[3];
-int rk_mpp_request_check_reg_span(const struct mpp_request *req);
+int rk_mpp_request_check_reg_span(const struct rk_mpp_request *req);
 int rk_mpp_job_ensure_reg_bytes(struct rk_mpp_job *job, u32 reg_bytes);
 int rk_mpp_job_store_reg_write(struct rk_mpp_job *job,
 			       const struct rk_mpp_job_req *job_req);

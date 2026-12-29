@@ -6,7 +6,5 @@
 
 int rk_mpp_create_procfs(struct rk_mpp_service *srv);
 void rk_mpp_remove_procfs(struct rk_mpp_service *srv);
-int rk_mpp_create_procfs(struct rk_mpp_service *srv);
-void rk_mpp_remove_procfs(struct rk_mpp_service *srv);
 
 #endif /* __MPP_PROCFS_H__ */

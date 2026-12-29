@@ -9,7 +9,7 @@
 
 static void rk_mpp_fd_array_count_kunit(struct kunit *test)
 {
-	struct mpp_request req = {};
+	struct rk_mpp_request req = {};
 	u32 count = U32_MAX;
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_fd_array_count(&req, &count), -EINVAL);

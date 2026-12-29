@@ -21,9 +21,9 @@ struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 				       int fd, struct rk_mpp_hw *map_hw,
 				       u64 state_seq);
 int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
-			    struct mpp_request *req);
+			    struct rk_mpp_request *req);
 int rk_mpp_release_fds(struct rk_mpp_session *session,
-		       struct mpp_request *req);
+		       struct rk_mpp_request *req);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 void rk_mpp_import_list_put(struct list_head *imports);
@@ -38,7 +38,7 @@ int rk_mpp_dma_contiguous_span(struct sg_table *sgt,
 			       size_t required_size,
 			       dma_addr_t *base);
 int rk_mpp_release_fd_locked(struct rk_mpp_session *session, int fd);
-int rk_mpp_fd_array_count(const struct mpp_request *req, u32 *count);
+int rk_mpp_fd_array_count(const struct rk_mpp_request *req, u32 *count);
 #endif
 
 #endif /* __MPP_IMPORT_H__ */

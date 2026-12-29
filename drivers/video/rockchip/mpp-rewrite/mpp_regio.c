@@ -21,7 +21,7 @@ int rk_mpp_job_copy_readback(struct rk_mpp_job *job)
 	u32 i;
 
 	for (i = 0; i < image->read_req_count; i++) {
-		const struct mpp_request *req = &image->read_reqs[i];
+		const struct rk_mpp_request *req = &image->read_reqs[i];
 		const struct rk_mpp_reg_region *region;
 		u32 region_index;
 		u32 region_offset;
@@ -71,7 +71,7 @@ bool rk_mpp_hw_reg_range_valid(struct rk_mpp_hw *hw, u32 region,
 int rk_mpp_job_store_result_word(struct rk_mpp_job *job, u32 offset,
 				 u32 value)
 {
-	const struct mpp_request req = {
+	const struct rk_mpp_request req = {
 		.offset = offset,
 		.size = sizeof(value),
 	};
@@ -101,7 +101,7 @@ int rk_mpp_job_validate_readbacks(
 	u32 i;
 
 	for (i = 0; i < image->read_req_count; i++) {
-		const struct mpp_request *req = &image->read_reqs[i];
+		const struct rk_mpp_request *req = &image->read_reqs[i];
 		u32 region_index;
 		u32 region_offset;
 
@@ -134,7 +134,7 @@ static bool rk_mpp_job_write_span_covers(const struct rk_mpp_job *job,
 	u32 i;
 
 	for (i = 0; i < job->req_cnt; i++) {
-		const struct mpp_request *req = &job->reqs[i].req;
+		const struct rk_mpp_request *req = &job->reqs[i].req;
 
 		if (req->cmd != MPP_CMD_SET_REG_WRITE)
 			continue;
@@ -153,7 +153,7 @@ int rk_mpp_job_validate_write_regs(
 	u32 i;
 
 	for (i = 0; i < job->req_cnt; i++) {
-		const struct mpp_request *req = &job->reqs[i].req;
+		const struct rk_mpp_request *req = &job->reqs[i].req;
 		const struct rk_mpp_reg_region *region;
 		u32 region_index;
 		u32 region_offset;
@@ -197,7 +197,7 @@ static int rk_mpp_job_write_owned_word(struct rk_mpp_job *job, u32 index,
 	struct rk_mpp_activation_resources *resources =
 		rk_mpp_job_resources(job);
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
-	const struct mpp_request req = {
+	const struct rk_mpp_request req = {
 		.offset = index * sizeof(u32),
 		.size = sizeof(u32),
 	};
@@ -304,7 +304,7 @@ int rk_mpp_job_write_regs(
 	/* Task-register writes land in the core's own register file. */
 	rk_mpp_hw_assert_powered(hw);
 	for (i = 0; i < job->req_cnt; i++) {
-		const struct mpp_request *req = &job->reqs[i].req;
+		const struct rk_mpp_request *req = &job->reqs[i].req;
 		const struct rk_mpp_reg_region *region;
 		u32 region_index;
 		u32 region_offset;
@@ -367,7 +367,7 @@ int rk_mpp_job_read_regs(struct rk_mpp_job *job)
 	int ret;
 
 	for (i = 0; i < image->read_req_count; i++) {
-		const struct mpp_request *req = &image->read_reqs[i];
+		const struct rk_mpp_request *req = &image->read_reqs[i];
 		struct rk_mpp_reg_region *region;
 		u32 region_index;
 		u32 region_offset;

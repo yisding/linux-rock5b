@@ -133,7 +133,7 @@ VISIBLE_IF_KUNIT __u32 rk_mpp_get_cmd_butt(__u32 cmd)
 }
 
 VISIBLE_IF_KUNIT void rk_mpp_msg_v1_to_request(const struct rk_mpp_msg_v1 *msg,
-					       struct mpp_request *req)
+					       struct rk_mpp_request *req)
 {
 	req->cmd = msg->cmd;
 	req->flags = msg->flags;
@@ -142,7 +142,7 @@ VISIBLE_IF_KUNIT void rk_mpp_msg_v1_to_request(const struct rk_mpp_msg_v1 *msg,
 	req->data = (void __user *)(uintptr_t)msg->data_ptr;
 }
 
-static int rk_mpp_copy_in_discard(struct mpp_request *req)
+static int rk_mpp_copy_in_discard(struct rk_mpp_request *req)
 {
 	u8 stack_buf[128];
 	void *buf = stack_buf;
@@ -180,7 +180,7 @@ static u32 rk_mpp_session_codec_info_limit(const struct rk_mpp_session *session)
 }
 
 VISIBLE_IF_KUNIT int rk_mpp_store_codec_info(struct rk_mpp_session *session,
-					     const struct mpp_request *req)
+					     const struct rk_mpp_request *req)
 {
 	struct rk_mpp_codec_info_elem elems[RK_MPP_CODEC_INFO_MAX] = {};
 	u32 limit = rk_mpp_session_codec_info_limit(session);
@@ -294,7 +294,7 @@ rk_mpp_batch_get_job(struct rk_mpp_batch_state *batch,
 }
 
 static int rk_mpp_job_add_request(struct rk_mpp_session *session,
-				  struct mpp_request *req,
+				  struct rk_mpp_request *req,
 				  struct rk_mpp_batch_state *batch)
 {
 	struct rk_mpp_job_req *job_req;
@@ -549,7 +549,7 @@ VISIBLE_IF_KUNIT bool rk_mpp_cmd_restart_unsafe(u32 cmd)
 }
 
 VISIBLE_IF_KUNIT int rk_mpp_process_request(struct rk_mpp_session *session,
-					    struct mpp_request *req,
+					    struct rk_mpp_request *req,
 					    struct rk_mpp_batch_state *batch)
 {
 	u32 value;
@@ -809,7 +809,7 @@ VISIBLE_IF_KUNIT int rk_mpp_collect_msgs(struct rk_mpp_session *session,
 
 	for (;;) {
 		struct rk_mpp_msg_v1 msg;
-		struct mpp_request req;
+		struct rk_mpp_request req;
 		void __user *msg_user = arg;
 		bool last;
 

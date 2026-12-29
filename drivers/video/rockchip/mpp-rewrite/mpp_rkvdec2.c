@@ -587,7 +587,7 @@ int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw, bool *checked)
 }
 
 void rk_mpp_rkvdec2_read_perf_sel(struct rk_mpp_job *job,
-				  const struct mpp_request *req)
+				  const struct rk_mpp_request *req)
 {
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	u32 *values = job->reg_result.rkvdec_perf_sel;

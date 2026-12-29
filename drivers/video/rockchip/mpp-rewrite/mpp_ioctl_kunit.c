@@ -89,7 +89,7 @@ static void rk_mpp_msg_v1_to_request_kunit(struct kunit *test)
 		.offset = 64,
 		.data_ptr = 0x12345000,
 	};
-	struct mpp_request req = {};
+	struct rk_mpp_request req = {};
 
 	rk_mpp_msg_v1_to_request(&msg, &req);
 
@@ -122,7 +122,7 @@ static void rk_mpp_set_err_ref_hack_kunit(struct kunit *test)
 	u8 heap_payload[129] = {};
 	u32 stack_payload = 1;
 	struct rk_mpp_session session = {};
-	struct mpp_request req = {
+	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_SET_ERR_REF_HACK,
 		.size = sizeof(stack_payload),
 	};
@@ -189,7 +189,7 @@ static void rk_mpp_store_codec_info_kunit(struct kunit *test)
 	};
 	u8 payload[sizeof(elems) + 3] = {};
 	struct rk_mpp_session session = {};
-	struct mpp_request req = {
+	struct rk_mpp_request req = {
 		.size = sizeof(payload),
 	};
 
@@ -218,7 +218,7 @@ static void rk_mpp_init_trans_table_kunit(struct kunit *test)
 	struct rk_mpp_session session = {
 		.trans_count = 9,
 	};
-	struct mpp_request req = {
+	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_INIT_TRANS_TABLE,
 		.size = sizeof(entries),
 	};
@@ -679,7 +679,7 @@ static void rk_mpp_reset_session_staged_cancel_kunit(struct kunit *test)
 	struct rk_mpp_session *session0;
 	struct rk_mpp_session *session1;
 	struct rk_mpp_batch_state *batch;
-	struct mpp_request req = {
+	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_RESET_SESSION,
 	};
 	struct rk_mpp_job *job0;
@@ -737,7 +737,7 @@ static void rk_mpp_session_reinit_kunit(struct kunit *test)
 	struct rk_mpp_service *srv;
 	struct rk_mpp_session session = {};
 	struct rk_mpp_batch_state batch = {};
-	struct mpp_request req = {
+	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_INIT_CLIENT_TYPE,
 		.size = sizeof(u32),
 	};

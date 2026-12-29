@@ -29,7 +29,7 @@ static void rk_mpp_session_poll_nonblock_pending_kunit(struct kunit *test)
 	struct rk_mpp_session session = {
 		.active_job_count = 1,
 	};
-	struct mpp_request req = {
+	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_POLL_HW_IRQ,
 	};
 	struct rk_mpp_job *job;
@@ -78,7 +78,7 @@ static void rk_mpp_session_poll_irq_nonblock_last_kunit(struct kunit *test)
 	struct rk_mpp_session session = {
 		.active_job_count = 1,
 	};
-	struct mpp_request req = {
+	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_POLL_HW_IRQ,
 		.size = sizeof(struct rk_mpp_kunit_poll_slice_buf),
 	};
@@ -153,7 +153,7 @@ static void rk_mpp_session_poll_irq_nonslice_kunit(struct kunit *test)
 	struct rk_mpp_session session = {
 		.active_job_count = 1,
 	};
-	struct mpp_request req = {
+	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_POLL_HW_IRQ,
 		.size = 1,
 	};

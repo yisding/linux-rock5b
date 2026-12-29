@@ -6,14 +6,12 @@
 #define __MPP_FIXTURES_KUNIT_H__
 
 #include <linux/fdtable.h>
-
 #include <linux/mm.h>
-
 #include <linux/mman.h>
-
 #include <kunit/device.h>
-
 #include <kunit/test.h>
+
+#include "mpp.h"
 
 struct rk_mpp_kunit_vp9_cleanup {
 	struct rk_mpp_job *job;
@@ -27,7 +25,6 @@ struct rk_mpp_kunit_reset_trace {
 	u32 fail_at;
 	int fail_error;
 };
-#include "mpp.h"
 
 void rk_mpp_kunit_dma_buf_put(void *data);
 void rk_mpp_kunit_cancel_hw_work(void *data);

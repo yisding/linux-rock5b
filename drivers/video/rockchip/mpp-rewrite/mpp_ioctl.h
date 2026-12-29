@@ -41,9 +41,9 @@ int rk_mpp_job_check_poll_request(const struct rk_mpp_job *job,
 				  __u32 cmd);
 __u32 rk_mpp_get_cmd_butt(__u32 cmd);
 void rk_mpp_msg_v1_to_request(const struct rk_mpp_msg_v1 *msg,
-			      struct mpp_request *req);
+			      struct rk_mpp_request *req);
 int rk_mpp_store_codec_info(struct rk_mpp_session *session,
-			    const struct mpp_request *req);
+			    const struct rk_mpp_request *req);
 bool rk_mpp_cmd_copies_payload(u32 cmd);
 void rk_mpp_batch_release_jobs(struct rk_mpp_batch_state *batch);
 struct rk_mpp_job *
@@ -52,7 +52,7 @@ rk_mpp_batch_get_job(struct rk_mpp_batch_state *batch,
 int rk_mpp_execute_jobs(struct rk_mpp_batch_state *batch);
 bool rk_mpp_cmd_restart_unsafe(u32 cmd);
 int rk_mpp_process_request(struct rk_mpp_session *session,
-			   struct mpp_request *req,
+			   struct rk_mpp_request *req,
 			   struct rk_mpp_batch_state *batch);
 bool
 rk_mpp_is_batch_server_wait_ioctl(void __user *msg_base,

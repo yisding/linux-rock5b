@@ -5,100 +5,56 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/atomic.h>
-
 #include <linux/bitmap.h>
-
 #include <linux/clk.h>
-
 #include <linux/completion.h>
-
 #include <linux/debugfs.h>
-
 #include <linux/device.h>
-
 #include <linux/delay.h>
-
 #include <linux/dma-buf.h>
-
 #include <linux/dma-mapping.h>
-
 #include <linux/err.h>
-
 #include <linux/file.h>
-
 #include <linux/fs.h>
-
 #include <linux/interrupt.h>
-
 #include <linux/iommu.h>
-
 #include <linux/io.h>
-
 #include <linux/iopoll.h>
-
 #include <linux/jiffies.h>
-
 #include <linux/kernel.h>
-
 #include <linux/kfifo.h>
-
 #include <linux/ktime.h>
-
 #include <linux/list.h>
-
 #include <linux/math.h>
-
 #include <linux/math64.h>
-
 #include <linux/miscdevice.h>
-
 #include <linux/module.h>
-
 #include <linux/mutex.h>
-
 #include <linux/of.h>
-
 #include <linux/of_device.h>
-
 #include <linux/platform_device.h>
-
 #include <linux/pm_domain.h>
-
 #include <linux/pm_runtime.h>
-
 #include <linux/proc_fs.h>
-
 #include <linux/property.h>
-
 #include <linux/refcount.h>
-
 #include <linux/reset.h>
-
 #include <linux/scatterlist.h>
-
 #include <linux/seq_file.h>
-
 #include <linux/slab.h>
-
 #include <linux/string.h>
-
 #include <linux/uaccess.h>
-
 #include <linux/wait.h>
-
 #include <linux/workqueue.h>
-
 #include <soc/rockchip/rockchip_iommu.h>
-
 #include <soc/rockchip/vsi_iommu.h>
-
 #include <uapi/linux/rk-mpp.h>
 
+/* The message layout that userspace was built against. */
 static_assert(sizeof(struct mpp_request) == 24);
-
 static_assert(offsetof(struct mpp_request, data_ptr) == 16);
 
-/* Kernel-private decoded request; the installed UAPI keeps a fixed u64. */
+/* One decoded message.  In struct mpp_request, @data is a plain u64. */
 struct rk_mpp_request {
 	u32 cmd;
 	u32 flags;
@@ -107,7 +63,6 @@ struct rk_mpp_request {
 	void __user *data;
 };
 
-#define mpp_request rk_mpp_request
 #define RK_MPP_REWRITE_VERSION		"rk3588-mpp-rewrite-0.2"
 #define RK_MPP_MAX_MSG_NUM		16
 #define RK_MPP_MAX_REG_TRANS_NUM	80
@@ -276,13 +231,13 @@ struct rk_mpp_debug_event {
 	char dev_name[32];
 };
 
-struct rk_mpp_backend_ops;
-
 struct rk_mpp_activation;
-
-struct rk_mpp_job;
-
+struct rk_mpp_backend_ops;
+struct rk_mpp_cluster;
 struct rk_mpp_hw;
+struct rk_mpp_job;
+struct rk_mpp_reset_domain;
+struct rk_mpp_service;
 
 /* Bounded hard-IRQ view; all fields are owned by hw->regs_lock. */
 struct rk_mpp_irq_register_lease {
@@ -345,14 +300,6 @@ struct rk_mpp_dma_group {
 	u32 member_count;
 	bool isolated;
 };
-
-struct rk_mpp_service;
-
-struct rk_mpp_reset_domain;
-
-struct rk_mpp_hw;
-
-struct rk_mpp_cluster;
 
 struct rk_mpp_reset_backend_ops {
 	int (*assert)(struct rk_mpp_reset_domain *domain,
@@ -825,7 +772,7 @@ struct rk_mpp_session {
 };
 
 struct rk_mpp_job_req {
-	struct mpp_request req;
+	struct rk_mpp_request req;
 	void *payload;
 };
 
@@ -862,7 +809,7 @@ struct rk_mpp_reg_image {
 			u32 reg_bytes;
 		};
 	};
-	struct mpp_request read_reqs[RK_MPP_MAX_REG_REQS];
+	struct rk_mpp_request read_reqs[RK_MPP_MAX_REG_REQS];
 	u32 read_req_count;
 	struct rk_mpp_reg_offset offsets[RK_MPP_MAX_REG_TRANS_NUM];
 	u32 offset_count;
@@ -936,7 +883,7 @@ struct rk_mpp_job {
 	u64 queued_ns;
 	spinlock_t rkvenc_slice_lock;
 	DECLARE_KFIFO(rkvenc_slice_fifo, u32, RK_MPP_RKVENC_MAX_SLICE_FIFO);
-	struct mpp_request poll_req;
+	struct rk_mpp_request poll_req;
 	u16 trans_table[RK_MPP_MAX_REG_TRANS_NUM];
 	u32 trans_count;
 	u64 codec_info[RK_MPP_CODEC_INFO_MAX];

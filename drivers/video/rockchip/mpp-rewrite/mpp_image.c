@@ -202,7 +202,7 @@ static u32 rk_mpp_session_rcb_limit(const struct rk_mpp_session *session)
 	return RK_MPP_MAX_RCB_ELEMS;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_request_check_reg_span(const struct mpp_request *req)
+VISIBLE_IF_KUNIT int rk_mpp_request_check_reg_span(const struct rk_mpp_request *req)
 {
 	if (!req->size)
 		return 0;
@@ -213,10 +213,9 @@ VISIBLE_IF_KUNIT int rk_mpp_request_check_reg_span(const struct mpp_request *req
 	return 0;
 }
 
-int
-rk_mpp_job_request_reg_region(struct rk_mpp_job *job,
-			      const struct mpp_request *req,
-			      u32 *region_index, u32 *region_offset)
+int rk_mpp_job_request_reg_region(struct rk_mpp_job *job,
+				  const struct rk_mpp_request *req,
+				  u32 *region_index, u32 *region_offset)
 {
 	const struct rk_mpp_reg_layout *layout =
 		rk_mpp_reg_layout_for_type(job->client_type);
@@ -236,13 +235,13 @@ rk_mpp_job_request_reg_region(struct rk_mpp_job *job,
 }
 
 bool rk_mpp_job_is_rkvdec_perf_read(struct rk_mpp_job *job,
-				    const struct mpp_request *req)
+				    const struct rk_mpp_request *req)
 {
 	return job->client_type == RK_MPP_DEVICE_RKVDEC &&
 	       req->offset >= RK_MPP_RKVDEC_PERF_SEL_OFFSET;
 }
 
-int rk_mpp_request_check_rkvdec_perf_span(const struct mpp_request *req)
+int rk_mpp_request_check_rkvdec_perf_span(const struct rk_mpp_request *req)
 {
 	u32 max_size = RK_MPP_RKVDEC_PERF_SEL_NUM * sizeof(u32);
 	u32 offset;
@@ -363,7 +362,7 @@ rk_mpp_job_reg_word(struct rk_mpp_job *job, u32 index, bool create, u32 **word)
 VISIBLE_IF_KUNIT int rk_mpp_job_store_reg_write(struct rk_mpp_job *job,
 						const struct rk_mpp_job_req *job_req)
 {
-	const struct mpp_request *req = &job_req->req;
+	const struct rk_mpp_request *req = &job_req->req;
 	struct rk_mpp_reg_region *region;
 	u32 region_index;
 	u32 region_offset;
@@ -393,7 +392,7 @@ VISIBLE_IF_KUNIT int rk_mpp_job_store_reg_write(struct rk_mpp_job *job,
 }
 
 static int rk_mpp_job_store_reg_read(struct rk_mpp_job *job,
-				     const struct mpp_request *req)
+				     const struct rk_mpp_request *req)
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;
 	u32 region_index;
@@ -434,7 +433,7 @@ VISIBLE_IF_KUNIT int rk_mpp_job_store_reg_offsets(struct rk_mpp_job *job,
 						  const struct rk_mpp_job_req *job_req)
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;
-	const struct mpp_request *req = &job_req->req;
+	const struct rk_mpp_request *req = &job_req->req;
 	u32 count;
 
 	if (!req->size)
@@ -460,7 +459,7 @@ static int rk_mpp_job_store_rcb_info(struct rk_mpp_job *job,
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_session *session = job->session;
-	const struct mpp_request *req = &job_req->req;
+	const struct rk_mpp_request *req = &job_req->req;
 	u32 count;
 	u32 limit;
 

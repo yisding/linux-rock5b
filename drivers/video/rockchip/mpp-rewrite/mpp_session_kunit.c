@@ -144,7 +144,7 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 		.active_job_count = 2,
 	};
 	struct rk_mpp_batch_state batch = {};
-	struct mpp_request req = {
+	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_RESET_SESSION,
 	};
 	struct rk_mpp_import *import;
@@ -245,7 +245,7 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 	struct device *dev;
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_batch_state batch = {};
-	struct mpp_request req = {
+	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_RESET_SESSION,
 	};
 	struct rk_mpp_import *import;
