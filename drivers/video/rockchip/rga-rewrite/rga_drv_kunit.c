@@ -130,6 +130,7 @@ static void rk_rga_kunit_wake_up(struct rk_rga_hw *hw)
 static void rk_rga_resume_failed_then_good_kunit(struct kunit *test)
 {
 	struct rk_rga_hw *hw = rk_rga_kunit_sleeper(test);
+	struct rk_rga_job *parked = rk_rga_kunit_bare_job(test);
 
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_suspend(hw->dev), 0);
 	KUNIT_EXPECT_TRUE(test, rk_rga_kunit_line_masked(hw));
@@ -139,9 +140,13 @@ static void rk_rga_resume_failed_then_good_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_suspend(hw->dev), 0);
 	rk_rga_kunit_resume_result = -EIO;
+	rk_rga_kunit_park(hw, parked);
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_resume(hw->dev), -EIO);
 	KUNIT_EXPECT_TRUE(test, rk_rga_kunit_line_masked(hw));
 	KUNIT_EXPECT_FALSE(test, rk_rga_hw_accepting_jobs(hw));
+	/* It could wait for the next resume without end. */
+	KUNIT_EXPECT_TRUE(test, parked->done);
+	KUNIT_EXPECT_EQ(test, parked->result, -EIO);
 
 	/* The core is not dead: the next sleep can bring it back. */
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_suspend(hw->dev), 0);
@@ -224,14 +229,18 @@ static void rk_rga_kunit_hw_user_work(struct work_struct *work)
 	rk_rga_hw_put(user->hw);
 }
 
-/* Remove ends all jobs of a core and waits until nobody uses it any more. */
-static void rk_rga_remove_kunit(struct kunit *test)
+/*
+ * Remove and shutdown end all jobs of a core.  Remove also waits until nobody
+ * uses the core any more.
+ */
+static void rk_rga_kunit_remove(struct kunit *test, bool shutdown)
 {
 	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
 	struct platform_device *pdev = rk_rga_kunit_probed(test, hw);
 	struct rk_rga_job *running = rk_rga_kunit_bare_job(test);
 	struct rk_rga_job *queued = rk_rga_kunit_bare_job(test);
 	struct rk_rga_kunit_hw_user *user;
+	int result = shutdown ? -ESHUTDOWN : -ENODEV;
 
 	user = kunit_kzalloc(test, sizeof(*user), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, user);
@@ -240,6 +249,8 @@ static void rk_rga_remove_kunit(struct kunit *test)
 
 	rk_rga_kunit_install(hw, running);
 	rk_rga_kunit_park(hw, queued);
+	if (shutdown)
+		rk_rga_hw_shutdown(pdev);
 	refcount_inc(&hw->refs);
 	schedule_delayed_work(&user->work, msecs_to_jiffies(50));
 	rk_rga_hw_remove(pdev);
@@ -249,10 +260,16 @@ static void rk_rga_remove_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hw->rga->hw_count, 0U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&hw->rga->hw_list));
 	KUNIT_EXPECT_TRUE(test, running->done);
-	KUNIT_EXPECT_EQ(test, running->result, -ENODEV);
+	KUNIT_EXPECT_EQ(test, running->result, result);
 	KUNIT_EXPECT_TRUE(test, queued->done);
-	KUNIT_EXPECT_EQ(test, queued->result, -ENODEV);
+	KUNIT_EXPECT_EQ(test, queued->result, result);
 	flush_delayed_work(&user->work);
+}
+
+static void rk_rga_remove_kunit(struct kunit *test)
+{
+	rk_rga_kunit_remove(test, false);
+	rk_rga_kunit_remove(test, true);
 }
 
 /* What can have masked the line before a core is removed. */

@@ -556,12 +556,15 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 {
 	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
 	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
+	struct rk_rga_job *queued = rk_rga_kunit_bare_job(test);
 	struct rk_rga_kunit_engine *engine = rk_rga_kunit_engine_of(hw);
 
 	job->rga = hw->rga;
 	engine->reset_result = -ETIMEDOUT;
 	engine->irq.error = -EFAULT;
 	rk_rga_kunit_install(hw, job);
+	job->run.start_ns = 1;
+	rk_rga_kunit_park(hw, queued);
 
 	/* The thread may be woken once more, but there is nothing new. */
 	KUNIT_EXPECT_EQ(test, rk_rga_irq_handler(0, hw), IRQ_WAKE_THREAD);
@@ -573,6 +576,10 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(job), hw);
 	KUNIT_EXPECT_FALSE(test, job->done);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
+	/* Its time is not over, but nothing else will start on this core. */
+	KUNIT_EXPECT_EQ(test, job->run.start_ns, 1ULL);
+	KUNIT_EXPECT_TRUE(test, queued->done);
+	KUNIT_EXPECT_EQ(test, queued->result, -EIO);
 
 	/* A fault tries again. */
 	engine->reset_result = 0;
@@ -642,10 +649,13 @@ static void rk_rga_late_events_kunit(struct kunit *test)
 
 	rk_rga_kunit_install(hw, job);
 	job->run.deadline = jiffies + HZ * 60;
+	schedule_delayed_work(&hw->recover_work, HZ * 60);
 	rk_rga_hw_recover_work(&hw->recover_work.work);
 	KUNIT_EXPECT_EQ(test, rk_rga_irq_thread(0, hw), IRQ_HANDLED);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, job);
 	KUNIT_EXPECT_FALSE(test, rk_rga_kunit_line_masked(hw));
+	/* It must not take the deadline from the next one either. */
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->recover_work));
 
 	/* Nor may an interrupt that was latched before the task was started. */
 	job->run.irq_seen = true;
