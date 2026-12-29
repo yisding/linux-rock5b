@@ -1049,11 +1049,12 @@ rk_mpp_kunit_alloc_stoppable_hw(struct kunit *test, struct rk_mpp_service *srv,
 	hw->reg_size[0] = size;
 	rk_mpp_kunit_set_match(hw, coordinator ? &rk_mpp_rkvdec2_ccu :
 				   &rk_mpp_rkvdec2_core);
-	hw->dev = rk_mpp_kunit_device(test, name);
 	hw->srv = srv;
-	hw->io.count = 1;
 	hw->admit.online = true;
+	rk_mpp_kunit_add_power(test, hw, name);
+	KUNIT_ASSERT_EQ(test, rk_mpp_hw_power_on(hw), 0);
 	rk_mpp_kunit_add_reset(trace, hw);
+	rk_mpp_kunit_restart_trace(trace, U32_MAX);
 
 	return hw;
 }
@@ -1238,6 +1239,314 @@ static void rk_mpp_hard_ccu_resend_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, cores[1]->io.window_open);
 }
 
+/* What the status word of a descriptor can say. */
+#define RK_MPP_KUNIT_FRAME_DONE		0x2
+#define RK_MPP_KUNIT_FRAME_BAD		0x12
+
+/**
+ * struct rk_mpp_kunit_chain - a decoder whose two cores share a chain
+ * @trace: its resets
+ * @srv: the service
+ * @session: owner of both jobs
+ * @node: device tree node of the coordinator
+ * @ccu: the coordinator
+ * @cores: the cores
+ * @cut_off: an IOMMU group that is isolated already
+ * @jobs: the job of each core; the first one also holds the power of both cores
+ * @generations: the numbers of their runs
+ */
+struct rk_mpp_kunit_chain {
+	struct rk_mpp_kunit_reset_trace *trace;
+	struct rk_mpp_service *srv;
+	struct rk_mpp_session *session;
+	struct device_node node;
+	struct rk_mpp_hw *ccu;
+	struct rk_mpp_hw *cores[2];
+	struct rk_mpp_dma_group cut_off;
+	struct rk_mpp_job *jobs[2];
+	u64 generations[2];
+};
+
+static u32 *rk_mpp_kunit_regs(struct kunit *test, u32 words)
+{
+	u32 *regs = kunit_kcalloc(test, words, sizeof(*regs), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	return regs;
+}
+
+static void rk_mpp_kunit_start_chain_job(struct kunit *test,
+					 struct rk_mpp_kunit_chain *chain, u32 i)
+{
+	struct rk_mpp_hw *hw = chain->cores[i];
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, chain->session, hw);
+
+	chain->jobs[i] = job;
+	job->result = -EINPROGRESS;
+	rk_mpp_hw_get(hw);
+	KUNIT_ASSERT_EQ(test, rk_mpp_hw_power_on(hw), 0);
+	job->reg_image.reg_words = 360;
+	job->reg_image.regs = rk_mpp_kunit_regs(test, 360);
+	job->reg_result.regions[0].reg_words = 360;
+	job->reg_result.regions[0].regs = rk_mpp_kunit_regs(test, 360);
+
+	rk_mpp_hw_get(chain->ccu);
+	job->rkvdec2.ccu = chain->ccu;
+	KUNIT_ASSERT_EQ(test, rk_mpp_rkvdec2_acquire_ccu_power(job, chain->ccu,
+							       NULL), 0);
+	if (!i)
+		KUNIT_ASSERT_EQ(test, rk_mpp_core_hold_acquire(job, 0x30003), 0);
+	job->rkvdec2.hard.has_desc = true;
+	job->rkvdec2.hard.desc =
+		rk_mpp_kunit_regs(test, rk_mpp_rkvdec2_vdpu381_link_info.table_words);
+	job->rkvdec2.hard.desc_iova = 0x12345000 + i * 0x1000;
+	KUNIT_ASSERT_EQ(test, rk_mpp_rkvdec2_fill_ccu_descriptor(job, 0x30003), 0);
+	job->rkvdec2.hard.started = true;
+	rk_mpp_hard_ccu_add_job(job);
+	chain->generations[i] = rk_mpp_kunit_run_job(test, hw, job);
+	guard(mutex)(&hw->run_lock);
+	rk_mpp_hw_arm_watchdog(hw);
+}
+
+static struct rk_mpp_kunit_chain *rk_mpp_kunit_start_chain(struct kunit *test)
+{
+	static const char * const names[] = { "mpp-chain-core0", "mpp-chain-core1" };
+	struct rk_mpp_kunit_chain *chain;
+	struct rk_mpp_hw *hw;
+	u32 i;
+
+	chain = kunit_kzalloc(test, sizeof(*chain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, chain);
+	chain->trace = rk_mpp_kunit_trace_resets(test);
+	chain->srv = rk_mpp_kunit_alloc_service(test);
+	chain->session = rk_mpp_kunit_alloc_session(test, chain->srv);
+	/* Unregistering the device prints its node, so make it a complete one. */
+	of_node_init(&chain->node);
+	chain->node.full_name = "ccu";
+
+	chain->ccu = rk_mpp_kunit_alloc_stoppable_hw(test, chain->srv, chain->trace,
+						     "mpp-chain-ccu", true);
+	chain->ccu->dev->of_node = &chain->node;
+	list_add_tail(&chain->ccu->admit.link, &chain->srv->hw_list);
+	for (i = 0; i < ARRAY_SIZE(chain->cores); i++) {
+		hw = rk_mpp_kunit_alloc_stoppable_hw(test, chain->srv, chain->trace,
+						     names[i], false);
+		rk_mpp_kunit_set_hard_ccu(hw);
+		hw->regs[RK_MPP_RKVDEC_LINK_REGION] =
+			(void __iomem *)rk_mpp_kunit_regs(test, 0x60 / sizeof(u32));
+		hw->reg_size[RK_MPP_RKVDEC_LINK_REGION] = 0x60;
+		hw->core_mask = 0x00010001 << i;
+		hw->ccu_node = &chain->node;
+		list_add_tail(&hw->admit.link, &chain->srv->hw_list);
+		chain->cores[i] = hw;
+	}
+	for (i = 0; i < ARRAY_SIZE(chain->jobs); i++)
+		rk_mpp_kunit_start_chain_job(test, chain, i);
+	writel(RK_MPP_RKVDEC_CCU_WORK_EN,
+	       chain->ccu->regs[0] + RK_MPP_RKVDEC_CCU_WORK_BASE);
+
+	return chain;
+}
+
+/**
+ * struct rk_mpp_kunit_chain_case - something ends the first job of a chain
+ * @name: for the log
+ * @reason: what; IRQ and SHUTDOWN come in through the hook that they really use
+ * @result: what the job gets for this reason
+ * @done: what the hardware wrote into the descriptors, 0 for a job in the works
+ * @fail_reset: the reset line move that fails, counted from 1; 0 for none
+ * @ccu_offline: the coordinator is being removed
+ * @both_canceled: the session cancels its other job as well
+ * @ret: what the caller is told
+ * @results: what the jobs get, -EINPROGRESS if they stay on their cores
+ * @resent: the second job was started again
+ * @resets: how many reset line moves there are
+ * @timeouts: how many timeouts are counted
+ */
+struct rk_mpp_kunit_chain_case {
+	const char *name;
+	enum rk_mpp_end_reason reason;
+	int result;
+	u32 done[2];
+	u32 fail_reset;
+	bool ccu_offline;
+	bool both_canceled;
+	int ret;
+	int results[2];
+	bool resent;
+	u32 resets;
+	int timeouts;
+};
+
+/*
+ * A stop of the chain moves six reset lines: two cores and the coordinator, there
+ * and back.  Ending a job that did not finish, or sending one again, resets its
+ * own core once more.
+ */
+static const struct rk_mpp_kunit_chain_case rk_mpp_kunit_chain_cases[] = {
+	{ .name = "interrupt", .reason = RK_MPP_END_IRQ,
+	  .done = { RK_MPP_KUNIT_FRAME_DONE },
+	  .results = { 0, -EINPROGRESS } },
+	{ .name = "interrupt for two", .reason = RK_MPP_END_IRQ,
+	  .done = { RK_MPP_KUNIT_FRAME_DONE, RK_MPP_KUNIT_FRAME_DONE } },
+	{ .name = "decode error", .reason = RK_MPP_END_IRQ,
+	  .done = { RK_MPP_KUNIT_FRAME_BAD },
+	  .results = { 0, -EIO }, .resets = 6 + 2 + 2 },
+	{ .name = "decode error, chain does not stop", .reason = RK_MPP_END_IRQ,
+	  .done = { RK_MPP_KUNIT_FRAME_BAD }, .fail_reset = 1,
+	  .results = { -EINPROGRESS, -EINPROGRESS }, .resets = 5 },
+	{ .name = "timeout", .reason = RK_MPP_END_TIMEOUT, .result = -ETIMEDOUT,
+	  .results = { -ETIMEDOUT, -EINPROGRESS }, .resent = true,
+	  .resets = 6 + 2 + 2, .timeouts = 1 },
+	{ .name = "timeout, only the interrupt was missing",
+	  .reason = RK_MPP_END_TIMEOUT, .result = -ETIMEDOUT,
+	  .done = { RK_MPP_KUNIT_FRAME_DONE },
+	  .results = { 0, -EINPROGRESS }, .resent = true, .resets = 6 + 2 + 2 },
+	{ .name = "timeout, the other one is done", .reason = RK_MPP_END_TIMEOUT,
+	  .result = -ETIMEDOUT, .done = { 0, RK_MPP_KUNIT_FRAME_DONE },
+	  .results = { -ETIMEDOUT, 0 }, .resets = 6 + 2, .timeouts = 1 },
+	{ .name = "timeout, coordinator goes", .reason = RK_MPP_END_TIMEOUT,
+	  .result = -ETIMEDOUT, .ccu_offline = true,
+	  .results = { -ETIMEDOUT, -ETIMEDOUT }, .resets = 6 + 2 + 6 + 2,
+	  .timeouts = 1 },
+	{ .name = "timeout after a decode error, coordinator goes",
+	  .reason = RK_MPP_END_TIMEOUT, .result = -ETIMEDOUT,
+	  .done = { RK_MPP_KUNIT_FRAME_BAD }, .ccu_offline = true,
+	  .results = { 0, -EIO }, .resets = 6 + 2 + 6 + 2 },
+	{ .name = "timeout, chain does not stop", .reason = RK_MPP_END_TIMEOUT,
+	  .result = -ETIMEDOUT, .fail_reset = 1, .ret = -EIO,
+	  .results = { -EINPROGRESS, -EINPROGRESS }, .resets = 5 },
+	{ .name = "timeout, core does not stop", .reason = RK_MPP_END_TIMEOUT,
+	  .result = -ETIMEDOUT, .fail_reset = 7, .ret = -EIO,
+	  .results = { -EINPROGRESS, -ETIMEDOUT }, .resets = 6 + 1 + 6 + 2,
+	  .timeouts = 1 },
+	{ .name = "timeout, other core does not stop",
+	  .reason = RK_MPP_END_TIMEOUT, .result = -ETIMEDOUT, .fail_reset = 9,
+	  .results = { -ETIMEDOUT, -EINPROGRESS }, .resets = 6 + 2 + 1 + 6,
+	  .timeouts = 1 },
+	{ .name = "IOMMU fault", .reason = RK_MPP_END_IOMMU_FAULT, .result = -EIO,
+	  .results = { -EIO, -EIO }, .resets = 6 + 2 + 6 + 2 },
+	{ .name = "session reset", .reason = RK_MPP_END_SESSION_RESET,
+	  .result = -ECANCELED, .results = { -ECANCELED, -EINPROGRESS },
+	  .resent = true, .resets = 6 + 2 + 2 },
+	{ .name = "session reset for both", .reason = RK_MPP_END_SESSION_RESET,
+	  .result = -ECANCELED, .both_canceled = true,
+	  .results = { -ECANCELED, -ECANCELED }, .resets = 6 + 2 + 2 + 6 + 2 },
+	{ .name = "shutdown", .reason = RK_MPP_END_SHUTDOWN, .result = -ESHUTDOWN,
+	  .results = { -ESHUTDOWN, -ESHUTDOWN }, .resets = 6 + 2 + 2 },
+	{ .name = "shutdown, chain does not stop", .reason = RK_MPP_END_SHUTDOWN,
+	  .result = -ESHUTDOWN, .fail_reset = 1, .ret = -EIO,
+	  .results = { -EINPROGRESS, -EINPROGRESS }, .resets = 5 },
+	{ .name = "shutdown, other core does not stop",
+	  .reason = RK_MPP_END_SHUTDOWN, .result = -ESHUTDOWN, .fail_reset = 7,
+	  .ret = -EIO, .results = { -EINPROGRESS, -EINPROGRESS },
+	  .resets = 6 + 1 },
+};
+
+KUNIT_ARRAY_PARAM_DESC(rk_mpp_kunit_chain, rk_mpp_kunit_chain_cases, name);
+
+static int rk_mpp_kunit_end_first(struct kunit *test,
+				  struct rk_mpp_kunit_chain *chain,
+				  const struct rk_mpp_kunit_chain_case *param)
+{
+	const struct rk_mpp_end end = {
+		.reason = param->reason, .result = param->result,
+	};
+	struct rk_mpp_hw *hw = chain->cores[0];
+
+	switch (param->reason) {
+	case RK_MPP_END_IRQ:
+		hw->io.irq_status = param->done[0];
+		KUNIT_EXPECT_EQ(test, hw->ops->thread(hw), IRQ_HANDLED);
+		return 0;
+	case RK_MPP_END_SHUTDOWN:
+		hw->admit.online = false;
+		return rk_mpp_hw_shutdown_hard_ccu(hw);
+	case RK_MPP_END_IOMMU_FAULT:
+		KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
+		break;
+	default:
+		scoped_guard(spinlock_irq, &hw->slot->lock)
+			hw->slot->deadline = jiffies;
+		break;
+	}
+
+	return rk_mpp_hw_end_job(hw, &end);
+}
+
+/* Every way for one job of a chain to end, and what becomes of the other one. */
+static void rk_mpp_hard_ccu_end_kunit(struct kunit *test)
+{
+	const struct rk_mpp_kunit_chain_case *param = test->param_value;
+	struct rk_mpp_kunit_chain *chain = rk_mpp_kunit_start_chain(test);
+	void __iomem *work = chain->ccu->regs[0] + RK_MPP_RKVDEC_CCU_WORK_BASE;
+	u32 left = 0;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(chain->jobs); i++) {
+		u32 *table = chain->jobs[i]->rkvdec2.hard.desc;
+
+		table[rk_mpp_rkvdec2_vdpu381_link_info.irq_status_word] =
+			param->done[i];
+	}
+	chain->ccu->admit.online = !param->ccu_offline;
+	chain->jobs[1]->canceled = param->both_canceled;
+	/*
+	 * If the first core cannot be stopped, it may be working on either job.
+	 * That the other one is cut off from memory does not help its job.
+	 */
+	chain->cut_off.isolated = true;
+	if (param->fail_reset == 1)
+		chain->cores[1]->iommu.group = &chain->cut_off;
+	rk_mpp_kunit_restart_trace(chain->trace, param->fail_reset - 1);
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_end_first(test, chain, param),
+			param->ret);
+	KUNIT_EXPECT_EQ(test, chain->trace->count, param->resets);
+	KUNIT_EXPECT_EQ(test, atomic_read(&chain->srv->counters.timeout_count),
+			param->timeouts);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&chain->ccu->ccu_recovery_lock));
+
+	for (i = 0; i < ARRAY_SIZE(chain->jobs); i++) {
+		struct rk_mpp_hw *hw = chain->cores[i];
+		struct rk_mpp_job *job = chain->jobs[i];
+		struct delayed_work *timer = &hw->slot->timeout_work;
+
+		KUNIT_EXPECT_EQ(test, job->result, param->results[i]);
+		if (param->results[i] == -EINPROGRESS) {
+			KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
+			KUNIT_EXPECT_TRUE(test, job->rkvdec2.hard.listed);
+			KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
+			left++;
+		} else {
+			KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+			KUNIT_EXPECT_FALSE(test, delayed_work_pending(timer));
+			KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+			KUNIT_EXPECT_PTR_EQ(test, job->rkvdec2.ccu, NULL);
+		}
+		if (i && param->resent) {
+			KUNIT_EXPECT_TRUE(test, delayed_work_pending(timer));
+			KUNIT_EXPECT_EQ(test, hw->slot->generation,
+					chain->generations[i] + 1);
+		}
+	}
+
+	/* Nobody waits for a chain that was stopped and not started again. */
+	KUNIT_EXPECT_EQ(test, readl(work),
+			left && (param->resent || !param->resets) ?
+			(u32)RK_MPP_RKVDEC_CCU_WORK_EN : 0);
+	if (left)
+		return;
+	/* All that the jobs held is free again. */
+	KUNIT_EXPECT_EQ(test, chain->ccu->io.count, 1U);
+	KUNIT_EXPECT_EQ(test, refcount_read(&chain->ccu->admit.refs), 1);
+	for (i = 0; i < ARRAY_SIZE(chain->cores); i++) {
+		KUNIT_EXPECT_EQ(test, chain->cores[i]->io.count, 1U);
+		KUNIT_EXPECT_EQ(test, refcount_read(&chain->cores[i]->admit.refs), 1);
+	}
+}
+
 static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE(rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_link_table_ownership_kunit),
@@ -1255,6 +1564,7 @@ static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE(rk_mpp_cluster_dma_recovery_kunit),
 	KUNIT_CASE(rk_mpp_cluster_reset_group_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_resend_kunit),
+	KUNIT_CASE_PARAM(rk_mpp_hard_ccu_end_kunit, rk_mpp_kunit_chain_gen_params),
 	{}
 };
 

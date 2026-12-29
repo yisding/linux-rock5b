@@ -38,8 +38,8 @@ struct rk_mpp_kunit_vp9_cleanup {
 struct rk_mpp_kunit_reset_trace {
 	struct rk_mpp_hw *hws[RK_MPP_RKVDEC_MAX_CCU_CORES + 1];
 	u32 num_hws;
-	struct rk_mpp_hw *targets[2 * (RK_MPP_RKVDEC_MAX_CCU_CORES + 1)];
-	bool deassert[2 * (RK_MPP_RKVDEC_MAX_CCU_CORES + 1)];
+	struct rk_mpp_hw *targets[32];
+	bool deassert[32];
 	u32 count;
 	u32 fail_at;
 	int fail_error;
