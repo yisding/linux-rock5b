@@ -263,6 +263,7 @@ struct rk_rga_kunit_map_step {
 	bool no_view;		/* no sound list of its pages */
 	bool no_map;		/* the DMA API cannot reach them */
 	bool route_b;		/* it can, but not in one piece */
+	bool force_remap;	/* as if it could not */
 };
 
 static void rk_rga_kunit_map_unwind(struct kunit *test,
@@ -303,6 +304,7 @@ static void rk_rga_kunit_map_unwind(struct kunit *test,
 	} else {
 		dst = rk_rga_kunit_import_buf(test, hw->rga, &dst_buf);
 	}
+	hw->rga->route_b_force_remap = step->force_remap;
 	if (step->no_map)
 		hw->dev->dma_io_tlb_mem = &no_bounce;
 	if (step->no_table)
@@ -421,6 +423,8 @@ static void rk_rga_map_unwind_user_kunit(struct kunit *test)
 		/* The device has no IOMMU in which it could be put together. */
 		{ "IOVA", &rk_rga3_engine, -EOPNOTSUPP, 1, .user_size = SZ_8K,
 		  .route_b = true },
+		{ "IOVA, one piece", &rk_rga3_engine, -EOPNOTSUPP, 1,
+		  .user_size = SZ_2K, .route_b = true, .force_remap = true },
 		{ "table memory", &rk_rga2_engine, -ENOMEM, 2, .no_table = true,
 		  .user_size = SZ_8K },
 		{ "none", &rk_rga3_engine, 0, 2, .user_size = SZ_2K },
