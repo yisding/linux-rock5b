@@ -17,74 +17,39 @@
 #include "mpp_rkvenc2_regs.h"
 #include "mpp_session.h"
 
-VISIBLE_IF_KUNIT int rk_mpp_poll_irq_check_size(s32 count_max, u32 req_size)
-{
-	size_t slice_bytes;
-	size_t needed;
-
-	if (req_size < sizeof(struct rk_mpp_rkvenc_poll_slice_cfg))
-		return -EINVAL;
-	if (count_max <= 0)
-		return -EINVAL;
-	if (check_mul_overflow((size_t)count_max, sizeof(u32),
-			       &slice_bytes) ||
-	    check_add_overflow(sizeof(struct rk_mpp_rkvenc_poll_slice_cfg),
-			       slice_bytes, &needed) ||
-	    req_size < needed)
-		return -EINVAL;
-
-	return 0;
-}
-
 static struct rk_mpp_job *
 rk_mpp_session_first_job_get(struct rk_mpp_session *session)
 {
 	struct rk_mpp_job *job;
 
-	mutex_lock(&session->lock);
+	guard(mutex)(&session->lock);
 	job = list_first_entry_or_null(&session->active_jobs,
 				       struct rk_mpp_job, session_link);
 	if (job)
 		rk_mpp_job_get(job);
-	mutex_unlock(&session->lock);
 
 	return job;
 }
 
 static bool rk_mpp_job_is_done(struct rk_mpp_job *job)
 {
-	struct rk_mpp_session *session = job->session;
-	bool done;
+	guard(mutex)(&job->session->lock);
 
-	mutex_lock(&session->lock);
-	done = job->state == RK_MPP_JOB_DONE;
-	mutex_unlock(&session->lock);
-
-	return done;
+	return job->state == RK_MPP_JOB_DONE;
 }
 
 bool rk_mpp_job_rkvenc_slice_ready(struct rk_mpp_job *job)
 {
-	unsigned long flags;
-	bool ready;
+	guard(spinlock_irqsave)(&job->rkvenc2.slice_lock);
 
-	spin_lock_irqsave(&job->rkvenc2.slice_lock, flags);
-	ready = !kfifo_is_empty(&job->rkvenc2.slice_fifo);
-	spin_unlock_irqrestore(&job->rkvenc2.slice_lock, flags);
-
-	return ready;
+	return !kfifo_is_empty(&job->rkvenc2.slice_fifo);
 }
 
 bool rk_mpp_job_rkvenc_slice_done(struct rk_mpp_job *job)
 {
-	unsigned long flags;
-	bool done;
+	guard(spinlock_irqsave)(&job->rkvenc2.slice_lock);
 
-	spin_lock_irqsave(&job->rkvenc2.slice_lock, flags);
-	done = job->rkvenc2.slice_done;
-	spin_unlock_irqrestore(&job->rkvenc2.slice_lock, flags);
-
-	return done;
+	return job->rkvenc2.slice_done;
 }
 
 /*
@@ -102,22 +67,16 @@ bool rk_mpp_job_rkvenc_slice_done(struct rk_mpp_job *job)
 VISIBLE_IF_KUNIT int rk_mpp_job_take_rkvenc_slice(struct rk_mpp_job *job, u32 *value,
 						  bool hold_last)
 {
-	unsigned long flags;
-	int ret = -EAGAIN;
 	u32 head;
 
-	spin_lock_irqsave(&job->rkvenc2.slice_lock, flags);
+	guard(spinlock_irqsave)(&job->rkvenc2.slice_lock);
 	if (hold_last && kfifo_peek(&job->rkvenc2.slice_fifo, &head) &&
-	    (head & RK_MPP_RKVENC_SLICE_LAST)) {
-		ret = -EAGAIN;
-	} else if (kfifo_out(&job->rkvenc2.slice_fifo, value, 1) == 1) {
-		ret = 0;
-	} else if (job->rkvenc2.slice_done) {
-		ret = -ENODATA;
-	}
-	spin_unlock_irqrestore(&job->rkvenc2.slice_lock, flags);
+	    head & RK_MPP_RKVENC_SLICE_LAST)
+		return -EAGAIN;
+	if (kfifo_out(&job->rkvenc2.slice_fifo, value, 1))
+		return 0;
 
-	return ret;
+	return job->rkvenc2.slice_done ? -ENODATA : -EAGAIN;
 }
 
 /*
@@ -132,13 +91,24 @@ void rk_mpp_session_poll_notify(struct rk_mpp_session *session)
 	wake_up_all(&session->wait);
 }
 
+/* Wait for a change since @seq was read from poll_seq, if @flags allow it. */
+static int rk_mpp_session_wait_change(struct rk_mpp_session *session, u64 seq,
+				      u32 flags)
+{
+	if (flags & MPP_FLAGS_POLL_NON_BLOCK)
+		return -EAGAIN;
+
+	return wait_event_interruptible(session->wait,
+					atomic64_read(&session->poll_seq) != seq);
+}
+
 int rk_mpp_session_poll_job(struct rk_mpp_session *session, u32 flags)
 {
 	struct rk_mpp_job *job;
 	u64 seq;
 	int ret;
 
-	for (;;) {
+	do {
 		seq = atomic64_read(&session->poll_seq);
 		mutex_lock(&session->lock);
 		job = list_first_entry_or_null(&session->active_jobs,
@@ -160,192 +130,176 @@ int rk_mpp_session_poll_job(struct rk_mpp_session *session, u32 flags)
 		}
 		mutex_unlock(&session->lock);
 
-		if (flags & MPP_FLAGS_POLL_NON_BLOCK)
-			return -EAGAIN;
+		ret = rk_mpp_session_wait_change(session, seq, flags);
+	} while (!ret);
 
-		ret = wait_event_interruptible(session->wait,
-					       atomic64_read(&session->poll_seq) !=
-					       seq);
-		if (ret)
-			return ret;
-	}
+	return ret;
 }
 
-static int rk_mpp_poll_irq_validate_req(const struct rk_mpp_request *req,
-					struct rk_mpp_rkvenc_poll_slice_cfg *cfg,
-					bool *copy_slices)
+/**
+ * struct rk_mpp_slice_poll - one poll for the slices of a frame
+ * @req: the request, with the caller's buffer
+ * @flags: the flags of its job
+ * @count_max: how many records the buffer holds; 0 without a buffer, and then
+ *	       the records are thrown away
+ * @count: how many are in it
+ * @progressed: a record left the fifo, so the poll must not run again
+ */
+struct rk_mpp_slice_poll {
+	const struct rk_mpp_request *req;
+	u32 flags;
+	s32 count_max;
+	s32 count;
+	bool progressed;
+};
+
+VISIBLE_IF_KUNIT int rk_mpp_poll_irq_check_size(s32 count_max, u32 req_size)
 {
-	int ret;
-
-	*copy_slices = req && req->size && req->data;
-	if (!*copy_slices)
-		return 0;
-	if (req->size < sizeof(*cfg))
+	if (count_max <= 0 ||
+	    req_size < size_add(sizeof(struct rk_mpp_rkvenc_poll_slice_cfg),
+				array_size(count_max, sizeof(u32))))
 		return -EINVAL;
-	if (copy_from_user(cfg, req->data, sizeof(*cfg)))
-		return -EFAULT;
-
-	ret = rk_mpp_poll_irq_check_size(cfg->count_max, req->size);
-	if (ret)
-		return ret;
-
-	cfg->count_ret = 0;
 
 	return 0;
 }
 
-static int rk_mpp_poll_irq_put_slice(const struct rk_mpp_request *req,
-				     s32 count_ret, u32 value)
+static int rk_mpp_slice_poll_read_header(struct rk_mpp_slice_poll *poll)
 {
-	struct rk_mpp_rkvenc_poll_slice_cfg __user *ucfg = req->data;
-	u32 __user *dst = (u32 __user *)(ucfg + 1);
+	const struct rk_mpp_request *req = poll->req;
+	struct rk_mpp_rkvenc_poll_slice_cfg cfg;
+	int ret;
 
-	if (put_user(value, dst + count_ret))
+	if (!req->size || !req->data)
+		return 0;
+	if (req->size < sizeof(cfg))
+		return -EINVAL;
+	if (copy_from_user(&cfg, req->data, sizeof(cfg)))
 		return -EFAULT;
-	if (put_user(count_ret + 1, &ucfg->count_ret))
+	ret = rk_mpp_poll_irq_check_size(cfg.count_max, req->size);
+	if (ret)
+		return ret;
+	poll->count_max = cfg.count_max;
+
+	return 0;
+}
+
+static int rk_mpp_slice_poll_put(struct rk_mpp_slice_poll *poll, u32 value)
+{
+	struct rk_mpp_rkvenc_poll_slice_cfg __user *ucfg = poll->req->data;
+	u32 __user *records = (u32 __user *)(ucfg + 1);
+
+	if (put_user(value, records + poll->count) ||
+	    put_user(poll->count + 1, &ucfg->count_ret))
 		return -EFAULT;
+	poll->count++;
 
 	return 0;
 }
 
 /*
- * End a slice poll with the completion poll.  -EAGAIN tells the caller that
- * this call handed it nothing, so a non-blocking call that already copied
- * records out reports those instead and leaves the pending completion to the
- * next poll, like every other exit of rk_mpp_session_poll_irq().
+ * Hand over the next record of @job.  Returns -EAGAIN if there is none yet and
+ * -ENODATA if the last one is out.
  */
-static int rk_mpp_poll_irq_finish(struct rk_mpp_session *session, u32 flags,
-				  bool progressed, bool delivered)
+static int rk_mpp_slice_poll_step(struct rk_mpp_slice_poll *poll,
+				  struct rk_mpp_job *job)
 {
-	int ret = rk_mpp_session_poll_job(session, flags);
+	bool hold_last;
+	bool done;
+	u32 value;
+	int ret;
 
-	if (ret == -EAGAIN && delivered)
-		return 0;
+	/* Only now it is known that the job is one with slices. */
+	if (!poll->count_max) {
+		ret = rk_mpp_slice_poll_read_header(poll);
+		if (ret)
+			return ret;
+	}
 
-	return rk_mpp_poll_interrupt_result(ret, progressed);
+	/*
+	 * Sample completion before draining the fifo.  Every path that
+	 * completes a job the poller can still reach quiesces the hard IRQ
+	 * first -- the line is IRQF_ONESHOT so the handler that pushes records
+	 * cannot run alongside the threaded handler that completes, and the
+	 * timeout, fault and abort paths all synchronize_hardirq() before
+	 * completing -- so once the job is observed done the fifo can no longer
+	 * grow and a subsequent empty pop is conclusive.
+	 * (rk_mpp_session_abort_jobs() marks jobs done before draining the IRQ,
+	 * but it empties session->active_jobs in the same critical section, so
+	 * a poller gets -EIO rather than a truncated stream.)  Sampling after
+	 * the pop instead would let the IRQ push the remaining slices and
+	 * complete the job inside the window, and the stale empty result would
+	 * end the stream with undelivered slices still queued -- userspace
+	 * never sees the last flag, keeps polling, and consumes the next job's
+	 * slices as this frame's.
+	 */
+	done = rk_mpp_job_is_done(job);
+
+	/*
+	 * The final record and the completion go to the caller in one call:
+	 * success with bit 31 set means the job was reaped and its readback
+	 * copied.  A blocking caller gets that by waiting for the completion.
+	 * A non-blocking caller with a result buffer cannot wait, and the final
+	 * record is queued before the job is marked done, so until then leave
+	 * that record in the fifo rather than copy it out and fail the
+	 * completion poll with -EAGAIN.  Discarding callers have no record to
+	 * lose.
+	 */
+	hold_last = poll->count_max && !done &&
+		    poll->flags & MPP_FLAGS_POLL_NON_BLOCK;
+
+	ret = rk_mpp_job_take_rkvenc_slice(job, &value, hold_last);
+	if (ret)
+		return done ? -ENODATA : ret;
+	poll->progressed = true;
+
+	if (poll->count_max) {
+		ret = rk_mpp_slice_poll_put(poll, value);
+		if (ret)
+			return ret;
+	}
+
+	return value & RK_MPP_RKVENC_SLICE_LAST ? -ENODATA : 0;
+}
+
+/* Until the buffer is full, or until the last record and the completion. */
+static int rk_mpp_slice_poll_run(struct rk_mpp_session *session,
+				 struct rk_mpp_slice_poll *poll)
+{
+	struct rk_mpp_job *job;
+	u64 seq;
+	int ret;
+
+	do {
+		seq = atomic64_read(&session->poll_seq);
+		job = rk_mpp_session_first_job_get(session);
+		if (!job)
+			return -EIO;
+		ret = job->rkvenc2.slice_mode ?
+			rk_mpp_slice_poll_step(poll, job) : -ENODATA;
+		rk_mpp_job_put(job);
+
+		if (ret == -ENODATA)
+			return rk_mpp_session_poll_job(session, poll->flags);
+		if (ret == -EAGAIN)
+			ret = rk_mpp_session_wait_change(session, seq,
+							 poll->flags);
+	} while (!ret && (!poll->count_max || poll->count < poll->count_max));
+
+	return ret;
 }
 
 int rk_mpp_session_poll_irq(struct rk_mpp_session *session,
 			    const struct rk_mpp_request *req, u32 flags)
 {
-	struct rk_mpp_rkvenc_poll_slice_cfg cfg = {};
-	bool copy_slices = false;
-	bool progressed = false;
-	bool req_validated = false;
-	int ret;
+	struct rk_mpp_slice_poll poll = { .req = req, .flags = flags };
+	int ret = rk_mpp_slice_poll_run(session, &poll);
 
-	for (;;) {
-		struct rk_mpp_job *job;
-		bool done_before_pop;
-		bool hold_last;
-		u32 slice_info = 0;
-		u64 seq;
+	/*
+	 * -EAGAIN tells the caller that this call handed it nothing.  If it did
+	 * hand over records, report those and leave the rest to the next poll.
+	 */
+	if (ret == -EAGAIN && poll.count)
+		return 0;
 
-		seq = atomic64_read(&session->poll_seq);
-		job = rk_mpp_session_first_job_get(session);
-		if (!job)
-			return -EIO;
-
-		if (!job->rkvenc2.slice_mode) {
-			rk_mpp_job_put(job);
-			return rk_mpp_session_poll_job(session, flags);
-		}
-		if (!req_validated) {
-			ret = rk_mpp_poll_irq_validate_req(req, &cfg,
-							   &copy_slices);
-			if (ret) {
-				rk_mpp_job_put(job);
-				return ret;
-			}
-			req_validated = true;
-		}
-
-		/*
-		 * Sample completion before draining the fifo.  Every path that
-		 * completes a job the poller can still reach quiesces the hard
-		 * IRQ first -- the line is IRQF_ONESHOT so the handler that
-		 * pushes records cannot run alongside the threaded handler that
-		 * completes, and the timeout, fault and abort paths all
-		 * synchronize_hardirq() before completing -- so once the job is
-		 * observed done the fifo can no longer grow and a subsequent
-		 * empty pop is conclusive.  (rk_mpp_session_abort_jobs() marks
-		 * jobs done before draining the IRQ, but it empties
-		 * session->active_jobs in the same critical section, so a
-		 * poller reaches the -EIO path below rather than reaping a
-		 * truncated stream.)  Sampling after the pop instead would let
-		 * the IRQ push the remaining slices and complete the job inside
-		 * the window, and the stale empty result would end the stream
-		 * with undelivered slices still queued -- userspace never sees
-		 * the last flag, keeps polling, and consumes the next job's
-		 * slices as this frame's.
-		 */
-		done_before_pop = rk_mpp_job_is_done(job);
-
-		/*
-		 * The final record and the completion go to the caller in one
-		 * call: success with bit 31 set means the job was reaped and
-		 * its readback copied.  A blocking caller gets that by waiting
-		 * below.  A non-blocking caller with a result buffer cannot
-		 * wait, and the final record is queued before the job is
-		 * marked done, so until then leave that record in the fifo
-		 * rather than copy it out and fail the completion poll with
-		 * -EAGAIN.  Discarding callers have no record to lose.
-		 */
-		hold_last = copy_slices && !done_before_pop &&
-			    (flags & MPP_FLAGS_POLL_NON_BLOCK);
-
-		ret = rk_mpp_job_take_rkvenc_slice(job, &slice_info, hold_last);
-		if (!ret) {
-			bool last = slice_info & RK_MPP_RKVENC_SLICE_LAST;
-
-			progressed = true;
-
-			if (copy_slices && cfg.count_ret < cfg.count_max) {
-				ret = rk_mpp_poll_irq_put_slice(req,
-							       cfg.count_ret,
-							       slice_info);
-				if (ret) {
-					rk_mpp_job_put(job);
-					return ret;
-				}
-				cfg.count_ret++;
-			}
-
-			rk_mpp_job_put(job);
-
-			if (last)
-				return rk_mpp_poll_irq_finish(session, flags,
-							      progressed,
-							      copy_slices &&
-							      cfg.count_ret > 0);
-			if (copy_slices && cfg.count_ret >= cfg.count_max)
-				return 0;
-			continue;
-		}
-
-		if (ret == -ENODATA || (ret == -EAGAIN && done_before_pop)) {
-			rk_mpp_job_put(job);
-			return rk_mpp_poll_irq_finish(session, flags,
-						      progressed,
-						      copy_slices &&
-						      cfg.count_ret > 0);
-		}
-
-		rk_mpp_job_put(job);
-
-		/*
-		 * Blocking callers keep waiting with their collected records
-		 * intact -- those were already written to the caller's buffer
-		 * and cfg survives the sleep -- so only the non-blocking return
-		 * has to carry them out.
-		 */
-		if (flags & MPP_FLAGS_POLL_NON_BLOCK)
-			return (copy_slices && cfg.count_ret > 0) ? 0 : -EAGAIN;
-
-		ret = wait_event_interruptible(session->wait,
-					       atomic64_read(&session->poll_seq) !=
-					       seq);
-		if (ret)
-			return rk_mpp_poll_interrupt_result(ret, progressed);
-	}
+	return rk_mpp_poll_interrupt_result(ret, poll.progressed);
 }
