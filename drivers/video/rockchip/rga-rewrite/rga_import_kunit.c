@@ -131,10 +131,67 @@ static void rk_rga_import_unwind_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_long_read(&rga->pinned_userptr_pages), 0L);
 }
 
+/*
+ * What the pages are decides whether the import can be used: a buffer must not
+ * have one of them twice, and only anonymous ones are known not to be the
+ * memory of a DMA-BUF as well.
+ */
+static void rk_rga_import_pages_kunit(struct kunit *test)
+{
+	struct rk_rga_service *rga = rk_rga_kunit_alloc_service(test);
+	struct rga_external_buffer buffer = {
+		.memory_parm.size = PAGE_SIZE,
+	};
+	const unsigned long prot = PROT_READ | PROT_WRITE;
+	struct rk_rga_import *import = NULL;
+	struct file *file;
+	unsigned long user;
+	struct page *page;
+
+	KUNIT_ASSERT_NOT_NULL(test, rga);
+	user = (uintptr_t)rk_rga_kunit_user_buffer(test, 2 * PAGE_SIZE);
+	KUNIT_ASSERT_NE(test, user, 0UL);
+	buffer.memory = user;
+	KUNIT_ASSERT_EQ(test, rk_rga_import_userptr(rga, &buffer, &import), 0);
+	KUNIT_EXPECT_TRUE(test, import->userptr_anon_backed);
+
+	/* The engine may have written to it, which the page tables do not say. */
+	page = import->pages[0];
+	get_page(page);
+	folio_clear_dirty(page_folio(page));
+	rk_rga_import_put(import);
+	KUNIT_EXPECT_TRUE(test, PageDirty(page));
+	put_page(page);
+
+	/* Shared memory is a file, whose first page can be in both places. */
+	KUNIT_ASSERT_EQ(test,
+			kunit_vm_mmap(test, NULL, user, PAGE_SIZE, prot,
+				      MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS, 0),
+			user);
+	mmap_read_lock(current->mm);
+	file = get_file(vma_lookup(current->mm, user)->vm_file);
+	mmap_read_unlock(current->mm);
+	KUNIT_EXPECT_EQ(test,
+			kunit_vm_mmap(test, file, user + PAGE_SIZE, PAGE_SIZE,
+				      prot, MAP_SHARED | MAP_FIXED, 0),
+			user + PAGE_SIZE);
+	fput(file);
+	KUNIT_ASSERT_EQ(test, rk_rga_import_userptr(rga, &buffer, &import), 0);
+	KUNIT_EXPECT_FALSE(test, import->userptr_anon_backed);
+	rk_rga_import_put(import);
+
+	buffer.memory_parm.size = 2 * PAGE_SIZE;
+	KUNIT_EXPECT_EQ(test, rk_rga_import_userptr(rga, &buffer, &import),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.import_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&rga->pinned_userptr_pages), 0L);
+}
+
 static struct kunit_case rk_rga_import_test_cases[] = {
 	KUNIT_CASE(rk_rga_import_buffer_size_kunit),
 	KUNIT_CASE(rk_rga_import_dmabuf_fd_kunit),
 	KUNIT_CASE(rk_rga_import_unwind_kunit),
+	KUNIT_CASE(rk_rga_import_pages_kunit),
 	{ }
 };
 
