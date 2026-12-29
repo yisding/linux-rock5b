@@ -56,8 +56,6 @@ static const struct rk_mpp_support_device rk_mpp_support_devices[] = {
 	{ "RKVENC", RK_MPP_DEVICE_RKVENC },
 };
 
-#if IS_ENABLED(CONFIG_PROC_FS)
-
 static int rk_mpp_support_cmd_show(struct seq_file *s, void *unused)
 {
 	__u32 i;
@@ -130,16 +128,3 @@ void rk_mpp_remove_procfs(struct rk_mpp_service *srv)
 	proc_remove(srv->procfs_root);
 	srv->procfs_root = NULL;
 }
-
-#else
-
-int rk_mpp_create_procfs(struct rk_mpp_service *srv)
-{
-	return 0;
-}
-
-void rk_mpp_remove_procfs(struct rk_mpp_service *srv)
-{
-}
-
-#endif
