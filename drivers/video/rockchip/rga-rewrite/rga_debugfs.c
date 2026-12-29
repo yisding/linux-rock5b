@@ -160,6 +160,7 @@ struct rk_rga_debugfs_counter {
 		    sizeof(atomic64_t),					\
 }
 #define RK_RGA_COUNTER(_field)	RK_RGA_COUNTER_AS(#_field, _field)
+
 /* The cores in the order of hw->index. */
 #define RK_RGA_CORE_COUNTERS(_prefix, _suffix, _field)			\
 	RK_RGA_COUNTER_AS(_prefix "_rga3_core0" _suffix, _field[0]),	\

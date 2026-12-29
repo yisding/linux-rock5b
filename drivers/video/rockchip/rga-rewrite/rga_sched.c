@@ -601,7 +601,7 @@ void rk_rga_session_abort_hw_jobs(struct rk_rga_session *session,
 		hw = hws[i];
 		do {
 			if (rk_rga_hw_abort_session_jobs(hw, session, result,
-						     &stop_ret))
+							 &stop_ret))
 				rk_rga_sched_dispatch(hw);
 			if (stop_ret) {
 				rk_rga_hw_abort_queued_jobs(hw, -EIO);

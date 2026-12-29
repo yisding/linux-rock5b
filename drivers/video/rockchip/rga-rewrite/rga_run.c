@@ -468,8 +468,8 @@ VISIBLE_IF_KUNIT int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
 			ret = -EUCLEAN;
 		} else {
 			if (rk_rga_run_ref_valid(&hw->timeout_ref))
-				WARN_ON_ONCE(!rk_rga_run_ref_move(
-						     &old, &hw->timeout_ref));
+				WARN_ON_ONCE(!rk_rga_run_ref_move(&old,
+								  &hw->timeout_ref));
 			WARN_ON_ONCE(!rk_rga_run_ref_move(&hw->timeout_ref,
 							  &next));
 		}
@@ -680,8 +680,8 @@ irqreturn_t rk_rga_irq_handler(int irq, void *data)
 	ret = rk_rga_hw_irq(hw, run);
 	if (ret == IRQ_WAKE_THREAD) {
 		if (rk_rga_run_ref_empty(&hw->irq_ref)) {
-			if (WARN_ON_ONCE(!rk_rga_run_ref_clone(
-						&hw->irq_ref, &hw->active_ref)))
+			if (WARN_ON_ONCE(!rk_rga_run_ref_clone(&hw->irq_ref,
+							       &hw->active_ref)))
 				ret = IRQ_HANDLED;
 		} else if (WARN_ON_ONCE(hw->irq_ref.run != hw->active_ref.run ||
 			   hw->irq_ref.generation !=

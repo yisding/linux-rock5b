@@ -11,20 +11,12 @@ struct rk_rga_job;
 struct rk_rga_service;
 
 /*
- * Rejection diagnostics.
+ * Why a request was refused.
  *
- * RGA has 121 -EINVAL and 221 -EOPNOTSUPP return sites, and
- * rk_rga_ioctl_request_submit() normalizes every failure to -EFAULT for BSP
- * ioctl-wrapper compatibility (ABI.rst). That normalization is
- * deliberate and stays, but it left an operator with an incremented counter
- * and nothing else for ~340 distinct causes -- no dev_dbg anywhere in the
- * driver, no event ring, while the sibling MPP driver has both and the vendor
- * driver at least dumps the failing request.
- *
- * This ring records the real errno before it is flattened, plus the task index
- * and, for the case that matters most, each backend's individual verdict:
- * "no core matched" is otherwise indistinguishable from any other -EFAULT
- * even though it means the two validators disagreed for different reasons.
+ * A failed submit always returns -EFAULT, as with the vendor driver (ABI.rst),
+ * whichever of some hundred checks refused it.  The event ring keeps the real
+ * errno and the task it was about.  When no core can run a task, it keeps the
+ * verdict of each engine, because the two usually refuse for different reasons.
  */
 enum rk_rga_debug_event_type {
 	RK_RGA_DEBUG_REJECT_VALIDATE,
