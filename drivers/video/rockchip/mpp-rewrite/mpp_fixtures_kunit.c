@@ -59,11 +59,17 @@ void rk_mpp_kunit_cancel_hw_work(void *data)
 	cancel_delayed_work_sync(&hw->slot->timeout_work);
 }
 
+/* A core without a service cannot end a job when its watchdog expires. */
+static void rk_mpp_kunit_ignore_timeout(struct work_struct *work)
+{
+}
+
 /*
  * Build a fixture hardware object the way probe does.  Cases set only what
  * their scenario needs on top: back-pointers, register windows, match data,
- * and a reference count other than probe's one.  The work items are cancelled
- * before KUnit frees the object.
+ * and a reference count other than probe's one.  The watchdog can be armed but
+ * does nothing, because a busy machine may let it expire in the middle of a
+ * case.  The work items are cancelled before KUnit frees the object.
  */
 int rk_mpp_kunit_hw_init(struct kunit *test, struct rk_mpp_hw *hw,
 			 bool coordinator)
@@ -74,6 +80,7 @@ int rk_mpp_kunit_hw_init(struct kunit *test, struct rk_mpp_hw *hw,
 		return -ENOMEM;
 	rk_mpp_hw_state_init(hw, coordinator);
 	rk_mpp_slot_init(hw, slot);
+	slot->timeout_work.work.func = rk_mpp_kunit_ignore_timeout;
 
 	return kunit_add_action_or_reset(test, rk_mpp_kunit_cancel_hw_work,
 					 hw);

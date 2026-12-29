@@ -35,6 +35,7 @@ rk_mpp_kunit_alloc_core(struct kunit *test, struct rk_mpp_service *srv,
 {
 	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
 
+	rk_mpp_slot_init(hw, hw->slot);		/* with the driver's watchdog */
 	hw->srv = srv;
 	hw->match = &rk_mpp_rkvenc2_core;
 	hw->ops = &rk_mpp_kunit_stop_ops;
@@ -694,7 +695,8 @@ static int rk_mpp_kunit_watch_start(void *data)
 	complete(&watch->ready);
 	while (!readl(hw->regs[0] + watch->reg) && !kthread_should_stop())
 		cond_resched();
-	watch->armed = delayed_work_pending(&hw->slot->timeout_work);
+	/* Not whether the timer is pending: on a busy machine it may be over. */
+	watch->armed = READ_ONCE(hw->slot->deadline);
 	watch->open = READ_ONCE(hw->io.window_open);
 	while (!kthread_should_stop())
 		schedule_timeout_interruptible(1);
@@ -733,6 +735,7 @@ static void rk_mpp_hw_start_order_kunit(struct kunit *test)
 
 	hw->io.count = 1;
 	for (round = 0; round < 32; round++) {
+		hw->slot->deadline = 0;
 		init_completion(&watch.ready);
 		task = kthread_run(rk_mpp_kunit_watch_start, &watch,
 				   "mpp-start-watch");
