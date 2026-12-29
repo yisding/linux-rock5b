@@ -5,8 +5,8 @@
  *
  * Locking: the chain_lock of the coordinator, taken before any run_lock, covers
  * starting and stopping the chain.
- * Does not: affect soft-CCU decoding.  The rest of the driver knows only
- * rk_mpp_rkvdec2_hard_ccu_init() and the two tables that this sets.
+ * Does not: affect soft-CCU decoding.  The rest of the driver calls only
+ * rk_mpp_rkvdec2_hard_ccu_init() and what is in the two tables that this sets.
  */
 
 #include <kunit/visibility.h>
@@ -250,10 +250,9 @@ rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu)
 	if (prev) {
 		u32 *table = prev->rkvdec2.hard.desc;
 		struct rk_mpp_hw *hw = rk_mpp_job_hw(prev);
-		dma_addr_t next_iova = hw ?
-			rk_mpp_rkvdec2_next_unused_link_iova(hw) : 0;
 
-		table[info->next_word] = lower_32_bits(next_iova);
+		table[info->next_word] =
+			lower_32_bits(rk_mpp_rkvdec2_next_unused_link_iova(hw));
 	}
 }
 

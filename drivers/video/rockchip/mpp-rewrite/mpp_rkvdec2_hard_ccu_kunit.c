@@ -414,7 +414,8 @@ static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
 	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	job0 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job1 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
-	job2 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	job2 = rk_mpp_kunit_alloc_job(test, NULL,
+				      rk_mpp_kunit_alloc_hard_hw(test, false));
 	table0 = kunit_kcalloc(test, info->table_words, sizeof(*table0),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table0);

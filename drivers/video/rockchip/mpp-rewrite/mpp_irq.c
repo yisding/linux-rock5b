@@ -129,10 +129,8 @@ irqreturn_t rk_mpp_hw_irq(int irq, void *data)
 	 * only then re-enables, where __enable_irq()'s IRQ_RESEND replays
 	 * whatever was latched while the line was lazily disabled.
 	 *
-	 * One gate at the dispatcher covers all three backends. Doing it per
-	 * enable site would mean repeating it at each of the seven, which is
-	 * how the sibling RGA driver's version of this fix came to exist in
-	 * only one of the two drivers.
+	 * One check here covers all backends, and every place that enables the
+	 * line.
 	 */
 	guard(raw_spinlock_irqsave)(&hw->io.lock);
 	if (unlikely(!rk_mpp_hw_window_current_locked(hw)))

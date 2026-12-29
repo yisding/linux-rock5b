@@ -68,8 +68,6 @@ struct rk_mpp_request {
 #define RK_MPP_MAX_REG_TRANS_NUM	80
 #define RK_MPP_MAX_HW_REGS		4
 #define RK_MPP_MAX_REGIONS		RK_MPP_MAX_HW_REGS
-#define RK_MPP_MAX_REG_REQS		(RK_MPP_MAX_MSG_NUM * \
-					 RK_MPP_MAX_REGIONS)
 
 #define RK_MPP_MAX_JOB_PAYLOAD		(128 * 1024)
 #define RK_MPP_MAX_RCB_ELEMS		16
