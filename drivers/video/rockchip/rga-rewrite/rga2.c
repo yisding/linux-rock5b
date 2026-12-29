@@ -155,10 +155,9 @@ static int rk_rga2_soft_reset(struct rk_rga_hw *hw)
 }
 
 /* The run's deadline is armed and the engine is freshly reset. */
-static void rk_rga2_start(struct rk_rga_hw *hw,
-			  const struct rk_rga_task_exec *exec)
+static void rk_rga2_start(struct rk_rga_hw *hw, const struct rk_rga_run *run)
 {
-	const struct rga_req *req = &exec->plan->req;
+	const struct rga_req *req = &run->plan->req;
 	const struct rga_pre_intr_info *intr = &req->pre_intr_info;
 	/*
 	 * Not AUTO_RST, the reset the engine does by itself after a job: at low
@@ -183,7 +182,7 @@ static void rk_rga2_start(struct rk_rga_hw *hw,
 	rk_rga_write(hw, rk_rga_read(hw, RK_RGA2_INT) |
 		     RK_RGA2_INT_ENABLE_MASK |
 		     rk_rga2_pre_intr_int_enable(intr), RK_RGA2_INT);
-	rk_rga_write(hw, lower_32_bits(exec->cmd_dma), RK_RGA2_CMD_BASE);
+	rk_rga_write(hw, lower_32_bits(run->cmd_dma), RK_RGA2_CMD_BASE);
 	rk_rga_write(hw, sys_ctrl, RK_RGA2_SYS_CTRL);
 	rk_rga_write(hw, rk_rga_read(hw, RK_RGA2_CMD_CTRL) |
 		     RK_RGA2_CMD_CTRL_CMD_LINE_ST, RK_RGA2_CMD_CTRL);

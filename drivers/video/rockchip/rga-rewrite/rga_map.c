@@ -8,30 +8,30 @@
  * engine first. DMA-BUF unmap may perform bounce-buffer copyback, and USERPTR
  * copyback must likewise finish before completion is published.
  */
-void rk_rga_task_exec_release_mappings_powered(
-	struct rk_rga_task_exec *exec, struct rk_rga_hw *hw)
+void rk_rga_run_release_mappings_powered(struct rk_rga_run *run,
+					 struct rk_rga_hw *hw)
 {
 	unsigned long flags;
 	bool powered;
 
 	lockdep_assert_held(&hw->run_lock);
-	WARN_ON_ONCE(exec->hw != hw);
+	WARN_ON_ONCE(run->hw != hw);
 	spin_lock_irqsave(&hw->job_lock, flags);
 	powered = hw->regs_live_count;
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	WARN_ON_ONCE(!powered);
 
-	if (exec->userptr_device_owned) {
-		rk_rga_task_exec_sync_userptr_for_cpu(exec, hw->dev);
-		exec->userptr_device_owned = false;
+	if (run->userptr_device_owned) {
+		rk_rga_run_sync_userptr_for_cpu(run, hw->dev);
+		run->userptr_device_owned = false;
 	}
 
 	/* RGA2 page-table entries refer to the job mappings released below. */
 	if (hw->engine->unmap)
-		hw->engine->unmap(hw, exec);
+		hw->engine->unmap(hw, run);
 
-	for (u32 i = 0; i < exec->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &exec->mappings[i];
+	for (u32 i = 0; i < run->mapping_count; i++) {
+		struct rk_rga_job_mapping *mapping = &run->mappings[i];
 
 		if (mapping->sgt && mapping->userptr) {
 			rk_rga_unmap_userptr_sgt(mapping->import->rga,
@@ -55,9 +55,9 @@ void rk_rga_task_exec_release_mappings_powered(
 		rk_rga_hw_put(mapping->hw);
 	}
 
-	kfree(exec->mappings);
-	exec->mappings = NULL;
-	exec->mapping_count = 0;
+	kfree(run->mappings);
+	run->mappings = NULL;
+	run->mapping_count = 0;
 }
 
 /*
@@ -92,7 +92,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 				 struct rk_rga_hw *hw,
 				 dma_addr_t *iova)
 {
-	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	struct rk_rga_run *run = rk_rga_job_run(job);
 	struct rk_rga_stats *stats = &job->rga->stats;
 	struct rk_rga_extent *dmabuf_extents = NULL;
 	struct dma_buf_attachment *attach;
@@ -106,10 +106,10 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 	u32 count;
 	int ret;
 
-	if (WARN_ON_ONCE(!exec))
+	if (WARN_ON_ONCE(!run))
 		return -EUCLEAN;
-	for (u32 i = 0; i < exec->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &exec->mappings[i];
+	for (u32 i = 0; i < run->mapping_count; i++) {
+		struct rk_rga_job_mapping *mapping = &run->mappings[i];
 
 		if (mapping->import == import && mapping->hw == hw) {
 			*iova = mapping->iova;
@@ -117,16 +117,16 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		}
 	}
 
-	if (check_add_overflow(exec->mapping_count, 1U, &count))
+	if (check_add_overflow(run->mapping_count, 1U, &count))
 		return -EOVERFLOW;
 	bytes = array_size(count, sizeof(*mappings));
 	if (bytes == SIZE_MAX)
 		return -EOVERFLOW;
 
-	mappings = krealloc(exec->mappings, bytes, GFP_KERNEL);
+	mappings = krealloc(run->mappings, bytes, GFP_KERNEL);
 	if (!mappings)
 		return -ENOMEM;
-	exec->mappings = mappings;
+	run->mappings = mappings;
 	refcount_inc(&hw->refs);
 	dma_dir = rk_rga_job_import_dma_dir(job, import);
 
@@ -158,7 +158,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		if (hw->engine->scattered && rga2_mmu)
 			atomic_inc(&stats->userptr_rga2_mmu_mapping_count);
 
-		exec->mappings[exec->mapping_count] = (struct rk_rga_job_mapping) {
+		run->mappings[run->mapping_count] = (struct rk_rga_job_mapping) {
 			.import = import,
 			.hw = hw,
 			.dev = get_device(dev),
@@ -173,8 +173,8 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 			.iommu_mapped = iommu_mapped,
 			.rga2_mmu_required = rga2_mmu,
 		};
-		*iova = exec->mappings[exec->mapping_count].iova;
-		exec->mapping_count = count;
+		*iova = run->mappings[run->mapping_count].iova;
+		run->mapping_count = count;
 
 		return 0;
 	}
@@ -238,8 +238,8 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		return ret;
 	}
 
-	for (u32 i = 0; i < exec->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &exec->mappings[i];
+	for (u32 i = 0; i < run->mapping_count; i++) {
+		struct rk_rga_job_mapping *mapping = &run->mappings[i];
 
 		if (mapping->userptr || mapping->hw != hw ||
 		    mapping->import->dmabuf == import->dmabuf)
@@ -253,7 +253,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		}
 	}
 
-	exec->mappings[exec->mapping_count] = (struct rk_rga_job_mapping) {
+	run->mappings[run->mapping_count] = (struct rk_rga_job_mapping) {
 		.import = import,
 		.hw = hw,
 		.dev = get_device(dev),
@@ -265,7 +265,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		.dma_dir = dma_dir,
 		.rga2_mmu_required = rga2_mmu,
 	};
-	exec->mapping_count = count;
+	run->mapping_count = count;
 
 	return 0;
 
@@ -282,12 +282,12 @@ rk_rga_job_find_mapping(struct rk_rga_job *job,
 			struct rk_rga_import *import,
 			struct rk_rga_hw *hw)
 {
-	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	struct rk_rga_run *run = rk_rga_job_run(job);
 
-	if (!exec)
+	if (!run)
 		return NULL;
-	for (u32 i = 0; i < exec->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &exec->mappings[i];
+	for (u32 i = 0; i < run->mapping_count; i++) {
+		struct rk_rga_job_mapping *mapping = &run->mappings[i];
 
 		if (mapping->import == import && mapping->hw == hw)
 			return mapping;

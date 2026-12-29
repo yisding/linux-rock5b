@@ -104,7 +104,7 @@ static void rk_rga2_compact_10bit_profile_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP_10B,
 					  RK_RGA_FORMAT_YCBCR_420_SP);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 src_info;
 
 	rk_rga_kunit_img_10b_stride(&task.src);

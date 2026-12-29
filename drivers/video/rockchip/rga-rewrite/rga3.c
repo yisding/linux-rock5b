@@ -43,12 +43,11 @@ static int rk_rga3_soft_reset(struct rk_rga_hw *hw)
 	return i == RK_RGA_RESET_TIMEOUT_US ? -ETIMEDOUT : 0;
 }
 
-static void rk_rga3_start(struct rk_rga_hw *hw,
-			  const struct rk_rga_task_exec *exec)
+static void rk_rga3_start(struct rk_rga_hw *hw, const struct rk_rga_run *run)
 {
 	rk_rga_write(hw, RK_RGA3_INT_DONE_MASK | RK_RGA3_INT_ERROR_MASK,
 		     RK_RGA3_INT_EN);
-	rk_rga_write(hw, lower_32_bits(exec->cmd_dma), RK_RGA3_CMD_ADDR);
+	rk_rga_write(hw, lower_32_bits(run->cmd_dma), RK_RGA3_CMD_ADDR);
 	/* Without its logic clock forced on, the engine fails at low voltage. */
 	rk_rga_write(hw, RK_RGA3_SYS_CTRL_CMD_MODE |
 		     RK_RGA3_SYS_CTRL_RGA_LGC_CLK_ON, RK_RGA3_SYS_CTRL);

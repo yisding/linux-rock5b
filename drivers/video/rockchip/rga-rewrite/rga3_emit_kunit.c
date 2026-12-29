@@ -68,7 +68,7 @@ static void rk_rga3_librga_resize_interp_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 ctrl;
 
 	task.yuv2rgb_mode = 0;
@@ -107,7 +107,7 @@ static void rk_rga3_librga_drm_abgr_copy_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 ctrl;
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
@@ -151,7 +151,7 @@ static void rk_rga3_librga_copy_splice_task_kunit(struct kunit *test)
 			      GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, tasks);
 	job = rk_rga_kunit_job(test, tasks, 2, 3);
-	cmd = job->exec_storage.cmd_vaddr;
+	cmd = job->first_run.cmd_vaddr;
 	tasks[0] = rk_rga_librga_splice_task(0x10000000, 0);
 	tasks[1] = rk_rga_librga_splice_task(0x30000000, 1280);
 
@@ -187,7 +187,7 @@ static void rk_rga3_multitask_emit_clears_stale_regs_kunit(struct kunit *test)
 			      GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, tasks);
 	job = rk_rga_kunit_job(test, tasks, 2, 3);
-	cmd = job->exec_storage.cmd_vaddr;
+	cmd = job->first_run.cmd_vaddr;
 	tasks[0] =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
@@ -225,7 +225,7 @@ static void rk_rga3_librga_translate_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 stride_bytes;
 
 	task.src.act_w = 1620;
@@ -282,7 +282,7 @@ static void rk_rga3_librga_rotate_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 ctrl;
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
@@ -318,7 +318,7 @@ static void rk_rga3_librga_rotate_flip_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 ctrl;
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
@@ -354,7 +354,7 @@ static void rk_rga3_librga_center_rotate_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 stride_bytes;
 	u32 ctrl;
 
@@ -409,7 +409,7 @@ static void rk_rga3_overlap_copy_rotate_emit_kunit(struct kunit *test)
 			rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 						  RK_RGA_FORMAT_RGBA_8888);
 		struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-		u32 *cmd = job->exec_storage.cmd_vaddr;
+		u32 *cmd = job->first_run.cmd_vaddr;
 
 		/* Source is the rotated rectangle: 600 wide, 1000 tall. */
 		task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
@@ -457,7 +457,7 @@ static void rk_rga3_librga_flip_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 ctrl;
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
@@ -494,7 +494,7 @@ static void rk_rga3_librga_side_border_kunit(struct kunit *test)
 			      GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, tasks);
 	job = rk_rga_kunit_job(test, tasks, 4, 2);
-	cmd = job->exec_storage.cmd_vaddr;
+	cmd = job->first_run.cmd_vaddr;
 	task = kunit_kzalloc(test, sizeof(*task), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, task);
 	/*
@@ -571,7 +571,7 @@ static void rk_rga3_librga_padding_kunit(struct kunit *test)
 			      GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, tasks);
 	job = rk_rga_kunit_job(test, tasks, 4, 2);
-	cmd = job->exec_storage.cmd_vaddr;
+	cmd = job->first_run.cmd_vaddr;
 	tasks[0] = rk_rga_librga_padding_task(0, 0, 64, true);
 	tasks[1] = rk_rga_librga_padding_task(592, 784, 128, true);
 	tasks[2] = rk_rga_librga_padding_task(656, 0, 64, false);
@@ -612,7 +612,7 @@ static void rk_rga3_librga_afbc_copy_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
 					  RK_RGA_FORMAT_YCBCR_420_SP);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 aligned_w;
 	u32 aligned_h;
 	u32 fbc_header_stride;
@@ -863,7 +863,7 @@ static void rk_rga3_librga_alpha_yuv_emit_kunit(struct kunit *test)
 		.yuv2rgb_mode = 1 | (2 << 2),
 	};
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 3);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 
 	task.src.x_offset = 100;
 	task.src.y_offset = 200;
@@ -1013,7 +1013,7 @@ static void rk_rga3_librga_slt_alpha_emit_kunit(struct kunit *test)
 		.yuv2rgb_mode = 2 << 2,
 	};
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 3);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 win0_ctrl;
 	u32 win1_ctrl;
 
@@ -1082,7 +1082,7 @@ static void rk_rga3_librga_global_alpha_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 expected_top_ctrl;
 	u32 expected_bottom_ctrl;
 	u32 expected_top_alpha;
@@ -1145,7 +1145,7 @@ static void rk_rga3_librga_rgb_composite_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 3);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 expected_top_ctrl;
 	u32 expected_bottom_ctrl;
 	u32 expected_top_alpha;
@@ -1227,7 +1227,7 @@ static void rk_rga3_display_partial_alpha_blend_kunit(struct kunit *test)
 		.bg_global_alpha = 0xff,
 	};
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 expected_top_ctrl;
 	u32 expected_bottom_ctrl;
 	u32 expected_top_alpha;
@@ -1326,7 +1326,7 @@ static void rk_rga3_display_rgb565_rotate_kunit(struct kunit *test)
 		.core = BIT(0),
 	};
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 rd_ctrl;
 	u32 wr_ctrl;
 
@@ -1428,7 +1428,7 @@ static void rk_rga3_librga_blend_modes_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	unsigned int i;
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
@@ -1480,7 +1480,7 @@ static void rk_rga3_alpha_yuv10_overlay_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP_10B,
 					  RK_RGA_FORMAT_YCBCR_420_SP_10B);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 3);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 
 	rk_rga_kunit_img_10b_stride(&task.src);
 	rk_rga_kunit_img_10b_stride(&task.dst);
@@ -1610,7 +1610,7 @@ static void rk_rga3_colorkey_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_BGRA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 expected_ctrl;
 	u32 expected_min;
 	u32 expected_max;
@@ -1660,7 +1660,7 @@ static void rk_rga3_alpha_rotate_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_BGRA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 3);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
 				    720, 1280);
@@ -1702,7 +1702,7 @@ static void rk_rga3_dst_offset_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
 					  RK_RGA_FORMAT_YCBCR_420_SP);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 uv_stride_bytes;
 	u32 y_stride_bytes;
 	u32 afbc_header_size;
@@ -1807,7 +1807,7 @@ static void rk_rga3_ffmpeg_p210_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_422_SP_10B,
 					  RK_RGA_FORMAT_YCBCR_422_SP_10B);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 uv_stride_bytes;
 	u32 y_stride_bytes;
 
@@ -1846,7 +1846,7 @@ static void rk_rga3_src_crop_emit_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
 					  RK_RGA_FORMAT_RGB_888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 
 	task.src.act_w = 640;
 	task.src.act_h = 360;

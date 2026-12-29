@@ -16,19 +16,19 @@ static dma_addr_t rk_rga2_mmu_sink_dma(const struct rk_rga_hw *hw, u32 channel,
 	       (dma_addr_t)(channel * RK_RGA2_MMU_SINK_SIDES + side) * PAGE_SIZE;
 }
 
-static void rk_rga2_mmu_check_sinks(struct rk_rga_task_exec *exec, u32 channel,
+static void rk_rga2_mmu_check_sinks(struct rk_rga_run *run, u32 channel,
 				    const struct rk_rga2_mmu_table *table);
 
-void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec)
+void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
-	if (!exec->rga2_mmu)
+	if (!run->rga2_mmu)
 		return;
 
 	for (u32 i = 0; i < RK_RGA2_MMU_CHANNEL_COUNT; i++) {
-		struct rk_rga2_mmu_table *table = &exec->rga2_mmu[i];
+		struct rk_rga2_mmu_table *table = &run->rga2_mmu[i];
 
 		if (table->vaddr)
-			rk_rga2_mmu_check_sinks(exec, i, table);
+			rk_rga2_mmu_check_sinks(run, i, table);
 		if (table->vaddr)
 			dma_free_coherent(table->dev, table->size, table->vaddr,
 					  table->dma);
@@ -36,8 +36,8 @@ void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec)
 			put_device(table->dev);
 		memset(table, 0, sizeof(*table));
 	}
-	kfree(exec->rga2_mmu);
-	exec->rga2_mmu = NULL;
+	kfree(run->rga2_mmu);
+	run->rga2_mmu = NULL;
 }
 
 struct rk_rga2_mmu_view {
@@ -323,7 +323,7 @@ static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
 				   struct rk_rga_hw *hw,
 				   enum rk_rga2_mmu_channel channel)
 {
-	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	struct rk_rga_run *run = rk_rga_job_run(job);
 	struct rk_rga2_mmu_table *table;
 	struct rk_rga_import *plane_imports[] = {
 		imports->yrgb, imports->uv, imports->v,
@@ -347,15 +347,15 @@ static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
 		return 0;
 	if (channel >= RK_RGA2_MMU_CHANNEL_COUNT)
 		return -EINVAL;
-	if (WARN_ON_ONCE(!exec))
+	if (WARN_ON_ONCE(!run))
 		return -EUCLEAN;
-	if (!exec->rga2_mmu) {
-		exec->rga2_mmu = kcalloc(RK_RGA2_MMU_CHANNEL_COUNT,
-					       sizeof(*exec->rga2_mmu), GFP_KERNEL);
-		if (!exec->rga2_mmu)
+	if (!run->rga2_mmu) {
+		run->rga2_mmu = kcalloc(RK_RGA2_MMU_CHANNEL_COUNT,
+					sizeof(*run->rga2_mmu), GFP_KERNEL);
+		if (!run->rga2_mmu)
 			return -ENOMEM;
 	}
-	table = &exec->rga2_mmu[channel];
+	table = &run->rga2_mmu[channel];
 	if (table->vaddr)
 		return -EINVAL;
 
@@ -433,7 +433,7 @@ int rk_rga2_map_image(struct rk_rga_job *job, struct rga_img_info_t *img,
  * Report and re-poison any sink page the engine wrote through a guard entry.
  * Runs with the engine stopped; reads that strayed are harmless and unseen.
  */
-static void rk_rga2_mmu_check_sinks(struct rk_rga_task_exec *exec, u32 channel,
+static void rk_rga2_mmu_check_sinks(struct rk_rga_run *run, u32 channel,
 				    const struct rk_rga2_mmu_table *table)
 {
 	static const char * const channel_names[] = {
@@ -442,8 +442,8 @@ static void rk_rga2_mmu_check_sinks(struct rk_rga_task_exec *exec, u32 channel,
 		[RK_RGA2_MMU_DST] = "dst",
 		[RK_RGA2_MMU_ELS] = "els",
 	};
-	struct rk_rga_hw *hw = exec->hw;
-	const struct rga_req *task = exec->plan ? &exec->plan->req : NULL;
+	struct rk_rga_hw *hw = run->hw;
+	const struct rga_req *task = run->plan ? &run->plan->req : NULL;
 
 	if (!hw || !hw->rga2_mmu_sink || !table->guarded)
 		return;

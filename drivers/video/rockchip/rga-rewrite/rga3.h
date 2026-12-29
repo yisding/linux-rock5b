@@ -11,7 +11,7 @@ struct rk_rga3_alpha_factor;
 struct rk_rga_engine;
 struct rk_rga_hw;
 struct rk_rga_job;
-struct rk_rga_task_exec;
+struct rk_rga_run;
 struct rk_rga_task_plan;
 struct rk_rga_transform;
 union rk_rga_task_profile;

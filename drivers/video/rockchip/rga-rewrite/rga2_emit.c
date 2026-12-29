@@ -733,19 +733,19 @@ static void rk_rga2_emit_color_fill(struct rk_rga_job *job,
 VISIBLE_IF_KUNIT void rk_rga2_emit_mmu(struct rk_rga_job *job,
 				       const struct rk_rga_task_plan *plan)
 {
-	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	struct rk_rga_run *run = rk_rga_job_run(job);
 	struct rk_rga2_mmu_table *src0;
 	struct rk_rga2_mmu_table *src1;
 	struct rk_rga2_mmu_table *dst;
 	struct rk_rga2_mmu_table *els;
 	u32 ctrl = 0;
 
-	if (!exec->rga2_mmu)
+	if (!run->rga2_mmu)
 		return;
-	src0 = &exec->rga2_mmu[RK_RGA2_MMU_SRC0];
-	src1 = &exec->rga2_mmu[RK_RGA2_MMU_SRC1];
-	dst = &exec->rga2_mmu[RK_RGA2_MMU_DST];
-	els = &exec->rga2_mmu[RK_RGA2_MMU_ELS];
+	src0 = &run->rga2_mmu[RK_RGA2_MMU_SRC0];
+	src1 = &run->rga2_mmu[RK_RGA2_MMU_SRC1];
+	dst = &run->rga2_mmu[RK_RGA2_MMU_DST];
+	els = &run->rga2_mmu[RK_RGA2_MMU_ELS];
 
 	/* RGA2 alpha mode reads destination through the src1 MMU channel. */
 	if (dst->vaddr && (plan->req.alpha_rop_flag & BIT(0)) &&

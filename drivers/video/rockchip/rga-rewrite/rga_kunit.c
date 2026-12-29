@@ -48,30 +48,30 @@ int rk_rga_kunit_engine(struct rk_rga_job *job)
 
 int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result)
 {
-	struct rk_rga_task_exec *exec = job->current_exec;
+	struct rk_rga_run *run = job->run;
 	int ret;
 
-	if (exec->state == RK_RGA_TASK_EXEC_UNINSTALLED)
-		exec->state = RK_RGA_TASK_EXEC_RETIRED;
+	if (run->state == RK_RGA_RUN_UNINSTALLED)
+		run->state = RK_RGA_RUN_RETIRED;
 	ret = rk_rga_job_advance_task(job, result);
 	if (ret > 0) {
-		job->current_exec->cmd_vaddr = exec->cmd_vaddr;
-		job->current_exec->cmd_size = exec->cmd_size;
+		job->run->cmd_vaddr = run->cmd_vaddr;
+		job->run->cmd_size = run->cmd_size;
 	}
 
 	return ret;
 }
 
 /* Free what planning and advancing allocated for a job that never ran. */
-static void rk_rga_kunit_free_execs(void *data)
+static void rk_rga_kunit_free_runs(void *data)
 {
 	struct rk_rga_job *job = data;
-	struct rk_rga_task_exec *exec, *tmp;
+	struct rk_rga_run *run, *tmp;
 
-	list_for_each_entry_safe(exec, tmp, &job->executions, job_link) {
-		kfree(exec->plan);
-		if (exec != &job->exec_storage)
-			kfree(exec);
+	list_for_each_entry_safe(run, tmp, &job->runs, job_link) {
+		kfree(run->plan);
+		if (run != &job->first_run)
+			kfree(run);
 	}
 }
 
@@ -89,11 +89,11 @@ struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 	job->tasks = tasks;
 	job->task_count = task_count;
 	job->import_count = import_count;
-	job->current_exec->cmd_size = cmd_size;
-	job->current_exec->cmd_vaddr = kunit_kzalloc(test, cmd_size, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job->current_exec->cmd_vaddr);
+	job->run->cmd_size = cmd_size;
+	job->run->cmd_vaddr = kunit_kzalloc(test, cmd_size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job->run->cmd_vaddr);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
-							rk_rga_kunit_free_execs,
+							rk_rga_kunit_free_runs,
 							job), 0);
 
 	return job;
@@ -103,14 +103,14 @@ struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 int rk_rga_kunit_emit_on(struct rk_rga_job *job,
 			 const struct rk_rga_engine *engine)
 {
-	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	struct rk_rga_run *run = rk_rga_job_run(job);
 	int ret = rk_rga_task_plan_build(job, engine);
 
 	if (ret)
 		return ret;
 	rk_rga_job_emit_cmd(job, engine);
-	kfree(exec->plan);
-	exec->plan = NULL;
+	kfree(run->plan);
+	run->plan = NULL;
 
 	return 0;
 }

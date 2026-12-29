@@ -31,7 +31,7 @@ static void rk_rga3_tile8x8_profile_kunit(struct kunit *test)
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
 					  RK_RGA_FORMAT_YCBCR_420_SP);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = job->exec_storage.cmd_vaddr;
+	u32 *cmd = job->first_run.cmd_vaddr;
 	u32 dst_tile_stride = ALIGN((u32)task.dst.vir_w * 8, 16) >> 2;
 	u32 dst_tile_uv_stride = ALIGN((u32)task.dst.vir_w * 8, 16) >> 3;
 	u32 src_tile_stride = ALIGN((u32)task.src.vir_w * 8, 16) >> 2;

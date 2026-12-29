@@ -17,7 +17,7 @@ static int rk_rga_kunit_pre_start_fails(struct rk_rga_hw *hw)
 }
 
 static void rk_rga_kunit_start_is_watched(struct rk_rga_hw *hw,
-					  const struct rk_rga_task_exec *exec)
+					  const struct rk_rga_run *run)
 {
 	KUNIT_EXPECT_TRUE(kunit_get_current_test(),
 			  delayed_work_pending(&hw->timeout_work));
@@ -56,7 +56,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		struct rk_rga_engine broken = *engines[i].engine;
 		struct rk_rga_engine watched = *engines[i].engine;
 		u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
-		struct rk_rga_task_exec *exec;
+		struct rk_rga_run *run;
 		struct rk_rga_job *job;
 		bool installed;
 		int ret;
@@ -73,48 +73,47 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		hw->engine = engines[i].engine;
 		hw->regs = (void __iomem *)regs;
 		rk_rga_job_init(job);
-		exec = job->current_exec;
-		exec->hw = hw;
-		exec->plan = kunit_kzalloc(test, sizeof(*exec->plan),
-					   GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, exec->plan);
+		run = job->run;
+		run->hw = hw;
+		run->plan = kunit_kzalloc(test, sizeof(*run->plan), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, run->plan);
 
 		/* The deadline watches the slot, which is still empty. */
 		mutex_lock(&hw->run_lock);
-		KUNIT_EXPECT_EQ(test, rk_rga_task_exec_go(hw, exec), -ESTALE);
+		KUNIT_EXPECT_EQ(test, rk_rga_run_go(hw, run), -ESTALE);
 		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4], 0U);
 		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->timeout_work));
-		KUNIT_EXPECT_EQ(test, exec->hw_start_ns, 0ULL);
+		KUNIT_EXPECT_EQ(test, run->start_ns, 0ULL);
 		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.started_job_count),
 				0);
 
 		spin_lock_irq(&hw->job_lock);
-		installed = rk_rga_hw_install_active_locked(hw, exec);
+		installed = rk_rga_hw_install_active_locked(hw, run);
 		spin_unlock_irq(&hw->job_lock);
 		KUNIT_EXPECT_TRUE(test, installed);
 
 		broken.pre_start = rk_rga_kunit_pre_start_fails;
 		hw->engine = &broken;
-		KUNIT_EXPECT_EQ(test, rk_rga_task_exec_go(hw, exec), -ETIMEDOUT);
+		KUNIT_EXPECT_EQ(test, rk_rga_run_go(hw, run), -ETIMEDOUT);
 		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4], 0U);
 		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->timeout_work));
-		KUNIT_EXPECT_EQ(test, exec->hw_start_ns, 0ULL);
+		KUNIT_EXPECT_EQ(test, run->start_ns, 0ULL);
 		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.started_job_count),
 				0);
 		KUNIT_EXPECT_FALSE(test, hw->recovery_failed);
 
 		watched.start = rk_rga_kunit_start_is_watched;
 		hw->engine = &watched;
-		KUNIT_EXPECT_EQ(test, rk_rga_task_exec_go(hw, exec), 0);
+		KUNIT_EXPECT_EQ(test, rk_rga_run_go(hw, run), 0);
 
 		hw->engine = engines[i].engine;
-		KUNIT_EXPECT_EQ(test, rk_rga_task_exec_go(hw, exec), 0);
+		KUNIT_EXPECT_EQ(test, rk_rga_run_go(hw, run), 0);
 		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4],
 				engines[i].ring);
 		KUNIT_EXPECT_EQ(test, regs[RK_RGA2_SYS_CTRL / 4],
 				engines[i].sys_ctrl);
 		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
-		KUNIT_EXPECT_NE(test, exec->hw_start_ns, 0ULL);
+		KUNIT_EXPECT_NE(test, run->start_ns, 0ULL);
 		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.started_job_count),
 				2);
 		mutex_unlock(&hw->run_lock);
@@ -189,7 +188,7 @@ static void rk_rga_hw_irq_kunit(struct kunit *test)
 {
 	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
 	u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
-	struct rk_rga_task_exec exec = {};
+	struct rk_rga_run run = {};
 	struct rk_rga_service *rga;
 
 	KUNIT_ASSERT_NOT_NULL(test, regs);
@@ -200,18 +199,18 @@ static void rk_rga_hw_irq_kunit(struct kunit *test)
 
 	/* A DONE that follows an error does not undo it. */
 	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_RGA_MI_RD_BUS_ERR;
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &exec), IRQ_WAKE_THREAD);
-	KUNIT_EXPECT_EQ(test, exec.irq.error, -EFAULT);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, run.irq.error, -EFAULT);
 	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_FRM_DONE;
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &exec), IRQ_WAKE_THREAD);
-	KUNIT_EXPECT_EQ(test, exec.irq.error, -EFAULT);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, run.irq.error, -EFAULT);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.irq_error_count), 1);
-	exec.iommu_fault_seen = true;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_exec_terminal_result(&exec, 0), -EIO);
+	run.iommu_fault_seen = true;
+	KUNIT_EXPECT_EQ(test, rk_rga_run_result(&run, 0), -EIO);
 
 	/* The peer on the shared line. */
 	regs[RK_RGA3_INT_RAW / 4] = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &exec), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, NULL), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.irq_spurious_count), 0);
 
@@ -224,11 +223,11 @@ static void rk_rga_hw_irq_kunit(struct kunit *test)
 			(u32)(RK_RGA3_INT_DONE_MASK | RK_RGA3_INT_ERROR_MASK));
 
 	/* Progress ends nothing. */
-	memset(&exec, 0, sizeof(exec));
+	memset(&run, 0, sizeof(run));
 	hw->engine = &rk_rga2_engine;
 	regs[RK_RGA2_INT / 4] = RK_RGA2_INT_WRITE_CNT_FLAG;
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &exec), IRQ_HANDLED);
-	KUNIT_EXPECT_FALSE(test, exec.irq_seen);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &run), IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, run.irq_seen);
 	KUNIT_EXPECT_EQ(test, regs[RK_RGA2_INT / 4],
 			(u32)(RK_RGA2_INT_LINE_RD_CLEAR |
 			      RK_RGA2_INT_LINE_WR_CLEAR));
@@ -265,9 +264,9 @@ static void rk_rga_report_error_kunit(struct kunit *test)
 
 static void rk_rga_iommu_fault_generation_kunit(struct kunit *test)
 {
-	struct rk_rga_task_exec_ref claim = {};
-	struct rk_rga_task_exec_ref fault = {};
-	struct rk_rga_task_exec *taken;
+	struct rk_rga_run_ref claim = {};
+	struct rk_rga_run_ref fault = {};
+	struct rk_rga_run *taken;
 	struct rk_rga_hw *hw;
 	struct rk_rga_job *target;
 	struct rk_rga_job *replacement;
@@ -287,56 +286,53 @@ static void rk_rga_iommu_fault_generation_kunit(struct kunit *test)
 	mutex_lock(&hw->run_lock);
 	spin_lock_irqsave(&hw->job_lock, flags);
 	KUNIT_ASSERT_TRUE(test, rk_rga_hw_install_active_locked(
-					hw, target->current_exec));
+					hw, target->run));
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	mutex_unlock(&hw->run_lock);
-	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.exec, target->current_exec);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.run, target->run);
 	KUNIT_EXPECT_EQ(test, hw->active_ref.generation, 1ULL);
 	KUNIT_ASSERT_TRUE(test, rk_rga_hw_mark_iommu_fault(hw));
-	KUNIT_EXPECT_TRUE(test, target->current_exec->iommu_fault_seen);
-	KUNIT_EXPECT_TRUE(test, target->current_exec->iommu_fault_work_pending);
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_task_exec_terminal_result(target->current_exec, 0),
-			-EIO);
+	KUNIT_EXPECT_TRUE(test, target->run->iommu_fault_seen);
+	KUNIT_EXPECT_TRUE(test, target->run->iommu_fault_work_pending);
+	KUNIT_EXPECT_EQ(test, rk_rga_run_result(target->run, 0), -EIO);
 	KUNIT_ASSERT_TRUE(test, rk_rga_hw_take_iommu_fault_ref(hw, &fault));
-	KUNIT_EXPECT_FALSE(test, target->current_exec->iommu_fault_work_pending);
+	KUNIT_EXPECT_FALSE(test, target->run->iommu_fault_work_pending);
 	spin_lock_irqsave(&hw->job_lock, flags);
 	matches = rk_rga_hw_iommu_fault_matches_locked(hw, &fault);
 	taken = rk_rga_hw_take_active_locked(hw, &claim);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	KUNIT_EXPECT_TRUE(test, matches);
-	KUNIT_EXPECT_PTR_EQ(test, taken, target->current_exec);
-	KUNIT_EXPECT_TRUE(test, rk_rga_task_exec_retire(taken));
-	KUNIT_EXPECT_TRUE(test, rk_rga_task_exec_ref_put(&claim));
+	KUNIT_EXPECT_PTR_EQ(test, taken, target->run);
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_retire(taken));
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_ref_put(&claim));
 
 	mutex_lock(&hw->run_lock);
 	spin_lock_irqsave(&hw->job_lock, flags);
 	KUNIT_ASSERT_TRUE(test, rk_rga_hw_install_active_locked(
-					hw, replacement->current_exec));
+					hw, replacement->run));
 	matches = rk_rga_hw_iommu_fault_matches_locked(hw, &fault);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_EXPECT_FALSE(test, matches);
-	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.exec,
-			    replacement->current_exec);
-	KUNIT_EXPECT_TRUE(test, rk_rga_task_exec_ref_put(&fault));
+	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.run, replacement->run);
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_ref_put(&fault));
 
 	spin_lock_irqsave(&hw->job_lock, flags);
 	taken = rk_rga_hw_take_active_locked(hw, &claim);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	KUNIT_ASSERT_NOT_NULL(test, taken);
-	KUNIT_EXPECT_TRUE(test, rk_rga_task_exec_retire(taken));
-	KUNIT_EXPECT_TRUE(test, rk_rga_task_exec_ref_put(&claim));
-	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_exec_storage(target));
-	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_exec_storage(replacement));
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_retire(taken));
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_ref_put(&claim));
+	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_runs(target));
+	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_runs(replacement));
 }
 
 static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 {
-	struct rk_rga_task_exec_ref claim = {};
-	struct rk_rga_task_exec_ref fault = {};
+	struct rk_rga_run_ref claim = {};
+	struct rk_rga_run_ref fault = {};
 	struct rk_rga_retirement retirement = {};
-	struct rk_rga_task_exec *taken;
+	struct rk_rga_run *taken;
 	struct rk_rga_hw *hw;
 	struct rk_rga_job *target;
 	unsigned long flags;
@@ -351,41 +347,40 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 	mutex_lock(&hw->run_lock);
 	spin_lock_irqsave(&hw->job_lock, flags);
 	KUNIT_ASSERT_TRUE(test, rk_rga_hw_install_active_locked(
-					hw, target->current_exec));
+					hw, target->run));
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_TRUE(test, rk_rga_hw_mark_iommu_fault(hw));
 	KUNIT_ASSERT_TRUE(test, rk_rga_hw_take_iommu_fault_ref(hw, &fault));
-	KUNIT_EXPECT_FALSE(test, target->current_exec->iommu_fault_work_pending);
+	KUNIT_EXPECT_FALSE(test, target->run->iommu_fault_work_pending);
 	mutex_lock(&hw->run_lock);
 	spin_lock_irqsave(&hw->job_lock, flags);
 	taken = rk_rga_hw_take_active_locked(hw, &claim);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
-	if (taken == target->current_exec)
-		quarantined = rk_rga_task_exec_retire_engine(
-			hw, &claim, -EIO, false, &retirement);
+	if (taken == target->run)
+		quarantined = rk_rga_run_end(hw, &claim, -EIO, false,
+					     &retirement);
 	mutex_unlock(&hw->run_lock);
-	KUNIT_ASSERT_PTR_EQ(test, taken, target->current_exec);
+	KUNIT_ASSERT_PTR_EQ(test, taken, target->run);
 	KUNIT_ASSERT_TRUE(test, quarantined);
-	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.exec, target->current_exec);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.run, target->run);
 	KUNIT_EXPECT_EQ(test, hw->active_ref.generation, 7ULL);
-	KUNIT_EXPECT_EQ(test, target->current_exec->state,
-			RK_RGA_TASK_EXEC_QUARANTINED);
+	KUNIT_EXPECT_EQ(test, target->run->state, RK_RGA_RUN_QUARANTINED);
 	KUNIT_EXPECT_PTR_EQ(test, retirement.job, target);
 	KUNIT_EXPECT_EQ(test, retirement.result, -EIO);
 	KUNIT_EXPECT_EQ(test, retirement.disposition,
 			RK_RGA_RETIRE_QUARANTINED);
-	KUNIT_EXPECT_TRUE(test, rk_rga_task_exec_ref_empty(&claim));
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_ref_empty(&claim));
 	KUNIT_EXPECT_FALSE(test, rk_rga_hw_take_iommu_fault_ref(hw, &claim));
 
 	spin_lock_irqsave(&hw->job_lock, flags);
 	taken = rk_rga_hw_take_active_locked(hw, &claim);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	KUNIT_ASSERT_NOT_NULL(test, taken);
-	KUNIT_EXPECT_TRUE(test, rk_rga_task_exec_retire(taken));
-	KUNIT_EXPECT_TRUE(test, rk_rga_task_exec_ref_put(&claim));
-	KUNIT_EXPECT_TRUE(test, rk_rga_task_exec_ref_put(&fault));
-	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_exec_storage(target));
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_retire(taken));
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_ref_put(&claim));
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_ref_put(&fault));
+	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_runs(target));
 }
 
 static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
@@ -418,26 +413,24 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	refcount_set(&hw->refs, 3);
 
 	rk_rga_job_init(job);
-	job->current_exec->hw = hw;
+	job->run->hw = hw;
 	job->rga = rga;
-	job->exec_storage.mappings = &mapping;
-	job->exec_storage.mapping_count = 1;
-	job->exec_storage.userptr_device_owned = true;
+	job->first_run.mappings = &mapping;
+	job->first_run.mapping_count = 1;
+	job->first_run.userptr_device_owned = true;
 	mutex_lock(&hw->run_lock);
 	spin_lock_irq(&hw->job_lock);
-	KUNIT_ASSERT_TRUE(test, rk_rga_hw_install_active_locked(
-					hw, job->current_exec));
+	KUNIT_ASSERT_TRUE(test, rk_rga_hw_install_active_locked(hw, job->run));
 	spin_unlock_irq(&hw->job_lock);
 	mutex_unlock(&hw->run_lock);
 
 	ret = rk_rga_hw_abort_jobs(hw, -ENODEV);
 	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
-	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.exec, job->current_exec);
-	KUNIT_EXPECT_EQ(test, job->current_exec->state,
-			RK_RGA_TASK_EXEC_QUARANTINED);
-	KUNIT_EXPECT_PTR_EQ(test, job->exec_storage.mappings, &mapping);
-	KUNIT_EXPECT_EQ(test, job->exec_storage.mapping_count, 1U);
-	KUNIT_EXPECT_TRUE(test, job->exec_storage.userptr_device_owned);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.run, job->run);
+	KUNIT_EXPECT_EQ(test, job->run->state, RK_RGA_RUN_QUARANTINED);
+	KUNIT_EXPECT_PTR_EQ(test, job->first_run.mappings, &mapping);
+	KUNIT_EXPECT_EQ(test, job->first_run.mapping_count, 1U);
+	KUNIT_EXPECT_TRUE(test, job->first_run.userptr_device_owned);
 	KUNIT_EXPECT_EQ(test, hw->regs_live_count, 1U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 3);
 	KUNIT_EXPECT_FALSE(test, job->done);
@@ -446,16 +439,15 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	spin_lock_irq(&hw->job_lock);
 	KUNIT_ASSERT_PTR_EQ(test,
 			    rk_rga_hw_take_active_locked(hw, &hw->timeout_ref),
-			    job->current_exec);
+			    job->run);
 	spin_unlock_irq(&hw->job_lock);
-	job->exec_storage.mappings = NULL;
-	job->exec_storage.mapping_count = 0;
-	job->exec_storage.userptr_device_owned = false;
-	job->current_exec->hw = NULL;
-	KUNIT_EXPECT_TRUE(test, rk_rga_task_exec_retire(job->current_exec));
-	KUNIT_EXPECT_TRUE(test,
-			  rk_rga_task_exec_ref_put(&hw->timeout_ref));
-	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_exec_storage(job));
+	job->first_run.mappings = NULL;
+	job->first_run.mapping_count = 0;
+	job->first_run.userptr_device_owned = false;
+	job->run->hw = NULL;
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_retire(job->run));
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_ref_put(&hw->timeout_ref));
+	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_runs(job));
 	put_device(dev);
 }
 
@@ -487,76 +479,68 @@ static void rk_rga_timeout_target_replacement_kunit(struct kunit *test)
 	mutex_lock(&hw->run_lock);
 	spin_lock_irq(&hw->job_lock);
 	KUNIT_ASSERT_TRUE(test, rk_rga_hw_install_active_locked(
-					hw, replacement->current_exec));
+					hw, replacement->run));
 	spin_unlock_irq(&hw->job_lock);
 	mutex_unlock(&hw->run_lock);
 	/*
-	 * An old execution from another dispatch must not consume the current
+	 * An old run from another dispatch must not consume the current
 	 * slot.  The typed reference keeps that stale identity alive long enough
 	 * for the worker to reject it without dereferencing recycled storage.
 	 */
-	target->current_exec->generation = 1;
-	KUNIT_ASSERT_TRUE(test, rk_rga_task_exec_ref_get(
-					&hw->timeout_ref, target->current_exec));
+	target->run->generation = 1;
+	KUNIT_ASSERT_TRUE(test, rk_rga_run_ref_get(&hw->timeout_ref,
+						   target->run));
 
 	rk_rga_hw_timeout_work(&hw->timeout_work.work);
 
-	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.exec,
-			    replacement->current_exec);
-	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.exec, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.run, replacement->run);
+	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.run, NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&target->refs), 1);
-	/* Every typed execution reference pins its job: the slot holds one. */
+	/* Every reference to a run pins its job: the slot holds one. */
 	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 2);
 
 	KUNIT_ASSERT_EQ(test, rk_rga_hw_schedule_timeout(
-					hw, replacement->current_exec), 0);
-	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.exec,
-			    replacement->current_exec);
+					hw, replacement->run), 0);
+	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.run, replacement->run);
 	KUNIT_EXPECT_EQ(test, hw->timeout_ref.generation,
-			replacement->current_exec->generation);
+			replacement->run->generation);
 	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 3);
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
 
 	/* An expiry left over from the last task leaves the armed one alone. */
 	rk_rga_hw_timeout_work(&hw->timeout_work.work);
-	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.exec,
-			    replacement->current_exec);
-	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.exec,
-			    replacement->current_exec);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.run, replacement->run);
+	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.run, replacement->run);
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
 
 	/* Nor does an interrupt latched before the task was started retire it. */
 	spin_lock_irq(&hw->job_lock);
-	KUNIT_ASSERT_TRUE(test, rk_rga_task_exec_ref_clone(&hw->irq_ref,
-							   &hw->active_ref));
+	KUNIT_ASSERT_TRUE(test, rk_rga_run_ref_clone(&hw->irq_ref,
+						     &hw->active_ref));
 	spin_unlock_irq(&hw->job_lock);
-	replacement->current_exec->irq_seen = true;
-	replacement->current_exec->irq.error = -EFAULT;
-	rk_rga_task_exec_forget_irq(hw, replacement->current_exec);
-	KUNIT_EXPECT_EQ(test, replacement->current_exec->irq.error, 0);
+	replacement->run->irq_seen = true;
+	replacement->run->irq.error = -EFAULT;
+	rk_rga_run_forget_irq(hw, replacement->run);
+	KUNIT_EXPECT_EQ(test, replacement->run->irq.error, 0);
 	KUNIT_EXPECT_EQ(test, rk_rga_irq_thread(0, hw), IRQ_HANDLED);
-	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.exec,
-			    replacement->current_exec);
-	KUNIT_EXPECT_PTR_EQ(test, hw->irq_ref.exec, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.run, replacement->run);
+	KUNIT_EXPECT_PTR_EQ(test, hw->irq_ref.run, NULL);
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
 
 	rk_rga_hw_cancel_timeout_sync(hw);
-	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.exec, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, hw->timeout_ref.run, NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 2);
 
 	spin_lock_irq(&hw->job_lock);
 	KUNIT_ASSERT_PTR_EQ(test,
 			    rk_rga_hw_take_active_locked(hw, &hw->timeout_ref),
-			    replacement->current_exec);
+			    replacement->run);
 	spin_unlock_irq(&hw->job_lock);
-	KUNIT_EXPECT_TRUE(test,
-			  rk_rga_task_exec_retire(replacement->current_exec));
-	KUNIT_EXPECT_TRUE(test,
-			  rk_rga_task_exec_ref_put(&hw->timeout_ref));
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_retire(replacement->run));
+	KUNIT_EXPECT_TRUE(test, rk_rga_run_ref_put(&hw->timeout_ref));
 	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 1);
-	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_exec_storage(target));
-	KUNIT_EXPECT_TRUE(test,
-			  rk_rga_job_release_exec_storage(replacement));
+	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_runs(target));
+	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_runs(replacement));
 	kunit_release_action(test, rk_rga_kunit_cancel_delayed_work,
 			     &hw->timeout_work);
 }

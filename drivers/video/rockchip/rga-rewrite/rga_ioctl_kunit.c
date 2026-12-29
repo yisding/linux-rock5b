@@ -513,9 +513,9 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 	hw->engine = &rk_rga3_engine;
 	hw->core_mask = BIT(0);
 	rk_rga_job_init(active);
-	active->current_exec->generation = 1;
-	active->current_exec->state = RK_RGA_TASK_EXEC_SLOTTED;
-	hw->active_ref.exec = active->current_exec;
+	active->run->generation = 1;
+	active->run->state = RK_RGA_RUN_SLOTTED;
+	hw->active_ref.run = active->run;
 	hw->active_ref.generation = 1;
 	hw->rga = session.rga;
 	list_add_tail(&hw->node, &session.rga->hw_list);
@@ -589,8 +589,8 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 
 	/* Storage is released only once retirement has been proved. */
 	memset(&hw->active_ref, 0, sizeof(hw->active_ref));
-	active->current_exec->state = RK_RGA_TASK_EXEC_RETIRED;
-	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_exec_storage(active));
+	active->run->state = RK_RGA_RUN_RETIRED;
+	KUNIT_EXPECT_TRUE(test, rk_rga_job_release_runs(active));
 	list_del_init(&hw->node);
 	rk_rga_kunit_drop_imports(test, &session, 11, src_import,
 				  12, dst_import);

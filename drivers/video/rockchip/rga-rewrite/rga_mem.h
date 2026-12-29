@@ -15,7 +15,7 @@ struct rk_rga_hw;
 struct rk_rga_img_imports;
 struct rk_rga_job;
 struct rk_rga_service;
-struct rk_rga_task_exec;
+struct rk_rga_run;
 struct sg_table;
 
 #define RK_RGA_IOMMU_DMA_LIMIT		(DMA_BIT_MASK(32) - SZ_512M)
@@ -136,13 +136,12 @@ rk_rga_userptr_backing_overlaps(const struct rk_rga_import *a,
 				const struct rk_rga_import *b);
 void rk_rga_put_import_array(struct rk_rga_import **imports,
 			     u32 import_count);
-void
-rk_rga_task_exec_sync_userptr_for_device(struct rk_rga_task_exec *exec,
-					 struct device *dev);
-void rk_rga_task_exec_sync_userptr_for_cpu(
-	struct rk_rga_task_exec *exec, struct device *dev);
-void rk_rga_task_exec_release_mappings_powered(
-	struct rk_rga_task_exec *exec, struct rk_rga_hw *hw);
+void rk_rga_run_sync_userptr_for_device(struct rk_rga_run *run,
+					struct device *dev);
+void rk_rga_run_sync_userptr_for_cpu(struct rk_rga_run *run,
+				     struct device *dev);
+void rk_rga_run_release_mappings_powered(struct rk_rga_run *run,
+					 struct rk_rga_hw *hw);
 struct rk_rga_job_mapping *
 rk_rga_job_find_mapping(struct rk_rga_job *job,
 			struct rk_rga_import *import,

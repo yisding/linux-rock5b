@@ -13,7 +13,7 @@ struct rk_rga_hw;
 struct rk_rga_img_imports;
 struct rk_rga_img_layout;
 struct rk_rga_job;
-struct rk_rga_task_exec;
+struct rk_rga_run;
 struct rk_rga_task_plan;
 struct rk_rga_transform;
 struct sg_table;
@@ -102,7 +102,7 @@ int rk_rga2_map_image(struct rk_rga_job *job, struct rga_img_info_t *img,
 		      const struct rk_rga_img_imports *imports,
 		      const struct rk_rga_img_layout *layout,
 		      struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel);
-void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
+void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run);
 int rk_rga2_format_info(u32 format, bool write,
 			struct rk_rga2_format_info *info);
 int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,

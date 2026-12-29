@@ -200,8 +200,8 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 
 	for (;;) {
 		struct rk_rga_retirement retirement = {};
-		struct rk_rga_task_exec_ref claim = {};
-		struct rk_rga_task_exec *exec;
+		struct rk_rga_run_ref claim = {};
+		struct rk_rga_run *run;
 		struct rk_rga_job *job;
 		struct rk_rga_hw *fallback_hw;
 		struct rk_rga_session *dispatch_session;
@@ -224,9 +224,9 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 		list_del_init(&job->node);
 		hw->queued_jobs--;
 		recovery_failed = hw->recovery_failed;
-		exec = READ_ONCE(job->current_exec);
+		run = READ_ONCE(job->run);
 		if (!recovery_failed &&
-		    !rk_rga_hw_install_active_locked(hw, exec))
+		    !rk_rga_hw_install_active_locked(hw, run))
 			recovery_failed = true;
 		spin_unlock_irqrestore(&hw->job_lock, flags);
 		if (recovery_failed) {
@@ -244,14 +244,14 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 		}
 
 		spin_lock_irqsave(&hw->job_lock, flags);
-		exec = rk_rga_hw_take_active_if_locked(hw, exec, &claim);
+		run = rk_rga_hw_take_active_if_locked(hw, run, &claim);
 		spin_unlock_irqrestore(&hw->job_lock, flags);
-		if (WARN_ON_ONCE(!exec)) {
+		if (WARN_ON_ONCE(!run)) {
 			mutex_unlock(&hw->run_lock);
 			return;
 		}
-		if (WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-				      hw, &claim, ret, true, &retirement))) {
+		if (WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, ret, true,
+						 &retirement))) {
 			mutex_unlock(&hw->run_lock);
 			return;
 		}
@@ -275,7 +275,7 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 							    ret, 0, ret);
 					atomic_inc(&rga->stats.dmabuf_rga2_reroute_count);
 					rk_rga_job_release_hw(job);
-					replace_ret = rk_rga_job_replace_exec(
+					replace_ret = rk_rga_job_replace_run(
 						job, job->current_task);
 					if (replace_ret) {
 						rk_rga_hw_put(fallback_hw);
@@ -361,15 +361,15 @@ int rk_rga_job_queue_ref(struct rk_rga_job *job, bool take_ref)
 VISIBLE_IF_KUNIT int rk_rga_job_queue_on_hw(struct rk_rga_job *job, struct rk_rga_hw *hw,
 					    bool take_ref)
 {
-	struct rk_rga_task_exec *exec = READ_ONCE(job->current_exec);
+	struct rk_rga_run *run = READ_ONCE(job->run);
 	unsigned long flags;
 	int ret;
 
-	if (WARN_ON_ONCE(!exec)) {
+	if (WARN_ON_ONCE(!run)) {
 		rk_rga_hw_put(hw);
 		return -EINVAL;
 	}
-	exec->hw = hw;
+	run->hw = hw;
 	if (!job->rga)
 		job->rga = hw->rga;
 	if (take_ref)
@@ -447,8 +447,8 @@ void rk_rga_hw_fail_resume(struct rk_rga_hw *hw)
 int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
 {
 	struct rk_rga_retirement retirement = {};
-	struct rk_rga_task_exec_ref claim = {};
-	struct rk_rga_task_exec *active_exec = NULL;
+	struct rk_rga_run_ref claim = {};
+	struct rk_rga_run *active_run = NULL;
 	struct rk_rga_job *job, *tmp;
 	struct rk_rga_job *active = NULL;
 	unsigned long flags;
@@ -461,9 +461,9 @@ int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
 
 	mutex_lock(&hw->run_lock);
 	spin_lock_irqsave(&hw->job_lock, flags);
-	active_exec = rk_rga_hw_take_active_locked(hw, &claim);
-	if (active_exec)
-		active = active_exec->job;
+	active_run = rk_rga_hw_take_active_locked(hw, &claim);
+	if (active_run)
+		active = active_run->job;
 	list_for_each_entry_safe(job, tmp, &hw->job_queue, node) {
 		list_del_init(&job->node);
 		list_add_tail(&job->node, &aborted);
@@ -474,11 +474,11 @@ int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
 	if (active) {
 		reset_ret = rk_rga_hw_reset_for_recovery(hw);
 		if (reset_ret) {
-			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-				      hw, &claim, result, false, &retirement));
+			WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, result, false,
+						     &retirement));
 		} else {
-			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-				      hw, &claim, result, true, &retirement));
+			WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, result, true,
+						     &retirement));
 		}
 	}
 	rk_rga_hw_enable_irq(hw, irq_disabled);
@@ -501,8 +501,8 @@ VISIBLE_IF_KUNIT bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 						   int result, int *stop_ret)
 {
 	struct rk_rga_retirement retirement = {};
-	struct rk_rga_task_exec_ref claim = {};
-	struct rk_rga_task_exec *active_exec = NULL;
+	struct rk_rga_run_ref claim = {};
+	struct rk_rga_run *active_run = NULL;
 	struct rk_rga_job *job, *tmp;
 	struct rk_rga_job *active = NULL;
 	unsigned long flags;
@@ -519,8 +519,8 @@ VISIBLE_IF_KUNIT bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 	spin_lock_irqsave(&hw->job_lock, flags);
 	active = rk_rga_hw_active_job_locked(hw);
 	if (active && active->session == session) {
-		active_exec = rk_rga_hw_take_active_locked(hw, &claim);
-		active = active_exec ? active_exec->job : NULL;
+		active_run = rk_rga_hw_take_active_locked(hw, &claim);
+		active = active_run ? active_run->job : NULL;
 	} else {
 		active = NULL;
 	}
@@ -539,11 +539,11 @@ VISIBLE_IF_KUNIT bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 		rk_rga_hw_cancel_timeout(hw);
 		reset_ret = rk_rga_hw_reset_for_recovery(hw);
 		if (reset_ret) {
-			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-				      hw, &claim, result, false, &retirement));
+			WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, result, false,
+						     &retirement));
 		} else {
-			WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
-				      hw, &claim, result, true, &retirement));
+			WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, result, true,
+						     &retirement));
 		}
 	}
 	rk_rga_hw_enable_irq(hw, irq_disabled);

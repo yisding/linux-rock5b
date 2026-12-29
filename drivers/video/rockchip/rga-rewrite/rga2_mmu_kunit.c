@@ -114,8 +114,8 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 	hw->engine = &rk_rga2_engine;
 	mappings[0].hw = hw;
 	mappings[1].hw = hw;
-	job->exec_storage.mappings = mappings;
-	job->exec_storage.mapping_count = ARRAY_SIZE(mappings);
+	job->first_run.mappings = mappings;
+	job->first_run.mapping_count = ARRAY_SIZE(mappings);
 
 	sg_init_table(&y_sg, 1);
 	sg_dma_address(&y_sg) = 0x1003;

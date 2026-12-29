@@ -97,12 +97,12 @@ struct rk_rga_acquire_fd {
 
 struct rk_rga_task_plan;
 
-enum rk_rga_task_exec_state {
-	RK_RGA_TASK_EXEC_UNINSTALLED,
-	RK_RGA_TASK_EXEC_SLOTTED,
-	RK_RGA_TASK_EXEC_CLAIMED,
-	RK_RGA_TASK_EXEC_RETIRED,
-	RK_RGA_TASK_EXEC_QUARANTINED,
+enum rk_rga_run_state {
+	RK_RGA_RUN_UNINSTALLED,
+	RK_RGA_RUN_SLOTTED,
+	RK_RGA_RUN_CLAIMED,
+	RK_RGA_RUN_RETIRED,
+	RK_RGA_RUN_QUARANTINED,
 };
 
 /* What the engine said when its interrupt was read. */
@@ -115,8 +115,9 @@ struct rk_rga_irq {
 	int error;		/* 0, or the errno the job ends with */
 };
 
-struct rk_rga_task_exec {
-	struct list_head job_link;
+/* One task of a job on one core, from its choice to the end of its power. */
+struct rk_rga_run {
+	struct list_head job_link;	/* in job->runs */
 	struct rk_rga_job *job;
 	struct rk_rga_hw *hw;
 	struct rk_rga_job_mapping *mappings;
@@ -129,11 +130,11 @@ struct rk_rga_task_exec {
 	size_t cmd_size;
 	refcount_t refs;
 	u64 generation;
-	u64 hw_start_ns;
+	u64 start_ns;
 	u32 task_index;
 	u32 mapping_count;
 	struct rk_rga_irq irq;	/* the first error, or the last DONE */
-	enum rk_rga_task_exec_state state;
+	enum rk_rga_run_state state;
 	bool irq_seen;
 	bool iommu_fault_seen;
 	bool iommu_fault_work_pending;
@@ -141,17 +142,17 @@ struct rk_rga_task_exec {
 	bool power_owned;
 };
 
-struct rk_rga_task_exec_ref {
-	struct rk_rga_task_exec *exec;
+struct rk_rga_run_ref {
+	struct rk_rga_run *run;
 	u64 generation;
 };
 
 struct rk_rga_job {
 	struct list_head node;
 	struct list_head session_node;
-	struct list_head executions;
-	struct rk_rga_task_exec exec_storage;
-	struct rk_rga_task_exec *current_exec;
+	struct list_head runs;		/* every one until the job is freed */
+	struct rk_rga_run first_run;
+	struct rk_rga_run *run;		/* of the current task */
 	struct rk_rga_session *session;
 	struct rk_rga_service *rga;
 	struct rk_rga_acquire_set acquires;
@@ -172,17 +173,16 @@ struct rk_rga_job {
 	bool done;
 };
 
-static inline struct rk_rga_task_exec *
-rk_rga_job_current_exec(const struct rk_rga_job *job)
+static inline struct rk_rga_run *rk_rga_job_run(const struct rk_rga_job *job)
 {
-	return READ_ONCE(job->current_exec);
+	return READ_ONCE(job->run);
 }
 
 static inline struct rk_rga_hw *rk_rga_job_hw(const struct rk_rga_job *job)
 {
-	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	struct rk_rga_run *run = rk_rga_job_run(job);
 
-	return exec ? exec->hw : NULL;
+	return run ? run->hw : NULL;
 }
 
 struct rk_rga_hw {
@@ -212,9 +212,9 @@ struct rk_rga_hw {
 	struct work_struct iommu_fault_work;
 	struct list_head iommu_fault_events;
 	struct list_head job_queue;
-	struct rk_rga_task_exec_ref active_ref;
-	struct rk_rga_task_exec_ref irq_ref;
-	struct rk_rga_task_exec_ref timeout_ref;
+	struct rk_rga_run_ref active_ref;
+	struct rk_rga_run_ref irq_ref;
+	struct rk_rga_run_ref timeout_ref;
 	u64 activation_generation_seq;
 	atomic_t irq_disable_depth;
 	u32 queued_jobs;
@@ -368,9 +368,9 @@ struct rk_rga_engine {
 			 const struct rk_rga_img_imports *imports,
 			 const struct rk_rga_img_layout *layout,
 			 struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel);
-	void (*unmap)(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
+	void (*unmap)(struct rk_rga_hw *hw, struct rk_rga_run *run);
 	int (*pre_start)(struct rk_rga_hw *hw);
-	void (*start)(struct rk_rga_hw *hw, const struct rk_rga_task_exec *exec);
+	void (*start)(struct rk_rga_hw *hw, const struct rk_rga_run *run);
 	int (*soft_reset)(struct rk_rga_hw *hw);
 	void (*report_error)(struct rk_rga_hw *hw, const struct rk_rga_irq *irq);
 	void (*read_irq)(struct rk_rga_hw *hw, struct rk_rga_irq *irq);
@@ -381,29 +381,26 @@ struct rk_rga_engine {
 
 static inline void rk_rga_cmd_write(struct rk_rga_job *job, u32 offset, u32 value)
 {
-	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
-	u32 *cmd = exec->cmd_vaddr;
+	struct rk_rga_run *run = rk_rga_job_run(job);
+	u32 *cmd = run->cmd_vaddr;
 
 	cmd[offset / sizeof(*cmd)] = value;
 }
 
-void rk_rga_job_init_first_exec(struct rk_rga_job *job);
-struct rk_rga_task_exec *
-rk_rga_task_exec_alloc_successor(struct rk_rga_job *job, u32 task_index);
+void rk_rga_job_init_first_run(struct rk_rga_job *job);
+struct rk_rga_run *rk_rga_run_alloc(struct rk_rga_job *job, u32 task_index);
 const struct rga_req *
 rk_rga_job_validation_task(const struct rk_rga_job *job, u32 task_index,
 			   struct rga_req *validation_task);
 struct rk_rga_job *
 rk_rga_hw_active_job_locked(const struct rk_rga_hw *hw);
 bool rk_rga_hw_install_active_locked(struct rk_rga_hw *hw,
-				     struct rk_rga_task_exec *exec);
-struct rk_rga_task_exec *
-rk_rga_hw_take_active_locked(struct rk_rga_hw *hw,
-			     struct rk_rga_task_exec_ref *claim);
-struct rk_rga_task_exec *
-rk_rga_hw_take_active_if_locked(struct rk_rga_hw *hw,
-				struct rk_rga_task_exec *match,
-				struct rk_rga_task_exec_ref *claim);
+				     struct rk_rga_run *run);
+struct rk_rga_run *rk_rga_hw_take_active_locked(struct rk_rga_hw *hw,
+						struct rk_rga_run_ref *claim);
+struct rk_rga_run *
+rk_rga_hw_take_active_if_locked(struct rk_rga_hw *hw, struct rk_rga_run *match,
+				struct rk_rga_run_ref *claim);
 void rk_rga_job_record_hw_stats(struct rk_rga_job *job);
 void rk_rga_fence_signal(struct dma_fence *fence, int result);
 int rk_rga_fence_create_fd(struct dma_fence *fence,
@@ -429,9 +426,9 @@ int rk_rga_job_get_fence_fd(struct rk_rga_job *job, int fd,
 			    bool kernel_close,
 			    struct rk_rga_acquire_fd *fds, u32 *fd_count);
 bool rk_rga_job_cancel_acquire_callbacks(struct rk_rga_job *job);
-bool rk_rga_task_exec_retire_engine(
-	struct rk_rga_hw *hw, struct rk_rga_task_exec_ref *claim, int result,
-	bool dma_stopped, struct rk_rga_retirement *retirement);
+bool rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_run_ref *claim,
+		    int result, bool dma_stopped,
+		    struct rk_rga_retirement *retirement);
 void rk_rga_job_get(struct rk_rga_job *job);
 void rk_rga_job_put(struct rk_rga_job *job);
 bool rk_rga_session_begin_job_dispatch(struct rk_rga_session *session);
@@ -451,7 +448,7 @@ rk_rga_abort_incompatible_pending_acquire_jobs(struct rk_rga_service *rga,
 int rk_rga_job_prepare_release_fence(struct rk_rga_job *job);
 void rk_rga_job_complete(struct rk_rga_job *job, int result);
 void rk_rga_job_complete_queued(struct rk_rga_job *job, int result);
-int rk_rga_job_replace_exec(struct rk_rga_job *job, u32 task_index);
+int rk_rga_job_replace_run(struct rk_rga_job *job, u32 task_index);
 int rk_rga_job_advance_task(struct rk_rga_job *job, int result);
 void rk_rga_job_release_hw(struct rk_rga_job *job);
 void rk_rga_hw_mark_recovery_failed(struct rk_rga_hw *hw, int error);
@@ -483,15 +480,12 @@ bool rk_rga_session_jobs_empty(struct rk_rga_session *session);
 extern const struct file_operations rk_rga_fops;
 
 #if IS_ENABLED(CONFIG_KUNIT)
-bool
-rk_rga_task_exec_ref_empty(const struct rk_rga_task_exec_ref *ref);
-bool rk_rga_task_exec_ref_get(struct rk_rga_task_exec_ref *ref,
-			      struct rk_rga_task_exec *exec);
-bool
-rk_rga_task_exec_ref_clone(struct rk_rga_task_exec_ref *dst,
-			   const struct rk_rga_task_exec_ref *src);
-bool rk_rga_task_exec_ref_put(struct rk_rga_task_exec_ref *ref);
-bool rk_rga_task_exec_retire(struct rk_rga_task_exec *exec);
+bool rk_rga_run_ref_empty(const struct rk_rga_run_ref *ref);
+bool rk_rga_run_ref_get(struct rk_rga_run_ref *ref, struct rk_rga_run *run);
+bool rk_rga_run_ref_clone(struct rk_rga_run_ref *dst,
+			  const struct rk_rga_run_ref *src);
+bool rk_rga_run_ref_put(struct rk_rga_run_ref *ref);
+bool rk_rga_run_retire(struct rk_rga_run *run);
 void rk_rga_service_state_init(struct rk_rga_service *rga);
 void rk_rga_session_init(struct rk_rga_session *session,
 			 struct rk_rga_service *rga);
@@ -499,7 +493,7 @@ void rk_rga_session_link(struct rk_rga_session *session);
 void rk_rga_session_unlink(struct rk_rga_session *session);
 extern const struct dma_fence_ops rk_rga_fence_ops;
 int rk_rga_hw_read_version(struct rk_rga_hw *hw, u32 *raw_version);
-bool rk_rga_job_release_exec_storage(struct rk_rga_job *job);
+bool rk_rga_job_release_runs(struct rk_rga_job *job);
 void rk_rga_job_free(struct rk_rga_job *job);
 int rk_rga_session_track_job(struct rk_rga_session *session,
 			     struct rk_rga_job *job);
@@ -515,29 +509,25 @@ rk_rga_job_publish_armed_acquire_callbacks(struct rk_rga_job *job);
 int rk_rga_job_arm_acquire_callbacks(struct rk_rga_job *job);
 int rk_rga_hw_refresh_iommu(struct rk_rga_hw *hw);
 void rk_rga_hw_restore_iommu_after_reset(struct rk_rga_hw *hw);
-int
-rk_rga_task_exec_terminal_result(const struct rk_rga_task_exec *exec,
-				 int result);
-irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
+int rk_rga_run_result(const struct rk_rga_run *run, int result);
+irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw, struct rk_rga_run *run);
 int rk_rga_task_plan_build(struct rk_rga_job *job,
 			   const struct rk_rga_engine *engine);
 void rk_rga_job_emit_cmd(struct rk_rga_job *job,
 			 const struct rk_rga_engine *engine);
-void rk_rga_task_exec_forget_irq(struct rk_rga_hw *hw,
-				 struct rk_rga_task_exec *exec);
-int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
-			       struct rk_rga_task_exec *exec);
-int rk_rga_task_exec_go(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
+void rk_rga_run_forget_irq(struct rk_rga_hw *hw, struct rk_rga_run *run);
+int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw, struct rk_rga_run *run);
+int rk_rga_run_go(struct rk_rga_hw *hw, struct rk_rga_run *run);
 struct rk_rga_hw *
 rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start);
 int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,
 			   u32 *core_mask);
 bool
-rk_rga_hw_iommu_fault_matches_locked(
-	struct rk_rga_hw *hw, const struct rk_rga_task_exec_ref *fault);
+rk_rga_hw_iommu_fault_matches_locked(struct rk_rga_hw *hw,
+				     const struct rk_rga_run_ref *fault);
 bool
 rk_rga_hw_take_iommu_fault_ref(struct rk_rga_hw *hw,
-			       struct rk_rga_task_exec_ref *fault);
+			       struct rk_rga_run_ref *fault);
 struct rk_rga_hw *
 rk_rga_iommu_find_fault_hw(struct list_head *fault_hws,
 			   struct iommu_domain *domain,

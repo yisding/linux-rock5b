@@ -346,12 +346,11 @@ rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
 	}
 }
 
-void
-rk_rga_task_exec_sync_userptr_for_device(struct rk_rga_task_exec *exec,
-					 struct device *dev)
+void rk_rga_run_sync_userptr_for_device(struct rk_rga_run *run,
+					struct device *dev)
 {
-	for (u32 i = 0; i < exec->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &exec->mappings[i];
+	for (u32 i = 0; i < run->mapping_count; i++) {
+		struct rk_rga_job_mapping *mapping = &run->mappings[i];
 
 		if (mapping->userptr && mapping->dev == dev && mapping->sgt)
 			rk_rga_sync_userptr_sgt(dev, mapping->sgt,
@@ -360,11 +359,10 @@ rk_rga_task_exec_sync_userptr_for_device(struct rk_rga_task_exec *exec,
 	}
 }
 
-void rk_rga_task_exec_sync_userptr_for_cpu(
-	struct rk_rga_task_exec *exec, struct device *dev)
+void rk_rga_run_sync_userptr_for_cpu(struct rk_rga_run *run, struct device *dev)
 {
-	for (u32 i = 0; i < exec->mapping_count; i++) {
-		struct rk_rga_job_mapping *mapping = &exec->mappings[i];
+	for (u32 i = 0; i < run->mapping_count; i++) {
+		struct rk_rga_job_mapping *mapping = &run->mappings[i];
 
 		if (mapping->userptr && mapping->dev == dev && mapping->sgt)
 			rk_rga_sync_userptr_sgt(mapping->dev, mapping->sgt,

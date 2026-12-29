@@ -3,29 +3,30 @@
 #include <kunit/visibility.h>
 #include "rga2_regs.h"
 
-VISIBLE_IF_KUNIT bool rk_rga_job_release_exec_storage(struct rk_rga_job *job)
+VISIBLE_IF_KUNIT bool rk_rga_job_release_runs(struct rk_rga_job *job)
 {
-	struct rk_rga_task_exec *exec, *tmp;
+	struct rk_rga_run *run, *tmp;
 
-	list_for_each_entry(exec, &job->executions, job_link) {
-		if (WARN_ON_ONCE(refcount_read(&exec->refs) != 1 || exec->hw ||
-				 exec->mappings || exec->mapping_count ||
-				 exec->rga2_mmu || exec->cmd_vaddr ||
-				 exec->cmd_hw || exec->cmd_dev ||
-				 exec->userptr_device_owned || exec->power_owned ||
-				 (exec->state != RK_RGA_TASK_EXEC_UNINSTALLED &&
-				  exec->state != RK_RGA_TASK_EXEC_RETIRED)))
+	list_for_each_entry(run, &job->runs, job_link) {
+		if (WARN_ON_ONCE(refcount_read(&run->refs) != 1 || run->hw ||
+				 run->mappings || run->mapping_count ||
+				 run->rga2_mmu || run->cmd_vaddr ||
+				 run->cmd_hw || run->cmd_dev ||
+				 run->userptr_device_owned ||
+				 run->power_owned ||
+				 (run->state != RK_RGA_RUN_UNINSTALLED &&
+				  run->state != RK_RGA_RUN_RETIRED)))
 			return false;
 	}
-	WRITE_ONCE(job->current_exec, NULL);
-	list_for_each_entry_safe(exec, tmp, &job->executions, job_link) {
-		list_del_init(&exec->job_link);
-		if (WARN_ON_ONCE(!refcount_dec_and_test(&exec->refs)))
+	WRITE_ONCE(job->run, NULL);
+	list_for_each_entry_safe(run, tmp, &job->runs, job_link) {
+		list_del_init(&run->job_link);
+		if (WARN_ON_ONCE(!refcount_dec_and_test(&run->refs)))
 			return false;
-		kfree(exec->plan);
-		exec->plan = NULL;
-		if (exec != &job->exec_storage)
-			kfree(exec);
+		kfree(run->plan);
+		run->plan = NULL;
+		if (run != &job->first_run)
+			kfree(run);
 	}
 
 	return true;
@@ -48,7 +49,7 @@ VISIBLE_IF_KUNIT void rk_rga_job_free(struct rk_rga_job *job)
 	kfree(job->acquires.waiters);
 	kfree(job->gauss_coeffs);
 	kfree(job->tasks);
-	if (WARN_ON_ONCE(!rk_rga_job_release_exec_storage(job)))
+	if (WARN_ON_ONCE(!rk_rga_job_release_runs(job)))
 		return;
 	kfree(job);
 }
@@ -177,7 +178,7 @@ VISIBLE_IF_KUNIT void rk_rga_job_init(struct rk_rga_job *job)
 {
 	INIT_LIST_HEAD(&job->node);
 	INIT_LIST_HEAD(&job->session_node);
-	rk_rga_job_init_first_exec(job);
+	rk_rga_job_init_first_run(job);
 	INIT_WORK(&job->acquires.work, rk_rga_job_acquire_work);
 	job->acquires.job = job;
 	refcount_set(&job->refs, 1);
@@ -362,15 +363,15 @@ err_free_job:
 void rk_rga_job_complete(struct rk_rga_job *job, int result)
 {
 	struct rk_rga_service *rga = job->rga;
-	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	struct rk_rga_run *run = rk_rga_job_run(job);
 	struct rk_rga_hw *hw = rk_rga_job_hw(job);
 
 	rk_rga_job_record_hw_stats(job);
 	WRITE_ONCE(job->result, result);
 	/* Publish the result before waking synchronous waiters. */
 	smp_store_release(&job->done, true);
-	if (exec)
-		exec->hw = NULL;
+	if (run)
+		run->hw = NULL;
 	rk_rga_fence_signal(job->release_fence, result);
 	wake_up_all(&job->wait);
 	if (rga)
@@ -386,21 +387,21 @@ void rk_rga_job_complete_queued(struct rk_rga_job *job, int result)
 	rk_rga_job_put(job);
 }
 
-int rk_rga_job_replace_exec(struct rk_rga_job *job, u32 task_index)
+int rk_rga_job_replace_run(struct rk_rga_job *job, u32 task_index)
 {
-	struct rk_rga_task_exec *old = READ_ONCE(job->current_exec);
-	struct rk_rga_task_exec *successor;
+	struct rk_rga_run *old = READ_ONCE(job->run);
+	struct rk_rga_run *successor;
 
-	if (!old || old->state != RK_RGA_TASK_EXEC_RETIRED)
+	if (!old || old->state != RK_RGA_RUN_RETIRED)
 		return -EUCLEAN;
-	successor = rk_rga_task_exec_alloc_successor(job, task_index);
+	successor = rk_rga_run_alloc(job, task_index);
 	if (!successor)
 		return -ENOMEM;
 	/*
 	 * A timeout, fault event or threaded IRQ can still hold the retired
-	 * execution, so it stays on the job's list until the job is released.
+	 * run, so it stays on the job's list until the job is released.
 	 */
-	WRITE_ONCE(job->current_exec, successor);
+	WRITE_ONCE(job->run, successor);
 
 	return 0;
 }
@@ -414,7 +415,7 @@ int rk_rga_job_advance_task(struct rk_rga_job *job, int result)
 	if (job->current_task + 1 >= job->task_count)
 		return 0;
 
-	ret = rk_rga_job_replace_exec(job, job->current_task + 1);
+	ret = rk_rga_job_replace_run(job, job->current_task + 1);
 	if (ret)
 		return ret;
 	job->current_task++;
@@ -424,13 +425,13 @@ int rk_rga_job_advance_task(struct rk_rga_job *job, int result)
 
 void rk_rga_job_release_hw(struct rk_rga_job *job)
 {
-	struct rk_rga_task_exec *exec = READ_ONCE(job->current_exec);
+	struct rk_rga_run *run = READ_ONCE(job->run);
 	struct rk_rga_hw *hw = rk_rga_job_hw(job);
 
 	if (!hw)
 		return;
 
-	exec->hw = NULL;
+	run->hw = NULL;
 	rk_rga_hw_put(hw);
 }
 
