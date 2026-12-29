@@ -512,29 +512,6 @@ static void rk_rga_kunit_run_tasks(void *data)
 	}
 }
 
-/* A job that is its own owner, and tasks that go from core to core. */
-static struct rk_rga_job *
-rk_rga_kunit_owned_job(struct kunit *test, struct rk_rga_session *session)
-{
-	struct rk_rga_job *job = kzalloc_obj(*job, GFP_KERNEL);
-
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_rga_job_init(job);
-	job->reqs = kcalloc(RK_RGA_KUNIT_TASKS, sizeof(*job->reqs), GFP_KERNEL);
-	job->tasks = kcalloc(RK_RGA_KUNIT_TASKS, sizeof(*job->tasks),
-			     GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job->reqs);
-	KUNIT_ASSERT_NOT_NULL(test, job->tasks);
-	job->task_count = RK_RGA_KUNIT_TASKS;
-	for (u32 i = 0; i < job->task_count; i++) {
-		job->tasks[i].req = &job->reqs[i];
-		job->tasks[i].core_mask = BIT(i % 2);
-	}
-	KUNIT_ASSERT_EQ(test, rk_rga_session_track_job(session, job), 0);
-
-	return job;
-}
-
 /*
  * A session closes while its job goes from task to task.  In between, the job is
  * in no slot and no queue, and close must not miss it: when it returns, the job
@@ -570,7 +547,7 @@ static void rk_rga_close_races_tasks_kunit(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, session);
 		rk_rga_session_init(session, cores->hw[0]->rga);
 		rk_rga_session_link(session);
-		job = rk_rga_kunit_owned_job(test, session);
+		job = rk_rga_kunit_owned_job(test, session, RK_RGA_KUNIT_TASKS);
 		cores->job = job;
 		rk_rga_kunit_go(engines);
 		KUNIT_ASSERT_EQ(test, rk_rga_sched_queue(job), 0);

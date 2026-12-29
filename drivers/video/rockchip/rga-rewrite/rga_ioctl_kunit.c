@@ -199,7 +199,7 @@ static void rk_rga_request_config_handles_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, idr_find(&session.requests, 7), NULL);
 	KUNIT_EXPECT_EQ(test, job->task_count, 1U);
 	KUNIT_EXPECT_EQ(test, job->sync_mode, (u32)RGA_BLIT_ASYNC);
-	KUNIT_EXPECT_EQ(test, job->acquires.count, 0U);
+	KUNIT_EXPECT_EQ(test, job->acquire.count, 0U);
 	KUNIT_EXPECT_EQ(test, job->import_count, 2U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 2);

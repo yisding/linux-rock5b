@@ -138,7 +138,6 @@ static void rk_rga_release_queued_job_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&job->node));
 	KUNIT_EXPECT_TRUE(test, job->done);
 	KUNIT_EXPECT_EQ(test, job->result, -EFAULT);
-	KUNIT_EXPECT_PTR_EQ(test, job->session, NULL);
 	KUNIT_EXPECT_TRUE(test, list_empty(&job->session_node));
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
@@ -206,57 +205,10 @@ static void rk_rga_request_gauss_kunit(struct kunit *test)
 				  42, dst_import);
 }
 
-static void rk_rga_job_free_release_fence_kunit(struct kunit *test)
-{
-	struct rk_rga_job *job;
-	struct dma_fence *fence;
-
-	job = kzalloc_obj(*job, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_rga_job_init(job);
-
-	fence = rk_rga_kunit_alloc_fence(test);
-	if (!fence) {
-		kfree(job);
-		KUNIT_FAIL(test, "failed to allocate dma fence");
-		return;
-	}
-
-	dma_fence_get(fence);
-	job->release_fence = fence;
-
-	rk_rga_job_free(job);
-
-	KUNIT_EXPECT_EQ(test, dma_fence_get_status(fence),
-			RK_RGA_RELEASE_FENCE_ABORT_ERR);
-	kunit_release_action(test, rk_rga_kunit_fence_put, fence);
-
-	job = kzalloc_obj(*job, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	rk_rga_job_init(job);
-
-	fence = rk_rga_kunit_alloc_fence(test);
-	if (!fence) {
-		kfree(job);
-		KUNIT_FAIL(test, "failed to allocate dma fence");
-		return;
-	}
-
-	rk_rga_fence_signal(fence, 0);
-	dma_fence_get(fence);
-	job->release_fence = fence;
-
-	rk_rga_job_free(job);
-
-	KUNIT_EXPECT_EQ(test, dma_fence_get_status(fence), 1);
-	kunit_release_action(test, rk_rga_kunit_fence_put, fence);
-}
-
 static struct kunit_case rk_rga_job_test_cases[] = {
 	KUNIT_CASE(rk_rga_release_pending_acquire_job_kunit),
 	KUNIT_CASE(rk_rga_release_queued_job_kunit),
 	KUNIT_CASE(rk_rga_request_gauss_kunit),
-	KUNIT_CASE(rk_rga_job_free_release_fence_kunit),
 	{ }
 };
 

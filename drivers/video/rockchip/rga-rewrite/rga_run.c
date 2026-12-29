@@ -79,21 +79,6 @@ static void rk_rga_run_note_hw_time(struct rk_rga_hw *hw, struct rk_rga_job *job
 	rk_rga_atomic64_max(&stats->hw_max_core_ns[hw->index], elapsed);
 }
 
-void rk_rga_job_record_hw_stats(struct rk_rga_job *job)
-{
-	struct rk_rga_service *rga = job->rga;
-	u64 elapsed = job->total_hw_elapsed_ns;
-
-	if (!elapsed)
-		return;
-
-	if (rga) {
-		atomic64_add(elapsed, &rga->stats.hw_total_ns);
-		rk_rga_atomic64_max(&rga->stats.hw_max_ns, elapsed);
-	}
-	job->total_hw_elapsed_ns = 0;
-}
-
 static void rk_rga_run_free_cmd(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
 	if (!run->cmd)

@@ -2,9 +2,12 @@
 /*
  * Fences: the one a job signals when it is done, and those it waits for.
  *
- * An acquire fence can signal in any context, so its callback only counts down.
- * Whoever takes the last count, a callback or an abort, schedules a work item,
- * and that alone passes the job to a core or fails it.
+ * A job waits for one acquire fence at a time, with one callback that moves along
+ * the list.  A fence can signal in any context, so the callback only schedules a
+ * work item.  That goes on to the next fence, or hands the job back.
+ *
+ * session->job_lock is held around the callback being added and removed, and so
+ * around the lock of a fence.  The callback runs under that lock and takes none.
  */
 
 #include "rga_drv.h"
@@ -33,13 +36,13 @@ VISIBLE_IF_KUNIT const struct dma_fence_ops rk_rga_fence_ops = {
 	.release = rk_rga_fence_release,
 };
 
-static struct dma_fence *rk_rga_fence_alloc(struct rk_rga_service *rga)
+struct dma_fence *rk_rga_fence_create(struct rk_rga_service *rga)
 {
 	struct dma_fence *fence;
 
 	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
 	if (!fence)
-		return ERR_PTR(-ENOMEM);
+		return NULL;
 
 	/*
 	 * Jobs can complete on any core in any order, so a shared timeline
@@ -137,127 +140,70 @@ int rk_rga_job_get_fence_fd(struct rk_rga_job *job, int fd,
 	if (!fence)
 		return -EINVAL;
 
-	job->acquires.fences[job->acquires.count++] = fence;
+	job->acquire.fences[job->acquire.count++] = fence;
 	fds[(*fd_count)++] = (struct rk_rga_acquire_fd) { fd, kernel_close };
 
 	return 0;
 }
 
-/*
- * Cancel any still-pending acquire callbacks. Returns true when this cancel
- * drove pending_acquire_count to zero, i.e. it (not a racing callback) is the
- * party responsible for queuing the acquire work. Only the caller whose own
- * decrement crosses zero may queue, so the zero-crossing right is held by
- * exactly one of the callback path and the cancel path.
- */
-bool rk_rga_job_cancel_acquire_callbacks(struct rk_rga_job *job)
+/* As dma_fence_get_status(), of them all: 0 as long as one can still fail. */
+int rk_rga_acquire_status(const struct rk_rga_acquire *aq)
 {
-	bool crossed = false;
+	int all = 1;
 
-	if (!job->acquires.waiters)
-		return false;
-
-	for (u32 i = 0; i < job->acquires.count; i++) {
-		struct rk_rga_fence_waiter *waiter = &job->acquires.waiters[i];
-		struct rk_rga_acquire_set *owner;
-
-		if (!READ_ONCE(waiter->set))
-			continue;
-
-		dma_fence_remove_callback(job->acquires.fences[i],
-					  &waiter->cb);
-		/* Removal and callback claim the waiter exactly once. */
-		owner = xchg(&waiter->set, NULL);
-		if (owner &&
-		    atomic_dec_and_test(&owner->pending_count))
-			crossed = true;
-	}
-
-	return crossed;
-}
-
-int rk_rga_job_acquire_status(struct rk_rga_job *job, bool *pending)
-{
-	for (u32 i = 0; i < job->acquires.count; i++) {
-		int status = dma_fence_get_status(job->acquires.fences[i]);
+	for (u32 i = 0; i < aq->count; i++) {
+		int status = dma_fence_get_status(aq->fences[i]);
 
 		if (status < 0)
 			return status;
 		if (!status)
-			*pending = true;
+			all = 0;
 	}
 
-	return 0;
+	return all;
 }
 
-static void rk_rga_job_set_acquire_result(struct rk_rga_job *job, int result)
+static void rk_rga_acquire_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
-	if (result < 0 && !READ_ONCE(job->acquires.result))
-		WRITE_ONCE(job->acquires.result, result);
+	struct rk_rga_acquire *aq = container_of(cb, struct rk_rga_acquire, cb);
+
+	queue_work(system_highpri_wq, &aq->work);
 }
 
-static void rk_rga_job_set_waiting_acquire(struct rk_rga_job *job,
-					   bool waiting)
+/* Go on to the next fence that has not signalled.  False: there is none. */
+static bool rk_rga_acquire_arm_locked(struct rk_rga_acquire *aq)
 {
-	struct rk_rga_session *session = READ_ONCE(job->session);
-	unsigned long flags;
+	for (; aq->next < aq->count; aq->next++) {
+		struct dma_fence *fence = aq->fences[aq->next];
+		int status;
 
-	if (!session) {
-		WRITE_ONCE(job->acquires.waiting, waiting);
-		return;
+		if (!dma_fence_add_callback(fence, &aq->cb, rk_rga_acquire_cb))
+			return true;
+
+		/* Even a job that will fail waits for the others, too. */
+		status = dma_fence_get_status(fence);
+		if (status < 0 && !aq->error)
+			aq->error = status;
 	}
 
-	spin_lock_irqsave(&session->job_lock, flags);
-	if (job->session == session)
-		job->acquires.waiting = waiting;
-	spin_unlock_irqrestore(&session->job_lock, flags);
+	return false;
 }
 
-static void rk_rga_job_abort_acquire_state(struct rk_rga_job *job,
-					   int result)
+void rk_rga_acquire_work(struct work_struct *work)
 {
-	struct rk_rga_session *session = READ_ONCE(job->session);
-	unsigned long flags;
+	struct rk_rga_job *job =
+		container_of(work, struct rk_rga_job, acquire.work);
+	struct rk_rga_acquire *aq = &job->acquire;
 
-	if (!session) {
-		if (READ_ONCE(job->acquires.waiting)) {
-			rk_rga_job_set_acquire_result(job, result);
-			WRITE_ONCE(job->acquires.waiting, false);
-		}
-		return;
+	scoped_guard(spinlock_irqsave, &job->session->job_lock) {
+		if (aq->waiting)
+			aq->waiting = rk_rga_acquire_arm_locked(aq);
+		/* The next work can end @job as soon as we drop the lock. */
+		if (aq->waiting)
+			return;
 	}
 
-	spin_lock_irqsave(&session->job_lock, flags);
-	if (job->session == session && job->acquires.waiting) {
-		rk_rga_job_set_acquire_result(job, result);
-		job->acquires.waiting = false;
-	}
-	spin_unlock_irqrestore(&session->job_lock, flags);
-}
-
-static void rk_rga_job_queue_acquire_work(struct rk_rga_job *job)
-{
-	if (atomic_cmpxchg(&job->acquires.work_queued, 0, 1) == 0)
-		queue_work(system_highpri_wq, &job->acquires.work);
-}
-
-static bool rk_rga_job_is_pending_acquire(struct rk_rga_job *job)
-{
-	return job->acquires.waiting;
-}
-
-VISIBLE_IF_KUNIT void rk_rga_job_abort_pending_acquire(struct rk_rga_job *job,
-						       int result)
-{
-	rk_rga_job_abort_acquire_state(job, result);
-	/*
-	 * Queue only if this cancel is the decrement that reached zero. Reading
-	 * the count instead would let a concurrent callback's decrement be
-	 * observed here, so both parties would call into the job after the
-	 * acquire work had already run and dropped the last reference.
-	 */
-	if (rk_rga_job_cancel_acquire_callbacks(job))
-		rk_rga_job_queue_acquire_work(job);
+	rk_rga_job_acquired(job, aq->error);
 }
 
 /* Every remaining task needs a core once its predecessor is done. */
@@ -272,175 +218,57 @@ VISIBLE_IF_KUNIT bool rk_rga_job_can_finish_on(const struct rk_rga_job *job,
 	return true;
 }
 
-/* Fail the acquire-blocked jobs that @available_core_mask cannot finish. */
-void rk_rga_session_abort_pending_acquire_jobs(struct rk_rga_session *session,
-					       u32 available_core_mask,
-					       int result)
+/* @job shall not wait any longer if the cores in @core_mask cannot finish it. */
+static void rk_rga_job_cancel_wait_locked(struct rk_rga_job *job, u32 core_mask,
+					  int result)
 {
-	for (;;) {
-		struct rk_rga_job *job = NULL;
-		struct rk_rga_job *pos;
-		unsigned long flags;
+	struct rk_rga_acquire *aq = &job->acquire;
 
-		spin_lock_irqsave(&session->job_lock, flags);
-		list_for_each_entry(pos, &session->jobs, session_node) {
-			if (!rk_rga_job_is_pending_acquire(pos) ||
-			    rk_rga_job_can_finish_on(pos, available_core_mask))
-				continue;
-			rk_rga_job_set_acquire_result(pos, result);
-			pos->acquires.waiting = false;
-			rk_rga_job_get(pos);
-			job = pos;
-			break;
-		}
-		spin_unlock_irqrestore(&session->job_lock, flags);
+	lockdep_assert_held(&job->session->job_lock);
 
-		if (!job)
-			return;
+	if (!aq->waiting || rk_rga_job_can_finish_on(job, core_mask))
+		return;
 
-		rk_rga_job_abort_pending_acquire(job, result);
-		rk_rga_job_put(job);
-	}
+	aq->waiting = false;
+	if (!aq->error)
+		aq->error = result;
+	/* If the callback is not there any more, it has scheduled the work. */
+	if (dma_fence_remove_callback(aq->fences[aq->next], &aq->cb))
+		queue_work(system_highpri_wq, &aq->work);
 }
 
-VISIBLE_IF_KUNIT void rk_rga_job_acquire_cb(struct dma_fence *fence,
-					    struct dma_fence_cb *cb)
+void rk_rga_session_cancel_waits(struct rk_rga_session *session, u32 core_mask,
+				 int result)
 {
-	struct rk_rga_fence_waiter *waiter =
-		container_of(cb, struct rk_rga_fence_waiter, cb);
-	struct rk_rga_acquire_set *set = xchg(&waiter->set, NULL);
 	struct rk_rga_job *job;
-	int status;
 
-	if (!set)
-		return;
-	job = READ_ONCE(set->job);
-	if (WARN_ON_ONCE(!job))
-		return;
-
-	status = dma_fence_get_status_locked(fence);
-	if (status < 0)
-		rk_rga_job_set_acquire_result(job, status);
-
-	if (atomic_dec_and_test(&set->pending_count))
-		rk_rga_job_queue_acquire_work(job);
-}
-
-VISIBLE_IF_KUNIT void
-rk_rga_job_publish_armed_acquire_callbacks(struct rk_rga_job *job)
-{
-	/*
-	 * The initial count is an arming sentinel: callbacks may run while later
-	 * entries are initialized, but none can reach zero before every waiter is
-	 * either registered or retired. Publish waiting_acquire only after that
-	 * point, so abort paths never remove an uninitialized callback. Dropping
-	 * the sentinel then gives exactly one callback, abort, or this path the
-	 * zero-crossing right to queue acquire_work.
-	 */
-	rk_rga_job_set_waiting_acquire(job, true);
-	if (atomic_dec_and_test(&job->acquires.pending_count))
-		rk_rga_job_queue_acquire_work(job);
-}
-
-VISIBLE_IF_KUNIT int rk_rga_job_arm_acquire_callbacks(struct rk_rga_job *job)
-{
-	struct rk_rga_fence_waiter *waiters;
-	int ret;
-
-	waiters = kcalloc(job->acquires.count, sizeof(*waiters),
-			 GFP_KERNEL);
-	if (!waiters)
-		return -ENOMEM;
-
-	job->acquires.waiters = waiters;
-	atomic_set(&job->acquires.pending_count, 1);
-	atomic_set(&job->acquires.work_queued, 0);
-	WRITE_ONCE(job->acquires.result, 0);
-
-	for (u32 i = 0; i < job->acquires.count; i++) {
-		struct dma_fence *fence = job->acquires.fences[i];
-		int status;
-
-		status = dma_fence_get_status(fence);
-		if (status < 0) {
-			rk_rga_job_set_acquire_result(job, status);
-			continue;
-		}
-		if (status > 0)
-			continue;
-
-		atomic_inc(&job->acquires.pending_count);
-		waiters[i].set = &job->acquires;
-		ret = dma_fence_add_callback(fence, &waiters[i].cb,
-					     rk_rga_job_acquire_cb);
-		if (ret == -ENOENT) {
-			WRITE_ONCE(waiters[i].set, NULL);
-			status = dma_fence_get_status(fence);
-			if (status < 0)
-				rk_rga_job_set_acquire_result(job, status);
-			if (atomic_dec_and_test(&job->acquires.pending_count))
-				rk_rga_job_queue_acquire_work(job);
-		} else if (ret) {
-			WRITE_ONCE(waiters[i].set, NULL);
-			rk_rga_job_set_acquire_result(job, ret);
-			if (atomic_dec_and_test(&job->acquires.pending_count))
-				rk_rga_job_queue_acquire_work(job);
-		}
-	}
-
-	rk_rga_job_publish_armed_acquire_callbacks(job);
-
-	return 0;
-}
-
-int rk_rga_job_prepare_release_fence(struct rk_rga_job *job)
-{
-	struct dma_fence *fence;
-
-	if (job->sync_mode != RGA_BLIT_ASYNC)
-		return 0;
-
-	fence = rk_rga_fence_alloc(job->rga);
-	if (IS_ERR(fence))
-		return PTR_ERR(fence);
-
-	job->release_fence = fence;
-
-	return 0;
-}
-
-void rk_rga_job_acquire_work(struct work_struct *work)
-{
-	struct rk_rga_acquire_set *set =
-		container_of(work, struct rk_rga_acquire_set, work);
-	struct rk_rga_job *job = READ_ONCE(set->job);
-	int ret;
-
-	/* From here on nobody can abort the wait any more. */
-	rk_rga_job_set_waiting_acquire(job, false);
-	ret = READ_ONCE(set->result);
-	if (ret)
-		rk_rga_job_complete(job, ret);
-	else
-		rk_rga_sched_queue(job);
+	guard(spinlock_irqsave)(&session->job_lock);
+	list_for_each_entry(job, &session->jobs, session_node)
+		rk_rga_job_cancel_wait_locked(job, core_mask, result);
 }
 
 /*
- * Like rk_rga_sched_queue(), this takes the caller's reference, and a failure
- * completes the job.  The caller needs another one: the job may be complete
- * before the last look at it.
+ * Wait for the fences of @job, and pass it on to rk_rga_job_acquired().  This
+ * takes the caller's reference.  He needs another one, because the job can be
+ * complete before this returns.
  */
-int rk_rga_job_queue_after_acquires(struct rk_rga_job *job)
+void rk_rga_acquire_start(struct rk_rga_job *job)
 {
-	int ret;
+	spinlock_t *job_lock = &job->session->job_lock;
+	struct rk_rga_acquire *aq = &job->acquire;
+	u32 core_mask;
 
-	ret = rk_rga_job_arm_acquire_callbacks(job);
-	if (ret) {
-		rk_rga_job_complete(job, ret);
-		return ret;
+	scoped_guard(spinlock_irqsave, job_lock) {
+		aq->waiting = rk_rga_acquire_arm_locked(aq);
+		if (!aq->waiting)
+			queue_work(system_highpri_wq, &aq->work);
 	}
-	if (!rk_rga_job_can_finish_on(job, rk_rga_available_core_mask(job->rga)))
-		rk_rga_job_abort_pending_acquire(job, -ENODEV);
 
-	return 0;
+	/*
+	 * A core that goes away cancels the waits that it finds.  This one may
+	 * have come too late for that, so see which cores are left.
+	 */
+	core_mask = rk_rga_available_core_mask(job->rga);
+	scoped_guard(spinlock_irqsave, job_lock)
+		rk_rga_job_cancel_wait_locked(job, core_mask, -ENODEV);
 }

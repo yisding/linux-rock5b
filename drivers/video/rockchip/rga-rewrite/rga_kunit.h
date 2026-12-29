@@ -25,11 +25,6 @@ struct rk_rga_kunit_sync_cleanup {
 	struct rk_rga_hw *hw;
 };
 
-enum rk_rga_kunit_race_op {
-	RK_RGA_KUNIT_RACE_SIGNAL,
-	RK_RGA_KUNIT_RACE_ABORT,
-};
-
 /* What hw->engine points to in a core of rk_rga_kunit_fake_hw(). */
 struct rk_rga_kunit_engine {
 	struct rk_rga_engine ops;
@@ -54,14 +49,6 @@ struct rk_rga_kunit_racer {
 	void *data;
 	atomic_t round;		/* the one that may begin */
 	atomic_t ended;		/* the last one that is over */
-};
-
-struct rk_rga_kunit_race_thread {
-	struct completion *start;
-	struct completion done;
-	struct rk_rga_job *job;
-	struct dma_fence *fence;
-	enum rk_rga_kunit_race_op op;
 };
 
 int rk_rga_kunit_task_engines(struct rk_rga_job *job, u32 task_index,
@@ -119,6 +106,9 @@ struct rk_rga_job *rk_rga_kunit_fenced_job(struct kunit *test);
 struct rk_rga_job *
 rk_rga_kunit_startable_job(struct kunit *test, struct rk_rga_session *session,
 			   u32 count, u32 core_mask);
+struct rk_rga_job *
+rk_rga_kunit_owned_job(struct kunit *test, struct rk_rga_session *session,
+		       u32 count);
 void rk_rga_kunit_interrupt(struct kunit *test, struct rk_rga_hw *hw);
 void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job);
 void rk_rga_kunit_park(struct rk_rga_hw *hw, struct rk_rga_job *job);
@@ -139,7 +129,6 @@ void rk_rga_kunit_drop_imports(struct kunit *test,
 			       u32 dst_handle, struct rk_rga_import *dst);
 bool rk_rga_kunit_wait_refs(refcount_t *refs, unsigned int want);
 struct rk_rga_import *rk_rga_kunit_import(struct kunit *test);
-int rk_rga_kunit_race_thread(void *data);
 struct rk_rga_kunit_racer *
 rk_rga_kunit_racer(struct kunit *test, void (*run)(void *data), void *data);
 void rk_rga_kunit_go(struct rk_rga_kunit_racer *racer);

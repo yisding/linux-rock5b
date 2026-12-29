@@ -591,6 +591,32 @@ rk_rga_kunit_startable_job(struct kunit *test, struct rk_rga_session *session,
 	return job;
 }
 
+/*
+ * A job of @count tasks, which go from core 0 to core 1 and back.  Its last
+ * reference frees it.
+ */
+struct rk_rga_job *
+rk_rga_kunit_owned_job(struct kunit *test, struct rk_rga_session *session,
+		       u32 count)
+{
+	struct rk_rga_job *job = kzalloc_obj(*job, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	rk_rga_job_init(job);
+	job->reqs = kcalloc(count, sizeof(*job->reqs), GFP_KERNEL);
+	job->tasks = kcalloc(count, sizeof(*job->tasks), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job->reqs);
+	KUNIT_ASSERT_NOT_NULL(test, job->tasks);
+	job->task_count = count;
+	for (u32 i = 0; i < count; i++) {
+		job->tasks[i].req = &job->reqs[i];
+		job->tasks[i].core_mask = BIT(i % 2);
+	}
+	KUNIT_ASSERT_EQ(test, rk_rga_session_track_job(session, job), 0);
+
+	return job;
+}
+
 /* The engine of @hw is done with its task. */
 void rk_rga_kunit_interrupt(struct kunit *test, struct rk_rga_hw *hw)
 {
@@ -600,13 +626,14 @@ void rk_rga_kunit_interrupt(struct kunit *test, struct rk_rga_hw *hw)
 }
 
 /*
- * Submit @job without a session to the one of the core's service.  The caller
- * keeps the reference he created it with.
+ * Submit @job, unless it is already, to its session or to that of the core's
+ * service.  The caller keeps the reference it was created with.
  */
 void rk_rga_kunit_track(struct rk_rga_hw *hw, struct rk_rga_job *job)
 {
-	if (!job->session)
-		WARN_ON(rk_rga_session_track_job(rk_rga_kunit_session(hw), job));
+	if (list_empty(&job->session_node))
+		WARN_ON(rk_rga_session_track_job(job->session ?:
+						 rk_rga_kunit_session(hw), job));
 }
 
 /* Queue @job on a core that is not in the list. */
@@ -774,31 +801,6 @@ struct rk_rga_import *rk_rga_kunit_import(struct kunit *test)
 	import->userptr_extents[0].length = 1;
 	import->userptr_extent_count = 1;
 	return import;
-}
-
-int rk_rga_kunit_race_thread(void *data)
-{
-	struct rk_rga_kunit_race_thread *thread = data;
-
-	wait_for_completion(thread->start);
-	if (!kthread_should_stop()) {
-		if (thread->op == RK_RGA_KUNIT_RACE_SIGNAL)
-			rk_rga_fence_signal(thread->fence, 0);
-		else
-			rk_rga_job_abort_pending_acquire(thread->job,
-							 -ECANCELED);
-	}
-	complete(&thread->done);
-
-	/* The test always calls kthread_stop(), so stay until it does. */
-	set_current_state(TASK_INTERRUPTIBLE);
-	while (!kthread_should_stop()) {
-		schedule();
-		set_current_state(TASK_INTERRUPTIBLE);
-	}
-	__set_current_state(TASK_RUNNING);
-
-	return 0;
 }
 
 static int rk_rga_kunit_racer_thread(void *data)

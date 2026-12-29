@@ -16,21 +16,12 @@
 #include <kunit/visibility.h>
 #include "rga2_regs.h"
 
-VISIBLE_IF_KUNIT void rk_rga_job_free(struct rk_rga_job *job)
+static void rk_rga_job_free(struct rk_rga_job *job)
 {
-	if (!job)
-		return;
-
-	if (job->release_fence) {
-		rk_rga_fence_signal(job->release_fence,
-				    RK_RGA_RELEASE_FENCE_ABORT_ERR);
-		dma_fence_put(job->release_fence);
-	}
-	rk_rga_job_cancel_acquire_callbacks(job);
+	dma_fence_put(job->release_fence);
 	kfree(job->tasks);
 	rk_rga_put_import_array(job->imports, job->import_count);
-	rk_rga_put_fence_array(job->acquires.fences, job->acquires.count);
-	kfree(job->acquires.waiters);
+	rk_rga_put_fence_array(job->acquire.fences, job->acquire.count);
 	kfree(job->reqs);
 	kfree(job);
 }
@@ -67,35 +58,13 @@ VISIBLE_IF_KUNIT int rk_rga_session_track_job(struct rk_rga_session *session,
 	return 0;
 }
 
-static void rk_rga_job_unlink_session(struct rk_rga_job *job)
-{
-	struct rk_rga_session *session = job->session;
-
-	if (!session)
-		return;
-
-	guard(spinlock_irqsave)(&session->job_lock);
-	list_del_init(&job->session_node);
-	job->session = NULL;
-	/*
-	 * Wake under job_lock.  rk_rga_release() frees the session as soon as
-	 * rk_rga_session_jobs_empty() observes the empty list, and wait_event()
-	 * evaluates that predicate before it ever touches job_wait, so a wake
-	 * issued after the unlock can land on freed memory.
-	 */
-	wake_up_all(&session->job_wait);
-}
-
 VISIBLE_IF_KUNIT void rk_rga_job_init(struct rk_rga_job *job)
 {
 	INIT_LIST_HEAD(&job->node);
 	INIT_LIST_HEAD(&job->session_node);
-	INIT_WORK(&job->acquires.work, rk_rga_job_acquire_work);
-	job->acquires.job = job;
+	INIT_WORK(&job->acquire.work, rk_rga_acquire_work);
 	refcount_set(&job->refs, 1);
 	init_waitqueue_head(&job->wait);
-	atomic_set(&job->acquires.pending_count, 0);
-	atomic_set(&job->acquires.work_queued, 0);
 }
 
 static u8 rk_rga_job_priority_from_reqs(const struct rga_req *reqs, u32 count)
@@ -126,11 +95,10 @@ static int rk_rga_job_prepare_locked(struct rk_rga_session *session,
 
 	job->imports = kcalloc(job->task_count * RK_RGA_IMAGES * RK_RGA_PLANES,
 			       sizeof(*job->imports), GFP_KERNEL);
-	job->acquires.fences = kcalloc(job->task_count + 1,
-				       sizeof(*job->acquires.fences),
-				       GFP_KERNEL);
+	job->acquire.fences = kcalloc(job->task_count + 1,
+				      sizeof(*job->acquire.fences), GFP_KERNEL);
 	fds = kcalloc(job->task_count + 1, sizeof(*fds), GFP_KERNEL);
-	if (!job->imports || !job->acquires.fences || !fds)
+	if (!job->imports || !job->acquire.fences || !fds)
 		goto out_close_fds;
 
 	/*
@@ -214,7 +182,6 @@ rk_rga_job_create(struct rk_rga_session *session,
 		return ERR_PTR(-ENOMEM);
 	}
 	rk_rga_job_init(job);
-	job->rga = session->rga;
 	job->reqs = reqs;
 	job->task_count = request->task_num;
 	job->sync_mode = request->sync_mode;
@@ -249,26 +216,43 @@ err_free_job:
 	return ERR_PTR(ret);
 }
 
-/*
- * Every tracked job ends here, once.  Takes the caller's reference, so @job can
- * be gone afterwards.
- */
 void rk_rga_job_complete(struct rk_rga_job *job, int result)
 {
-	struct rk_rga_service *rga = job->rga;
+	struct rk_rga_session *session = job->session;
+	struct rk_rga_stats *stats = &job->rga->stats;
 
-	rk_rga_job_record_hw_stats(job);
+	atomic64_add(job->total_hw_elapsed_ns, &stats->hw_total_ns);
+	rk_rga_atomic64_max(&stats->hw_max_ns, job->total_hw_elapsed_ns);
+	atomic_inc(&stats->completed_job_count);
+
 	WRITE_ONCE(job->result, result);
 	/* Publish the result before waking synchronous waiters. */
 	smp_store_release(&job->done, true);
 	rk_rga_fence_signal(job->release_fence, result);
 	wake_up_all(&job->wait);
-	if (rga)
-		atomic_inc(&rga->stats.completed_job_count);
+
 	rk_rga_hw_put(job->run.hw);
 	job->run.hw = NULL;
-	rk_rga_job_unlink_session(job);
+
+	scoped_guard(spinlock_irqsave, &session->job_lock) {
+		list_del_init(&job->session_node);
+		/*
+		 * Wake under job_lock.  Close frees the session as soon as it
+		 * finds the list empty, which it can without having slept, so
+		 * a wake after the unlock could land on freed memory.
+		 */
+		wake_up_all(&session->job_wait);
+	}
 	rk_rga_job_put(job);
+}
+
+/* The acquire fences of @job are through.  Takes the reference of the wait. */
+void rk_rga_job_acquired(struct rk_rga_job *job, int error)
+{
+	if (error)
+		rk_rga_job_complete(job, error);
+	else
+		rk_rga_sched_queue(job);
 }
 
 static int rk_rga_job_wait(struct rk_rga_job *job)
@@ -295,50 +279,52 @@ static int rk_rga_job_wait(struct rk_rga_job *job)
 	return READ_ONCE(job->result);
 }
 
-/* An async job's fence fd goes to @release_fd, a field of the caller's request. */
 int rk_rga_job_submit(struct rk_rga_session *session,
 		      struct rk_rga_job *job, __s32 __user *release_fd)
 {
 	struct sync_file *sync_file = NULL;
-	bool acquire_pending = false;
+	int acquired;
 	int fd = -1;
 	int ret;
-
-	atomic_inc(&job->rga->stats.prepared_job_count);
-	ret = rk_rga_job_prepare_release_fence(job);
-	if (ret)
-		return ret;
 
 	ret = rk_rga_session_track_job(session, job);
 	if (ret)
 		return ret;
+	atomic_inc(&job->rga->stats.prepared_job_count);
 
-	ret = rk_rga_job_acquire_status(job, &acquire_pending);
-	if (!ret) {
-		ret = rk_rga_job_validate_tasks(job);
-		if (ret == -EOPNOTSUPP)
-			atomic_inc(&job->rga->stats.unsupported_count);
-		/* A blocked job is refused below, by way of its fence. */
-		if (acquire_pending)
-			ret = 0;
+	if (job->sync_mode == RGA_BLIT_ASYNC) {
+		job->release_fence = rk_rga_fence_create(job->rga);
+		if (!job->release_fence) {
+			ret = -ENOMEM;
+			goto err_complete;
+		}
 	}
-	if (ret) {
-		rk_rga_job_complete(job, ret);
-		return ret;
+
+	acquired = rk_rga_acquire_status(&job->acquire);
+	if (acquired < 0) {
+		ret = acquired;
+		goto err_complete;
 	}
+	ret = rk_rga_job_validate_tasks(job);
+	if (ret == -EOPNOTSUPP)
+		atomic_inc(&job->rga->stats.unsupported_count);
+	/* A job that has to wait is refused below, by way of its fence. */
+	if (ret && acquired)
+		goto err_complete;
 
 	if (job->release_fence) {
 		fd = rk_rga_fence_create_fd(job->release_fence, &sync_file);
 		if (fd < 0) {
-			rk_rga_job_complete(job, fd);
-			return fd;
+			ret = fd;
+			goto err_complete;
 		}
 	}
 
-	if (acquire_pending)
-		ret = rk_rga_job_queue_after_acquires(job);
-	else
+	ret = 0;
+	if (acquired)
 		ret = rk_rga_sched_queue(job);
+	else
+		rk_rga_acquire_start(job);
 	if (!sync_file)
 		return ret ?: rk_rga_job_wait(job);
 
@@ -349,6 +335,11 @@ int rk_rga_job_submit(struct rk_rga_session *session,
 		rk_rga_fence_abort_fd(fd, sync_file);
 	else
 		rk_rga_fence_install_fd(fd, sync_file);
+
+	return ret;
+
+err_complete:
+	rk_rga_job_complete(job, ret);
 
 	return ret;
 }
@@ -370,24 +361,18 @@ void rk_rga_session_end_jobs(struct rk_rga_session *session)
 	scoped_guard(spinlock_irqsave, &session->job_lock)
 		WRITE_ONCE(session->closing, true);
 
-	rk_rga_session_abort_pending_acquire_jobs(session, 0, -EFAULT);
+	rk_rga_session_cancel_waits(session, 0, -EFAULT);
 	rk_rga_sched_stop_session(session, -EFAULT);
 	wait_event(session->job_wait, rk_rga_session_jobs_empty(session));
 }
 
-/*
- * A core is gone.  Fail the jobs that wait for a fence and that the cores
- * which are left could not finish; the caller deals with what was queued.
- */
 void rk_rga_jobs_abort_stranded(struct rk_rga_service *rga, int result)
 {
 	struct rk_rga_session *session;
-	u32 available_core_mask = rk_rga_available_core_mask(rga);
+	u32 core_mask = rk_rga_available_core_mask(rga);
 
 	mutex_lock(&rga->session_lock);
 	list_for_each_entry(session, &rga->sessions, service_node)
-		rk_rga_session_abort_pending_acquire_jobs(session,
-							  available_core_mask,
-							  result);
+		rk_rga_session_cancel_waits(session, core_mask, result);
 	mutex_unlock(&rga->session_lock);
 }
