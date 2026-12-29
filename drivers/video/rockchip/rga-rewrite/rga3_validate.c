@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "rga_drv.h"
+#include <kunit/visibility.h>
+#include "rga3_regs.h"
+
+VISIBLE_IF_KUNIT int rk_rga3_hw_rd_mode(u32 user_mode, u32 *hw_mode)
+{
+	if (!user_mode || user_mode == RK_RGA_RASTER_MODE) {
+		*hw_mode = 0;
+		return 0;
+	}
+	if (user_mode == RK_RGA_FBC_MODE) {
+		*hw_mode = 1;
+		return 0;
+	}
+	if (user_mode == RK_RGA_TILE_MODE) {
+		*hw_mode = 2;
+		return 0;
+	}
+
+	return -EOPNOTSUPP;
+}
+
+/*
+ * RGA3's scaler covers 1/8x..8x per axis (BSP rga_hw_config.c rga3_data
+ * max_upscale_factor / max_downscale_factor = 3); RGA2E covers 1/16x..16x.
+ * Mirror the BSP rga_check_scale() policy gate so out-of-range requests drop
+ * the RGA3 bit from the eligible type mask and fall back to an RGA2 core
+ * instead of being programmed into WIN0/WIN1 SCL_FAC.  The comparisons are
+ * strict so an exact 8x ratio stays on RGA3, matching the BSP.
+ */
+static int rk_rga3_check_scale_axis(u32 src, u32 dst)
+{
+	if (src > dst && (src >> 3) > dst)
+		return -EOPNOTSUPP;
+	if (dst > src && (src << 3) < dst)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static int rk_rga3_check_scale(const struct rga_req *task)
+{
+	int ret;
+
+	ret = rk_rga3_check_scale_axis(task->src.act_w, task->dst.act_w);
+	if (ret)
+		return ret;
+
+	return rk_rga3_check_scale_axis(task->src.act_h, task->dst.act_h);
+}
+
+VISIBLE_IF_KUNIT int rk_rga3_validate_image(const struct rga_img_info_t *img, bool write)
+{
+	u32 max_size = write ? RK_RGA3_OUTPUT_MAX_SIZE :
+			      RK_RGA3_INPUT_MAX_SIZE;
+	struct rk_rga_img_layout layout;
+	u32 width;
+	u32 height;
+	int ret;
+
+	if (!img->act_w || !img->act_h || !img->vir_w || !img->vir_h)
+		return -EINVAL;
+
+	/*
+	 * RGA3 declares a 68x2 minimum active window (BSP rga_hw_config.c
+	 * rga3_data input_range/output_range).  Report it as unsupported
+	 * rather than invalid so small windows fall back to RGA2 (min 2x2)
+	 * instead of failing the ioctl.  Only the active size needs the test:
+	 * the offsets are unsigned and only add, so the post-offset extent
+	 * cannot drop below a minimum the active size already cleared.
+	 */
+	if (img->act_w < RK_RGA3_MIN_WIDTH || img->act_h < RK_RGA3_MIN_HEIGHT)
+		return -EOPNOTSUPP;
+
+	if (check_add_overflow((u32)img->x_offset, (u32)img->act_w, &width) ||
+	    check_add_overflow((u32)img->y_offset, (u32)img->act_h, &height))
+		return -EOVERFLOW;
+
+	if (width > img->vir_w || height > img->vir_h)
+		return -EINVAL;
+	if (width > max_size || height > max_size)
+		return -EINVAL;
+	if (width > RK_RGA3_SIZE_MASK || height > RK_RGA3_SIZE_MASK)
+		return -EINVAL;
+	if (ALIGN(width, 16) > RK_RGA3_SIZE_MASK ||
+	    ALIGN(height, 16) > RK_RGA3_SIZE_MASK)
+		return -EINVAL;
+
+	ret = rk_rga_validate_virtual_row_strides(img);
+	if (ret)
+		return ret;
+
+	if (img->rd_mode && img->rd_mode != RK_RGA_RASTER_MODE)
+		return 0;
+
+	return rk_rga_raster_layout(img, 16, &layout);
+}
+
+VISIBLE_IF_KUNIT int rk_rga3_validate_tile_image(const struct rga_img_info_t *img,
+						 bool input)
+{
+	if (img->rd_mode != RK_RGA_TILE_MODE)
+		return 0;
+
+	/*
+	 * TILE8x8 stores complete 8-line blocks. The librga contract requires
+	 * active width/height and both virtual strides to be 8-aligned.
+	 */
+	if ((img->act_w | img->act_h | img->vir_w | img->vir_h) & 0x7)
+		return -EINVAL;
+
+	/*
+	 * The librga TILE8x8 contract additionally requires input-channel
+	 * width/height strides to be 16-aligned. This also contains RGA3's
+	 * 16-aligned SRC_SIZE within the tightly sized import.
+	 */
+	if (input && ((img->vir_w | img->vir_h) & 0xf))
+		return -EINVAL;
+
+	/* RGA3's non-raster encoding has no incompact TILE representation. */
+	if (rk_rga_format_is_yuv10(img->format) &&
+	    !rk_rga_img_yuv10_compact(img))
+		return -EOPNOTSUPP;
+
+	/*
+	 * The semiplanar tile contract requires a 16-byte width stride,
+	 * matching RGA3's byte_stride_align. 10-bit vir_w is already a byte
+	 * stride (see rk_rga_yuv10_plane_layout()), so one rule covers both
+	 * depths. librga's own rga_check_align() only ever emits 10-bit
+	 * strides whose byte form is a multiple of 80, so this accepts
+	 * everything current userspace can produce.
+	 */
+	if (img->vir_w & 0xf)
+		return -EINVAL;
+
+	return 0;
+}
+
+static int
+rk_rga3_validate_yuv_geometry(const struct rga_img_info_t *img,
+				     const struct rk_rga3_format_info *fmt)
+{
+	u32 height_alignment;
+	u32 width_alignment;
+
+	if (!fmt->yuv)
+		return 0;
+
+	/*
+	 * Horizontal crop and width alignment follows the packed pixel depth.
+	 * Vertical alignment follows chroma subsampling: 4:2:0 keeps the
+	 * librga crop rule and even heights, while 4:2:2 permits any scanline.
+	 * This matters for P210 fields and slices whose y offset is odd.
+	 */
+	width_alignment = fmt->yuv10 ? 4 : 2;
+	height_alignment = fmt->yuv420_sp ? width_alignment : 1;
+	if ((img->x_offset % width_alignment) ||
+	    (img->y_offset % height_alignment) ||
+	    (img->act_w % width_alignment) ||
+	    (img->vir_w % width_alignment) ||
+	    (fmt->yuv420_sp && ((img->act_h & 1) || (img->vir_h & 1))))
+		return -EINVAL;
+
+	return 0;
+}
+
+/* FBC has no packed YUV layout, and TILE8x8 only the semiplanar ones. */
+static int rk_rga3_decode_format(const struct rga_img_info_t *img, bool write,
+				 u32 mode, struct rk_rga3_format_info *fmt)
+{
+	int ret;
+
+	ret = rk_rga3_format_info(img->format, write, fmt);
+	if (ret)
+		return ret;
+	ret = rk_rga3_validate_yuv_geometry(img, fmt);
+	if (ret)
+		return ret;
+	if ((mode == 1 && fmt->yuv && !fmt->yuv_sp) ||
+	    (mode == 2 && !fmt->yuv_sp))
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static bool rk_rga3_task_uses_alpha_blend(const struct rga_req *task)
+{
+	return task->alpha_rop_flag & BIT(0);
+}
+
+static bool rk_rga3_task_uses_color_key(const struct rga_req *task)
+{
+	return task->color_key_min || task->color_key_max;
+}
+
+/* What each PD mode multiplies the top and the bottom layer by. */
+const struct rk_rga3_alpha_factor rk_rga3_alpha_factors[] = {
+	[RK_RGA_ALPHA_BLEND_SRC] = { RK_RGA3_ALPHA_ONE, RK_RGA3_ALPHA_ZERO },
+	[RK_RGA_ALPHA_BLEND_DST] = { RK_RGA3_ALPHA_ZERO, RK_RGA3_ALPHA_ONE },
+	[RK_RGA_ALPHA_BLEND_SRC_OVER] = {
+		RK_RGA3_ALPHA_ONE, RK_RGA3_ALPHA_OPPOSITE_INVERSE
+	},
+	[RK_RGA_ALPHA_BLEND_DST_OVER] = {
+		RK_RGA3_ALPHA_OPPOSITE_INVERSE, RK_RGA3_ALPHA_ONE
+	},
+	[RK_RGA_ALPHA_BLEND_SRC_IN] = {
+		RK_RGA3_ALPHA_OPPOSITE, RK_RGA3_ALPHA_ZERO
+	},
+	[RK_RGA_ALPHA_BLEND_DST_IN] = {
+		RK_RGA3_ALPHA_ZERO, RK_RGA3_ALPHA_OPPOSITE
+	},
+	[RK_RGA_ALPHA_BLEND_SRC_OUT] = {
+		RK_RGA3_ALPHA_OPPOSITE_INVERSE, RK_RGA3_ALPHA_ZERO
+	},
+	[RK_RGA_ALPHA_BLEND_DST_OUT] = {
+		RK_RGA3_ALPHA_ZERO, RK_RGA3_ALPHA_OPPOSITE_INVERSE
+	},
+	[RK_RGA_ALPHA_BLEND_SRC_ATOP] = {
+		RK_RGA3_ALPHA_OPPOSITE, RK_RGA3_ALPHA_OPPOSITE_INVERSE
+	},
+	[RK_RGA_ALPHA_BLEND_DST_ATOP] = {
+		RK_RGA3_ALPHA_OPPOSITE_INVERSE, RK_RGA3_ALPHA_OPPOSITE
+	},
+	[RK_RGA_ALPHA_BLEND_XOR] = {
+		RK_RGA3_ALPHA_OPPOSITE_INVERSE, RK_RGA3_ALPHA_OPPOSITE_INVERSE
+	},
+	[RK_RGA_ALPHA_BLEND_CLEAR] = { RK_RGA3_ALPHA_ZERO, RK_RGA3_ALPHA_ZERO },
+};
+
+VISIBLE_IF_KUNIT int rk_rga3_validate_alpha_blend(const struct rga_req *task)
+{
+	if (!rk_rga3_task_uses_alpha_blend(task))
+		return 0;
+	if (!(task->alpha_rop_flag & BIT(3)))
+		return -EOPNOTSUPP;
+	if (rk_rga_feature_flags(task) & ~RK_RGA3_ALPHA_SUPPORTED_FLAGS)
+		return -EOPNOTSUPP;
+
+	return task->PD_mode >= RK_RGA_ALPHA_BLEND_SRC &&
+	       task->PD_mode < ARRAY_SIZE(rk_rga3_alpha_factors) ?
+	       0 : -EOPNOTSUPP;
+}
+
+static int rk_rga3_validate_color_key(const struct rga_req *task, bool has_pat)
+{
+	if (!rk_rga3_task_uses_color_key(task))
+		return 0;
+	if (has_pat)
+		return -EOPNOTSUPP;
+	if (!rk_rga3_task_uses_alpha_blend(task))
+		return -EOPNOTSUPP;
+	if (task->src_trans_mode != 0x1e && task->src_trans_mode != 0x1f)
+		return -EOPNOTSUPP;
+	if (task->alpha_rop_mode != 0x11)
+		return -EOPNOTSUPP;
+	if (task->PD_mode != RK_RGA_ALPHA_BLEND_SRC)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+/*
+ * Whether @img, read from further up and left, can cover @dst's surface from
+ * the origin to the end of its window without being scaled.  Four pixels is a
+ * step every YUV layout can start at.
+ */
+static bool rk_rga3_img_can_be_bottom(const struct rga_img_info_t *img,
+				      const struct rga_img_info_t *dst)
+{
+	return img->act_w == dst->act_w && img->act_h == dst->act_h &&
+	       img->x_offset >= dst->x_offset &&
+	       img->y_offset >= dst->y_offset &&
+	       !((img->x_offset - dst->x_offset) & 3) &&
+	       !((img->y_offset - dst->y_offset) & 3);
+}
+
+/*
+ * A three-image blend writes the bottom layer's whole window from the surface
+ * origin; OVLP_OFF only places the top layer on it.  To reach a destination
+ * window that starts elsewhere, the bottom layer is read from as far above and
+ * left of its own window.  Take the image the blend mode puts underneath, as
+ * its surroundings are the ones worth keeping, and the other if it cannot.
+ */
+static int rk_rga3_choose_blend_layers(const struct rga_req *task,
+				       struct rk_rga3_bitblt_profile *profile)
+{
+	/* The DST modes, which put the source underneath, are the even ones. */
+	bool src_below = !(task->PD_mode & 1);
+	bool src_fits = rk_rga3_img_can_be_bottom(&task->src, &task->dst);
+	bool pat_fits = rk_rga3_img_can_be_bottom(&task->pat, &task->dst);
+
+	profile->swap_layers = false;
+	if (!profile->pattern_blend ||
+	    (!task->dst.x_offset && !task->dst.y_offset))
+		return 0;
+	if (!src_fits && !pat_fits)
+		return -EOPNOTSUPP;
+
+	profile->swap_layers = src_fits && (src_below || !pat_fits);
+	return 0;
+}
+
+int rk_rga3_validate_bitblt(const struct rga_req *task,
+			    struct rk_rga3_bitblt_profile *profile)
+{
+	bool has_pat = rk_rga_img_has_addr(&task->pat);
+	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
+	int ret;
+
+	if (task->render_mode != RK_RGA_RENDER_BITBLT)
+		return -EOPNOTSUPP;
+	if (task->rop_mask_addr || task->LUT_addr)
+		return -EOPNOTSUPP;
+	if (task->bsfilter_flag != has_pat)
+		return -EOPNOTSUPP;
+	if (!rk_rga_in_place_bitblt_allowed(task))
+		return -EOPNOTSUPP;
+	if (task->mosaic_info.enable ||
+	    task->osd_info.enable || task->pre_intr_info.enable ||
+	    task->gauss_config.size)
+		return -EOPNOTSUPP;
+	if (task->alpha_rop_flag & BIT(8))
+		return -EOPNOTSUPP;
+	if (task->rgba5551_alpha.flags)
+		return -EOPNOTSUPP;
+
+	ret = rk_rga3_validate_alpha_blend(task);
+	if (ret)
+		return ret;
+	ret = rk_rga3_validate_color_key(task, has_pat);
+	if (ret)
+		return ret;
+
+	profile->alpha_blend = rk_rga3_task_uses_alpha_blend(task);
+	profile->pattern_blend = has_pat;
+	profile->color_key = rk_rga3_task_uses_color_key(task);
+	profile->overlap_copy = false;
+	if (profile->pattern_blend && !profile->alpha_blend)
+		return -EOPNOTSUPP;
+	if (profile->pattern_blend && task->pat.rotate_mode)
+		return -EOPNOTSUPP;
+	ret = rk_rga3_choose_blend_layers(task, profile);
+	if (ret)
+		return ret;
+
+	ret = rk_rga_decode_transform(task, RK_RGA_HW_RGA3, &profile->transform);
+	if (ret)
+		return ret;
+	/* The BSP wire/canvas transform for pattern blend is not established. */
+	if (profile->pattern_blend &&
+	    task->rotate_mode &&
+	    (task->rotate_mode != 1 || task->sina || task->cosa != 65536))
+		return -EOPNOTSUPP;
+
+	ret = rk_rga3_hw_rd_mode(task->src.rd_mode, &profile->src_mode);
+	if (ret)
+		return ret;
+	ret = rk_rga3_hw_rd_mode(task->dst.rd_mode, &profile->dst_mode);
+	if (ret)
+		return ret;
+	if (profile->pattern_blend) {
+		ret = rk_rga3_hw_rd_mode(task->pat.rd_mode, &profile->bg_mode);
+		if (ret)
+			return ret;
+	} else {
+		profile->bg_mode = profile->dst_mode;
+	}
+	if (profile->src_mode == 2 || profile->dst_mode == 2 ||
+	    profile->bg_mode == 2) {
+		if (profile->alpha_blend || profile->pattern_blend ||
+		    profile->color_key)
+			return -EOPNOTSUPP;
+		if (task->src.yrgb_addr == task->dst.yrgb_addr)
+			return -EOPNOTSUPP;
+	}
+	if (profile->dst_mode == 2 &&
+	    (task->dst.x_offset || task->dst.y_offset))
+		return -EOPNOTSUPP;
+	if (profile->alpha_blend && !profile->pattern_blend &&
+	    profile->bg_mode == 1 && profile->dst_mode == 1)
+		return -EOPNOTSUPP;
+
+	ret = rk_rga3_validate_image(&task->src, false);
+	if (ret)
+		return ret;
+	ret = rk_rga3_validate_tile_image(&task->src, true);
+	if (ret)
+		return ret;
+
+	ret = rk_rga3_validate_image(&dst, true);
+	if (ret)
+		return ret;
+	ret = rk_rga3_validate_tile_image(&dst, false);
+	if (ret)
+		return ret;
+	if (profile->pattern_blend) {
+		ret = rk_rga3_validate_image(&task->pat, false);
+		if (ret)
+			return ret;
+		ret = rk_rga3_validate_tile_image(&task->pat, true);
+		if (ret)
+			return ret;
+		if (task->pat.act_w != task->dst.act_w ||
+		    task->pat.act_h != task->dst.act_h)
+			return -EOPNOTSUPP;
+	}
+
+	ret = rk_rga3_check_scale(task);
+	if (ret)
+		return ret;
+
+	ret = rk_rga3_decode_format(&task->src, false, profile->src_mode,
+				    &profile->src_fmt);
+	if (ret)
+		return ret;
+	/* The engine cannot turn a 4:2:2 source by 90 or 270 degrees. */
+	if (profile->transform.rot_90 &&
+	    profile->src_fmt.yuv && !profile->src_fmt.yuv420_sp)
+		return -EOPNOTSUPP;
+	ret = rk_rga3_decode_format(&dst, true, profile->dst_mode,
+				    &profile->dst_fmt);
+	if (ret)
+		return ret;
+	/* The one full-CSC request RGA3's own R2Y conversion covers. */
+	if (task->full_csc.flag &&
+	    (task->full_csc.flag != RK_RGA_FULL_CSC_ENABLE ||
+	     task->yuv2rgb_mode != (3 << 2) ||
+	     !profile->src_fmt.rgb || !profile->dst_fmt.yuv))
+		return -EOPNOTSUPP;
+	if (profile->color_key &&
+	    (profile->src_mode || profile->dst_mode ||
+	     !profile->src_fmt.rgb || !profile->dst_fmt.rgb))
+		return -EOPNOTSUPP;
+	profile->overlap_copy = !profile->alpha_blend &&
+				(task->src.yrgb_addr == task->dst.yrgb_addr ||
+				 task->dst.x_offset || task->dst.y_offset);
+	if (!profile->alpha_blend && !profile->overlap_copy)
+		return 0;
+
+	ret = rk_rga3_decode_format(profile->pattern_blend ? &task->pat : &dst,
+				    false, profile->bg_mode, &profile->bg_fmt);
+	if (ret)
+		return ret;
+	if (!profile->alpha_blend)
+		return 0;
+
+	/*
+	 * Keep the alpha subset to the formats emitted by librga/ffmpeg:
+	 * RGB/RGBA pattern over an RGB destination, the default RKMPP overlay
+	 * path where RGB/RGBA pattern data converts into a YUV write domain,
+	 * and librga no-pattern A+B->B updates where foreground/background/
+	 * writeback are semiplanar YUV formats.
+	 */
+	if (profile->pattern_blend) {
+		if (!profile->bg_fmt.rgb)
+			return -EOPNOTSUPP;
+		if (!profile->dst_fmt.rgb &&
+		    !(profile->dst_fmt.yuv &&
+		      (profile->src_fmt.yuv || profile->src_fmt.rgb)))
+			return -EOPNOTSUPP;
+	} else if (profile->dst_fmt.yuv) {
+		if (!profile->src_fmt.yuv || !profile->src_fmt.yuv_sp ||
+		    !profile->dst_fmt.yuv_sp)
+			return -EOPNOTSUPP;
+	} else if (!profile->bg_fmt.rgb) {
+		return -EOPNOTSUPP;
+	}
+
+	return 0;
+}
+
+/*
+ * Make the source the bottom layer.  The global alphas stay where they are:
+ * they belong to the layers, not the images, in the vendor driver, and ffmpeg's
+ * overlay relies on the source's value fading the image that ends up on top.
+ */
+void rk_rga3_swap_blend_layers(struct rk_rga_task_plan *plan)
+{
+	struct rk_rga3_bitblt_profile *profile = &plan->profile.rga3_bitblt;
+
+	swap(plan->req.src, plan->req.pat);
+	swap(profile->src_fmt, profile->bg_fmt);
+	swap(profile->src_mode, profile->bg_mode);
+	/* SRC/DST modes come in pairs; XOR and CLEAR treat both layers alike. */
+	if (plan->req.PD_mode >= RK_RGA_ALPHA_BLEND_SRC &&
+	    plan->req.PD_mode < RK_RGA_ALPHA_BLEND_XOR)
+		plan->req.PD_mode = ((plan->req.PD_mode - 1) ^ 1) + 1;
+}

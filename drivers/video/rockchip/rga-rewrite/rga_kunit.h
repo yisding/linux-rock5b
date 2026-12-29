@@ -1,0 +1,93 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef __RGA_KUNIT_H__
+#define __RGA_KUNIT_H__
+
+#include "rga_drv.h"
+#include "rga2_regs.h"
+#include "rga3_regs.h"
+
+#include <linux/iopoll.h>
+#include <linux/mman.h>
+#include <kunit/test.h>
+
+struct rk_rga_kunit_sync_ioctl {
+	struct work_struct work;
+	struct completion completed;
+	struct rk_rga_session *session;
+	void __user *task_user;
+	long ret;
+	bool done;
+};
+
+struct rk_rga_kunit_sync_cleanup {
+	struct rk_rga_kunit_sync_ioctl *ioctl;
+	struct rk_rga_session *session;
+	struct rk_rga_hw *hw;
+};
+
+enum rk_rga_kunit_race_op {
+	RK_RGA_KUNIT_RACE_SIGNAL,
+	RK_RGA_KUNIT_RACE_ABORT,
+};
+
+struct rk_rga_kunit_race_thread {
+	struct completion *start;
+	struct completion done;
+	struct rk_rga_job *job;
+	struct dma_fence *fence;
+	enum rk_rga_kunit_race_op op;
+};
+
+int rk_rga_kunit_task_type_mask(struct rk_rga_job *job, u32 task_index,
+				u32 *type_mask);
+int rk_rga_kunit_type_mask(struct rk_rga_job *job, u32 *type_mask);
+int rk_rga_kunit_hw_type(struct rk_rga_job *job);
+int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result);
+struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
+				    struct rga_req *tasks,
+				    u32 task_count, u32 import_count);
+int rk_rga_kunit_emit_on(struct rk_rga_job *job,
+			 enum rk_rga_hw_type hw_type);
+int rk_rga_kunit_emit(struct rk_rga_job *job);
+u32 rk_rga3_kunit_src_win(const u32 *cmd, u32 win0_offset);
+void rk_rga3_kunit_expect_placed(struct kunit *test, const u32 *cmd,
+				 const struct rga_img_info_t *dst);
+struct rga_req rk_rga_fill_task(u32 core);
+void rk_rga_kunit_sync_cleanup(void *data);
+struct rk_rga_service *
+rk_rga_kunit_alloc_service(struct kunit *test);
+struct rk_rga_service *
+rk_rga_kunit_session_init(struct kunit *test,
+			   struct rk_rga_session *session);
+void __user *rk_rga_kunit_user_buffer(struct kunit *test, size_t size);
+void rk_rga_kunit_fence_put(void *data);
+void rk_rga_kunit_close_fd(void *data);
+void rk_rga_kunit_release_file(void *data);
+int rk_rga_kunit_track_fd(struct kunit *test, int fd);
+void rk_rga_kunit_release_fd(struct kunit *test, int fd);
+int rk_rga_kunit_track_fence(struct kunit *test,
+			      struct dma_fence *fence);
+struct dma_fence *rk_rga_kunit_get_fence(struct kunit *test, int fd);
+struct dma_fence *rk_rga_kunit_alloc_fence(struct kunit *test);
+int rk_rga_kunit_install_fence_fd(struct kunit *test,
+				   struct dma_fence *fence);
+struct rga_img_info_t rk_rga_kunit_img(u64 addr, u32 format,
+				       u16 width, u16 height);
+void rk_rga_kunit_img_10b_stride(struct rga_img_info_t *img);
+struct rga_req rk_rga_ffmpeg_bitblt_task(u32 src_format,
+					 u32 dst_format);
+struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test);
+void rk_rga_kunit_use_handles(struct rga_req *task, u32 src, u32 dst);
+void rk_rga_kunit_add_imports(struct kunit *test,
+			      struct rk_rga_session *session,
+			      u32 src_handle, struct rk_rga_import **src,
+			      u32 dst_handle, struct rk_rga_import **dst);
+void rk_rga_kunit_drop_imports(struct kunit *test,
+			       struct rk_rga_session *session,
+			       u32 src_handle, struct rk_rga_import *src,
+			       u32 dst_handle, struct rk_rga_import *dst);
+bool rk_rga_kunit_wait_refs(refcount_t *refs, unsigned int want);
+struct rk_rga_import *rk_rga_kunit_import(struct kunit *test);
+int rk_rga_kunit_race_thread(void *data);
+
+#endif /* __RGA_KUNIT_H__ */

@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "rga_kunit.h"
+
+/* The types of core that can run one task of a synthetic job. */
+int rk_rga_kunit_task_type_mask(struct rk_rga_job *job, u32 task_index,
+				u32 *type_mask)
+{
+	u32 core_mask = 0;
+	int ret = rk_rga_task_find_cores(job, task_index, &core_mask);
+
+	*type_mask = 0;
+	if (core_mask & RK_RGA_CORE_RGA3_MASK)
+		*type_mask |= RK_RGA_HW_TYPE_MASK_RGA3;
+	if (core_mask & RK_RGA_CORE_RGA2_MASK)
+		*type_mask |= RK_RGA_HW_TYPE_MASK_RGA2;
+
+	return ret;
+}
+
+/* The same for the current task, once every task is known to be valid. */
+int rk_rga_kunit_type_mask(struct rk_rga_job *job, u32 *type_mask)
+{
+	int ret;
+
+	for (u32 i = 0; i < job->task_count; i++) {
+		ret = rk_rga_kunit_task_type_mask(job, i, type_mask);
+		if (ret)
+			return ret;
+	}
+
+	return rk_rga_kunit_task_type_mask(job, job->current_task, type_mask);
+}
+
+/* The engine the current task goes to: RGA3 when either can run it. */
+int rk_rga_kunit_hw_type(struct rk_rga_job *job)
+{
+	u32 type_mask;
+	int ret = rk_rga_kunit_type_mask(job, &type_mask);
+
+	if (ret)
+		return ret;
+
+	return type_mask & RK_RGA_HW_TYPE_MASK_RGA3 ? RK_RGA_HW_RGA3 :
+						      RK_RGA_HW_RGA2;
+}
+
+int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result)
+{
+	struct rk_rga_task_exec *exec = job->current_exec;
+	int ret;
+
+	if (exec->state == RK_RGA_TASK_EXEC_UNINSTALLED)
+		exec->state = RK_RGA_TASK_EXEC_RETIRED;
+	ret = rk_rga_job_advance_task(job, result);
+	if (ret > 0) {
+		job->current_exec->cmd_vaddr = exec->cmd_vaddr;
+		job->current_exec->cmd_size = exec->cmd_size;
+	}
+
+	return ret;
+}
+
+/* Free what planning and advancing allocated for a job that never ran. */
+static void rk_rga_kunit_free_execs(void *data)
+{
+	struct rk_rga_job *job = data;
+	struct rk_rga_task_exec *exec, *tmp;
+
+	list_for_each_entry_safe(exec, tmp, &job->executions, job_link) {
+		kfree(exec->plan);
+		if (exec != &job->exec_storage)
+			kfree(exec);
+	}
+}
+
+/* A job as submission leaves it, with room for either engine's commands. */
+struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
+				    struct rga_req *tasks,
+				    u32 task_count, u32 import_count)
+{
+	const size_t cmd_size = sizeof(u32) * max(RK_RGA2_CMD_REG_COUNT,
+						  RK_RGA3_CMD_REG_COUNT);
+	struct rk_rga_job *job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	rk_rga_job_init(job);
+	job->tasks = tasks;
+	job->task_count = task_count;
+	job->import_count = import_count;
+	job->current_exec->cmd_size = cmd_size;
+	job->current_exec->cmd_vaddr = kunit_kzalloc(test, cmd_size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job->current_exec->cmd_vaddr);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							rk_rga_kunit_free_execs,
+							job), 0);
+
+	return job;
+}
+
+/* Plan the synthetic request as it stands now, emit it, drop the plan. */
+int rk_rga_kunit_emit_on(struct rk_rga_job *job,
+			 enum rk_rga_hw_type hw_type)
+{
+	struct rk_rga_task_exec *exec = rk_rga_job_current_exec(job);
+	int ret = rk_rga_task_plan_build(job, hw_type);
+
+	if (ret)
+		return ret;
+	rk_rga_job_emit_cmd(job);
+	kfree(exec->plan);
+	exec->plan = NULL;
+
+	return 0;
+}
+
+/* The same on the engine the task goes to, which is the return value. */
+int rk_rga_kunit_emit(struct rk_rga_job *job)
+{
+	int hw_type = rk_rga_kunit_hw_type(job);
+
+	return hw_type < 0 ? hw_type :
+	       rk_rga_kunit_emit_on(job, hw_type) ?: hw_type;
+}
+
+/*
+ * The register of the window that reads the source: WIN0, or its WIN1 twin
+ * when the overlay unit places the result over the destination.
+ */
+u32 rk_rga3_kunit_src_win(const u32 *cmd, u32 win0_offset)
+{
+	u32 win1 = RK_RGA3_WIN1_RD_CTRL_OFFSET;
+
+	if (cmd[win1 / 4] & RK_RGA3_WIN0_ENABLE)
+		win0_offset += win1 - RK_RGA3_WIN0_RD_CTRL_OFFSET;
+
+	return cmd[win0_offset / 4];
+}
+
+/* The write base is the surface's; only the overlay offset moves the window. */
+void rk_rga3_kunit_expect_placed(struct kunit *test, const u32 *cmd,
+				 const struct rga_img_info_t *dst)
+{
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_Y_BASE_OFFSET / 4],
+			lower_32_bits(dst->yrgb_addr));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_OVLP_OFF_OFFSET / 4],
+			dst->x_offset | ((u32)dst->y_offset << 16));
+}
+
+struct rga_req rk_rga_fill_task(u32 core)
+{
+	return (struct rga_req) {
+		.render_mode = RK_RGA_RENDER_COLOR_FILL,
+		.core = core,
+		.dst = {
+			.act_w = 64,
+			.act_h = 32,
+			.vir_w = 64,
+			.vir_h = 32,
+			.format = RK_RGA_FORMAT_RGBA_8888,
+		},
+	};
+}
+
+static DEFINE_SPINLOCK(rk_rga_kunit_fence_lock);
+
+void rk_rga_kunit_sync_cleanup(void *data)
+{
+	struct rk_rga_kunit_sync_cleanup *cleanup = data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cleanup->hw->job_lock, flags);
+	cleanup->hw->removing = true;
+	spin_unlock_irqrestore(&cleanup->hw->job_lock, flags);
+	rk_rga_hw_abort_session_jobs(cleanup->hw, cleanup->session,
+				     -ECANCELED, NULL);
+	cancel_work_sync(&cleanup->ioctl->work);
+	cancel_delayed_work_sync(&cleanup->hw->timeout_work);
+}
+
+struct rk_rga_service *
+rk_rga_kunit_alloc_service(struct kunit *test)
+{
+	struct rk_rga_service *rga;
+
+	rga = kunit_kzalloc(test, sizeof(*rga), GFP_KERNEL);
+	if (!rga)
+		return NULL;
+	rk_rga_service_state_init(rga);
+
+	return rga;
+}
+
+struct rk_rga_service *
+rk_rga_kunit_session_init(struct kunit *test,
+			   struct rk_rga_session *session)
+{
+	struct rk_rga_service *rga = rk_rga_kunit_alloc_service(test);
+
+	if (!rga)
+		return NULL;
+	rk_rga_session_init(session, rga);
+
+	return rga;
+}
+
+void __user *rk_rga_kunit_user_buffer(struct kunit *test, size_t size)
+{
+	unsigned long useraddr;
+
+	useraddr = kunit_vm_mmap(test, NULL, 0, PAGE_ALIGN(size ? size : 1),
+				 PROT_READ | PROT_WRITE,
+				 MAP_ANONYMOUS | MAP_PRIVATE, 0);
+	if (!useraddr || useraddr >= TASK_SIZE) {
+		KUNIT_FAIL(test, "failed to allocate userspace buffer");
+		return NULL;
+	}
+
+	return (void __user *)useraddr;
+}
+
+void rk_rga_kunit_fence_put(void *data)
+{
+	dma_fence_put(data);
+}
+
+void rk_rga_kunit_close_fd(void *data)
+{
+	close_fd((int)(unsigned long)data - 1);
+}
+
+void rk_rga_kunit_release_file(void *data)
+{
+	struct file *file = data;
+
+	if (file->private_data)
+		rk_rga_release(NULL, file);
+}
+
+int rk_rga_kunit_track_fd(struct kunit *test, int fd)
+{
+	if (fd < 0)
+		return fd;
+	return kunit_add_action_or_reset(test, rk_rga_kunit_close_fd,
+					 (void *)(unsigned long)(fd + 1));
+}
+
+void rk_rga_kunit_release_fd(struct kunit *test, int fd)
+{
+	kunit_release_action(test, rk_rga_kunit_close_fd,
+			     (void *)(unsigned long)(fd + 1));
+}
+
+int rk_rga_kunit_track_fence(struct kunit *test,
+			      struct dma_fence *fence)
+{
+	if (!fence)
+		return 0;
+	return kunit_add_action_or_reset(test, rk_rga_kunit_fence_put, fence);
+}
+
+struct dma_fence *rk_rga_kunit_get_fence(struct kunit *test, int fd)
+{
+	struct dma_fence *fence = sync_file_get_fence(fd);
+
+	if (rk_rga_kunit_track_fence(test, fence))
+		return NULL;
+	return fence;
+}
+
+struct dma_fence *rk_rga_kunit_alloc_fence(struct kunit *test)
+{
+	struct dma_fence *fence;
+
+	fence = kzalloc_obj(*fence, GFP_KERNEL);
+	if (!fence)
+		return NULL;
+
+	dma_fence_init(fence, &rk_rga_fence_ops, &rk_rga_kunit_fence_lock,
+		       dma_fence_context_alloc(1), 1);
+	if (rk_rga_kunit_track_fence(test, fence))
+		return NULL;
+
+	return fence;
+}
+
+int rk_rga_kunit_install_fence_fd(struct kunit *test,
+				   struct dma_fence *fence)
+{
+	struct sync_file *sync_file;
+	int reserved_fd;
+	int fd;
+	int ret;
+
+	/*
+	 * A case runs in a fresh kthread whose file table starts empty, so the
+	 * lowest descriptor handed out here would be zero.  A process never
+	 * submits descriptor zero as an acquire fence -- there it is stdin --
+	 * which is why the legacy BLIT ABI reads in_fence_fd == 0 as "no
+	 * fence".  A fixture that installs its sync-file there hands over a
+	 * fence the ABI is required to ignore, which un-gates the jobs the
+	 * pending-acquire cases need to stay blocked.  Burn the low descriptor
+	 * first, the way the MPP suite does for its dma-buf descriptors, so
+	 * this one is positive like a process's.
+	 */
+	reserved_fd = get_unused_fd_flags(O_CLOEXEC);
+	if (reserved_fd < 0)
+		return reserved_fd;
+
+	fd = rk_rga_fence_create_fd(fence, &sync_file);
+	put_unused_fd(reserved_fd);
+	if (fd < 0)
+		return fd;
+
+	rk_rga_fence_install_fd(fd, sync_file);
+	ret = rk_rga_kunit_track_fd(test, fd);
+	if (ret)
+		return ret;
+
+	return fd;
+}
+
+struct rga_img_info_t rk_rga_kunit_img(u64 addr, u32 format,
+				       u16 width, u16 height)
+{
+	return (struct rga_img_info_t) {
+		.yrgb_addr = addr,
+		.uv_addr = rk_rga_format_is_yuv(format) ? addr + 0x100000 : 0,
+		.format = format,
+		.act_w = width,
+		.act_h = height,
+		.vir_w = width,
+		.vir_h = height,
+	};
+}
+
+/*
+ * Convert a pixel-width test image to the raster 10-bit byte-stride ABI
+ * (compact rows pack 10 bits/pixel, incompact rows 2 bytes/pixel).  Call
+ * after rk_rga_kunit_img() for every RASTER 10-bit image; TILE/FBC 10-bit
+ * images keep the pixel convention.
+ */
+void rk_rga_kunit_img_10b_stride(struct rga_img_info_t *img)
+{
+	img->vir_w = img->compact_mode == RK_RGA_10BIT_INCOMPACT ?
+		     img->vir_w * 2 :
+		     DIV_ROUND_UP((u32)img->vir_w * 10, 8);
+}
+
+struct rga_req rk_rga_ffmpeg_bitblt_task(u32 src_format,
+					 u32 dst_format)
+{
+	return (struct rga_req) {
+		.render_mode = RK_RGA_RENDER_BITBLT,
+		.src = rk_rga_kunit_img(0x10000000, src_format, 1920, 1080),
+		.dst = rk_rga_kunit_img(0x20000000, dst_format, 1280, 720),
+		.yuv2rgb_mode = 1,
+		.in_fence_fd = -1,
+	};
+}
+
+struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test)
+{
+	struct rk_rga_hw *hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	rk_rga_hw_state_init(hw);
+
+	return hw;
+}
+
+/* Turn an address task into one that names two imported buffers. */
+void rk_rga_kunit_use_handles(struct rga_req *task, u32 src, u32 dst)
+{
+	task->handle_flag = 1;
+	task->src.yrgb_addr = src;
+	task->src.uv_addr = 0;
+	task->src.v_addr = 0;
+	task->dst.yrgb_addr = dst;
+	task->dst.uv_addr = 0;
+	task->dst.v_addr = 0;
+}
+
+/* The buffers of rk_rga_ffmpeg_bitblt_task(), imported under two handles. */
+void rk_rga_kunit_add_imports(struct kunit *test,
+			      struct rk_rga_session *session,
+			      u32 src_handle, struct rk_rga_import **src,
+			      u32 dst_handle, struct rk_rga_import **dst)
+{
+	*src = rk_rga_kunit_import(test);
+	*dst = rk_rga_kunit_import(test);
+	KUNIT_ASSERT_NOT_NULL(test, *src);
+	KUNIT_ASSERT_NOT_NULL(test, *dst);
+	(*src)->size = (size_t)1920 * 1080 * 4;
+	(*dst)->size = (size_t)1280 * 720 * 4;
+	KUNIT_ASSERT_EQ(test, idr_alloc(&session->imports, *src, src_handle,
+					src_handle + 1, GFP_KERNEL),
+			src_handle);
+	KUNIT_ASSERT_EQ(test, idr_alloc(&session->imports, *dst, dst_handle,
+					dst_handle + 1, GFP_KERNEL),
+			dst_handle);
+}
+
+/* The case is over: both handles must still be there. */
+void rk_rga_kunit_drop_imports(struct kunit *test,
+			       struct rk_rga_session *session,
+			       u32 src_handle, struct rk_rga_import *src,
+			       u32 dst_handle, struct rk_rga_import *dst)
+{
+	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session->imports, src_handle),
+			    src);
+	KUNIT_EXPECT_PTR_EQ(test, idr_remove(&session->imports, dst_handle),
+			    dst);
+	rk_rga_import_put(src);
+	rk_rga_import_put(dst);
+	idr_destroy(&session->requests);
+	idr_destroy(&session->imports);
+}
+
+/* Wait for an asynchronous owner to drop its reference; false on timeout. */
+bool rk_rga_kunit_wait_refs(refcount_t *refs, unsigned int want)
+{
+	unsigned int i;
+
+	for (i = 0; i < 1000; i++) {
+		if (refcount_read(refs) == want)
+			return true;
+		usleep_range(1000, 2000);
+	}
+
+	return refcount_read(refs) == want;
+}
+
+struct rk_rga_import *rk_rga_kunit_import(struct kunit *test)
+{
+	struct rk_rga_import *import;
+	struct rk_rga_service *rga;
+
+	rga = rk_rga_kunit_alloc_service(test);
+	if (!rga)
+		return NULL;
+	import = kzalloc_obj(*import, GFP_KERNEL);
+	if (!import) {
+		KUNIT_FAIL(test, "failed to allocate fake import");
+		return NULL;
+	}
+	rk_rga_import_init(import, rga, RK_RGA_IMPORT_USERPTR);
+	/* No pages: none are pinned or charged, and releasing it must not try. */
+	import->userptr_extents =
+		kcalloc(1, sizeof(*import->userptr_extents), GFP_KERNEL);
+	if (!import->userptr_extents) {
+		kfree(import);
+		KUNIT_FAIL(test, "failed to allocate fake import backing");
+		return NULL;
+	}
+
+	import->userptr_extents[0].start = virt_to_phys(import);
+	import->userptr_extents[0].length = 1;
+	import->userptr_extent_count = 1;
+	return import;
+}
+
+int rk_rga_kunit_race_thread(void *data)
+{
+	struct rk_rga_kunit_race_thread *thread = data;
+
+	wait_for_completion(thread->start);
+	if (!kthread_should_stop()) {
+		if (thread->op == RK_RGA_KUNIT_RACE_SIGNAL)
+			rk_rga_fence_signal(thread->fence, 0);
+		else
+			rk_rga_job_abort_pending_acquire(thread->job,
+							 -ECANCELED);
+	}
+	complete(&thread->done);
+
+	/* The test always calls kthread_stop(), so stay until it does. */
+	set_current_state(TASK_INTERRUPTIBLE);
+	while (!kthread_should_stop()) {
+		schedule();
+		set_current_state(TASK_INTERRUPTIBLE);
+	}
+	__set_current_state(TASK_RUNNING);
+
+	return 0;
+}
