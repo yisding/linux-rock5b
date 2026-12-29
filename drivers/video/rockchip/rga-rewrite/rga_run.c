@@ -333,8 +333,8 @@ bool rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_run_ref *claim,
 		rk_rga_hw_power_off(hw);
 		run->power_owned = false;
 	} else {
-		WARN_ON_ONCE(run->mem.maps || run->mem.count ||
-			     run->mem.rga2_mmu || run->mem.on_device);
+		WARN_ON_ONCE(run->mem.count || run->mem.rga2_mmu ||
+			     run->mem.on_device);
 		rk_rga_run_free_cmd(run);
 	}
 	if (WARN_ON_ONCE(!rk_rga_run_retire(run)) ||
@@ -520,6 +520,7 @@ VISIBLE_IF_KUNIT void rk_rga_run_init_plan(struct rk_rga_run *run)
 {
 	const struct rga_req *req = rk_rga_run_task(run)->req;
 
+	memset(&run->plan, 0, sizeof(run->plan));
 	run->plan.req = *req;
 	/* Emitters see the destination as it lies in memory. */
 	run->plan.req.dst = rk_rga_canvas_dst(req);

@@ -127,6 +127,8 @@ union rk_rga_profile {
 struct rk_rga_plan {
 	struct rga_req req;
 	union rk_rga_profile profile;
+	/* RGA2: of the page table per channel, 0: the channel has none */
+	u32 mmu_base[RK_RGA2_MMU_CHANNEL_COUNT];
 };
 
 /* One task of a job on one core, from its choice to the end of its power. */
@@ -339,7 +341,8 @@ static inline void rk_rga_write(struct rk_rga_hw *hw, u32 value, u32 offset)
  * @check_bases: are the final plane addresses aligned for their format?
  * @finish_plan: last changes to a plan whose addresses are known
  * @emit: write the command words; they are zero before
- * @map_image: make a mapped image reachable, and fix its plane addresses
+ * @map_image: make an image whose @planes are mapped reachable, if that takes
+ *	more than their DMA addresses, and correct its addresses in the plan
  * @unmap: undo every @map_image of a run, before its DMA mappings go
  * @pre_start: what the engine needs before every start.  May fail.
  * @start: program the registers of a run, the doorbell last
@@ -378,10 +381,10 @@ struct rk_rga_engine {
 	int (*check_bases)(const struct rga_img_info_t *img, bool write);
 	void (*finish_plan)(struct rk_rga_plan *plan);
 	void (*emit)(struct rk_rga_job *job, const struct rk_rga_plan *plan);
-	int (*map_image)(struct rk_rga_job *job, struct rga_img_info_t *img,
-			 struct rk_rga_import *const planes[RK_RGA_PLANES],
+	int (*map_image)(struct rk_rga_hw *hw, struct rk_rga_run *run,
+			 enum rk_rga_image which,
 			 const struct rk_rga_img_layout *layout,
-			 struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel);
+			 const struct rk_rga_mapping *const planes[RK_RGA_PLANES]);
 	void (*unmap)(struct rk_rga_hw *hw, struct rk_rga_run *run);
 	int (*pre_start)(struct rk_rga_hw *hw);
 	void (*start)(struct rk_rga_hw *hw, const struct rk_rga_run *run);

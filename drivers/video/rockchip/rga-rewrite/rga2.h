@@ -11,7 +11,7 @@ struct device;
 struct rk_rga_engine;
 struct rk_rga_hw;
 struct rk_rga_img_layout;
-struct rk_rga_import;
+struct rk_rga_mapping;
 struct rk_rga_job;
 struct rk_rga_run;
 struct rk_rga_plan;
@@ -20,6 +20,15 @@ struct sg_table;
 union rk_rga_profile;
 
 extern const struct rk_rga_engine rk_rga2_engine;
+
+/* What RGA2 reads and writes has a page table each. */
+enum rk_rga2_mmu_channel {
+	RK_RGA2_MMU_SRC0,
+	RK_RGA2_MMU_SRC1,
+	RK_RGA2_MMU_DST,
+	RK_RGA2_MMU_ELS,
+	RK_RGA2_MMU_CHANNEL_COUNT,
+};
 
 /*
  * Every RGA2 page table is framed by guard entries on both sides. They point
@@ -34,15 +43,6 @@ extern const struct rk_rga_engine rk_rga2_engine;
 #define RK_RGA2_MMU_SINK_PAGES \
 	(RK_RGA2_MMU_CHANNEL_COUNT * RK_RGA2_MMU_SINK_SIDES)
 #define RK_RGA2_MMU_SINK_POISON		0x6b
-
-struct rk_rga2_mmu_table {
-	struct device *dev;
-	void *vaddr;
-	dma_addr_t dma;
-	size_t size;
-	u32 page_count;
-	bool guarded;
-};
 
 struct rk_rga2_format_info {
 	u8 hw_format;
@@ -98,10 +98,10 @@ struct rk_rga2_palette_profile {
 	struct rk_rga_img_layout dst_layout;
 };
 
-int rk_rga2_map_image(struct rk_rga_job *job, struct rga_img_info_t *img,
-		      struct rk_rga_import *const planes[RK_RGA_PLANES],
+int rk_rga2_map_image(struct rk_rga_hw *hw, struct rk_rga_run *run,
+		      enum rk_rga_image which,
 		      const struct rk_rga_img_layout *layout,
-		      struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel);
+		      const struct rk_rga_mapping *const planes[RK_RGA_PLANES]);
 void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run);
 int rk_rga2_format_info(u32 format, bool write,
 			struct rk_rga2_format_info *info);
@@ -120,12 +120,10 @@ int rk_rga2_mmu_append_sgt(struct sg_table *sgt, size_t offset,
 			   size_t length, u32 *page_table,
 			   u32 capacity, u32 *page_count,
 			   u32 *head_offset);
-int rk_rga2_mmu_fill_img(struct rk_rga_job *job,
-			 struct rga_img_info_t *img,
-			 struct rk_rga_import *const planes[RK_RGA_PLANES],
-			 const struct rk_rga_img_layout *layout,
-			 struct rk_rga_hw *hw, u32 *page_table,
-			 u32 capacity, u32 *page_count);
+int rk_rga2_mmu_fill_img(const struct rk_rga_img_layout *layout,
+			 const struct rk_rga_mapping *const planes[RK_RGA_PLANES],
+			 u32 *page_table, u32 capacity, u32 *page_count,
+			 u64 base[RK_RGA_PLANES]);
 u32 rk_rga2_line_irq_ack(u32 intr);
 bool rk_rga2_dither_flags_allowed(const struct rga_req *task);
 bool rk_rga2_task_uses_rop(const struct rga_req *task);

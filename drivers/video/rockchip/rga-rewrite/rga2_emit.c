@@ -740,45 +740,36 @@ static void rk_rga2_emit_color_fill(struct rk_rga_job *job,
 VISIBLE_IF_KUNIT void rk_rga2_emit_mmu(struct rk_rga_job *job,
 				       const struct rk_rga_plan *plan)
 {
-	struct rk_rga_run *run = rk_rga_job_run(job);
-	struct rk_rga2_mmu_table *src0;
-	struct rk_rga2_mmu_table *src1;
-	struct rk_rga2_mmu_table *dst;
-	struct rk_rga2_mmu_table *els;
+	u32 src0 = plan->mmu_base[RK_RGA2_MMU_SRC0];
+	u32 src1 = plan->mmu_base[RK_RGA2_MMU_SRC1];
+	u32 dst = plan->mmu_base[RK_RGA2_MMU_DST];
+	u32 els = plan->mmu_base[RK_RGA2_MMU_ELS];
 	u32 ctrl = 0;
 
-	if (!run->mem.rga2_mmu)
-		return;
-	src0 = &run->mem.rga2_mmu[RK_RGA2_MMU_SRC0];
-	src1 = &run->mem.rga2_mmu[RK_RGA2_MMU_SRC1];
-	dst = &run->mem.rga2_mmu[RK_RGA2_MMU_DST];
-	els = &run->mem.rga2_mmu[RK_RGA2_MMU_ELS];
-
 	/* RGA2 alpha mode reads destination through the src1 MMU channel. */
-	if (dst->vaddr && (plan->req.alpha_rop_flag & BIT(0)) &&
+	if (dst && (plan->req.alpha_rop_flag & BIT(0)) &&
 	    !plan->req.bsfilter_flag)
 		src1 = dst;
 
-	if (src0->vaddr)
+	if (src0)
 		ctrl |= BIT(0);
-	if (src1->vaddr)
+	if (src1)
 		ctrl |= BIT(4);
-	if (dst->vaddr)
+	if (dst)
 		ctrl |= BIT(8);
-	if (els->vaddr)
+	if (els)
 		ctrl |= BIT(12);
+
+	if (!ctrl)
+		return;
 
 	/* Publish coherent page-table writes before the command can be queued. */
 	dma_wmb();
 	rk_rga_cmd_write(job, RK_RGA2_MMU_CTRL1_OFFSET, ctrl);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_SRC_BASE_OFFSET,
-			 src0->vaddr ? lower_32_bits(src0->dma) >> 4 : 0);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_SRC1_BASE_OFFSET,
-			 src1->vaddr ? lower_32_bits(src1->dma) >> 4 : 0);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_DST_BASE_OFFSET,
-			 dst->vaddr ? lower_32_bits(dst->dma) >> 4 : 0);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_ELS_BASE_OFFSET,
-			 els->vaddr ? lower_32_bits(els->dma) >> 4 : 0);
+	rk_rga_cmd_write(job, RK_RGA2_MMU_SRC_BASE_OFFSET, src0 >> 4);
+	rk_rga_cmd_write(job, RK_RGA2_MMU_SRC1_BASE_OFFSET, src1 >> 4);
+	rk_rga_cmd_write(job, RK_RGA2_MMU_DST_BASE_OFFSET, dst >> 4);
+	rk_rga_cmd_write(job, RK_RGA2_MMU_ELS_BASE_OFFSET, els >> 4);
 }
 
 void rk_rga2_emit(struct rk_rga_job *job, const struct rk_rga_plan *plan)

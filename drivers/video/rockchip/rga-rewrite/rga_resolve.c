@@ -21,12 +21,12 @@
 void rk_rga_task_use_import_identities(struct rga_req *req,
 				       const struct rk_rga_task *task)
 {
-	struct rga_img_info_t *img[] = { &req->src, &req->dst, &req->pat };
+	for (u32 i = 0; i < RK_RGA_IMAGES; i++) {
+		struct rga_img_info_t *img = rk_rga_req_image(req, i);
 
-	for (u32 i = 0; i < ARRAY_SIZE(img); i++) {
-		img[i]->yrgb_addr = (uintptr_t)task->planes[i][0];
-		img[i]->uv_addr = (uintptr_t)task->planes[i][1];
-		img[i]->v_addr = (uintptr_t)task->planes[i][2];
+		img->yrgb_addr = (uintptr_t)task->planes[i][0];
+		img->uv_addr = (uintptr_t)task->planes[i][1];
+		img->v_addr = (uintptr_t)task->planes[i][2];
 	}
 }
 

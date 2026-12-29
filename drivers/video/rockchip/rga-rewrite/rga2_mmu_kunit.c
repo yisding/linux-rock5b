@@ -84,56 +84,64 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 		.nents = 1,
 		.orig_nents = 1,
 	};
-	struct rk_rga_import y = { .size = PAGE_SIZE };
-	struct rk_rga_import uv = { .size = PAGE_SIZE / 2 };
-	struct rk_rga_hw *hw;
-	struct rk_rga_mapping mappings[] = {
-		{ .import = &y, .sgt = &y_sgt },
-		{ .import = &uv, .sgt = &uv_sgt },
+	struct rk_rga_import y_import = { .size = 2 * PAGE_SIZE };
+	struct rk_rga_import uv_import = { .size = PAGE_SIZE / 2 };
+	const struct rk_rga_mapping y = { .import = &y_import, .sgt = &y_sgt };
+	const struct rk_rga_mapping uv = {
+		.import = &uv_import,
+		.sgt = &uv_sgt,
 	};
-	struct rk_rga_job *job;
-	struct rk_rga_import *planes[RK_RGA_PLANES] = { &y, &uv };
+	const struct rk_rga_mapping *planes[RK_RGA_PLANES] = { &y, &uv };
 	struct rk_rga_img_layout layout = {
 		.yrgb_size = PAGE_SIZE,
 		.uv_size = PAGE_SIZE / 2,
 		.total_size = PAGE_SIZE + PAGE_SIZE / 2,
 	};
-	struct rga_img_info_t img = {
-		.format = RK_RGA_FORMAT_YCBCR_420_SP,
-		.rd_mode = RK_RGA_RASTER_MODE,
-	};
+	u64 base[RK_RGA_PLANES] = {};
 	u32 page_table[3] = {};
 	u32 page_count = 0;
 
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	job = rk_rga_kunit_job(test, NULL, 0, 0);
-	hw->engine = &rk_rga2_engine;
-	mappings[0].hw = hw;
-	mappings[1].hw = hw;
-	job->first_run.mem.maps = mappings;
-	job->first_run.mem.count = ARRAY_SIZE(mappings);
-
 	sg_init_table(&y_sg, 1);
 	sg_dma_address(&y_sg) = 0x1003;
-	sg_dma_len(&y_sg) = PAGE_SIZE;
+	sg_dma_len(&y_sg) = 2 * PAGE_SIZE;
 	sg_init_table(&uv_sg, 1);
 	sg_dma_address(&uv_sg) = 0x8005;
 	sg_dma_len(&uv_sg) = PAGE_SIZE / 2;
 
 	KUNIT_ASSERT_EQ(test,
-			rk_rga2_mmu_fill_img(job, &img, planes, &layout,
-					     hw, page_table,
+			rk_rga2_mmu_fill_img(&layout, planes, page_table,
 					     ARRAY_SIZE(page_table),
-					     &page_count),
+					     &page_count, base),
 			0);
 	KUNIT_EXPECT_EQ(test, page_count, 3U);
 	KUNIT_EXPECT_EQ(test, page_table[0], 0x1000U);
 	KUNIT_EXPECT_EQ(test, page_table[1], 0x2000U);
 	KUNIT_EXPECT_EQ(test, page_table[2], 0x8000U);
-	KUNIT_EXPECT_EQ(test, img.yrgb_addr, (__u64)3);
-	KUNIT_EXPECT_EQ(test, img.uv_addr, (__u64)(2 * PAGE_SIZE + 5));
-	KUNIT_EXPECT_EQ(test, img.v_addr, (__u64)0);
+	KUNIT_EXPECT_EQ(test, base[0], 3ULL);
+	KUNIT_EXPECT_EQ(test, base[1], 2ULL * PAGE_SIZE + 5);
+
+	/* Two planes in one import share the page where they meet. */
+	planes[1] = &y;
+	page_count = 0;
+	KUNIT_ASSERT_EQ(test,
+			rk_rga2_mmu_fill_img(&layout, planes, page_table,
+					     ARRAY_SIZE(page_table),
+					     &page_count, base),
+			0);
+	KUNIT_EXPECT_EQ(test, page_count, 2U);
+	KUNIT_EXPECT_EQ(test, page_table[0], 0x1000U);
+	KUNIT_EXPECT_EQ(test, page_table[1], 0x2000U);
+	KUNIT_EXPECT_EQ(test, base[0], 3ULL);
+
+	/* An import that is too short for its plane is refused. */
+	planes[1] = &uv;
+	layout.uv_size = PAGE_SIZE;
+	page_count = 0;
+	KUNIT_EXPECT_EQ(test,
+			rk_rga2_mmu_fill_img(&layout, planes, page_table,
+					     ARRAY_SIZE(page_table),
+					     &page_count, base),
+			-EINVAL);
 }
 
 static struct kunit_case rk_rga_rga2_mmu_test_cases[] = {

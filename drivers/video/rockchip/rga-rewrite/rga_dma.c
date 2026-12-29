@@ -40,7 +40,7 @@ int rk_rga_check_dma_sgt(struct sg_table *sgt, const char *source,
 	/*
 	 * Every rejection below is logged under log_errors, because the only
 	 * caller that expects a failure -- the RGA2 multi-SG fallback in
-	 * rk_rga_job_map_import() -- passes false, and a submit that fails
+	 * rk_rga_run_map_import() -- passes false, and a submit that fails
 	 * without saying why costs a full conformance run to notice.  The
 	 * errno matters as much as the message: that fallback re-checks only
 	 * -EOPNOTSUPP and -EOVERFLOW, so an -EINVAL from here skips it and

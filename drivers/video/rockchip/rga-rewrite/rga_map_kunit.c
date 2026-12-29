@@ -1,75 +1,71 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
 
-static void rk_rga_iova_import_identity_kunit(struct kunit *test)
+/*
+ * The import of a plane decides which mapping it gets, and the addresses in
+ * the request reach neither the engine nor the next run.
+ */
+static void rk_rga_run_map_kunit(struct kunit *test)
 {
-	u8 core_a_token;
-	u8 core_b_token;
-	struct device *core_a_dev = (struct device *)&core_a_token;
-	struct device *core_b_dev = (struct device *)&core_b_token;
-	struct rk_rga_hw *core_a;
-	struct rk_rga_hw *core_b;
-	struct rk_rga_import import_a = { };
-	struct rk_rga_import import_b = { };
-	struct rk_rga_mapping mappings[] = {
-		{
-			.import = &import_a,
-			.dev = core_a_dev,
-			.iova = 0x50000000,
-		},
-		{
-			.import = &import_b,
-			.dev = core_a_dev,
-			.iova = 0x60000000,
-		},
-		{
-			.import = &import_b,
-			.dev = core_b_dev,
-			.iova = 0x70000000,
-		},
+	struct rga_req req = {
+		.render_mode = RK_RGA_RENDER_BITBLT,
+		.src = rk_rga_kunit_img(0, RK_RGA_FORMAT_YCBCR_420_SP, 128, 64),
+		.dst = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 128, 64),
+		/* Filled in, but the task does not use it. */
+		.pat = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 128, 64),
 	};
-	struct rga_req req = {};
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1, 0);
-	struct rk_rga_import *planes[RK_RGA_PLANES] = { &import_b };
-	struct rga_img_info_t img =
-		rk_rga_kunit_img(0x50000000, RK_RGA_FORMAT_RGBA_8888,
-				  16, 16);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1, 2);
+	struct rk_rga_task *task = &job->tasks[0];
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
+	struct rk_rga_run *run = job->run;
+	const struct rga_req *planned = &run->plan.req;
+	struct rk_rga_import *imports;
+	atomic_t *misaligned;
 
-	core_a = rk_rga_kunit_alloc_hw(test);
-	core_b = rk_rga_kunit_alloc_hw(test);
-	job->first_run.mem.maps = mappings;
-	job->first_run.mem.count = ARRAY_SIZE(mappings);
-	core_a->dev = core_a_dev;
-	core_b->dev = core_b_dev;
-	mappings[0].hw = core_a;
-	mappings[1].hw = core_a;
-	mappings[2].hw = core_b;
+	imports = kunit_kcalloc(test, 2, sizeof(*imports), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, imports);
+	hw->rga = rk_rga_kunit_alloc_service(test);
+	KUNIT_ASSERT_NOT_NULL(test, hw->rga);
+	misaligned = &hw->rga->stats.misaligned_base_reject_count;
+	task->planes[RK_RGA_IMAGE_SRC][0] = &imports[1];
+	task->planes[RK_RGA_IMAGE_SRC][1] = &imports[1];
+	task->planes[RK_RGA_IMAGE_DST][0] = &imports[0];
+	rk_rga_task_use_import_identities(&req, task);
+	run->mem.maps[0].import = &imports[0];
+	run->mem.maps[0].iova = 0x50000000;
+	run->mem.maps[1].import = &imports[1];
+	run->mem.maps[1].iova = 0x60000000;
+	run->mem.count = 2;
 
-	refcount_set(&import_a.refs, 1);
-	refcount_set(&import_b.refs, 1);
+	mutex_lock(&hw->run_lock);
+	rk_rga_run_init_plan(run);
+	KUNIT_EXPECT_EQ(test, rk_rga_run_map(hw, run), 0);
+	KUNIT_EXPECT_EQ(test, planned->src.yrgb_addr, 0x60000000ULL);
+	KUNIT_EXPECT_EQ(test, planned->src.uv_addr, 0x60000000ULL + 128 * 64);
+	KUNIT_EXPECT_EQ(test, planned->src.v_addr, 0ULL);
+	KUNIT_EXPECT_EQ(test, planned->dst.yrgb_addr, 0x50000000ULL);
+	KUNIT_EXPECT_EQ(test, planned->dst.uv_addr, 0ULL);
+	KUNIT_EXPECT_EQ(test, planned->pat.yrgb_addr, 0ULL);
+	KUNIT_EXPECT_EQ(test, run->mem.count, 2U);
+	KUNIT_EXPECT_EQ(test, req.src.yrgb_addr, (u64)(uintptr_t)&imports[1]);
 
-	/*
-	 * The image address deliberately equals A's core-A IOVA. Rebase
-	 * must select B's core-A mapping by import identity, not short-circuit
-	 * on the colliding numeric address.
-	 */
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_job_rebase_img_to_hw(job, &img, planes,
-						    core_a,
-						    RK_RGA2_MMU_SRC0),
-			0);
-	KUNIT_EXPECT_EQ(test, img.yrgb_addr, (__u64)0x60000000);
+	/* Zero is an address like any other. */
+	run->mem.maps[0].iova = 0x70000000;
+	run->mem.maps[1].iova = 0;
+	rk_rga_run_init_plan(run);
+	KUNIT_EXPECT_EQ(test, rk_rga_run_map(hw, run), 0);
+	KUNIT_EXPECT_EQ(test, planned->src.yrgb_addr, 0ULL);
+	KUNIT_EXPECT_EQ(test, planned->src.uv_addr, 128ULL * 64);
+	KUNIT_EXPECT_EQ(test, planned->dst.yrgb_addr, 0x70000000ULL);
 
-	/* A later core handoff remains tied to B despite the mutated address. */
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_job_rebase_img_to_hw(job, &img, planes,
-						    core_b,
-						    RK_RGA2_MMU_SRC0),
-			0);
-	KUNIT_EXPECT_EQ(test, img.yrgb_addr, (__u64)0x70000000);
-	KUNIT_EXPECT_EQ(test, job->first_run.mem.count, ARRAY_SIZE(mappings));
-	KUNIT_EXPECT_EQ(test, refcount_read(&import_a.refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&import_b.refs), 1);
+	/* RGA3 cannot start a plane between two of its bus words. */
+	KUNIT_EXPECT_EQ(test, atomic_read(misaligned), 0);
+	run->mem.maps[0].iova = 0x70000000 + RK_RGA3_BASE_ALIGN / 2;
+	rk_rga_run_init_plan(run);
+	KUNIT_EXPECT_EQ(test, rk_rga_run_map(hw, run), -EINVAL);
+	KUNIT_EXPECT_EQ(test, atomic_read(misaligned), 1);
+	KUNIT_EXPECT_EQ(test, planned->dst.yrgb_addr, 0ULL);
+	mutex_unlock(&hw->run_lock);
 }
 
 /* Only the running task's destination is mapped for writing. */
@@ -99,8 +95,6 @@ static void rk_rga_dma_mapping_hw_lifetime_kunit(struct kunit *test)
 	struct rk_rga_run *run = rk_rga_kunit_run(test, NULL);
 
 	hw->regs_live_count = 1;
-	run->mem.maps = kcalloc(1, sizeof(*run->mem.maps), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, run->mem.maps);
 	run->mem.count = 1;
 	run->mem.maps[0].hw = hw;
 	run->mem.on_device = true;
@@ -110,13 +104,12 @@ static void rk_rga_dma_mapping_hw_lifetime_kunit(struct kunit *test)
 	rk_rga_run_unmap(hw, run);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
-	KUNIT_EXPECT_PTR_EQ(test, run->mem.maps, NULL);
 	KUNIT_EXPECT_EQ(test, run->mem.count, 0U);
 	KUNIT_EXPECT_FALSE(test, run->mem.on_device);
 }
 
 static struct kunit_case rk_rga_map_test_cases[] = {
-	KUNIT_CASE(rk_rga_iova_import_identity_kunit),
+	KUNIT_CASE(rk_rga_run_map_kunit),
 	KUNIT_CASE(rk_rga_task_dma_dir_kunit),
 	KUNIT_CASE(rk_rga_dma_mapping_hw_lifetime_kunit),
 	{ }

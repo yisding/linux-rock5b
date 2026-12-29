@@ -990,23 +990,15 @@ static void rk_rga2_mmu_emit_kunit(struct kunit *test)
 	struct rga_req task = {
 		.alpha_rop_flag = BIT(0),
 	};
-	struct rk_rga2_mmu_table tables[RK_RGA2_MMU_CHANNEL_COUNT] = {
-		[RK_RGA2_MMU_SRC0] = {
-			.vaddr = (void *)1,
-			.dma = 0x10000,
-		},
-		[RK_RGA2_MMU_DST] = {
-			.vaddr = (void *)1,
-			.dma = 0x20000,
-		},
-	};
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 0);
+	struct rk_rga_plan *plan = &job->first_run.plan;
 	u32 *cmd = rk_rga_kunit_cmd(job);
 
-	job->first_run.plan.req = task;
-	job->first_run.mem.rga2_mmu = tables;
+	plan->req = task;
+	plan->mmu_base[RK_RGA2_MMU_SRC0] = 0x10000;
+	plan->mmu_base[RK_RGA2_MMU_DST] = 0x20000;
 
-	rk_rga2_emit_mmu(job, &job->first_run.plan);
+	rk_rga2_emit_mmu(job, plan);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_CTRL1_OFFSET / 4],
 			BIT(0) | BIT(4) | BIT(8));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_SRC_BASE_OFFSET / 4],
@@ -1016,6 +1008,24 @@ static void rk_rga2_mmu_emit_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_DST_BASE_OFFSET / 4],
 			0x2000U);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_ELS_BASE_OFFSET / 4], 0U);
+
+	/* Without blending nothing reads the destination. */
+	plan->req.alpha_rop_flag = 0;
+	plan->mmu_base[RK_RGA2_MMU_ELS] = 0x30000;
+	rk_rga2_emit_mmu(job, plan);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_CTRL1_OFFSET / 4],
+			BIT(0) | BIT(8) | BIT(12));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_SRC1_BASE_OFFSET / 4], 0U);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_ELS_BASE_OFFSET / 4],
+			0x3000U);
+
+	/* A blend with a pattern reads that through src1. */
+	plan->req.alpha_rop_flag = BIT(0);
+	plan->req.bsfilter_flag = 1;
+	plan->mmu_base[RK_RGA2_MMU_SRC1] = 0x40000;
+	rk_rga2_emit_mmu(job, plan);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_SRC1_BASE_OFFSET / 4],
+			0x4000U);
 }
 
 static void rk_rga2_librga_interp_emit_kunit(struct kunit *test)

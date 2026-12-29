@@ -10,6 +10,19 @@
 #include "rga_drv.h"
 #include "rga2_regs.h"
 
+struct rga_img_info_t *rk_rga_req_image(struct rga_req *req,
+					enum rk_rga_image which)
+{
+	switch (which) {
+	case RK_RGA_IMAGE_SRC:
+		return &req->src;
+	case RK_RGA_IMAGE_DST:
+		return &req->dst;
+	default:
+		return &req->pat;
+	}
+}
+
 /*
  * Clockwise quarter turns.  An angle that is none of the four means no
  * rotation, as in the vendor driver.  Both validators refuse per-image rotate

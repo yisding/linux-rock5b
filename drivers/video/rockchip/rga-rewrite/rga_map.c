@@ -86,8 +86,6 @@ void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 		rk_rga_hw_put(mapping->hw);
 	}
 
-	kfree(run->mem.maps);
-	run->mem.maps = NULL;
 	run->mem.count = 0;
 }
 
@@ -114,62 +112,45 @@ VISIBLE_IF_KUNIT void rk_rga_run_exclude_rga2(struct rk_rga_run *run)
 	rk_rga_run_task(run)->core_mask &= ~RK_RGA_CORE_RGA2_MASK;
 }
 
-static int rk_rga_job_map_import(struct rk_rga_job *job,
-				 struct rk_rga_import *import,
-				 struct rk_rga_hw *hw,
-				 dma_addr_t *iova)
+/* Map @import, unless another plane of the task already did. */
+static struct rk_rga_mapping *
+rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
+		      struct rk_rga_import *import)
 {
-	struct rk_rga_run *run = rk_rga_job_run(job);
-	struct rk_rga_stats *stats = &job->rga->stats;
+	struct rk_rga_stats *stats = &hw->rga->stats;
 	struct rk_rga_extent *dmabuf_extents = NULL;
 	struct dma_buf_attachment *attach;
-	struct rk_rga_mapping *mappings;
+	struct rk_rga_mapping *mapping;
 	struct device *dev = hw->dev;
 	struct sg_table *sgt;
-	size_t bytes;
 	unsigned int dmabuf_extent_count = 0;
 	enum dma_data_direction dma_dir;
 	bool rga2_mmu = false;
-	u32 count;
+	dma_addr_t iova;
 	int ret;
 
-	if (WARN_ON_ONCE(!run))
-		return -EUCLEAN;
-	for (u32 i = 0; i < run->mem.count; i++) {
-		struct rk_rga_mapping *mapping = &run->mem.maps[i];
+	for (u32 i = 0; i < run->mem.count; i++)
+		if (run->mem.maps[i].import == import)
+			return &run->mem.maps[i];
 
-		if (mapping->import == import && mapping->hw == hw) {
-			*iova = mapping->iova;
-			return 0;
-		}
-	}
-
-	if (check_add_overflow(run->mem.count, 1U, &count))
-		return -EOVERFLOW;
-	bytes = array_size(count, sizeof(*mappings));
-	if (bytes == SIZE_MAX)
-		return -EOVERFLOW;
-
-	mappings = krealloc(run->mem.maps, bytes, GFP_KERNEL);
-	if (!mappings)
-		return -ENOMEM;
-	run->mem.maps = mappings;
+	/* There is room for every plane of a task. */
+	if (WARN_ON_ONCE(run->mem.count == ARRAY_SIZE(run->mem.maps)))
+		return ERR_PTR(-EOVERFLOW);
+	mapping = &run->mem.maps[run->mem.count];
 	refcount_inc(&hw->refs);
 	dma_dir = rk_rga_task_dma_dir(rk_rga_run_task(run), import);
 
 	if (import->type == RK_RGA_IMPORT_USERPTR) {
-		dma_addr_t mapped_iova;
 		struct iommu_domain *domain;
 		struct rk_rga_userptr_view *view;
 		size_t iova_size;
 		bool iommu_mapped;
-		bool rga2_mmu;
 
 		if (hw->engine->scattered)
 			atomic_inc(&stats->userptr_rga2_map_attempt_count);
 		ret = rk_rga_map_userptr_sgt(import, dev, dma_dir, &sgt,
 					     &view,
-					     &mapped_iova, &domain,
+					     &iova, &domain,
 					     &iova_size, &iommu_mapped,
 					     hw->engine->scattered,
 					     &rga2_mmu);
@@ -180,19 +161,19 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 				atomic_inc(&stats->userptr_rga2_map_failure_count);
 			}
 			rk_rga_hw_put(hw);
-			return ret;
+			return ERR_PTR(ret);
 		}
 		if (hw->engine->scattered && rga2_mmu)
 			atomic_inc(&stats->userptr_rga2_mmu_mapping_count);
 
-		run->mem.maps[run->mem.count] = (struct rk_rga_mapping) {
+		*mapping = (struct rk_rga_mapping) {
 			.import = import,
 			.hw = hw,
 			.dev = get_device(dev),
 			.sgt = sgt,
 			.userptr_view = view,
 			.domain = domain,
-			.iova = mapped_iova,
+			.iova = iova,
 			.iova_size = iova_size,
 			.page_offset = import->page_offset,
 			.dma_dir = dma_dir,
@@ -200,16 +181,15 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 			.iommu_mapped = iommu_mapped,
 			.rga2_mmu_required = rga2_mmu,
 		};
-		*iova = run->mem.maps[run->mem.count].iova;
-		run->mem.count = count;
+		run->mem.count++;
 
-		return 0;
+		return mapping;
 	}
 
 	attach = dma_buf_attach(import->dmabuf, dev);
 	if (IS_ERR(attach)) {
 		rk_rga_hw_put(hw);
-		return PTR_ERR(attach);
+		return ERR_CAST(attach);
 	}
 
 	sgt = dma_buf_map_attachment_unlocked(attach, dma_dir);
@@ -221,7 +201,7 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		}
 		dma_buf_detach(import->dmabuf, attach);
 		rk_rga_hw_put(hw);
-		return ret;
+		return ERR_PTR(ret);
 	}
 
 	/*
@@ -230,29 +210,29 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 	 * diagnostic until that fallback has also failed so a successful job does
 	 * not leave a misleading "reject dma-buf remap" line in dmesg.
 	 */
-	ret = rk_rga_check_dma_sgt(sgt, "dma-buf remap", import->size, iova,
+	ret = rk_rga_check_dma_sgt(sgt, "dma-buf remap", import->size, &iova,
 				   !hw->engine->scattered);
 	if (ret && hw->engine->scattered &&
 	    (ret == -EOPNOTSUPP || ret == -EOVERFLOW) &&
-	    !rk_rga_check_dma_sgt_coverage(sgt, import->size, iova)) {
+	    !rk_rga_check_dma_sgt_coverage(sgt, import->size, &iova)) {
 		/*
 		 * RGA2's internal MMU can consume a discontinuous selected-device
 		 * DMA mapping. Keep the attachment mapped so its page table can use
 		 * these exact DMA entries, including any DMA-API bounce storage.
 		 */
-		*iova = 0;
+		iova = 0;
 		rga2_mmu = true;
 		ret = 0;
 	}
 	if (ret) {
 		if (hw->engine->scattered)
 			rk_rga_check_dma_sgt(sgt, "dma-buf remap",
-					     import->size, iova, true);
+					     import->size, &iova, true);
 		dma_buf_unmap_attachment_unlocked(attach, sgt,
 						  dma_dir);
 		dma_buf_detach(import->dmabuf, attach);
 		rk_rga_hw_put(hw);
-		return ret;
+		return ERR_PTR(ret);
 	}
 
 	ret = rk_rga_dmabuf_build_extents(dev, sgt, import->size,
@@ -262,167 +242,112 @@ static int rk_rga_job_map_import(struct rk_rga_job *job,
 		dma_buf_unmap_attachment_unlocked(attach, sgt, dma_dir);
 		dma_buf_detach(import->dmabuf, attach);
 		rk_rga_hw_put(hw);
-		return ret;
+		return ERR_PTR(ret);
 	}
 
 	for (u32 i = 0; i < run->mem.count; i++) {
-		struct rk_rga_mapping *mapping = &run->mem.maps[i];
+		const struct rk_rga_mapping *other = &run->mem.maps[i];
 
-		if (mapping->userptr || mapping->hw != hw ||
-		    mapping->import->dmabuf == import->dmabuf)
+		if (other->userptr || other->import->dmabuf == import->dmabuf)
 			continue;
-		if (rk_rga_extents_overlap(
-			    mapping->dmabuf_extents,
-			    mapping->dmabuf_extent_count,
-			    dmabuf_extents, dmabuf_extent_count)) {
+		if (rk_rga_extents_overlap(other->dmabuf_extents,
+					   other->dmabuf_extent_count,
+					   dmabuf_extents,
+					   dmabuf_extent_count)) {
 			ret = -EOPNOTSUPP;
 			goto err_unmap_dmabuf;
 		}
 	}
 
-	run->mem.maps[run->mem.count] = (struct rk_rga_mapping) {
+	*mapping = (struct rk_rga_mapping) {
 		.import = import,
 		.hw = hw,
 		.dev = get_device(dev),
 		.attach = attach,
 		.sgt = sgt,
 		.dmabuf_extents = dmabuf_extents,
-		.iova = *iova,
+		.iova = iova,
 		.dmabuf_extent_count = dmabuf_extent_count,
 		.dma_dir = dma_dir,
 		.rga2_mmu_required = rga2_mmu,
 	};
-	run->mem.count = count;
+	run->mem.count++;
 
-	return 0;
+	return mapping;
 
 err_unmap_dmabuf:
 	kvfree(dmabuf_extents);
 	dma_buf_unmap_attachment_unlocked(attach, sgt, dma_dir);
 	dma_buf_detach(import->dmabuf, attach);
 	rk_rga_hw_put(hw);
-	return ret;
+	return ERR_PTR(ret);
 }
 
-struct rk_rga_mapping *rk_rga_job_find_mapping(struct rk_rga_job *job,
-					       struct rk_rga_import *import,
-					       struct rk_rga_hw *hw)
+/* Map image @which of the task and put its addresses into the plan. */
+static int rk_rga_run_map_image(struct rk_rga_hw *hw, struct rk_rga_run *run,
+				enum rk_rga_image which)
 {
-	struct rk_rga_run *run = rk_rga_job_run(job);
-
-	if (!run)
-		return NULL;
-	for (u32 i = 0; i < run->mem.count; i++) {
-		struct rk_rga_mapping *mapping = &run->mem.maps[i];
-
-		if (mapping->import == import && mapping->hw == hw)
-			return mapping;
-	}
-
-	return NULL;
-}
-
-static int rk_rga_check_mapped_base(struct rk_rga_job *job,
-				    const struct rk_rga_hw *hw, dma_addr_t iova)
-{
-	if (IS_ALIGNED(iova, hw->engine->base_align))
-		return 0;
-	atomic_inc(&job->rga->stats.misaligned_base_reject_count);
-	return -EINVAL;
-}
-
-VISIBLE_IF_KUNIT int rk_rga_job_rebase_img_to_hw(struct rk_rga_job *job,
-						 struct rga_img_info_t *img,
-						 struct rk_rga_import *const planes[RK_RGA_PLANES],
-						 struct rk_rga_hw *hw,
-						 enum rk_rga2_mmu_channel channel)
-{
+	struct rk_rga_import *const *planes = rk_rga_run_task(run)->planes[which];
+	struct rga_img_info_t *img = rk_rga_req_image(&run->plan.req, which);
+	atomic_t *misaligned = &hw->rga->stats.misaligned_base_reject_count;
+	const struct rk_rga_mapping *maps[RK_RGA_PLANES] = {};
 	const struct rk_rga_engine *engine = hw->engine;
 	struct rk_rga_img_layout layout;
 	u64 base[RK_RGA_PLANES] = {};
-	dma_addr_t iova;
 	int ret;
 
 	ret = rk_rga_img_layout(img, &layout);
 	if (ret)
 		return ret;
 
-	/* The planes have one import together, or each has its own. */
 	for (u32 p = 0; p < RK_RGA_PLANES && planes[p]; p++) {
-		if (p && planes[p] == planes[0])
-			continue;
-		ret = rk_rga_job_map_import(job, planes[p], hw, &iova);
-		if (ret)
-			return ret;
-		ret = rk_rga_check_mapped_base(job, hw, iova);
-		if (ret)
-			return ret;
-		base[p] = iova;
+		maps[p] = rk_rga_run_map_import(hw, run, planes[p]);
+		if (IS_ERR(maps[p]))
+			return PTR_ERR(maps[p]);
+		base[p] = maps[p]->iova;
+		if (!IS_ALIGNED(base[p], engine->base_align)) {
+			atomic_inc(misaligned);
+			return -EINVAL;
+		}
 	}
 	ret = rk_rga_img_place(img, &layout, planes, base);
-	if (ret)
+	if (!ret && engine->map_image)
+		ret = engine->map_image(hw, run, which, &layout, maps);
+	if (ret || !engine->check_bases)
 		return ret;
 
-	if (engine->map_image) {
-		ret = engine->map_image(job, img, planes, &layout, hw,
-					channel);
-		if (ret)
-			return ret;
-	}
-	if (!engine->check_bases)
-		return 0;
-
 	/* The plane addresses are final here, RGA2 MMU offsets included. */
-	ret = engine->check_bases(img, channel == RK_RGA2_MMU_DST);
+	ret = engine->check_bases(img, which == RK_RGA_IMAGE_DST);
 	if (ret)
-		atomic_inc(&job->rga->stats.misaligned_base_reject_count);
+		atomic_inc(misaligned);
 
 	return ret;
 }
 
-/* Map what the task of @run names, and put the addresses into its plan. */
+/* Map the images of the task and put their addresses into the plan. */
 int rk_rga_run_map(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
-	struct rk_rga_job *job = run->job;
-	struct rga_req *req = &run->plan.req;
-	struct rga_img_info_t *images[] = { &req->src, &req->dst, &req->pat };
 	const struct rk_rga_task *task = rk_rga_run_task(run);
 	int ret;
 
+	lockdep_assert_held(&hw->run_lock);
+
 	/* The engine must not get an import's identity for an address. */
-	for (u32 i = 0; i < ARRAY_SIZE(images); i++) {
-		images[i]->yrgb_addr = 0;
-		images[i]->uv_addr = 0;
-		images[i]->v_addr = 0;
+	for (u32 i = 0; i < RK_RGA_IMAGES; i++) {
+		struct rga_img_info_t *img = rk_rga_req_image(&run->plan.req, i);
+
+		img->yrgb_addr = 0;
+		img->uv_addr = 0;
+		img->v_addr = 0;
 	}
 
-	if (req->render_mode == RK_RGA_RENDER_BITBLT ||
-	    req->render_mode == RK_RGA_RENDER_COLOR_PALETTE) {
-		ret = rk_rga_job_rebase_img_to_hw(job, &req->src,
-						  task->planes[RK_RGA_IMAGE_SRC],
-						  hw, RK_RGA2_MMU_SRC0);
+	for (u32 i = 0; i < RK_RGA_IMAGES; i++) {
+		if (!task->planes[i][0])
+			continue;
+		ret = rk_rga_run_map_image(hw, run, i);
 		if (ret)
 			return ret;
-		ret = rk_rga_job_rebase_img_to_hw(job, &req->dst,
-						  task->planes[RK_RGA_IMAGE_DST],
-						  hw, RK_RGA2_MMU_DST);
-		if (ret)
-			return ret;
-		if (task->planes[RK_RGA_IMAGE_PAT][0])
-			return rk_rga_job_rebase_img_to_hw(
-				job, &req->pat, task->planes[RK_RGA_IMAGE_PAT],
-				hw, RK_RGA2_MMU_SRC1);
-		return 0;
 	}
 
-	if (req->render_mode == RK_RGA_RENDER_COLOR_FILL)
-		return rk_rga_job_rebase_img_to_hw(
-			job, &req->dst, task->planes[RK_RGA_IMAGE_DST], hw,
-			RK_RGA2_MMU_DST);
-	if (req->render_mode == RK_RGA_RENDER_UPDATE_PALETTE)
-		return rk_rga_job_rebase_img_to_hw(
-			job, &req->pat, task->planes[RK_RGA_IMAGE_PAT], hw,
-			RK_RGA2_MMU_ELS);
-
-	return -EOPNOTSUPP;
+	return 0;
 }

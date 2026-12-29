@@ -12,14 +12,6 @@ struct rk_rga_task;
 
 #define RK_RGA_MAX_BYTE_STRIDE			32768
 
-enum rk_rga2_mmu_channel {
-	RK_RGA2_MMU_SRC0,
-	RK_RGA2_MMU_SRC1,
-	RK_RGA2_MMU_DST,
-	RK_RGA2_MMU_ELS,
-	RK_RGA2_MMU_CHANNEL_COUNT,
-};
-
 /* struct rk_rga_format_info.flags */
 #define RK_RGA_FMT_YUV			BIT(0)
 #define RK_RGA_FMT_YUV10		BIT(1)
@@ -117,6 +109,8 @@ bool rk_rga2_task_bases_aligned(const struct rk_rga_task *task);
 bool rk_rga_task_rga3_misaligned(const struct rk_rga_task *task);
 
 /* rga_task.c */
+struct rga_img_info_t *rk_rga_req_image(struct rga_req *req,
+					enum rk_rga_image which);
 struct rga_img_info_t rk_rga_canvas_dst(const struct rga_req *task);
 int rk_rga_raster_layout(const struct rga_img_info_t *img, u32 align,
 			 struct rk_rga_img_layout *layout);

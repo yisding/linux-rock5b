@@ -13,6 +13,19 @@
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 
+struct rk_rga2_mmu_table {
+	struct device *dev;
+	void *vaddr;
+	dma_addr_t dma;
+	size_t size;
+	u32 page_count;
+	bool guarded;
+};
+
+struct rk_rga2_mmu {
+	struct rk_rga2_mmu_table tables[RK_RGA2_MMU_CHANNEL_COUNT];
+};
+
 static void *rk_rga2_mmu_sink_page(const struct rk_rga_hw *hw, u32 channel,
 				   u32 side)
 {
@@ -30,90 +43,28 @@ static dma_addr_t rk_rga2_mmu_sink_dma(const struct rk_rga_hw *hw, u32 channel,
 static void rk_rga2_mmu_check_sinks(struct rk_rga_run *run, u32 channel,
 				    const struct rk_rga2_mmu_table *table);
 
+static void rk_rga2_mmu_free_table(struct rk_rga2_mmu_table *table)
+{
+	dma_free_coherent(table->dev, table->size, table->vaddr, table->dma);
+	put_device(table->dev);
+	memset(table, 0, sizeof(*table));
+}
+
 void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
-	if (!run->mem.rga2_mmu)
+	struct rk_rga2_mmu *mmu = run->mem.rga2_mmu;
+
+	if (!mmu)
 		return;
 
 	for (u32 i = 0; i < RK_RGA2_MMU_CHANNEL_COUNT; i++) {
-		struct rk_rga2_mmu_table *table = &run->mem.rga2_mmu[i];
-
-		if (table->vaddr)
-			rk_rga2_mmu_check_sinks(run, i, table);
-		if (table->vaddr)
-			dma_free_coherent(table->dev, table->size, table->vaddr,
-					  table->dma);
-		if (table->dev)
-			put_device(table->dev);
-		memset(table, 0, sizeof(*table));
+		if (!mmu->tables[i].vaddr)
+			continue;
+		rk_rga2_mmu_check_sinks(run, i, &mmu->tables[i]);
+		rk_rga2_mmu_free_table(&mmu->tables[i]);
 	}
-	kfree(run->mem.rga2_mmu);
+	kfree(mmu);
 	run->mem.rga2_mmu = NULL;
-}
-
-struct rk_rga2_mmu_view {
-	struct sg_table *sgt;
-	dma_addr_t iova;
-	size_t size;
-	bool linear;
-	bool required;
-};
-
-static bool rk_rga2_import_requires_mmu(struct rk_rga_job *job,
-					struct rk_rga_import *import,
-					struct rk_rga_hw *hw)
-{
-	struct rk_rga_mapping *mapping;
-
-	mapping = rk_rga_job_find_mapping(job, import, hw);
-
-	return mapping && mapping->rga2_mmu_required;
-}
-
-static bool
-rk_rga2_img_uses_userptr_mmu(struct rk_rga_job *job,
-			     struct rk_rga_import *const planes[RK_RGA_PLANES],
-			     struct rk_rga_hw *hw)
-{
-	for (u32 p = 0; p < RK_RGA_PLANES; p++) {
-		struct rk_rga_import *import = planes[p];
-
-		if (import && import->type == RK_RGA_IMPORT_USERPTR &&
-		    rk_rga2_import_requires_mmu(job, import, hw))
-			return true;
-	}
-
-	return false;
-}
-
-static int rk_rga2_get_mmu_view(struct rk_rga_job *job,
-				struct rk_rga_import *import,
-				struct rk_rga_hw *hw,
-				struct rk_rga2_mmu_view *view)
-{
-	struct rk_rga_mapping *mapping;
-
-	if (!import || !view)
-		return -EINVAL;
-
-	mapping = rk_rga_job_find_mapping(job, import, hw);
-	if (mapping) {
-		*view = (struct rk_rga2_mmu_view) {
-			.sgt = mapping->sgt,
-			.iova = mapping->iova,
-			.size = import->size,
-			.linear = mapping->iommu_mapped,
-			.required = mapping->rga2_mmu_required,
-		};
-	} else {
-		return -ENOENT;
-	}
-
-	if ((!view->linear && (!view->sgt || !view->sgt->sgl)) ||
-	    !view->size)
-		return -EINVAL;
-
-	return 0;
 }
 
 static int rk_rga2_mmu_emit_run(dma_addr_t address, size_t length,
@@ -224,35 +175,29 @@ VISIBLE_IF_KUNIT int rk_rga2_mmu_append_sgt(struct sg_table *sgt, size_t offset,
 				    capacity, page_count);
 }
 
-static int rk_rga2_mmu_append_import(struct rk_rga_job *job,
-				     struct rk_rga_import *import,
-				     struct rk_rga_hw *hw,
-				     size_t offset, size_t length,
-				     u32 *page_table, u32 capacity,
-				     u32 *page_count, __u64 *address)
+/*
+ * Append the first @length bytes of @map and say in @address where RGA2 finds
+ * them through the table.
+ */
+static int rk_rga2_mmu_append_mapping(const struct rk_rga_mapping *map,
+				      size_t length, u32 *page_table,
+				      u32 capacity, u32 *page_count,
+				      u64 *address)
 {
-	struct rk_rga2_mmu_view view;
 	u32 first_page = *page_count;
 	u32 head_offset;
 	int ret;
 
-	ret = rk_rga2_get_mmu_view(job, import, hw, &view);
-	if (ret)
-		return ret;
-	if (offset > view.size || length > view.size - offset)
+	if (length > map->import->size)
 		return -EINVAL;
 
-	if (view.linear) {
-		dma_addr_t start;
-
-		if (check_add_overflow(view.iova, (dma_addr_t)offset, &start))
-			return -EOVERFLOW;
-		head_offset = offset_in_page(start);
-		ret = rk_rga2_mmu_emit_run(start, length, page_table, capacity,
-					   page_count);
+	if (map->iommu_mapped) {
+		head_offset = offset_in_page(map->iova);
+		ret = rk_rga2_mmu_emit_run(map->iova, length, page_table,
+					   capacity, page_count);
 	} else {
-		ret = rk_rga2_mmu_append_sgt(view.sgt, offset, length,
-					     page_table, capacity, page_count,
+		ret = rk_rga2_mmu_append_sgt(map->sgt, 0, length, page_table,
+					     capacity, page_count,
 					     &head_offset);
 	}
 	if (ret)
@@ -265,100 +210,77 @@ static int rk_rga2_mmu_append_import(struct rk_rga_job *job,
 }
 
 /*
- * Append the entries of @img to @page_table, which may be NULL to count them,
- * and give @img the addresses at which RGA2 finds it through them.
+ * Append the entries of an image to @page_table, which may be NULL to count
+ * them, and say in @base where RGA2 finds each of its imports through them.
+ * Planes in one import stay one run of pages: they can share a page.
  */
-VISIBLE_IF_KUNIT int rk_rga2_mmu_fill_img(struct rk_rga_job *job,
-					  struct rga_img_info_t *img,
-					  struct rk_rga_import *const planes[RK_RGA_PLANES],
-					  const struct rk_rga_img_layout *layout,
-					  struct rk_rga_hw *hw, u32 *page_table,
-					  u32 capacity, u32 *page_count)
+VISIBLE_IF_KUNIT int
+rk_rga2_mmu_fill_img(const struct rk_rga_img_layout *layout,
+		     const struct rk_rga_mapping *const planes[RK_RGA_PLANES],
+		     u32 *page_table, u32 capacity, u32 *page_count,
+		     u64 base[RK_RGA_PLANES])
 {
 	size_t size[] = {
 		layout->yrgb_size, layout->uv_size, layout->v_size
 	};
-	u64 base[RK_RGA_PLANES] = {};
 	int ret;
 
-	/* The planes have one import together, or each has its own. */
 	if (planes[1] == planes[0])
 		size[0] = layout->total_size;
 	for (u32 p = 0; p < RK_RGA_PLANES && planes[p]; p++) {
 		if (p && planes[p] == planes[0])
 			continue;
-		ret = rk_rga2_mmu_append_import(job, planes[p], hw, 0, size[p],
-						page_table, capacity,
-						page_count, &base[p]);
+		ret = rk_rga2_mmu_append_mapping(planes[p], size[p], page_table,
+						 capacity, page_count,
+						 &base[p]);
 		if (ret)
 			return ret;
 	}
 
-	return rk_rga_img_place(img, layout, planes, base);
+	return 0;
 }
 
-static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
-				   struct rga_img_info_t *img,
-				   struct rk_rga_import *const planes[RK_RGA_PLANES],
-				   const struct rk_rga_img_layout *layout,
-				   struct rk_rga_hw *hw,
-				   enum rk_rga2_mmu_channel channel)
+/* The channel through which RGA2 accesses an image. */
+static enum rk_rga2_mmu_channel
+rk_rga2_mmu_channel(const struct rga_req *req, enum rk_rga_image which)
 {
-	struct rk_rga_run *run = rk_rga_job_run(job);
-	struct rk_rga2_mmu_table *table;
-	u32 guard = hw->rga2_mmu_sink ? RK_RGA2_MMU_GUARD_ENTRIES : 0;
-	u32 page_count = 0;
-	u32 filled;
-	u32 total;
+	switch (which) {
+	case RK_RGA_IMAGE_SRC:
+		return RK_RGA2_MMU_SRC0;
+	case RK_RGA_IMAGE_DST:
+		return RK_RGA2_MMU_DST;
+	default:
+		return req->render_mode == RK_RGA_RENDER_UPDATE_PALETTE ?
+		       RK_RGA2_MMU_ELS : RK_RGA2_MMU_SRC1;
+	}
+}
+
+/* Allocate @table for @page_count entries of an image and its guards. */
+static int rk_rga2_mmu_alloc_table(struct rk_rga_hw *hw, u32 channel,
+				   struct rk_rga2_mmu_table *table,
+				   u32 page_count, u32 guard)
+{
 	u32 *entries;
 	size_t size;
-	bool required = false;
-	int ret;
+	u32 total;
 
-	for (u32 p = 0; p < RK_RGA_PLANES; p++)
-		if (planes[p] &&
-		    rk_rga2_import_requires_mmu(job, planes[p], hw))
-			required = true;
-	if (!required)
-		return 0;
-	if (channel >= RK_RGA2_MMU_CHANNEL_COUNT)
-		return -EINVAL;
-	if (WARN_ON_ONCE(!run))
-		return -EUCLEAN;
-	if (!run->mem.rga2_mmu) {
-		run->mem.rga2_mmu = kcalloc(RK_RGA2_MMU_CHANNEL_COUNT,
-					    sizeof(*run->mem.rga2_mmu),
-					    GFP_KERNEL);
-		if (!run->mem.rga2_mmu)
-			return -ENOMEM;
-	}
-	table = &run->mem.rga2_mmu[channel];
-	if (table->vaddr)
-		return -EINVAL;
-
-	ret = rk_rga2_mmu_fill_img(job, img, planes, layout, hw, NULL,
-				   U32_MAX, &page_count);
-	if (ret)
-		return ret;
 	if (!page_count || check_add_overflow(page_count, 2 * guard, &total) ||
 	    check_mul_overflow((size_t)total, sizeof(u32), &size))
 		return -EOVERFLOW;
 
+	entries = dma_alloc_coherent(hw->dev, size, &table->dma, GFP_KERNEL);
+	if (!entries)
+		return -ENOMEM;
+	table->vaddr = entries;
 	table->dev = get_device(hw->dev);
 	table->size = size;
 	table->page_count = page_count;
 	table->guarded = guard != 0;
-	table->vaddr = dma_alloc_coherent(hw->dev, size, &table->dma,
-					  GFP_KERNEL);
-	if (!table->vaddr) {
-		put_device(table->dev);
-		memset(table, 0, sizeof(*table));
-		return -ENOMEM;
-	}
-	if (!IS_ALIGNED(table->dma, 16) ||
+	/* A base of 0 would say that the channel has no table. */
+	if (!table->dma || !IS_ALIGNED(table->dma, 16) ||
 	    rk_rga_check_iova_span(table->dma, size, "RGA2 MMU table", true)) {
-		ret = -EOVERFLOW;
-		goto err_free_table;
+		rk_rga2_mmu_free_table(table);
+		return -EOVERFLOW;
 	}
 
 	/*
@@ -366,42 +288,88 @@ static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,
 	 * addresses do too; anything the engine reaches below or above them
 	 * resolves to this channel's head or tail sink page.
 	 */
-	entries = table->vaddr;
 	for (u32 i = 0; i < guard; i++) {
 		entries[i] = lower_32_bits(rk_rga2_mmu_sink_dma(hw, channel, 0));
 		entries[guard + page_count + i] =
 			lower_32_bits(rk_rga2_mmu_sink_dma(hw, channel, 1));
 	}
-	filled = guard;
-	ret = rk_rga2_mmu_fill_img(job, img, planes, layout, hw,
-				   table->vaddr, guard + page_count, &filled);
-	if (ret)
-		goto err_free_table;
-	if (filled != guard + page_count) {
-		ret = -EINVAL;
-		goto err_free_table;
-	}
 
 	return 0;
-
-err_free_table:
-	dma_free_coherent(table->dev, table->size, table->vaddr, table->dma);
-	put_device(table->dev);
-	memset(table, 0, sizeof(*table));
-	return ret;
 }
 
-int rk_rga2_map_image(struct rk_rga_job *job, struct rga_img_info_t *img,
-		      struct rk_rga_import *const planes[RK_RGA_PLANES],
-		      const struct rk_rga_img_layout *layout,
-		      struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel)
+/* Make the page table of @channel for one image. */
+static int rk_rga2_mmu_make_table(struct rk_rga_hw *hw, struct rk_rga_run *run,
+				  enum rk_rga2_mmu_channel channel,
+				  const struct rk_rga_img_layout *layout,
+				  const struct rk_rga_mapping *const planes[RK_RGA_PLANES],
+				  u64 base[RK_RGA_PLANES])
 {
-	struct rk_rga_stats *stats = &job->rga->stats;
+	u32 guard = hw->rga2_mmu_sink ? RK_RGA2_MMU_GUARD_ENTRIES : 0;
+	struct rk_rga2_mmu *mmu = run->mem.rga2_mmu;
+	struct rk_rga2_mmu_table *table;
+	u32 page_count = 0;
+	u32 filled = guard;
 	int ret;
 
-	ret = rk_rga2_prepare_img_mmu(job, img, planes, layout, hw, channel);
-	if (ret && rk_rga2_img_uses_userptr_mmu(job, planes, hw))
-		atomic_inc(&stats->userptr_rga2_mmu_prepare_failure_count);
+	if (!mmu) {
+		mmu = kzalloc(sizeof(*mmu), GFP_KERNEL);
+		if (!mmu)
+			return -ENOMEM;
+		run->mem.rga2_mmu = mmu;
+	}
+	table = &mmu->tables[channel];
+	if (WARN_ON_ONCE(table->vaddr))
+		return -EINVAL;
+
+	ret = rk_rga2_mmu_fill_img(layout, planes, NULL, U32_MAX, &page_count,
+				   base);
+	if (ret)
+		return ret;
+	ret = rk_rga2_mmu_alloc_table(hw, channel, table, page_count, guard);
+	if (ret)
+		return ret;
+	ret = rk_rga2_mmu_fill_img(layout, planes, table->vaddr,
+				   guard + page_count, &filled, base);
+	if (!ret && filled != guard + page_count)
+		ret = -EINVAL;
+	if (ret) {
+		rk_rga2_mmu_free_table(table);
+		return ret;
+	}
+	run->plan.mmu_base[channel] = lower_32_bits(table->dma);
+
+	return 0;
+}
+
+int rk_rga2_map_image(struct rk_rga_hw *hw, struct rk_rga_run *run,
+		      enum rk_rga_image which,
+		      const struct rk_rga_img_layout *layout,
+		      const struct rk_rga_mapping *const planes[RK_RGA_PLANES])
+{
+	struct rga_req *req = &run->plan.req;
+	u64 base[RK_RGA_PLANES] = {};
+	bool required = false;
+	bool userptr = false;
+	int ret;
+
+	for (u32 p = 0; p < RK_RGA_PLANES; p++) {
+		if (planes[p] && planes[p]->rga2_mmu_required) {
+			required = true;
+			userptr |= planes[p]->userptr;
+		}
+	}
+	/* The DMA addresses do as they are. */
+	if (!required)
+		return 0;
+
+	ret = rk_rga2_mmu_make_table(hw, run, rk_rga2_mmu_channel(req, which),
+				     layout, planes, base);
+	if (!ret)
+		ret = rk_rga_img_place(rk_rga_req_image(req, which), layout,
+				       rk_rga_run_task(run)->planes[which],
+				       base);
+	if (ret && userptr)
+		atomic_inc(&hw->rga->stats.userptr_rga2_mmu_prepare_failure_count);
 
 	return ret;
 }

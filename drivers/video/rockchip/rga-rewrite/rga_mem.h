@@ -12,9 +12,8 @@ struct dma_buf;
 struct dma_buf_attachment;
 struct iommu_domain;
 struct page;
-struct rk_rga2_mmu_table;
+struct rk_rga2_mmu;
 struct rk_rga_hw;
-struct rk_rga_job;
 struct rk_rga_service;
 struct rk_rga_run;
 struct rk_rga_task;
@@ -98,18 +97,15 @@ struct rk_rga_mapping {
 
 /* The memory of a run while it has a core. */
 struct rk_rga_run_mem {
-	struct rk_rga_mapping *maps;
+	struct rk_rga_mapping maps[RK_RGA_IMAGES * RK_RGA_PLANES];
 	u32 count;
 	bool on_device;			/* the engine owns the pages now */
-	struct rk_rga2_mmu_table *rga2_mmu;	/* RGA2: one per channel */
+	struct rk_rga2_mmu *rga2_mmu;	/* RGA2: page tables, if it needs any */
 };
 
 /* rga_map.c */
 void rk_rga_run_to_device(struct rk_rga_hw *hw, struct rk_rga_run *run);
 void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run);
-struct rk_rga_mapping *rk_rga_job_find_mapping(struct rk_rga_job *job,
-					       struct rk_rga_import *import,
-					       struct rk_rga_hw *hw);
 int rk_rga_run_map(struct rk_rga_hw *hw, struct rk_rga_run *run);
 
 /* rga_userptr.c */
@@ -194,11 +190,6 @@ enum dma_data_direction
 rk_rga_task_dma_dir(const struct rk_rga_task *task,
 		    const struct rk_rga_import *import);
 void rk_rga_run_exclude_rga2(struct rk_rga_run *run);
-int rk_rga_job_rebase_img_to_hw(struct rk_rga_job *job,
-				struct rga_img_info_t *img,
-				struct rk_rga_import *const planes[RK_RGA_PLANES],
-				struct rk_rga_hw *hw,
-				enum rk_rga2_mmu_channel channel);
 
 /* rga_userptr.c */
 int rk_rga_add_userptr_shadow(struct rk_rga_userptr_view *view,

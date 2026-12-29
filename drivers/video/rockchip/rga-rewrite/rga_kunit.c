@@ -122,7 +122,6 @@ int rk_rga_kunit_plan(struct rk_rga_job *job, const struct rk_rga_engine *engine
 {
 	struct rk_rga_run *run = rk_rga_job_run(job);
 
-	memset(&run->plan, 0, sizeof(run->plan));
 	rk_rga_run_init_plan(run);
 
 	return rk_rga_run_finish_plan(run, engine);

@@ -494,7 +494,6 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 
 static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 {
-	struct rk_rga_mapping mapping = {};
 	struct rk_rga_service *rga;
 	struct rk_rga_run *run;
 	struct rk_rga_hw *hw;
@@ -522,7 +521,6 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	run = rk_rga_kunit_run(test, hw);
 	run->hw = hw;
 	run->job->rga = rga;
-	run->mem.maps = &mapping;
 	run->mem.count = 1;
 	run->mem.on_device = true;
 
@@ -530,20 +528,18 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.run, run);
 	KUNIT_EXPECT_EQ(test, run->state, RK_RGA_RUN_QUARANTINED);
-	KUNIT_EXPECT_PTR_EQ(test, run->mem.maps, &mapping);
 	KUNIT_EXPECT_EQ(test, run->mem.count, 1U);
 	KUNIT_EXPECT_TRUE(test, run->mem.on_device);
 	KUNIT_EXPECT_EQ(test, hw->regs_live_count, 1U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 3);
 	KUNIT_EXPECT_FALSE(test, run->job->done);
 
-	/* Stack-backed mapping is intentionally retained only for this check. */
+	/* The mapping was never made, so it only has to be forgotten. */
 	spin_lock_irq(&hw->job_lock);
 	KUNIT_ASSERT_PTR_EQ(test,
 			    rk_rga_hw_take_active_locked(hw, &hw->timeout_ref),
 			    run);
 	spin_unlock_irq(&hw->job_lock);
-	run->mem.maps = NULL;
 	run->mem.count = 0;
 	run->mem.on_device = false;
 	run->hw = NULL;
