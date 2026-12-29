@@ -480,6 +480,51 @@ static void rk_rga_map_shared_memory_kunit(struct kunit *test)
 		rk_rga_import_put(imports[i]);
 }
 
+/* What RGA2 writes past the ends of an image is noticed and wiped. */
+static void rk_rga_map_guard_kunit(struct kunit *test)
+{
+	struct rk_rga_kunit_buf src_buf = {
+		.page = { RK_RGA_KUNIT_SRC, RK_RGA_KUNIT_SRC + PAGE_SIZE },
+	};
+	struct rk_rga_kunit_buf dst_buf = {
+		.page = { RK_RGA_KUNIT_DST, RK_RGA_KUNIT_DST + 2 * PAGE_SIZE },
+	};
+	struct rga_req req = {
+		.render_mode = RK_RGA_RENDER_BITBLT,
+		.src = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 1024, 2),
+		.dst = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 1024, 2),
+	};
+	struct rk_rga_hw *hw = rk_rga_kunit_map_hw(test, &rk_rga2_engine);
+	atomic_t *hits = &hw->rga->stats.rga2_mmu_sink_hit_count;
+	struct rk_rga_import *src, *dst;
+	struct rk_rga_run *run;
+
+	src = rk_rga_kunit_import_buf(test, hw->rga, &src_buf);
+	dst = rk_rga_kunit_import_buf(test, hw->rga, &dst_buf);
+	run = rk_rga_kunit_map_run(test, hw, &req, src, dst);
+
+	for (u32 i = 0; i < RK_RGA2_MMU_SINK_PAGES; i++) {
+		u8 *sink = hw->rga2_mmu_sink + i * PAGE_SIZE;
+		/* Only the destination has a table, and with it sinks. */
+		bool seen = i / RK_RGA2_MMU_SINK_SIDES == RK_RGA2_MMU_DST;
+
+		atomic_set(hits, 0);
+		mutex_lock(&hw->run_lock);
+		rk_rga_run_init_plan(run);
+		KUNIT_EXPECT_EQ(test, rk_rga_run_map(hw, run), 0);
+		rk_rga_run_to_device(hw, run);
+		sink[PAGE_SIZE - 1] = 0;
+		rk_rga_run_unmap(hw, run);
+		mutex_unlock(&hw->run_lock);
+		KUNIT_EXPECT_EQ_MSG(test, atomic_read(hits), seen, "page %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, sink[PAGE_SIZE - 1],
+				    seen ? RK_RGA2_MMU_SINK_POISON : 0,
+				    "page %u", i);
+	}
+	rk_rga_import_put(src);
+	rk_rga_import_put(dst);
+}
+
 /*
  * What the engine writes reaches the user.  What the CPU wrote meanwhile into
  * the same cache lines, before the buffer and in a part of it that the engine
@@ -549,6 +594,7 @@ static struct kunit_case rk_rga_map_test_cases[] = {
 	KUNIT_CASE(rk_rga_map_unwind_dmabuf_kunit),
 	KUNIT_CASE(rk_rga_map_unwind_user_kunit),
 	KUNIT_CASE(rk_rga_map_shared_memory_kunit),
+	KUNIT_CASE(rk_rga_map_guard_kunit),
 	KUNIT_CASE(rk_rga_user_memory_kunit),
 	{ }
 };
