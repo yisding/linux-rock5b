@@ -50,8 +50,8 @@ static void rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit(struct kunit *test)
 	srv = rk_mpp_kunit_alloc_service(test);
 	ccu_node = kunit_kzalloc(test, sizeof(*ccu_node), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ccu_node);
-	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	core1 = rk_mpp_kunit_alloc_hw(test, false);
+	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
+	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
 	domain0 = kunit_kzalloc(test, sizeof(*domain0), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, domain0);
 	domain1 = kunit_kzalloc(test, sizeof(*domain1), GFP_KERNEL);
@@ -99,7 +99,7 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	void *tables;
 	u32 i;
 
-	hw = rk_mpp_kunit_alloc_hw(test, false);
+	hw = rk_mpp_kunit_alloc_hard_hw(test, false);
 	job0 = rk_mpp_kunit_alloc_job(test, NULL, hw);
 	job1 = rk_mpp_kunit_alloc_job(test, NULL, hw);
 	job2 = rk_mpp_kunit_alloc_job(test, NULL, hw);
@@ -107,18 +107,18 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, image);
 	image->reg_words = 360;
 
-	hw->rkvdec_link_iova = 0x12345000;
-	hw->rkvdec_link_capacity = 3;
-	hw->rkvdec_link_used = used;
-	hw->rkvdec_link_node_size = rk_mpp_rkvdec2_link_node_size(info);
-	tables = kunit_kzalloc(test, 3 * hw->rkvdec_link_node_size, GFP_KERNEL);
+	hw->hard->nodes_iova = 0x12345000;
+	hw->hard->node_count = 3;
+	hw->hard->nodes_used = used;
+	hw->hard->node_size = rk_mpp_rkvdec2_link_node_size(info);
+	tables = kunit_kzalloc(test, 3 * hw->hard->node_size, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, tables);
 	regs = kunit_kcalloc(test, image->reg_words, sizeof(*regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
-	hw->rkvdec_link_vaddr = tables;
+	hw->hard->nodes = tables;
 	table0 = tables;
-	table1 = (void *)((u8 *)tables + hw->rkvdec_link_node_size);
-	table2 = (void *)((u8 *)tables + 2 * hw->rkvdec_link_node_size);
+	table1 = (void *)((u8 *)tables + hw->hard->node_size);
+	table2 = (void *)((u8 *)tables + 2 * hw->hard->node_size);
 	image->regs = regs;
 	job0->reg_image = *image;
 	job1->reg_image = *image;
@@ -133,7 +133,7 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, test_bit(0, used));
 	KUNIT_EXPECT_EQ(test, table0[4], regs[8]);
 	KUNIT_EXPECT_EQ(test, table0[info->next_word],
-			(u32)(hw->rkvdec_link_iova + hw->rkvdec_link_node_size));
+			(u32)(hw->hard->nodes_iova + hw->hard->node_size));
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_stage_link_table(job1), 0);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_resources(job1)->rkvdec_link_active);
@@ -143,8 +143,8 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, table0[info->next_word],
 			(u32)rk_mpp_job_resources(job1)->rkvdec_link_iova);
 	KUNIT_EXPECT_EQ(test, table1[info->next_word],
-			(u32)(hw->rkvdec_link_iova +
-			      2 * hw->rkvdec_link_node_size));
+			(u32)(hw->hard->nodes_iova +
+			      2 * hw->hard->node_size));
 
 	rk_mpp_rkvdec2_hard_ccu_release(job0);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_resources(job0)->rkvdec_link_active);
@@ -156,23 +156,23 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	 * change when another job's node is released or staged.
 	 */
 	KUNIT_EXPECT_EQ(test, table1[info->next_word],
-			(u32)(hw->rkvdec_link_iova +
-			      2 * hw->rkvdec_link_node_size));
+			(u32)(hw->hard->nodes_iova +
+			      2 * hw->hard->node_size));
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_stage_link_table(job2), 0);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_resources(job2)->rkvdec_link_active);
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_resources(job2)->rkvdec_link_index, 0U);
 	KUNIT_EXPECT_TRUE(test, test_bit(0, used));
 	KUNIT_EXPECT_EQ(test, table1[info->next_word],
-			(u32)(hw->rkvdec_link_iova +
-			      2 * hw->rkvdec_link_node_size));
+			(u32)(hw->hard->nodes_iova +
+			      2 * hw->hard->node_size));
 	/*
 	 * The third job reuses node 0.  Node 2 is the spare that reservation
 	 * always keeps: every staged table prelinks to it and none owns it.
 	 */
 	KUNIT_EXPECT_EQ(test, table0[info->next_word],
-			(u32)(hw->rkvdec_link_iova +
-			      2 * hw->rkvdec_link_node_size));
+			(u32)(hw->hard->nodes_iova +
+			      2 * hw->hard->node_size));
 	KUNIT_EXPECT_FALSE(test, test_bit(2, used));
 	KUNIT_EXPECT_EQ(test, table2[info->next_word], 0U);
 
@@ -191,7 +191,7 @@ static void rk_mpp_rkvdec2_link_table_ccu_ref_kunit(struct kunit *test)
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_job *job;
 
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 
 	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
@@ -217,8 +217,8 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	core = rk_mpp_kunit_alloc_hw(test, false);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
+	core = rk_mpp_kunit_alloc_hard_hw(test, false);
 	job0 = rk_mpp_kunit_alloc_job(test, NULL, core);
 	job1 = rk_mpp_kunit_alloc_job(test, NULL, core);
 	table0 = kunit_kcalloc(test, info->table_words, sizeof(*table0),
@@ -241,7 +241,7 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 	core->admit.cluster = NULL;
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_add_ccu_job(cluster, job0),
 			-EXDEV);
-	KUNIT_EXPECT_TRUE(test, list_empty(&ccu->rkvdec_ccu_jobs));
+	KUNIT_EXPECT_TRUE(test, list_empty(&ccu->hard->jobs));
 	core->admit.cluster = cluster;
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_add_ccu_job(cluster, job0), 0);
 	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0U);
@@ -277,7 +277,7 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_cluster_remove_ccu_job(cluster, job0, ccu));
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_resources(job0)->rkvdec_ccu_listed);
-	KUNIT_EXPECT_TRUE(test, list_empty(&ccu->rkvdec_ccu_jobs));
+	KUNIT_EXPECT_TRUE(test, list_empty(&ccu->hard->jobs));
 }
 
 static void rk_mpp_rkvdec2_ccu_job_done_kunit(struct kunit *test)
@@ -337,10 +337,10 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	core1 = rk_mpp_kunit_alloc_hw(test, false);
-	core2 = rk_mpp_kunit_alloc_hw(test, false);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
+	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
+	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
+	core2 = rk_mpp_kunit_alloc_hard_hw(test, false);
 	from = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	to = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	refcount_set(&core0->admit.refs, 2);
@@ -364,7 +364,7 @@ static void rk_mpp_rkvdec2_ccu_power_transfer_kunit(struct kunit *test)
 
 	cluster->coordinator = ccu;
 	ccu->admit.cluster = cluster;
-	list_add_tail(&to->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
+	list_add_tail(&to->rkvdec_ccu_node, &ccu->hard->jobs);
 	cores[0] = core0;
 	cores[1] = core1;
 	lease0 = rk_mpp_cluster_power_lease_kunit(test, cluster, cores,
@@ -415,9 +415,9 @@ static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)
 
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	core1 = rk_mpp_kunit_alloc_hw(test, false);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
+	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
+	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
 	from = rk_mpp_kunit_alloc_job(test, NULL, core0);
 	to = rk_mpp_kunit_alloc_job(test, NULL, core1);
 
@@ -425,8 +425,8 @@ static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)
 	ccu->admit.cluster = cluster;
 	core0->admit.cluster = cluster;
 	core1->admit.cluster = cluster;
-	list_add_tail(&from->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
-	list_add_tail(&to->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
+	list_add_tail(&from->rkvdec_ccu_node, &ccu->hard->jobs);
+	list_add_tail(&to->rkvdec_ccu_node, &ccu->hard->jobs);
 	rk_mpp_job_resources(from)->rkvdec_ccu = ccu;
 	rk_mpp_job_resources(from)->rkvdec_ccu_started = true;
 	rk_mpp_job_resources(from)->rkvdec_ccu_listed = true;
@@ -468,7 +468,7 @@ static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
 
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	job0 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job1 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job2 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
@@ -491,9 +491,9 @@ static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
 	rk_mpp_job_resources(job2)->rkvdec_link_vaddr = table2;
 	rk_mpp_job_resources(job2)->rkvdec_link_iova = 0x3000;
 
-	list_add_tail(&job0->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
-	list_add_tail(&job1->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
-	list_add_tail(&job2->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
+	list_add_tail(&job0->rkvdec_ccu_node, &ccu->hard->jobs);
+	list_add_tail(&job1->rkvdec_ccu_node, &ccu->hard->jobs);
+	list_add_tail(&job2->rkvdec_ccu_node, &ccu->hard->jobs);
 	rk_mpp_job_resources(job0)->rkvdec_ccu_listed = true;
 	rk_mpp_job_resources(job1)->rkvdec_ccu_listed = true;
 	rk_mpp_job_resources(job2)->rkvdec_ccu_listed = true;
@@ -502,11 +502,11 @@ static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
 	table2[info->next_word] = 0x4000;
 	table1[info->irq_status_word] = 0x80;
 
-	spin_lock_irqsave(&ccu->lock, flags);
+	spin_lock_irqsave(&ccu->hard->lock, flags);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_cluster_relink_unfinished_locked(cluster, ccu),
 			2U);
-	spin_unlock_irqrestore(&ccu->lock, flags);
+	spin_unlock_irqrestore(&ccu->hard->lock, flags);
 
 	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0x3000U);
 	KUNIT_EXPECT_EQ(test, table1[info->next_word], 0x3000U);
@@ -530,7 +530,7 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 
 	cluster = kunit_kzalloc(test, sizeof(*cluster), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	job0 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job1 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job2 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
@@ -551,9 +551,9 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 	rk_mpp_job_resources(job2)->rkvdec_link_vaddr = table2;
 	table1[info->irq_status_word] = 0x40;
 
-	list_add_tail(&job0->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
-	list_add_tail(&job1->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
-	list_add_tail(&job2->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
+	list_add_tail(&job0->rkvdec_ccu_node, &ccu->hard->jobs);
+	list_add_tail(&job1->rkvdec_ccu_node, &ccu->hard->jobs);
+	list_add_tail(&job2->rkvdec_ccu_node, &ccu->hard->jobs);
 
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_cluster_collect_unfinished_jobs(cluster, ccu,
@@ -578,7 +578,7 @@ static void rk_mpp_rkvdec2_ccu_descriptor_kunit(struct kunit *test)
 	struct rk_mpp_job *job;
 	u32 *ccu_regs;
 
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	ccu_regs = kunit_kcalloc(test,
 				 (RK_MPP_RKVDEC_CCU_CFG_DONE_BASE +
@@ -639,9 +639,9 @@ static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, ccu_dev);
 	srv = rk_mpp_kunit_alloc_service(test);
 	session = rk_mpp_kunit_alloc_session(test, srv);
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	core1 = rk_mpp_kunit_alloc_hw(test, false);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
+	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
+	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
 	job = rk_mpp_kunit_alloc_job(test, session, core0);
 
 	ccu_dev->of_node = ccu_node;
@@ -702,7 +702,7 @@ static void rk_mpp_rkvdec2_fixed_rcb_link_kunit(struct kunit *test)
 	u32 *regs;
 	u32 *link;
 
-	hw = rk_mpp_kunit_alloc_hw(test, false);
+	hw = rk_mpp_kunit_alloc_hard_hw(test, false);
 	hw->rcb.iova = 0x80000000;
 	hw->rcb.size = 0x400;
 	hw->rcb.count = 2;
@@ -785,8 +785,8 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	u64 installed;
 
 	srv = rk_mpp_kunit_alloc_service(test);
-	hw = rk_mpp_kunit_alloc_hw(test, false);
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
+	hw = rk_mpp_kunit_alloc_hard_hw(test, false);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	job0 = rk_mpp_kunit_alloc_job(test, &session, NULL);
 	job1 = rk_mpp_kunit_alloc_job(test, &session, hw);
 	group = kunit_kzalloc(test, sizeof(*group), GFP_KERNEL);
@@ -1141,9 +1141,9 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	core1_dev = rk_mpp_kunit_device(test, "kunit-rkvdec2-core1");
 	queued = rk_mpp_kunit_alloc_job(test, session, NULL);
 	active = rk_mpp_kunit_alloc_job(test, session, NULL);
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	core1 = rk_mpp_kunit_alloc_hw(test, false);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
+	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
+	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
 
 	/* Unregistering the device prints its node, so make it a complete one. */
 	of_node_init(ccu_node);
@@ -1451,10 +1451,10 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, domain0);
 	domain1 = kunit_kzalloc(test, sizeof(*domain1), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, domain1);
-	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	core1 = rk_mpp_kunit_alloc_hw(test, false);
-	core2 = rk_mpp_kunit_alloc_hw(test, false);
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
+	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
+	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
+	core2 = rk_mpp_kunit_alloc_hard_hw(test, false);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 
 	/*
 	 * The fixture cores have no struct device, so the real providers
@@ -1572,9 +1572,9 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, cluster);
 	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, trace);
-	core0 = rk_mpp_kunit_alloc_hw(test, false);
-	core1 = rk_mpp_kunit_alloc_hw(test, false);
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
+	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
+	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	identity = kunit_kzalloc(test, sizeof(*identity), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, identity);
 	ccu_dev = kunit_kzalloc(test, sizeof(*ccu_dev), GFP_KERNEL);

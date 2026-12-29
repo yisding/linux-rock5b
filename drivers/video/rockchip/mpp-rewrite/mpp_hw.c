@@ -26,16 +26,13 @@
 #include "mpp_topology.h"
 
 /*
- * Coordinator (CCU) devices are rk_mpp_hw instances whose run_lock and lock
- * nest inside their cores' same-named locks. Distinct lockdep classes let
- * the core -> coordinator ordering be validated instead of reported as
- * same-class recursion, which would also disable lockdep for the boot.
+ * A coordinator (CCU) is an rk_mpp_hw too, and its run_lock nests inside those
+ * of its cores.  A lockdep class of its own lets that order be checked instead
+ * of being reported as recursion, which would disable lockdep for the boot.
  */
 static struct lock_class_key rk_mpp_ccu_run_lock_key;
 
-static struct lock_class_key rk_mpp_ccu_hw_lock_key;
-
-/* For a coordinator, and until probe knows the kind of core. */
+/* For the encoder's coordinator, and until probe knows the kind of core. */
 static const struct rk_mpp_backend_ops rk_mpp_no_backend_ops;
 
 /*
@@ -56,14 +53,12 @@ VISIBLE_IF_KUNIT void rk_mpp_hw_state_init(struct rk_mpp_hw *hw, bool coordinato
 	raw_spin_lock_init(&hw->io.lock);
 	if (coordinator) {
 		lockdep_set_class(&hw->run_lock, &rk_mpp_ccu_run_lock_key);
-		lockdep_set_class(&hw->lock, &rk_mpp_ccu_hw_lock_key);
 	}
 	atomic_set(&hw->irq.disable_depth, 0);
 	atomic_set(&hw->power.count, 0);
 	INIT_LIST_HEAD(&hw->iommu.fault_link);
 	INIT_LIST_HEAD(&hw->power.reset_domain_link);
 	INIT_LIST_HEAD(&hw->admit.cluster_link);
-	INIT_LIST_HEAD(&hw->rkvdec_ccu_jobs);
 	INIT_DELAYED_WORK(&hw->timeout_work, rk_mpp_hw_timeout_work);
 	INIT_WORK(&hw->iommu_fault_work, rk_mpp_hw_iommu_fault_work);
 }

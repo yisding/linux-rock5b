@@ -192,17 +192,17 @@ VISIBLE_IF_KUNIT void rk_mpp_rkvdec2_prepare_core_for_ccu(struct rk_mpp_hw *hw)
 
 static dma_addr_t rk_mpp_rkvdec2_next_unused_link_iova(struct rk_mpp_hw *hw)
 {
+	struct rk_mpp_hard_ccu_hw *hard = hw->hard;
 	unsigned long index;
 
-	if (!hw->rkvdec_link_used || !hw->rkvdec_link_capacity)
+	if (!hard->node_count)
 		return 0;
 
-	index = find_first_zero_bit(hw->rkvdec_link_used,
-				    hw->rkvdec_link_capacity);
-	if (index >= hw->rkvdec_link_capacity)
+	index = find_first_zero_bit(hard->nodes_used, hard->node_count);
+	if (index >= hard->node_count)
 		return 0;
 
-	return hw->rkvdec_link_iova + index * hw->rkvdec_link_node_size;
+	return hard->nodes_iova + index * hard->node_size;
 }
 
 static void
@@ -213,9 +213,10 @@ rk_mpp_cluster_relink_ccu_tables_locked(struct rk_mpp_cluster *cluster,
 		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_job *job;
 
+	lockdep_assert_held(&ccu->hard->lock);
 	WARN_ON_ONCE(rk_mpp_cluster_validate_ccu(cluster, ccu));
 
-	list_for_each_entry(job, &ccu->rkvdec_ccu_jobs, rkvdec_ccu_node) {
+	list_for_each_entry(job, &ccu->hard->jobs, rkvdec_ccu_node) {
 		struct rk_mpp_job *next;
 		struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 		dma_addr_t next_iova;
@@ -224,8 +225,7 @@ rk_mpp_cluster_relink_ccu_tables_locked(struct rk_mpp_cluster *cluster,
 		if (!table)
 			continue;
 
-		if (list_is_last(&job->rkvdec_ccu_node,
-				 &ccu->rkvdec_ccu_jobs)) {
+		if (list_is_last(&job->rkvdec_ccu_node, &ccu->hard->jobs)) {
 			next_iova = rk_mpp_rkvdec2_next_unused_link_iova(hw);
 		} else {
 			next = list_next_entry(job, rkvdec_ccu_node);
@@ -236,20 +236,11 @@ rk_mpp_cluster_relink_ccu_tables_locked(struct rk_mpp_cluster *cluster,
 	}
 }
 
-static bool rk_mpp_cluster_ccu_has_jobs(struct rk_mpp_cluster *cluster,
-					struct rk_mpp_hw *ccu)
+static bool rk_mpp_hard_ccu_has_jobs(struct rk_mpp_hw *ccu)
 {
-	unsigned long flags;
-	bool has_jobs;
+	guard(spinlock_irqsave)(&ccu->hard->lock);
 
-	if (WARN_ON_ONCE(rk_mpp_cluster_validate_ccu(cluster, ccu)))
-		return false;
-
-	spin_lock_irqsave(&ccu->lock, flags);
-	has_jobs = !list_empty(&ccu->rkvdec_ccu_jobs);
-	spin_unlock_irqrestore(&ccu->lock, flags);
-
-	return has_jobs;
+	return !list_empty(&ccu->hard->jobs);
 }
 
 bool
@@ -282,9 +273,10 @@ rk_mpp_cluster_relink_unfinished_locked(struct rk_mpp_cluster *cluster,
 	struct rk_mpp_job *prev = NULL;
 	u32 count = 0;
 
+	lockdep_assert_held(&ccu->hard->lock);
 	WARN_ON_ONCE(rk_mpp_cluster_validate_ccu(cluster, ccu));
 
-	list_for_each_entry(job, &ccu->rkvdec_ccu_jobs, rkvdec_ccu_node) {
+	list_for_each_entry(job, &ccu->hard->jobs, rkvdec_ccu_node) {
 		u32 *table = rk_mpp_job_resources(job)->rkvdec_link_vaddr;
 
 		if (!table || rk_mpp_rkvdec2_ccu_job_done(job, info))
@@ -322,9 +314,9 @@ rk_mpp_cluster_prepare_resend_chain(struct rk_mpp_cluster *cluster,
 	if (WARN_ON_ONCE(rk_mpp_cluster_validate_ccu(cluster, ccu)))
 		return 0;
 
-	spin_lock_irqsave(&ccu->lock, flags);
+	spin_lock_irqsave(&ccu->hard->lock, flags);
 	count = rk_mpp_cluster_relink_unfinished_locked(cluster, ccu);
-	spin_unlock_irqrestore(&ccu->lock, flags);
+	spin_unlock_irqrestore(&ccu->hard->lock, flags);
 
 	return count;
 }
@@ -349,12 +341,12 @@ rk_mpp_cluster_collect_unfinished_jobs(struct rk_mpp_cluster *cluster,
 	if (rk_mpp_cluster_validate_ccu(cluster, ccu))
 		return -EXDEV;
 
-	spin_lock_irqsave(&ccu->lock, flags);
-	list_for_each_entry(job, &ccu->rkvdec_ccu_jobs, rkvdec_ccu_node) {
+	spin_lock_irqsave(&ccu->hard->lock, flags);
+	list_for_each_entry(job, &ccu->hard->jobs, rkvdec_ccu_node) {
 		if (!rk_mpp_rkvdec2_ccu_job_done(job, info))
 			count++;
 	}
-	spin_unlock_irqrestore(&ccu->lock, flags);
+	spin_unlock_irqrestore(&ccu->hard->lock, flags);
 	if (!count)
 		return 0;
 
@@ -362,8 +354,8 @@ rk_mpp_cluster_collect_unfinished_jobs(struct rk_mpp_cluster *cluster,
 	if (!jobs)
 		return -ENOMEM;
 
-	spin_lock_irqsave(&ccu->lock, flags);
-	list_for_each_entry(job, &ccu->rkvdec_ccu_jobs, rkvdec_ccu_node) {
+	spin_lock_irqsave(&ccu->hard->lock, flags);
+	list_for_each_entry(job, &ccu->hard->jobs, rkvdec_ccu_node) {
 		if (rk_mpp_rkvdec2_ccu_job_done(job, info))
 			continue;
 		if (i >= count)
@@ -371,7 +363,7 @@ rk_mpp_cluster_collect_unfinished_jobs(struct rk_mpp_cluster *cluster,
 		rk_mpp_job_get(job);
 		jobs[i++] = job;
 	}
-	spin_unlock_irqrestore(&ccu->lock, flags);
+	spin_unlock_irqrestore(&ccu->hard->lock, flags);
 
 	if (!i) {
 		kfree(jobs);
@@ -397,11 +389,11 @@ VISIBLE_IF_KUNIT int rk_mpp_cluster_add_ccu_job(struct rk_mpp_cluster *cluster,
 	if (rk_mpp_job_resources(job)->rkvdec_ccu_listed)
 		return 0;
 
-	spin_lock_irqsave(&ccu->lock, flags);
-	list_add_tail(&job->rkvdec_ccu_node, &ccu->rkvdec_ccu_jobs);
+	spin_lock_irqsave(&ccu->hard->lock, flags);
+	list_add_tail(&job->rkvdec_ccu_node, &ccu->hard->jobs);
 	rk_mpp_job_resources(job)->rkvdec_ccu_listed = true;
 	rk_mpp_cluster_relink_ccu_tables_locked(cluster, ccu);
-	spin_unlock_irqrestore(&ccu->lock, flags);
+	spin_unlock_irqrestore(&ccu->hard->lock, flags);
 
 	return 0;
 }
@@ -420,13 +412,13 @@ rk_mpp_cluster_remove_ccu_job(struct rk_mpp_cluster *cluster,
 	WARN_ON_ONCE(!job->current_activation->selected_hw ||
 		     READ_ONCE(job->current_activation->selected_hw->admit.cluster) != cluster);
 
-	spin_lock_irqsave(&ccu->lock, flags);
+	spin_lock_irqsave(&ccu->hard->lock, flags);
 	list_del_init(&job->rkvdec_ccu_node);
 	rk_mpp_job_resources(job)->rkvdec_ccu_listed = false;
-	empty = list_empty(&ccu->rkvdec_ccu_jobs);
+	empty = list_empty(&ccu->hard->jobs);
 	if (!empty)
 		rk_mpp_cluster_relink_ccu_tables_locked(cluster, ccu);
-	spin_unlock_irqrestore(&ccu->lock, flags);
+	spin_unlock_irqrestore(&ccu->hard->lock, flags);
 
 	return empty;
 }
@@ -446,12 +438,12 @@ rk_mpp_cluster_transfer_power_lease(struct rk_mpp_cluster *cluster,
 	WARN_ON_ONCE(rk_mpp_cluster_validate_ccu(cluster, ccu));
 	WARN_ON_ONCE(!lease || lease->power_lease_cluster != cluster);
 
-	spin_lock_irqsave(&ccu->lock, flags);
-	to = list_first_entry_or_null(&ccu->rkvdec_ccu_jobs,
+	spin_lock_irqsave(&ccu->hard->lock, flags);
+	to = list_first_entry_or_null(&ccu->hard->jobs,
 				      struct rk_mpp_job, rkvdec_ccu_node);
 	if (to)
 		rk_mpp_cluster_power_lease_move(from, to);
-	spin_unlock_irqrestore(&ccu->lock, flags);
+	spin_unlock_irqrestore(&ccu->hard->lock, flags);
 }
 
 VISIBLE_IF_KUNIT struct rk_mpp_job *
@@ -466,15 +458,15 @@ rk_mpp_cluster_first_done_job(struct rk_mpp_cluster *cluster,
 	if (WARN_ON_ONCE(rk_mpp_cluster_validate_ccu(cluster, ccu)))
 		return NULL;
 
-	spin_lock_irqsave(&ccu->lock, flags);
-	list_for_each_entry(job, &ccu->rkvdec_ccu_jobs, rkvdec_ccu_node) {
+	spin_lock_irqsave(&ccu->hard->lock, flags);
+	list_for_each_entry(job, &ccu->hard->jobs, rkvdec_ccu_node) {
 		if (rk_mpp_rkvdec2_ccu_job_done(job, info)) {
 			rk_mpp_job_get(job);
-			spin_unlock_irqrestore(&ccu->lock, flags);
+			spin_unlock_irqrestore(&ccu->hard->lock, flags);
 			return job;
 		}
 	}
-	spin_unlock_irqrestore(&ccu->lock, flags);
+	spin_unlock_irqrestore(&ccu->hard->lock, flags);
 
 	return NULL;
 }
@@ -541,11 +533,11 @@ VISIBLE_IF_KUNIT void rk_mpp_rkvdec2_hard_ccu_release(struct rk_mpp_job *job)
 	 * words and could point a running cross-core chain at an unused
 	 * node, silently dropping the queued jobs behind it.
 	 */
-	if (res->rkvdec_link_active && hw && hw->rkvdec_link_used) {
-		spin_lock_irqsave(&hw->lock, flags);
-		if (res->rkvdec_link_index < hw->rkvdec_link_capacity)
-			clear_bit(res->rkvdec_link_index, hw->rkvdec_link_used);
-		spin_unlock_irqrestore(&hw->lock, flags);
+	if (res->rkvdec_link_active && hw) {
+		spin_lock_irqsave(&hw->hard->lock, flags);
+		if (res->rkvdec_link_index < hw->hard->node_count)
+			clear_bit(res->rkvdec_link_index, hw->hard->nodes_used);
+		spin_unlock_irqrestore(&hw->hard->lock, flags);
 	}
 
 	res->rkvdec_link_vaddr = NULL;
@@ -566,11 +558,11 @@ VISIBLE_IF_KUNIT void rk_mpp_rkvdec2_hard_ccu_release(struct rk_mpp_job *job)
 static int rk_mpp_rkvdec2_reserve_link_table(struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hard_ccu_hw *hard = hw->hard;
 	unsigned long flags;
 	unsigned long index;
 
-	if (!hw || !hw->rkvdec_link_vaddr || !hw->rkvdec_link_used ||
-	    !hw->rkvdec_link_capacity)
+	if (!hard->node_count)
 		return -EOPNOTSUPP;
 	if (rk_mpp_job_resources(job)->rkvdec_link_active)
 		return 0;
@@ -581,27 +573,26 @@ static int rk_mpp_rkvdec2_reserve_link_table(struct rk_mpp_job *job)
 			return -ENODEV;
 	}
 
-	spin_lock_irqsave(&hw->lock, flags);
-	index = find_first_zero_bit(hw->rkvdec_link_used,
-				    hw->rkvdec_link_capacity);
-	if (index < hw->rkvdec_link_capacity &&
-	    find_next_zero_bit(hw->rkvdec_link_used, hw->rkvdec_link_capacity,
-			       index + 1) < hw->rkvdec_link_capacity)
-		set_bit(index, hw->rkvdec_link_used);
+	spin_lock_irqsave(&hard->lock, flags);
+	index = find_first_zero_bit(hard->nodes_used, hard->node_count);
+	if (index < hard->node_count &&
+	    find_next_zero_bit(hard->nodes_used, hard->node_count,
+			       index + 1) < hard->node_count)
+		set_bit(index, hard->nodes_used);
 	else
-		index = hw->rkvdec_link_capacity;
-	spin_unlock_irqrestore(&hw->lock, flags);
+		index = hard->node_count;
+	spin_unlock_irqrestore(&hard->lock, flags);
 
-	if (index >= hw->rkvdec_link_capacity) {
+	if (index >= hard->node_count) {
 		rk_mpp_rkvdec2_hard_ccu_release(job);
 		return -ENOSPC;
 	}
 
 	rk_mpp_job_resources(job)->rkvdec_link_index = index;
-	rk_mpp_job_resources(job)->rkvdec_link_vaddr = (u8 *)hw->rkvdec_link_vaddr +
-		index * hw->rkvdec_link_node_size;
-	rk_mpp_job_resources(job)->rkvdec_link_iova = hw->rkvdec_link_iova +
-		index * hw->rkvdec_link_node_size;
+	rk_mpp_job_resources(job)->rkvdec_link_vaddr = (u8 *)hard->nodes +
+		index * hard->node_size;
+	rk_mpp_job_resources(job)->rkvdec_link_iova = hard->nodes_iova +
+		index * hard->node_size;
 	rk_mpp_job_resources(job)->rkvdec_link_active = true;
 
 	return 0;
@@ -704,9 +695,9 @@ int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job)
 	 * relink rewrites it when the job enters the running chain, and
 	 * reservation always keeps one spare node, so it cannot be zero.
 	 */
-	spin_lock_irqsave(&hw->lock, flags);
+	spin_lock_irqsave(&hw->hard->lock, flags);
 	next_iova = rk_mpp_rkvdec2_next_unused_link_iova(hw);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	spin_unlock_irqrestore(&hw->hard->lock, flags);
 	ret = rk_mpp_rkvdec2_fill_link_table(&job->reg_image,
 					     &rk_mpp_rkvdec2_vdpu381_link_info,
 					     rk_mpp_job_resources(job)->rkvdec_link_vaddr,
@@ -807,11 +798,11 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 		goto unlock_session;
 	/*
 	 * Coordinator list walkers resolve the job's current activation while
-	 * holding ccu->lock.  Hold that lock across the resource/current handoff
+	 * holding the chain's lock.  Hold that lock across the resource/current handoff
 	 * so they observe either the complete predecessor or successor record.
 	 */
-	spin_lock_irqsave(&ccu->lock, ccu_flags);
-	spin_lock_nested(&hw->lock, SINGLE_DEPTH_NESTING);
+	spin_lock_irqsave(&ccu->hard->lock, ccu_flags);
+	spin_lock(&hw->lock);
 	if (!rk_mpp_hw_active_retry_matches_locked(hw, job, old) ||
 	    !successor || successor->job != job || !group || !token ||
 	    !rk_mpp_activation_ref_empty(&token->ref) || !group->quiesced ||
@@ -876,7 +867,7 @@ rollback_hw:
 	put_hw = true;
 unlock:
 	spin_unlock(&hw->lock);
-	spin_unlock_irqrestore(&ccu->lock, ccu_flags);
+	spin_unlock_irqrestore(&ccu->hard->lock, ccu_flags);
 unlock_session:
 	mutex_unlock(&session->lock);
 	if (!rk_mpp_activation_ref_empty(&successor_ref))
@@ -1207,7 +1198,7 @@ int rk_mpp_cluster_start_ccu_job(struct rk_mpp_job *job)
 		goto err_unlock_ccu;
 	}
 	ccu_en = readl_relaxed(ccu_regs + RK_MPP_RKVDEC_CCU_WORK_BASE);
-	add_mode = ccu_en && rk_mpp_cluster_ccu_has_jobs(cluster, ccu);
+	add_mode = ccu_en && rk_mpp_hard_ccu_has_jobs(ccu);
 	if (ccu_en && !add_mode) {
 		ret = -EBUSY;
 		goto err_unlock_ccu;
@@ -1607,8 +1598,8 @@ rk_mpp_cluster_collect_stop_cores(struct rk_mpp_cluster *cluster,
 	*core_work = 0;
 	if (WARN_ON_ONCE(rk_mpp_cluster_validate_ccu(cluster, ccu)))
 		return false;
-	spin_lock_irqsave(&ccu->lock, flags);
-	list_for_each_entry(job, &ccu->rkvdec_ccu_jobs, rkvdec_ccu_node) {
+	spin_lock_irqsave(&ccu->hard->lock, flags);
+	list_for_each_entry(job, &ccu->hard->jobs, rkvdec_ccu_node) {
 		*core_work |= rk_mpp_job_resources(job)->rkvdec_ccu_core_work;
 		complete &= rk_mpp_rkvdec2_add_stop_core(cores, count,
 							 job->current_activation->selected_hw);
@@ -1617,7 +1608,7 @@ rk_mpp_cluster_collect_stop_cores(struct rk_mpp_cluster *cluster,
 				cores, count,
 				rk_mpp_cluster_power_lease_core(job, i));
 	}
-	spin_unlock_irqrestore(&ccu->lock, flags);
+	spin_unlock_irqrestore(&ccu->hard->lock, flags);
 
 	return complete;
 }
@@ -1828,7 +1819,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 		result->reset_error = -EXDEV;
 		return -EXDEV;
 	}
-	if (!rk_mpp_cluster_ccu_has_jobs(cluster, ccu)) {
+	if (!rk_mpp_hard_ccu_has_jobs(ccu)) {
 		result->quiesced = true;
 		result->reusable = rk_mpp_hw_usable(ccu);
 		return 0;
@@ -2338,6 +2329,30 @@ rk_mpp_rkvdec2_hard_ccu_group_ops = {
 	.fault_owner = rk_mpp_rkvdec2_hard_ccu_fault_owner,
 };
 
+VISIBLE_IF_KUNIT void rk_mpp_hard_ccu_hw_init(struct rk_mpp_hard_ccu_hw *hard)
+{
+	spin_lock_init(&hard->lock);
+	INIT_LIST_HEAD(&hard->jobs);
+}
+
+/**
+ * rk_mpp_rkvdec2_hard_ccu_init_chain() - prepare a coordinator for a chain
+ * @ccu: a decoder's coordinator that is being probed
+ *
+ * The chain stays empty unless its cores choose hard CCU.
+ *
+ * Return: 0 or -ENOMEM
+ */
+int rk_mpp_rkvdec2_hard_ccu_init_chain(struct rk_mpp_hw *ccu)
+{
+	ccu->hard = devm_kzalloc(ccu->dev, sizeof(*ccu->hard), GFP_KERNEL);
+	if (!ccu->hard)
+		return -ENOMEM;
+	rk_mpp_hard_ccu_hw_init(ccu->hard);
+
+	return 0;
+}
+
 /**
  * rk_mpp_rkvdec2_hard_ccu_init() - let the coordinator schedule this core
  * @hw: a decoder core that is being probed
@@ -2351,6 +2366,7 @@ int rk_mpp_rkvdec2_hard_ccu_init(struct rk_mpp_hw *hw)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
+	struct rk_mpp_hard_ccu_hw *hard;
 	struct device *dev = hw->dev;
 	u32 capacity = 0;
 	size_t node_size;
@@ -2370,27 +2386,29 @@ int rk_mpp_rkvdec2_hard_ccu_init(struct rk_mpp_hw *hw)
 	if (check_mul_overflow((size_t)capacity, node_size, &size))
 		return -EOVERFLOW;
 
-	hw->rkvdec_link_vaddr = dmam_alloc_coherent(dev, size,
-						    &hw->rkvdec_link_iova,
-						    GFP_KERNEL);
-	if (!hw->rkvdec_link_vaddr)
+	hard = devm_kzalloc(dev, sizeof(*hard), GFP_KERNEL);
+	if (!hard)
 		return -ENOMEM;
-	ret = rk_mpp_dma_u32_span(hw->rkvdec_link_iova, size);
+	rk_mpp_hard_ccu_hw_init(hard);
+	hard->nodes = dmam_alloc_coherent(dev, size, &hard->nodes_iova,
+					  GFP_KERNEL);
+	if (!hard->nodes)
+		return -ENOMEM;
+	ret = rk_mpp_dma_u32_span(hard->nodes_iova, size);
 	if (ret) {
 		dev_err(dev, "reject RKVDEC link DMA span %pad size %zu: %d\n",
-			&hw->rkvdec_link_iova, size, ret);
+			&hard->nodes_iova, size, ret);
 		return ret;
 	}
-	hw->rkvdec_link_used = devm_bitmap_zalloc(dev, capacity, GFP_KERNEL);
-	if (!hw->rkvdec_link_used)
+	hard->nodes_used = devm_bitmap_zalloc(dev, capacity, GFP_KERNEL);
+	if (!hard->nodes_used)
 		return -ENOMEM;
-
-	hw->rkvdec_link_node_size = node_size;
-	hw->rkvdec_link_capacity = capacity;
+	hard->node_size = node_size;
+	hard->node_count = capacity;
 
 	dev_info(dev, "rkvdec link table dma %pad nodes %u node_size %zu\n",
-		 &hw->rkvdec_link_iova, hw->rkvdec_link_capacity,
-		 node_size);
+		 &hard->nodes_iova, hard->node_count, node_size);
+	hw->hard = hard;
 	hw->ops = &rk_mpp_rkvdec2_hard_ccu_ops;
 	hw->group_ops = &rk_mpp_rkvdec2_hard_ccu_group_ops;
 	hw->ccu_mode = "hard";
@@ -2408,8 +2426,8 @@ bool rk_mpp_hw_has_ccu_chain(struct rk_mpp_hw *ccu)
 
 	lockdep_assert_held(&ccu->ccu_recovery_lock);
 
-	return !rk_mpp_cluster_validate_ccu(cluster, ccu) &&
-	       rk_mpp_cluster_ccu_has_jobs(cluster, ccu);
+	return ccu->hard && !rk_mpp_cluster_validate_ccu(cluster, ccu) &&
+	       rk_mpp_hard_ccu_has_jobs(ccu);
 }
 
 /*

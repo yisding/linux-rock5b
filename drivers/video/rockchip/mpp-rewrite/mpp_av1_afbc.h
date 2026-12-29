@@ -4,6 +4,22 @@
 
 #include "mpp.h"
 
+/**
+ * struct rk_mpp_av1_hw - when the AFBC block of an AV1 core reported a frame
+ * @armed_generation: the frame that is watched, or 0
+ * @status_generation: the last frame whose status was seen
+ * @start_ns: when the watched frame started
+ * @vcd_irq_ns: when the decoder itself reported its end, or 0
+ *
+ * This only feeds counters; irq.aux_lock guards it.
+ */
+struct rk_mpp_av1_hw {
+	u64 armed_generation;
+	u64 status_generation;
+	u64 start_ns;
+	u64 vcd_irq_ns;
+};
+
 struct rk_mpp_av1_afbc_config {
 	u32 format;
 	u32 header_base;

@@ -8,6 +8,27 @@
 #define RK_MPP_CLUSTER_MAX_DMA_GROUPS	(RK_MPP_RKVDEC_MAX_CCU_CORES + 1)
 #define RK_MPP_RKVDEC_LINK_ADD_CFG_NUM	1
 
+/**
+ * struct rk_mpp_hard_ccu_hw - what hard CCU needs for a core or a coordinator
+ * @lock: guards @jobs and @nodes_used.  A core's slot lock may be taken inside.
+ * @jobs: coordinator: the chain of jobs, in the order the hardware runs them
+ * @nodes: core: memory for descriptors
+ * @nodes_iova: where the hardware sees @nodes
+ * @nodes_used: which of them belong to a job.  One always stays free: it ends
+ *		the chain.
+ * @node_size: size of one descriptor
+ * @node_count: how many there are
+ */
+struct rk_mpp_hard_ccu_hw {
+	spinlock_t lock;
+	struct list_head jobs;
+	void *nodes;
+	dma_addr_t nodes_iova;
+	unsigned long *nodes_used;
+	u32 node_size;
+	u32 node_count;
+};
+
 struct rk_mpp_rkvdec2_stop_core {
 	struct rk_mpp_hw *hw;
 	int bus_ret;
@@ -75,10 +96,12 @@ rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
 				      struct rk_mpp_hw *skip, int result,
 				      const struct rk_mpp_cluster_recovery_result *group);
 int rk_mpp_rkvdec2_hard_ccu_init(struct rk_mpp_hw *hw);
+int rk_mpp_rkvdec2_hard_ccu_init_chain(struct rk_mpp_hw *ccu);
 bool rk_mpp_hw_has_ccu_chain(struct rk_mpp_hw *ccu);
 int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw);
 
 #if IS_ENABLED(CONFIG_KUNIT)
+void rk_mpp_hard_ccu_hw_init(struct rk_mpp_hard_ccu_hw *hard);
 extern const struct rk_mpp_backend_ops rk_mpp_rkvdec2_hard_ccu_ops;
 extern const struct rk_mpp_group_ops rk_mpp_rkvdec2_hard_ccu_group_ops;
 void rk_mpp_rkvdec2_hard_ccu_release(struct rk_mpp_job *job);

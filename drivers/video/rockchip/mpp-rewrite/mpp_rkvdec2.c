@@ -37,11 +37,16 @@ const struct rk_mpp_hw_match rk_mpp_rkvdec2_core = {
 	.ops = &rk_mpp_rkvdec2_backend_ops,
 };
 
+static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_ccu_ops = {
+	.init = rk_mpp_rkvdec2_hard_ccu_init_chain,
+};
+
 const struct rk_mpp_hw_match rk_mpp_rkvdec2_ccu = {
 	.name = "rkvdec2-ccu",
 	.type = RK_MPP_DEVICE_BUTT,
 	.requires_clocks = true,
 	.min_reg_size = RK_MPP_RKVDEC2_CCU_MIN_REG_SIZE,
+	.ops = &rk_mpp_rkvdec2_ccu_ops,
 };
 
 VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_ccu_timeout_threshold(u32 width, u32 height,

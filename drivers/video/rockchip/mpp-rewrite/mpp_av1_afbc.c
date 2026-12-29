@@ -247,20 +247,19 @@ rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw)
 	control = readl(afbc + RK_MPP_AV1_AFBC_CONTROL);
 	writel(control | BIT(0), afbc + RK_MPP_AV1_AFBC_CONTROL);
 	readl(afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
-	if (hw->av1_afbc_armed_generation && hw->av1_start_ns) {
-		if (hw->av1_afbc_status_generation !=
-		    hw->av1_afbc_armed_generation) {
+	if (hw->av1->armed_generation && hw->av1->start_ns) {
+		if (hw->av1->status_generation !=
+		    hw->av1->armed_generation) {
 			status_ns = ktime_get_mono_fast_ns();
-			hw->av1_afbc_status_generation =
-				hw->av1_afbc_armed_generation;
-			hw->av1_afbc_status_ns = status_ns;
-			if (srv && hw->av1_vcd_irq_ns) {
+			hw->av1->status_generation =
+				hw->av1->armed_generation;
+			if (srv && hw->av1->vcd_irq_ns) {
 				atomic_inc(&srv->counters.av1_afbc_after_vcd_count);
 				observed_max_ns =
 					&srv->counters.av1_vcd_to_afbc_observed_max_ns;
-				if (status_ns > hw->av1_vcd_irq_ns) {
+				if (status_ns > hw->av1->vcd_irq_ns) {
 					status_delta =
-						status_ns - hw->av1_vcd_irq_ns;
+						status_ns - hw->av1->vcd_irq_ns;
 					rk_mpp_atomic64_max(observed_max_ns,
 							    status_delta);
 				}
@@ -303,16 +302,16 @@ void rk_mpp_av1_quiesce_aux_irqs(struct rk_mpp_hw *hw)
 	writel(0, afbc + RK_MPP_AV1_AFBC_INT_ENABLE);
 	readl(afbc + RK_MPP_AV1_AFBC_INT_ENABLE);
 	rk_mpp_av1_afbc_ack_locked(hw);
-	observed = hw->av1_afbc_armed_generation &&
-		   hw->av1_afbc_status_generation ==
-		   hw->av1_afbc_armed_generation;
-	if (hw->av1_afbc_armed_generation) {
+	observed = hw->av1->armed_generation &&
+		   hw->av1->status_generation ==
+		   hw->av1->armed_generation;
+	if (hw->av1->armed_generation) {
 		if (observed)
 			atomic_inc(&srv->counters.av1_afbc_observed_at_quiesce_count);
 		else
 			atomic_inc(&srv->counters.av1_afbc_not_observed_at_quiesce_count);
 	}
-	hw->av1_afbc_armed_generation = 0;
+	hw->av1->armed_generation = 0;
 	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 }
 
@@ -386,11 +385,10 @@ void rk_mpp_av1_disarm_afbc(struct rk_mpp_hw *hw)
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
-	hw->av1_afbc_armed_generation = 0;
-	hw->av1_afbc_status_generation = 0;
-	hw->av1_start_ns = 0;
-	hw->av1_afbc_status_ns = 0;
-	hw->av1_vcd_irq_ns = 0;
+	hw->av1->armed_generation = 0;
+	hw->av1->status_generation = 0;
+	hw->av1->start_ns = 0;
+	hw->av1->vcd_irq_ns = 0;
 	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 }
 
@@ -407,7 +405,7 @@ void rk_mpp_av1_observe_afbc_at_vcd(struct rk_mpp_hw *hw,
 	 * promoting an ambiguous UPDATE/frame status into a completion proof.
 	 */
 	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
-	done = hw->av1_afbc_status_generation == generation;
+	done = hw->av1->status_generation == generation;
 	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 	if (!done) {
 		atomic_inc(&srv->counters.av1_afbc_not_observed_at_vcd_count);

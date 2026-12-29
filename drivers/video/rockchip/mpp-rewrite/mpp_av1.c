@@ -45,6 +45,13 @@ const struct rk_mpp_hw_match rk_mpp_av1_core = {
 	.ops = &rk_mpp_av1_backend_ops,
 };
 
+static int rk_mpp_av1_init(struct rk_mpp_hw *hw)
+{
+	hw->av1 = devm_kzalloc(hw->dev, sizeof(*hw->av1), GFP_KERNEL);
+
+	return hw->av1 ? 0 : -ENOMEM;
+}
+
 /*
  * Start a frame whose output goes through the AFBC compressor.
  *
@@ -79,14 +86,14 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u64 generation,
 				    ret, status);
 		goto err_disarm;
 	}
-	hw->av1_afbc_armed_generation = generation;
-	hw->av1_afbc_status_generation = 0;
-	hw->av1_start_ns = ktime_get_mono_fast_ns();
+	hw->av1->armed_generation = generation;
+	hw->av1->status_generation = 0;
+	hw->av1->start_ns = ktime_get_mono_fast_ns();
 	WRITE_ONCE(hw->irq.aux_active, true);
 	ret = rk_mpp_hw_open_window_locked(hw, generation);
 	if (ret) {
 		WRITE_ONCE(hw->irq.aux_active, false);
-		hw->av1_afbc_armed_generation = 0;
+		hw->av1->armed_generation = 0;
 		raw_spin_unlock(&hw->irq.aux_lock);
 		raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 		goto err_disarm;
@@ -321,7 +328,7 @@ rk_mpp_av1_irq(struct rk_mpp_hw *hw,
 	writel(0, hw->regs[0] + RK_MPP_AV1_IRQ_BASE);
 
 	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
-	hw->av1_vcd_irq_ns = ktime_get_mono_fast_ns();
+	hw->av1->vcd_irq_ns = ktime_get_mono_fast_ns();
 	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
 	rk_mpp_hw_record_irq_status(hw, lease, status);
 
@@ -426,6 +433,7 @@ static irqreturn_t rk_mpp_av1_thread(struct rk_mpp_hw *hw)
 }
 
 static const struct rk_mpp_backend_ops rk_mpp_av1_backend_ops = {
+	.init = rk_mpp_av1_init,
 	.validate = rk_mpp_av1_validate,
 	.submit = rk_mpp_av1_submit,
 	.irq = rk_mpp_av1_irq,

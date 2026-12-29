@@ -92,6 +92,18 @@ rk_mpp_kunit_alloc_hw(struct kunit *test, bool coordinator)
 	return hw;
 }
 
+struct rk_mpp_hw *
+rk_mpp_kunit_alloc_hard_hw(struct kunit *test, bool coordinator)
+{
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, coordinator);
+
+	hw->hard = kunit_kzalloc(test, sizeof(*hw->hard), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hw->hard);
+	rk_mpp_hard_ccu_hw_init(hw->hard);
+
+	return hw;
+}
+
 struct rk_mpp_session *
 rk_mpp_kunit_alloc_session(struct kunit *test, struct rk_mpp_service *srv)
 {
@@ -339,7 +351,7 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	srv = rk_mpp_kunit_alloc_service(test);
 	session = rk_mpp_kunit_alloc_session(test, srv);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	ccu = rk_mpp_kunit_alloc_hw(test, true);
+	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	hw_dev = rk_mpp_kunit_device(test, "kunit-phase3j-core");
 	ccu_dev = rk_mpp_kunit_device(test, "kunit-phase3j-ccu");
 	job = rk_mpp_kunit_alloc_job(test, session, NULL);

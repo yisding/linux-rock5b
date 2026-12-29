@@ -430,6 +430,9 @@ struct rk_mpp_group_ops {
  * @admit: may it get work, and who still uses it
  * @rcb: row buffers
  * @sleep: what suspend has to give back
+ * @av1: only on an AV1 core, see mpp_av1_afbc.h
+ * @hard: only on a decoder core under hard CCU and on a decoder's coordinator,
+ *	  see mpp_rkvdec2_hard_ccu.h
  */
 struct rk_mpp_hw {
 	struct device *dev;
@@ -454,6 +457,8 @@ struct rk_mpp_hw {
 	struct rk_mpp_hw_admit admit;
 	struct rk_mpp_hw_rcb rcb;
 	struct rk_mpp_hw_sleep sleep;
+	struct rk_mpp_av1_hw *av1;
+	struct rk_mpp_hard_ccu_hw *hard;
 
 	/* The job on the core. */
 	spinlock_t lock;
@@ -465,21 +470,8 @@ struct rk_mpp_hw {
 	bool iommu_fault_pending;
 	u64 iommu_fault_generation;
 
-	/* AV1 with compressed output; under irq.aux_lock. */
-	u64 av1_afbc_armed_generation;
-	u64 av1_afbc_status_generation;
-	u64 av1_start_ns;
-	u64 av1_afbc_status_ns;
-	u64 av1_vcd_irq_ns;
-
 	/* The decoder's coordinator. */
 	struct mutex ccu_recovery_lock; /* serializes shared-CCU recovery/admission */
-	struct list_head rkvdec_ccu_jobs;
-	void *rkvdec_link_vaddr;
-	dma_addr_t rkvdec_link_iova;
-	unsigned long *rkvdec_link_used;
-	u32 rkvdec_link_node_size;
-	u32 rkvdec_link_capacity;
 };
 
 struct rk_mpp_service {
