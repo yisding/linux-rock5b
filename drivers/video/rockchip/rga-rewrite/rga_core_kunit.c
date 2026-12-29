@@ -82,6 +82,9 @@ static void rk_rga_dead_core_line_masked_kunit(struct kunit *test)
 				rk_rga_sched_abort(hw, NULL, -ENODEV);
 			}
 
+			/* Only the interrupt thread cannot wait for itself. */
+			KUNIT_EXPECT_EQ(test, engine->reset_masked,
+					why != RK_RGA_CLAIM_IRQ);
 			KUNIT_EXPECT_TRUE(test, hw->recovery_failed);
 			KUNIT_EXPECT_EQ(test, job->done, (bool)stopped);
 			KUNIT_EXPECT_TRUE_MSG(test, rk_rga_kunit_line_masked(hw),

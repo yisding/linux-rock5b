@@ -190,10 +190,10 @@ static void rk_rga_stranded_waits_kunit(struct kunit *test)
 	session = rk_rga_kunit_session(hw[0]);
 	rk_rga_session_link(session);
 
-	stranded = rk_rga_kunit_waiting_job(test, session, BIT(2), 1);
-	rk_rga_acquire_start(stranded);
 	other = rk_rga_kunit_waiting_job(test, session, BIT(0), 1);
 	rk_rga_acquire_start(other);
+	stranded = rk_rga_kunit_waiting_job(test, session, BIT(2), 1);
+	rk_rga_acquire_start(stranded);
 	flush_work(&stranded->acquire.work);
 	KUNIT_EXPECT_FALSE(test, stranded->done);
 

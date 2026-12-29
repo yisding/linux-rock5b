@@ -436,6 +436,8 @@ static int rk_rga_kunit_fake_soft_reset(struct rk_rga_hw *hw)
 	struct rk_rga_kunit_engine *engine = rk_rga_kunit_engine_of(hw);
 
 	engine->resets++;
+	engine->reset_masked = hw->irq != IRQ_NOTCONNECTED &&
+			       rk_rga_kunit_line_masked(hw);
 	if (engine->failures && engine->resets > engine->failures)
 		return 0;
 

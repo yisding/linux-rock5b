@@ -26,6 +26,7 @@ struct rk_rga_kunit_engine {
 	unsigned int starts;
 	unsigned int start_refs;	/* on its core at the last start */
 	unsigned int resets;
+	bool reset_masked;	/* its line, at the last reset */
 };
 
 static inline struct rk_rga_kunit_engine *
