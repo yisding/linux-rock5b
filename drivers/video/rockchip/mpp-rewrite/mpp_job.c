@@ -65,8 +65,7 @@ static bool
 rk_mpp_transition_reason_valid(enum rk_mpp_end_reason reason)
 {
 	return reason > RK_MPP_END_NONE &&
-	       reason < RK_MPP_END_COUNT &&
-	       reason != RK_MPP_END_RETRY_REPLACED;
+	       reason < RK_MPP_END_COUNT;
 }
 
 /*
@@ -141,25 +140,6 @@ void rk_mpp_job_get(struct rk_mpp_job *job)
 	refcount_inc(&job->refs);
 }
 
-VISIBLE_IF_KUNIT void rk_mpp_job_release_activation_storage(struct rk_mpp_job *job)
-{
-	struct rk_mpp_activation *activation, *tmp;
-
-	list_for_each_entry(activation, &job->activations, job_link) {
-		if (WARN_ON_ONCE(!rk_mpp_activation_refs_released(activation)))
-			return;
-	}
-	WRITE_ONCE(job->activation, NULL);
-	list_for_each_entry_safe(activation, tmp, &job->activations,
-				 job_link) {
-		if (WARN_ON_ONCE(!refcount_dec_and_test(&activation->refs)))
-			return;
-		list_del_init(&activation->job_link);
-		if (activation != &job->first_activation)
-			kfree(activation);
-	}
-}
-
 /* Does a chain, a descriptor pool or the channel table still point to @job? */
 static bool rk_mpp_job_is_referenced(const struct rk_mpp_job *job)
 {
@@ -172,9 +152,7 @@ static void rk_mpp_job_release(struct rk_mpp_job *job)
 {
 	u32 i;
 
-	if (WARN_ON_ONCE(!rk_mpp_job_activation_storage_released(job)))
-		return;
-	if (WARN_ON_ONCE(!rk_mpp_job_activation_hardware_released(job)))
+	if (WARN_ON_ONCE(!rk_mpp_activation_storage_released(job->activation)))
 		return;
 	if (WARN_ON_ONCE(rk_mpp_job_is_referenced(job)))
 		return;
@@ -183,7 +161,6 @@ static void rk_mpp_job_release(struct rk_mpp_job *job)
 		kfree(job->reqs[i].payload);
 	for (i = 0; i < job->reg_image.binding_count; i++)
 		rk_mpp_import_put(job->reg_image.bindings[i].import);
-	rk_mpp_job_release_activation_storage(job);
 	for (i = 0; i < RK_MPP_MAX_REGIONS; i++)
 		kfree(job->reg_image.regions[i].regs);
 	rk_mpp_reg_result_release(&job->reg_result);

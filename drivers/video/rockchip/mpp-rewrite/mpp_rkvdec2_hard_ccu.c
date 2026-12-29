@@ -49,34 +49,6 @@ static bool rk_mpp_rkvdec2_hard_ccu_can_serve(struct rk_mpp_hw *core)
 	return true;
 }
 
-VISIBLE_IF_KUNIT struct rk_mpp_activation *
-rk_mpp_activation_alloc_successor(struct rk_mpp_job *job)
-{
-	struct rk_mpp_activation *activation;
-
-	activation = kzalloc_obj(*activation, GFP_KERNEL);
-	if (!activation)
-		return NULL;
-	rk_mpp_activation_storage_init(activation, job);
-
-	return activation;
-}
-
-VISIBLE_IF_KUNIT void
-rk_mpp_activation_free_unpublished(struct rk_mpp_activation *activation)
-{
-	if (!activation)
-		return;
-	if (WARN_ON_ONCE(!list_empty(&activation->job_link) ||
-			 activation->selected_hw ||
-			 activation->slot_state != RK_MPP_ACTIVATION_UNINSTALLED ||
-			 !rk_mpp_activation_refs_released(activation)))
-		return;
-	if (WARN_ON_ONCE(!refcount_dec_and_test(&activation->refs)))
-		return;
-	kfree(activation);
-}
-
 bool
 rk_mpp_rkvdec2_ccu_job_error(const struct rk_mpp_job *job,
 			     const struct rk_mpp_rkvdec2_link_info *info)
@@ -285,55 +257,29 @@ rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu)
 	}
 }
 
-VISIBLE_IF_KUNIT int
+/*
+ * Take a reference on every job of the chain that is not done.  Each has a core
+ * of its own, so @jobs has room for all.  Return: how many
+ */
+VISIBLE_IF_KUNIT u32
 rk_mpp_hard_ccu_collect_unfinished(struct rk_mpp_hw *ccu,
-				   struct rk_mpp_job ***jobs_out,
-				   u32 *count_out)
+				   struct rk_mpp_job *jobs[RK_MPP_RKVDEC_MAX_CCU_CORES])
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
-	struct rk_mpp_job **jobs;
 	struct rk_mpp_job *job;
-	unsigned long flags;
 	u32 count = 0;
-	u32 i = 0;
 
-	*jobs_out = NULL;
-	*count_out = 0;
-
-	spin_lock_irqsave(&ccu->hard->lock, flags);
+	guard(spinlock_irqsave)(&ccu->hard->lock);
 	list_for_each_entry(job, &ccu->hard->jobs, rkvdec2.hard.node) {
-		if (!rk_mpp_rkvdec2_ccu_job_done(job, info))
-			count++;
-	}
-	spin_unlock_irqrestore(&ccu->hard->lock, flags);
-	if (!count)
-		return 0;
-
-	jobs = kcalloc(count, sizeof(*jobs), GFP_KERNEL);
-	if (!jobs)
-		return -ENOMEM;
-
-	spin_lock_irqsave(&ccu->hard->lock, flags);
-	list_for_each_entry(job, &ccu->hard->jobs, rkvdec2.hard.node) {
-		if (rk_mpp_rkvdec2_ccu_job_done(job, info))
+		if (rk_mpp_rkvdec2_ccu_job_done(job,
+						&rk_mpp_rkvdec2_vdpu381_link_info))
 			continue;
-		if (i >= count)
+		if (WARN_ON_ONCE(count == RK_MPP_RKVDEC_MAX_CCU_CORES))
 			break;
 		rk_mpp_job_get(job);
-		jobs[i++] = job;
-	}
-	spin_unlock_irqrestore(&ccu->hard->lock, flags);
-
-	if (!i) {
-		kfree(jobs);
-		return 0;
+		jobs[count++] = job;
 	}
 
-	*jobs_out = jobs;
-	*count_out = i;
-
-	return 0;
+	return count;
 }
 
 VISIBLE_IF_KUNIT void rk_mpp_hard_ccu_add_job(struct rk_mpp_job *job)
@@ -648,139 +594,6 @@ static bool rk_mpp_rkvdec2_ccu_regs_ready(struct rk_mpp_hw *ccu)
 					 sizeof(u32));
 }
 
-static bool
-rk_mpp_hw_active_retry_matches_locked(struct rk_mpp_hw *hw,
-				      struct rk_mpp_job *job,
-				      struct rk_mpp_activation *old)
-{
-	lockdep_assert_held(&job->session->lock);
-	lockdep_assert_held(&hw->slot->lock);
-
-	return old && old == READ_ONCE(job->activation) &&
-	       rk_mpp_activation_ref_valid(&hw->slot->active) &&
-	       old == hw->slot->active.activation &&
-	       old->generation == hw->slot->active.generation &&
-	       old->job == job && old->selected_hw == hw && old->generation &&
-	       old->slot_state == RK_MPP_ACTIVATION_SLOTTED &&
-	       old->transition_reason == RK_MPP_END_NONE;
-}
-
-VISIBLE_IF_KUNIT bool rk_mpp_hw_active_retry_ready(struct rk_mpp_hw *hw,
-						   struct rk_mpp_job *job,
-						   struct rk_mpp_activation *old)
-{
-	struct rk_mpp_session *session = job->session;
-	unsigned long flags;
-	bool ready;
-
-	lockdep_assert_held(&hw->run_lock);
-	mutex_lock(&session->lock);
-	spin_lock_irqsave(&hw->slot->lock, flags);
-	ready = rk_mpp_hw_active_retry_matches_locked(hw, job, old);
-	spin_unlock_irqrestore(&hw->slot->lock, flags);
-	mutex_unlock(&session->lock);
-
-	return ready;
-}
-
-VISIBLE_IF_KUNIT bool
-rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
-			      struct rk_mpp_job *job,
-			      struct rk_mpp_activation *old,
-			      struct rk_mpp_activation *successor,
-			      struct rk_mpp_activation_retry_token *token)
-{
-	struct rk_mpp_activation_ref successor_ref = {};
-	struct rk_mpp_session *session = job->session;
-	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
-	unsigned long ccu_flags;
-	bool committed = false;
-	bool put_hw = false;
-	u64 generation;
-
-	lockdep_assert_held(&hw->run_lock);
-	mutex_lock(&session->lock);
-	if (WARN_ON_ONCE(!ccu || ccu == hw))
-		goto unlock_session;
-	/*
-	 * Whoever walks the chain reads job->activation under the chain's lock.
-	 * Replace the attempt under that lock, so that a walker sees either the
-	 * complete old one or the complete new one.
-	 */
-	spin_lock_irqsave(&ccu->hard->lock, ccu_flags);
-	raw_spin_lock(&hw->io.lock);
-	spin_lock(&hw->slot->lock);
-	if (!rk_mpp_hw_active_retry_matches_locked(hw, job, old) ||
-	    !successor || successor->job != job || !token ||
-	    !rk_mpp_activation_ref_empty(&token->ref) ||
-	    successor->selected_hw || !list_empty(&successor->job_link) ||
-	    successor->slot_state != RK_MPP_ACTIVATION_UNINSTALLED)
-		goto unlock;
-
-	rk_mpp_hw_get(hw);
-	successor->selected_hw = hw;
-	generation = rk_mpp_activation_install_locked(hw, successor);
-	if (!generation)
-		goto rollback_hw;
-	if (!rk_mpp_activation_ref_get(&successor_ref, successor))
-		goto rollback_install;
-	if (!rk_mpp_activation_ref_move(&token->ref, &hw->slot->active))
-		goto rollback_successor_ref;
-	if (!rk_mpp_activation_ref_move(&hw->slot->active, &successor_ref)) {
-		WARN_ON_ONCE(!rk_mpp_activation_ref_move(&hw->slot->active,
-							 &token->ref));
-		goto rollback_successor_ref;
-	}
-
-	old->slot_state = RK_MPP_ACTIVATION_SUPERSEDED;
-	old->transition_reason = RK_MPP_END_RETRY_REPLACED;
-	list_add_tail(&successor->job_link, &job->activations);
-	WRITE_ONCE(job->activation, successor);
-	hw->io.irq_status = 0;
-	hw->slot->fault_pending = false;
-	hw->slot->fault_generation = 0;
-	committed = true;
-	goto unlock;
-
-rollback_successor_ref:
-	WARN_ON_ONCE(rk_mpp_activation_ref_empty(&successor_ref));
-rollback_install:
-	successor->slot_state = RK_MPP_ACTIVATION_UNINSTALLED;
-	successor->generation = 0;
-rollback_hw:
-	successor->selected_hw = NULL;
-	put_hw = true;
-unlock:
-	spin_unlock(&hw->slot->lock);
-	raw_spin_unlock(&hw->io.lock);
-	spin_unlock_irqrestore(&ccu->hard->lock, ccu_flags);
-unlock_session:
-	mutex_unlock(&session->lock);
-	if (!rk_mpp_activation_ref_empty(&successor_ref))
-		WARN_ON_ONCE(!rk_mpp_activation_ref_put(&successor_ref));
-	if (put_hw)
-		rk_mpp_hw_put(hw);
-
-	return committed;
-}
-
-/* Drop what the replaced attempt still holds: its core and its reference. */
-VISIBLE_IF_KUNIT void
-rk_mpp_activation_finish_retry(struct rk_mpp_hw *hw,
-			       struct rk_mpp_activation_retry_token *token)
-{
-	struct rk_mpp_activation *activation = token->ref.activation;
-	struct rk_mpp_session *session = activation->job->session;
-	struct rk_mpp_hw *selected_hw = NULL;
-
-	lockdep_assert_held(&hw->run_lock);
-	mutex_lock(&session->lock);
-	rk_mpp_activation_take_selected_hw_locked(activation, hw, &selected_hw);
-	mutex_unlock(&session->lock);
-	rk_mpp_hw_put(selected_hw);
-	rk_mpp_activation_ref_put(&token->ref);
-}
-
 int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_rkvdec2_link_info *link_info =
@@ -895,86 +708,57 @@ err_power_off:
 	return ret;
 }
 
-static int rk_mpp_rkvdec2_restart_ccu_job(struct rk_mpp_job *job)
+/* Is @job on @hw, with a descriptor that the hardware knew? */
+static bool rk_mpp_hard_ccu_job_was_started(struct rk_mpp_hw *hw,
+					    struct rk_mpp_job *job)
+{
+	lockdep_assert_held(&hw->run_lock);
+
+	return READ_ONCE(job->rkvdec2.hard.started) &&
+	       rk_mpp_hw_active_job_is(hw, job);
+}
+
+/* The chain has been stopped.  Reset the core of @job and renew the job. */
+static int rk_mpp_hard_ccu_renew_job(struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
-	int ret;
+	bool irq_disabled;
+	int ret = -ENOENT;
 
 	if (!hw)
-		return -EINVAL;
-	if (!mutex_trylock(&hw->run_lock)) {
-		ret = -EBUSY;
-		goto out_put;
-	}
-	if (!READ_ONCE(job->rkvdec2.hard.started) || !job->rkvdec2.ccu) {
-		ret = -EINVAL;
-		goto out_unlock;
-	}
-	if (!rk_mpp_hw_active_job_is(hw, job)) {
-		ret = -ENOENT;
-		goto out_unlock;
-	}
+		return ret;
 
-	rk_mpp_hw_disarm_watchdog(hw);
-	ret = rk_mpp_hard_ccu_start_job(job);
-
-out_unlock:
+	/* The interrupt thread may be waiting for the chain, so do not wait for it. */
+	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);
+	rk_mpp_hw_synchronize_hardirq(hw);
+	mutex_lock(&hw->run_lock);
+	if (rk_mpp_hard_ccu_job_was_started(hw, job)) {
+		rk_mpp_hw_renew_job(hw);
+		ret = rk_mpp_hw_stop_and_recover(hw);
+		if (!ret && !rk_mpp_hw_usable(hw))
+			ret = -EIO;
+	}
+	rk_mpp_hw_enable_irq(hw, irq_disabled);
 	mutex_unlock(&hw->run_lock);
-out_put:
 	rk_mpp_hw_put(hw);
+
 	return ret;
 }
 
-static int
-rk_mpp_rkvdec2_prepare_ccu_retry_job(struct rk_mpp_job *job,
-				     struct rk_mpp_activation *successor)
+static int rk_mpp_hard_ccu_restart_job(struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
-	struct rk_mpp_activation *old;
-	struct rk_mpp_activation_retry_token token = {};
-	bool irq_disabled;
-	int ret = 0;
+	int ret = -ENOENT;
 
 	if (!hw)
-		return -EINVAL;
-	/*
-	 * ccu_recovery_lock is held by every caller. Do not synchronously wait for
-	 * a threaded hard-CCU IRQ that can itself be waiting on that mutex.
-	 */
-	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);
-	rk_mpp_hw_synchronize_hardirq(hw);
-	if (!mutex_trylock(&hw->run_lock)) {
-		rk_mpp_hw_enable_irq(hw, irq_disabled);
-		ret = -EBUSY;
-		goto out_put;
-	}
-	if (!READ_ONCE(job->rkvdec2.hard.started) || !job->rkvdec2.ccu) {
-		ret = -EINVAL;
-		goto out_unlock;
-	}
-	mutex_lock(&job->session->lock);
-	old = READ_ONCE(job->activation);
-	mutex_unlock(&job->session->lock);
-	if (!rk_mpp_hw_active_retry_ready(hw, job, old)) {
-		ret = -ENOENT;
-		goto out_unlock;
-	}
-	if (!rk_mpp_hw_commit_active_retry(hw, job, old, successor, &token)) {
-		ret = -EAGAIN;
-		goto out_unlock;
-	}
+		return ret;
 
-	rk_mpp_hw_disarm_watchdog(hw);
-	ret = rk_mpp_hw_stop_and_recover(hw);
-	rk_mpp_activation_finish_retry(hw, &token);
-	if (!ret && !rk_mpp_hw_usable(hw))
-		ret = -EIO;
-
-out_unlock:
-	rk_mpp_hw_enable_irq(hw, irq_disabled);
+	mutex_lock(&hw->run_lock);
+	if (rk_mpp_hard_ccu_job_was_started(hw, job))
+		ret = rk_mpp_hard_ccu_start_job(job);
 	mutex_unlock(&hw->run_lock);
-out_put:
 	rk_mpp_hw_put(hw);
+
 	return ret;
 }
 
@@ -1002,60 +786,28 @@ VISIBLE_IF_KUNIT bool rk_mpp_hard_ccu_usable(struct rk_mpp_hw *ccu)
 	return true;
 }
 
-/* Send what is left in the stopped chain again.  Return: how many, or an error. */
-static int rk_mpp_rkvdec2_restart_ccu_unfinished_jobs(struct rk_mpp_hw *ccu)
+/* Send what is left in the stopped chain again.  All or nothing. */
+static int rk_mpp_hard_ccu_resend(struct rk_mpp_hw *ccu)
 {
-	struct rk_mpp_activation **successors;
-	struct rk_mpp_job **jobs;
+	struct rk_mpp_job *jobs[RK_MPP_RKVDEC_MAX_CCU_CORES];
 	u32 count;
+	int ret = 0;
 	u32 i;
-	int ret;
 
+	lockdep_assert_held(&ccu->ccu_recovery_lock);
 	if (!rk_mpp_hard_ccu_usable(ccu))
 		return -EIO;
+
 	rk_mpp_hard_ccu_relink_unfinished(ccu);
-	ret = rk_mpp_hard_ccu_collect_unfinished(ccu, &jobs, &count);
-	if (ret || !count)
-		return ret;
-	successors = kcalloc(count, sizeof(*successors), GFP_KERNEL);
-	if (!successors) {
-		ret = -ENOMEM;
-		goto out_put_jobs;
-	}
-	for (i = 0; i < count; i++) {
-		successors[i] = rk_mpp_activation_alloc_successor(jobs[i]);
-		if (!successors[i]) {
-			ret = -ENOMEM;
-			goto out_free_successors;
-		}
-	}
-
-	for (i = 0; i < count; i++) {
-		struct rk_mpp_activation *successor = successors[i];
-
-		ret = rk_mpp_rkvdec2_prepare_ccu_retry_job(jobs[i], successor);
-		if (!list_empty(&successor->job_link))
-			successors[i] = NULL;
-		if (ret)
-			goto out_free_successors;
-	}
-
-	for (i = 0; i < count; i++) {
-		ret = rk_mpp_rkvdec2_restart_ccu_job(jobs[i]);
-		if (ret)
-			break;
-	}
-
-out_free_successors:
-	for (i = 0; i < count; i++)
-		rk_mpp_activation_free_unpublished(successors[i]);
-	kfree(successors);
-out_put_jobs:
+	count = rk_mpp_hard_ccu_collect_unfinished(ccu, jobs);
+	for (i = 0; !ret && i < count; i++)
+		ret = rk_mpp_hard_ccu_renew_job(jobs[i]);
+	for (i = 0; !ret && i < count; i++)
+		ret = rk_mpp_hard_ccu_restart_job(jobs[i]);
 	for (i = 0; i < count; i++)
 		rk_mpp_job_put(jobs[i]);
-	kfree(jobs);
 
-	return ret ?: (int)count;
+	return ret;
 }
 
 static u32
@@ -1499,8 +1251,8 @@ void rk_mpp_hard_ccu_finish_stop(struct rk_mpp_hw *ccu, struct rk_mpp_hw *hw,
 
 	rk_mpp_rkvdec2_drain_ccu_done_jobs(ccu);
 	if (resend && rk_mpp_hw_usable(hw))
-		ret = rk_mpp_rkvdec2_restart_ccu_unfinished_jobs(ccu);
-	if (ret < 0 && !rk_mpp_rkvdec2_force_stop_ccu(ccu))
+		ret = rk_mpp_hard_ccu_resend(ccu);
+	if (ret && !rk_mpp_rkvdec2_force_stop_ccu(ccu))
 		rk_mpp_hw_abort_ccu_active_dependents(ccu, hw, result);
 }
 

@@ -38,12 +38,11 @@ rk_mpp_activation_job(const struct rk_mpp_activation *activation)
 }
 
 /*
- * slot->active and slot->timeout name one attempt each, and each holds its own
- * reference on that attempt and on the job.  A resend makes a new attempt and
- * keeps the old ones until the job is freed, so a watchdog that fires late never
- * sees an attempt whose memory is used again.  Whoever ends a job moves the
- * reference out of slot->active into a claim token, which has to be put back or
- * completed.
+ * slot->active and slot->timeout name one job each, and each holds its own
+ * reference on it.  The generation tells the runs of a job apart: a resend gets
+ * a new one, so a watchdog that fires late for the old run misses.  Whoever ends
+ * a job moves the reference out of slot->active into a claim token, which has to
+ * be put back or completed.
  */
 struct rk_mpp_activation *
 rk_mpp_hw_active_activation_locked(const struct rk_mpp_hw *hw)
@@ -90,7 +89,6 @@ rk_mpp_activation_storage_init(struct rk_mpp_activation *activation,
 			       struct rk_mpp_job *job)
 {
 	refcount_set(&activation->refs, 1);
-	INIT_LIST_HEAD(&activation->job_link);
 	activation->job = job;
 	activation->selected_hw = NULL;
 	activation->slot_state = RK_MPP_ACTIVATION_UNINSTALLED;
@@ -107,9 +105,7 @@ void rk_mpp_activation_init(struct rk_mpp_job *job)
 {
 	struct rk_mpp_activation *activation = &job->first_activation;
 
-	INIT_LIST_HEAD(&job->activations);
 	rk_mpp_activation_storage_init(activation, job);
-	list_add_tail(&activation->job_link, &job->activations);
 	WRITE_ONCE(job->activation, activation);
 }
 
@@ -118,11 +114,10 @@ static bool
 rk_mpp_activation_off_core(const struct rk_mpp_activation *activation)
 {
 	return activation->slot_state == RK_MPP_ACTIVATION_UNINSTALLED ||
-	       activation->slot_state == RK_MPP_ACTIVATION_SUPERSEDED ||
 	       activation->slot_state == RK_MPP_ACTIVATION_RETIRED;
 }
 
-VISIBLE_IF_KUNIT bool
+bool
 rk_mpp_activation_storage_released(const struct rk_mpp_activation *activation)
 {
 	return rk_mpp_activation_refs_released(activation) &&
@@ -130,31 +125,7 @@ rk_mpp_activation_storage_released(const struct rk_mpp_activation *activation)
 	       rk_mpp_activation_off_core(activation);
 }
 
-bool rk_mpp_job_activation_storage_released(struct rk_mpp_job *job)
-{
-	struct rk_mpp_activation *activation;
-
-	list_for_each_entry(activation, &job->activations, job_link) {
-		if (!rk_mpp_activation_storage_released(activation))
-			return false;
-	}
-
-	return true;
-}
-
-bool rk_mpp_job_activation_hardware_released(struct rk_mpp_job *job)
-{
-	struct rk_mpp_activation *activation;
-
-	list_for_each_entry(activation, &job->activations, job_link) {
-		if (activation->selected_hw)
-			return false;
-	}
-
-	return true;
-}
-
-u64
+static u64
 rk_mpp_activation_install_locked(struct rk_mpp_hw *hw,
 				 struct rk_mpp_activation *activation)
 {
@@ -207,8 +178,7 @@ rk_mpp_hw_claim_active_locked(struct rk_mpp_hw *hw,
 	lockdep_assert_held(&hw->slot->lock);
 	if (!token || !rk_mpp_activation_ref_empty(&token->ref) || token->reason)
 		return NULL;
-	if (reason <= RK_MPP_END_NONE || reason >= RK_MPP_END_COUNT ||
-	    reason == RK_MPP_END_RETRY_REPLACED)
+	if (reason <= RK_MPP_END_NONE || reason >= RK_MPP_END_COUNT)
 		return NULL;
 
 	activation = hw->slot->active.activation;
@@ -245,8 +215,7 @@ VISIBLE_IF_KUNIT bool rk_mpp_hw_restore_active_locked(struct rk_mpp_hw *hw,
 	activation = token->ref.activation;
 	if (WARN_ON_ONCE(activation &&
 			 (!activation->job ||
-			  activation->job->activation != activation ||
-			  list_empty(&activation->job_link))))
+			  activation->job->activation != activation)))
 		return false;
 
 	if (!rk_mpp_activation_ref_empty(&hw->slot->active))
@@ -398,11 +367,7 @@ rk_mpp_activation_ref_move(struct rk_mpp_activation_ref *dst,
 	return true;
 }
 
-/*
- * Dropping a reference never frees the activation: every attempt stays on its
- * job's list until the job is released, so the paired job reference dropped
- * last here is what keeps it alive.
- */
+/* The number in @ref may be old: a resend renews the job, not the references. */
 bool rk_mpp_activation_ref_put(struct rk_mpp_activation_ref *ref)
 {
 	struct rk_mpp_activation *activation;
@@ -412,7 +377,6 @@ bool rk_mpp_activation_ref_put(struct rk_mpp_activation_ref *ref)
 		return false;
 	activation = ref->activation;
 	job = activation->job;
-	WARN_ON_ONCE(ref->generation != activation->generation);
 	if (refcount_read(&activation->refs) <= 1)
 		return false;
 	if (WARN_ON_ONCE(!refcount_dec_not_one(&activation->refs)))
@@ -442,42 +406,20 @@ struct rk_mpp_hw *rk_mpp_job_get_hw(struct rk_mpp_job *job)
 	return hw;
 }
 
-bool
-rk_mpp_activation_take_selected_hw_locked(struct rk_mpp_activation *activation,
-					  struct rk_mpp_hw *expected_hw,
-					  struct rk_mpp_hw **selected_hw)
-{
-	if (!selected_hw)
-		return false;
-	*selected_hw = NULL;
-	lockdep_assert_held(&activation->job->session->lock);
-	if (!rk_mpp_activation_off_core(activation) ||
-	    (expected_hw && activation->selected_hw != expected_hw))
-		return false;
-	if (!activation->selected_hw)
-		return !expected_hw;
-	*selected_hw = xchg(&activation->selected_hw, NULL);
-
-	return true;
-}
-
 VISIBLE_IF_KUNIT bool
 rk_mpp_activation_release_selected_hw(struct rk_mpp_activation *activation)
 {
-	struct rk_mpp_job *job = activation ? activation->job : NULL;
+	struct rk_mpp_session *session = activation->job->session;
 	struct rk_mpp_hw *hw;
-	bool released;
 
-	if (!job)
-		return false;
-	mutex_lock(&job->session->lock);
-	released = rk_mpp_activation_take_selected_hw_locked(activation, NULL,
-							     &hw);
-	mutex_unlock(&job->session->lock);
-	if (released && hw)
-		rk_mpp_hw_put(hw);
+	scoped_guard(mutex, &session->lock) {
+		if (!rk_mpp_activation_off_core(activation))
+			return false;
+		hw = xchg(&activation->selected_hw, NULL);
+	}
+	rk_mpp_hw_put(hw);
 
-	return released;
+	return true;
 }
 
 /*
@@ -530,6 +472,32 @@ int rk_mpp_hw_begin_active_job(struct rk_mpp_hw *hw,
 	hw->io.irq_status = 0;
 
 	return 0;
+}
+
+/**
+ * rk_mpp_hw_renew_job - let the job on a core start once more
+ * @hw: the core.  Its run_lock is held, it runs a job, and it has stopped.
+ *
+ * The job stays where it is and gets a new generation, so nothing that was meant
+ * for the last run can hit the next one, and the next start gets a full
+ * watchdog window.
+ */
+void rk_mpp_hw_renew_job(struct rk_mpp_hw *hw)
+{
+	struct rk_mpp_activation *activation;
+
+	lockdep_assert_held(&hw->run_lock);
+	rk_mpp_hw_disarm_watchdog(hw);
+
+	guard(raw_spinlock_irqsave)(&hw->io.lock);
+	guard(spinlock)(&hw->slot->lock);
+	activation = rk_mpp_hw_active_activation_locked(hw);
+	activation->generation = rk_mpp_hw_advance_active_generation_locked(hw);
+	activation->watchdog_deadline_valid = false;
+	hw->slot->active.generation = activation->generation;
+	hw->slot->fault_pending = false;
+	hw->slot->fault_generation = 0;
+	hw->io.irq_status = 0;
 }
 
 /* The claimed job is off its core.  Drop the reference that the slot held. */
@@ -1195,8 +1163,9 @@ static void rk_mpp_hw_timeout_work(struct work_struct *work)
 	 * The job this worker was queued for can finish, and the next one start,
 	 * before the line above runs.  Give a watchdog that is not due back.
 	 */
-	early = ref.activation->watchdog_deadline_valid &&
-		time_before(jiffies, ref.activation->watchdog_deadline);
+	scoped_guard(spinlock_irqsave, &slot->lock)
+		early = ref.activation->watchdog_deadline_valid &&
+			time_before(jiffies, ref.activation->watchdog_deadline);
 	if (!early)
 		rk_mpp_hw_recover_active(hw, false, &ref);
 	WARN_ON_ONCE(!rk_mpp_activation_ref_put(&ref));

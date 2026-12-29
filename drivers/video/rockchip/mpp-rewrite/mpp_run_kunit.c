@@ -370,6 +370,71 @@ static void rk_mpp_iommu_fault_generation_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_ref_put(&active_ref));
 }
 
+/* A resend keeps the job where it is, but nothing from the last run may hit it. */
+static void rk_mpp_hw_renew_job_kunit(struct kunit *test)
+{
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, NULL);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session, hw);
+	struct rk_mpp_activation_claim_token claim = {};
+	struct rk_mpp_activation_ref last_run;
+	unsigned long deadline;
+	u64 generation;
+	bool consumed;
+
+	generation = rk_mpp_kunit_run_job(test, hw, job);
+	last_run = hw->slot->active;
+	rk_mpp_hw_arm_watchdog(hw);
+	/* As if it had run for a while. */
+	job->activation->watchdog_deadline -= msecs_to_jiffies(400);
+	deadline = job->activation->watchdog_deadline;
+	KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
+	hw->io.irq_status = 0x1234;
+	scoped_guard(mutex, &session->lock)
+		KUNIT_ASSERT_TRUE(test,
+				  rk_mpp_job_note_end_locked(job,
+							     RK_MPP_END_SESSION_RESET,
+							     -ECANCELED));
+
+	mutex_lock(&hw->run_lock);
+	rk_mpp_hw_renew_job(hw);
+	mutex_unlock(&hw->run_lock);
+
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_active_job_is(hw, job));
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), hw);
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_runs_generation(hw, generation));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_generation(hw, generation + 1));
+
+	/* Its interrupt, its fault and its watchdog are too late now. */
+	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0U);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    rk_mpp_hw_take_iommu_fault_job(hw, &consumed, &claim),
+			    NULL);
+	KUNIT_EXPECT_FALSE(test, consumed);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->slot->timeout_work));
+	KUNIT_EXPECT_FALSE(test,
+			   rk_mpp_hw_take_active_if_generation(hw, &last_run,
+							       &claim));
+
+	/* The next run has all of its time, and its own faults. */
+	rk_mpp_hw_arm_watchdog(hw);
+	KUNIT_EXPECT_TRUE(test,
+			  time_after(job->activation->watchdog_deadline,
+				     deadline));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
+	KUNIT_EXPECT_EQ(test, hw->slot->fault_generation, generation + 1);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    rk_mpp_hw_take_iommu_fault_job(hw, &consumed, &claim),
+			    job);
+	rk_mpp_hw_disarm_watchdog(hw);
+	rk_mpp_activation_claim_put(&claim);
+
+	/* A cancellation from before the resend still counts. */
+	KUNIT_EXPECT_EQ(test, job->activation->outcome_reason,
+			(enum rk_mpp_end_reason)RK_MPP_END_SESSION_RESET);
+}
+
 static void rk_mpp_timeout_target_replacement_kunit(struct kunit *test)
 {
 	struct rk_mpp_activation_ref active_ref = {};
@@ -610,6 +675,7 @@ static struct kunit_case rk_mpp_run_test_cases[] = {
 	KUNIT_CASE(rk_mpp_activation_ref_ownership_kunit),
 	KUNIT_CASE(rk_mpp_hw_take_spurious_irq_kunit),
 	KUNIT_CASE(rk_mpp_iommu_fault_generation_kunit),
+	KUNIT_CASE(rk_mpp_hw_renew_job_kunit),
 	KUNIT_CASE(rk_mpp_timeout_target_replacement_kunit),
 	KUNIT_CASE(rk_mpp_hw_abort_defers_to_frame_kunit),
 	KUNIT_CASE(rk_mpp_hw_start_order_kunit),

@@ -65,11 +65,6 @@ struct rk_mpp_hard_ccu_job {
 	u32 cfg_done;
 };
 
-/* The attempt that a resend replaced, until its power has been dropped. */
-struct rk_mpp_activation_retry_token {
-	struct rk_mpp_activation_ref ref;
-};
-
 bool
 rk_mpp_rkvdec2_ccu_job_error(const struct rk_mpp_job *job,
 			     const struct rk_mpp_rkvdec2_link_info *info);
@@ -97,15 +92,10 @@ void rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu);
 bool rk_mpp_hard_ccu_usable(struct rk_mpp_hw *ccu);
 void rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
 					   struct rk_mpp_hw *skip, int result);
-struct rk_mpp_activation *
-rk_mpp_activation_alloc_successor(struct rk_mpp_job *job);
-void
-rk_mpp_activation_free_unpublished(struct rk_mpp_activation *activation);
 void rk_mpp_rkvdec2_prepare_core_for_ccu(struct rk_mpp_hw *hw);
-int
+u32
 rk_mpp_hard_ccu_collect_unfinished(struct rk_mpp_hw *ccu,
-				   struct rk_mpp_job ***jobs_out,
-				   u32 *count_out);
+				   struct rk_mpp_job *jobs[RK_MPP_RKVDEC_MAX_CCU_CORES]);
 void rk_mpp_hard_ccu_add_job(struct rk_mpp_job *job);
 bool rk_mpp_hard_ccu_remove_job(struct rk_mpp_job *job);
 struct rk_mpp_job *rk_mpp_hard_ccu_first_done(struct rk_mpp_hw *ccu);
@@ -116,18 +106,6 @@ void
 rk_mpp_rkvdec2_write_ccu_doorbell(struct rk_mpp_job *job,
 				  void __iomem *regs);
 int rk_mpp_rkvdec2_prepare_ccu_descriptor(struct rk_mpp_job *job);
-bool rk_mpp_hw_active_retry_ready(struct rk_mpp_hw *hw,
-				  struct rk_mpp_job *job,
-				  struct rk_mpp_activation *old);
-bool
-rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
-			      struct rk_mpp_job *job,
-			      struct rk_mpp_activation *old,
-			      struct rk_mpp_activation *successor,
-			      struct rk_mpp_activation_retry_token *token);
-void
-rk_mpp_activation_finish_retry(struct rk_mpp_hw *hw,
-			       struct rk_mpp_activation_retry_token *token);
 u32 rk_mpp_rkvdec2_stop_command(u32 core_work);
 #endif
 

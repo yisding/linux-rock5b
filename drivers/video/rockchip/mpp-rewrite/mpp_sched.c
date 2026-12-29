@@ -25,7 +25,7 @@ rk_mpp_activation_selectable_locked(struct rk_mpp_job *job,
 
 	return job->state == RK_MPP_JOB_STAGED && activation &&
 	       activation == READ_ONCE(job->activation) &&
-	       activation->job == job && !list_empty(&activation->job_link) &&
+	       activation->job == job &&
 	       activation->slot_state == RK_MPP_ACTIVATION_UNINSTALLED;
 }
 

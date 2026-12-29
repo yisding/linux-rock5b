@@ -35,10 +35,9 @@ struct rk_mpp_job_req {
  *		that list owns the reference of the queue, so it must stay empty
  *		afterwards.
  * @abort_link: list of whoever aborts the job.  Not @sched_link: see there.
- * @activations: every attempt to run the job; more than one after a resend
  * @session: the session it belongs to; holds a reference
- * @first_activation: the first attempt, so that it needs no allocation
- * @activation: the current attempt.  Use rk_mpp_job_hw() for its core.
+ * @first_activation: where the job is with its core
+ * @activation: points to it.  Use rk_mpp_job_hw() for the core.
  * @state: under session->lock
  * @refs: reference count
  * @session_seq: session->state_seq when the job was built
@@ -72,7 +71,6 @@ struct rk_mpp_job {
 	struct list_head session_link;
 	struct list_head sched_link;
 	struct list_head abort_link;
-	struct list_head activations;
 	struct rk_mpp_session *session;
 	struct rk_mpp_activation first_activation;
 	struct rk_mpp_activation *activation;
@@ -126,7 +124,6 @@ bool rk_mpp_job_complete(struct rk_mpp_job *job, int result);
 void rk_mpp_reg_result_release(struct rk_mpp_reg_result *result);
 bool rk_mpp_activation_note_reason(struct rk_mpp_activation *activation,
 				   enum rk_mpp_end_reason reason, int result);
-void rk_mpp_job_release_activation_storage(struct rk_mpp_job *job);
 bool
 rk_mpp_activation_finalize_result(struct rk_mpp_job *job, int result,
 				  int *final_result);

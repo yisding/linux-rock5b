@@ -5,8 +5,8 @@
 #include "mpp.h"
 
 /*
- * An activation is one attempt to run a job.  Only the files that start, end and
- * resend jobs need this header; all others use rk_mpp_job_hw().
+ * An activation says where a job is with its core.  Only the files that start
+ * and end jobs need this header; all others use rk_mpp_job_hw().
  */
 
 /*
@@ -25,7 +25,6 @@ enum rk_mpp_end_reason {
 	RK_MPP_END_REMOVE,
 	RK_MPP_END_SHUTDOWN,
 	RK_MPP_END_CCU_DEPENDENT_ABORT,
-	RK_MPP_END_RETRY_REPLACED,
 	RK_MPP_END_COUNT,
 };
 
@@ -33,14 +32,12 @@ enum rk_mpp_activation_slot_state {
 	RK_MPP_ACTIVATION_UNINSTALLED,
 	RK_MPP_ACTIVATION_SLOTTED,
 	RK_MPP_ACTIVATION_CLAIMED,
-	RK_MPP_ACTIVATION_SUPERSEDED,
 	RK_MPP_ACTIVATION_RETIRED,
 };
 
 /*
- * One dereference-capable activation owner. A nonempty value owns exactly one
- * activation reference and one reference to the containing job. The copied
- * generation is immutable attempt identity, not a second generation owner.
+ * A reference on the activation and on its job.  The generation says which run of
+ * the job it is for.
  */
 struct rk_mpp_activation_ref {
 	struct rk_mpp_activation *activation;
@@ -48,24 +45,17 @@ struct rk_mpp_activation_ref {
 };
 
 /*
- * What a claim took out of slot->active: the slot's reference on the attempt and
- * its job.  It has to be put back, or dropped when the job is off the core.
+ * What a claim took out of slot->active: the slot's reference on the job.  It has
+ * to be put back, or dropped when the job is off the core.
  */
 struct rk_mpp_activation_claim_token {
 	struct rk_mpp_activation_ref ref;
 	enum rk_mpp_end_reason reason;
 };
 
-/*
- * Attempt identity owned by one admitted job. The list/base reference keeps
- * storage alive, while every dereference-capable external owner carries a
- * typed activation reference paired with a containing-job reference. The
- * first object is embedded in the job and every hard-CCU retry allocates a
- * distinct successor, so a timeout worker never observes reused storage.
- */
+/* A part of the job, and it lives as long. */
 struct rk_mpp_activation {
 	refcount_t refs;
-	struct list_head job_link;
 	struct rk_mpp_job *job;
 	struct rk_mpp_hw *selected_hw;
 	enum rk_mpp_activation_slot_state slot_state;

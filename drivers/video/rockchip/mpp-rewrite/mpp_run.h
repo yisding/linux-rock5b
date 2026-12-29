@@ -29,11 +29,8 @@ void
 rk_mpp_activation_storage_init(struct rk_mpp_activation *activation,
 			       struct rk_mpp_job *job);
 void rk_mpp_activation_init(struct rk_mpp_job *job);
-bool rk_mpp_job_activation_storage_released(struct rk_mpp_job *job);
-bool rk_mpp_job_activation_hardware_released(struct rk_mpp_job *job);
-u64
-rk_mpp_activation_install_locked(struct rk_mpp_hw *hw,
-				 struct rk_mpp_activation *activation);
+bool
+rk_mpp_activation_storage_released(const struct rk_mpp_activation *activation);
 bool rk_mpp_hw_is_idle(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_runs_generation(struct rk_mpp_hw *hw, u64 generation);
 void rk_mpp_hw_get_activity(struct rk_mpp_hw *hw,
@@ -52,14 +49,11 @@ bool rk_mpp_activation_ref_put(struct rk_mpp_activation_ref *ref);
 bool
 rk_mpp_activation_refs_released(const struct rk_mpp_activation *activation);
 struct rk_mpp_hw *rk_mpp_job_get_hw(struct rk_mpp_job *job);
-bool
-rk_mpp_activation_take_selected_hw_locked(struct rk_mpp_activation *activation,
-					  struct rk_mpp_hw *expected_hw,
-					  struct rk_mpp_hw **selected_hw);
 bool rk_mpp_job_drop_hw(struct rk_mpp_job *job);
 int rk_mpp_hw_begin_active_job(struct rk_mpp_hw *hw,
 			       struct rk_mpp_job *job,
 			       u64 *generation);
+void rk_mpp_hw_renew_job(struct rk_mpp_hw *hw);
 void rk_mpp_activation_claim_put(struct rk_mpp_activation_claim_token *token);
 void
 rk_mpp_activation_complete_claim(struct rk_mpp_activation_claim_token *token,
@@ -104,8 +98,6 @@ rk_mpp_hw_abort_active_recovery_locked(struct rk_mpp_hw *hw, int result,
 #if IS_ENABLED(CONFIG_KUNIT)
 void rk_mpp_slot_init(struct rk_mpp_hw *hw, struct rk_mpp_slot *slot);
 bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw);
-bool
-rk_mpp_activation_storage_released(const struct rk_mpp_activation *activation);
 bool
 rk_mpp_activation_release_selected_hw(struct rk_mpp_activation *activation);
 u64 rk_mpp_hw_install_active_locked(struct rk_mpp_hw *hw,

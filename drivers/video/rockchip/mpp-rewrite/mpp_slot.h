@@ -9,13 +9,13 @@
  * struct rk_mpp_slot - the one job that a core can run, and its watchers
  * @hw: the core
  * @lock: guards everything but the two works.  Interrupt handlers take it.
- * @active: the attempt on the core; empty while the core is idle or its job is
+ * @active: the job on the core; empty while the core is idle or its job is
  *	    being ended
- * @timeout: the attempt that @timeout_work watches
- * @last_generation: number of the last attempt.  Every attempt gets a new one,
- *		     so that an event that comes late cannot hit its successor.
+ * @timeout: the job that @timeout_work watches
+ * @last_generation: number of the last run.  Every run gets a new one, so that an
+ *		     event that comes late cannot hit the next one.
  * @fault_pending: an IOMMU fault waits for @fault_work; nothing may start
- * @fault_generation: the attempt it hit, or 0 if the core was idle
+ * @fault_generation: the run it hit, or 0 if the core was idle
  * @timeout_work: the watchdog
  * @fault_work: deals with an IOMMU fault
  *

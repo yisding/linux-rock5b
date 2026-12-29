@@ -455,7 +455,7 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
-	struct rk_mpp_job **jobs = NULL;
+	struct rk_mpp_job *jobs[RK_MPP_RKVDEC_MAX_CCU_CORES];
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_job *job0;
 	struct rk_mpp_job *job1;
@@ -463,7 +463,6 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 	u32 *table0;
 	u32 *table1;
 	u32 *table2;
-	u32 count = 0;
 
 	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
 	job0 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
@@ -488,11 +487,7 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 	list_add_tail(&job1->rkvdec2.hard.node, &ccu->hard->jobs);
 	list_add_tail(&job2->rkvdec2.hard.node, &ccu->hard->jobs);
 
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_hard_ccu_collect_unfinished(ccu, &jobs, &count),
-			0);
-	KUNIT_ASSERT_EQ(test, count, 2U);
-	KUNIT_ASSERT_NOT_NULL(test, jobs);
+	KUNIT_ASSERT_EQ(test, rk_mpp_hard_ccu_collect_unfinished(ccu, jobs), 2U);
 	KUNIT_EXPECT_PTR_EQ(test, jobs[0], job0);
 	KUNIT_EXPECT_PTR_EQ(test, jobs[1], job2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job0->refs), 2);
@@ -501,7 +496,6 @@ static void rk_mpp_rkvdec2_ccu_collect_unfinished_kunit(struct kunit *test)
 
 	rk_mpp_job_put(job0);
 	rk_mpp_job_put(job2);
-	kfree(jobs);
 }
 
 static void rk_mpp_rkvdec2_ccu_descriptor_kunit(struct kunit *test)
@@ -1033,14 +1027,14 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 4);
 }
 
-/* A device that force_stop can stop: idle bus, reset line, open window. */
+/* A device that force_stop can stop: idle bus, reset line, power. */
 static struct rk_mpp_hw *
 rk_mpp_kunit_alloc_stoppable_hw(struct kunit *test, struct rk_mpp_service *srv,
 				struct rk_mpp_kunit_reset_trace *trace,
 				const char *name, bool coordinator)
 {
 	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hard_hw(test, coordinator);
-	size_t size = RK_MPP_RKVDEC_DEBUG_INT_BASE + sizeof(u32);
+	size_t size = RK_MPP_RKVDEC_CACHE2_SIZE_BASE + sizeof(u32);
 	u32 *regs = kunit_kzalloc(test, size, GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, regs);
@@ -1139,6 +1133,103 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ccu->admit.failed);
 }
 
+struct rk_mpp_kunit_lock_holder {
+	struct work_struct work;
+	struct completion held;
+	struct mutex *lock;
+};
+
+static void rk_mpp_kunit_hold_lock(struct work_struct *work)
+{
+	struct rk_mpp_kunit_lock_holder *holder =
+		container_of(work, struct rk_mpp_kunit_lock_holder, work);
+
+	guard(mutex)(holder->lock);
+	complete(&holder->held);
+	msleep(20);
+}
+
+/* One frame of a chain was killed.  The other one is sent again. */
+static void rk_mpp_hard_ccu_resend_kunit(struct kunit *test)
+{
+	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_kunit_lock_holder holder;
+	struct rk_mpp_hw *cores[2];
+	struct rk_mpp_hw *ccu;
+	struct rk_mpp_job *job;
+	u32 *ccu_regs;
+	u64 generation;
+	u32 i;
+
+	cores[0] = rk_mpp_kunit_alloc_stoppable_hw(test, srv, trace,
+						   "mpp-resend-core0", false);
+	cores[1] = rk_mpp_kunit_alloc_stoppable_hw(test, srv, trace,
+						   "mpp-resend-core1", false);
+	ccu = rk_mpp_kunit_alloc_stoppable_hw(test, srv, trace,
+					      "mpp-resend-ccu", true);
+	ccu_regs = (u32 *)ccu->regs[0];
+	for (i = 0; i < ARRAY_SIZE(cores); i++) {
+		cores[i]->regs[RK_MPP_RKVDEC_LINK_REGION] =
+			(void __iomem *)kunit_kzalloc(test, 0x60, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test,
+				      (void __force *)cores[i]->regs[RK_MPP_RKVDEC_LINK_REGION]);
+		cores[i]->reg_size[RK_MPP_RKVDEC_LINK_REGION] = 0x60;
+		cores[i]->core_mask = 0x00010001 << i;
+	}
+
+	job = rk_mpp_kunit_alloc_job(test, rk_mpp_kunit_alloc_session(test, srv),
+				     cores[1]);
+	job->rkvdec2.ccu = ccu;
+	job->rkvdec2.ccu_powered = true;
+	job->rkvdec2.hold.count = ARRAY_SIZE(cores);
+	memcpy(job->rkvdec2.hold.cores, cores, sizeof(cores));
+	job->rkvdec2.hard.has_desc = true;
+	job->rkvdec2.hard.desc =
+		kunit_kcalloc(test, rk_mpp_rkvdec2_vdpu381_link_info.table_words,
+			      sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job->rkvdec2.hard.desc);
+	job->rkvdec2.hard.desc_iova = 0x12345000;
+	KUNIT_ASSERT_EQ(test, rk_mpp_rkvdec2_fill_ccu_descriptor(job, 0x30003), 0);
+	job->rkvdec2.hard.started = true;
+	rk_mpp_hard_ccu_add_job(job);
+	generation = rk_mpp_kunit_run_job(test, cores[1], job);
+
+	/* Suspend, say, looks at the core just then.  The frame must not pay. */
+	INIT_WORK_ONSTACK(&holder.work, rk_mpp_kunit_hold_lock);
+	init_completion(&holder.held);
+	holder.lock = &cores[1]->run_lock;
+	mutex_lock(&ccu->ccu_recovery_lock);
+	KUNIT_ASSERT_EQ(test, rk_mpp_rkvdec2_force_stop_ccu(ccu), 0);
+	schedule_work(&holder.work);
+	wait_for_completion(&holder.held);
+	rk_mpp_hard_ccu_finish_stop(ccu, cores[0], true, -ETIMEDOUT);
+	mutex_unlock(&ccu->ccu_recovery_lock);
+	flush_work(&holder.work);
+	destroy_work_on_stack(&holder.work);
+
+	/* The chain was stopped once, and then the core of the frame again. */
+	KUNIT_EXPECT_EQ(test, trace->count, 8U);
+	KUNIT_EXPECT_PTR_EQ(test, trace->targets[6], cores[1]);
+	KUNIT_EXPECT_TRUE(test,
+			  rk_mpp_hw_runs_generation(cores[1], generation + 1));
+	KUNIT_EXPECT_EQ(test, job->state,
+			(enum rk_mpp_job_state)RK_MPP_JOB_STAGED);
+	KUNIT_EXPECT_EQ(test,
+			ccu_regs[RK_MPP_RKVDEC_CCU_CFG_ADDR_BASE / sizeof(u32)],
+			0x12345000U);
+	KUNIT_EXPECT_EQ(test,
+			ccu_regs[RK_MPP_RKVDEC_CCU_WORK_BASE / sizeof(u32)],
+			(u32)RK_MPP_RKVDEC_CCU_WORK_EN);
+	KUNIT_EXPECT_EQ(test,
+			ccu_regs[RK_MPP_RKVDEC_CCU_CFG_DONE_BASE / sizeof(u32)],
+			(u32)RK_MPP_RKVDEC_CCU_CFG_DONE);
+	KUNIT_EXPECT_TRUE(test,
+			  delayed_work_pending(&cores[1]->slot->timeout_work));
+	KUNIT_EXPECT_TRUE(test, cores[0]->io.window_open);
+	KUNIT_EXPECT_TRUE(test, cores[1]->io.window_open);
+}
+
 static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE(rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_link_table_ownership_kunit),
@@ -1155,6 +1246,7 @@ static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE(rk_mpp_iommu_hard_ccu_fault_target_kunit),
 	KUNIT_CASE(rk_mpp_cluster_dma_recovery_kunit),
 	KUNIT_CASE(rk_mpp_cluster_reset_group_kunit),
+	KUNIT_CASE(rk_mpp_hard_ccu_resend_kunit),
 	{}
 };
 
