@@ -602,7 +602,7 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 
 	dchs_lock = rk_mpp_rkvenc2_dchs_lifecycle_lock(job);
 	if (rk_mpp_rkvenc2_irq_needs_reset(irq_status)) {
-		reset_ret = rk_mpp_hw_stop_and_recover(hw, job, &recovery);
+		reset_ret = rk_mpp_hw_stop_and_recover(hw, &recovery);
 		if (reset_ret) {
 			rk_mpp_hw_restore_or_quarantine(hw, NULL, &claim, false,
 							reset_ret, reset_ret,

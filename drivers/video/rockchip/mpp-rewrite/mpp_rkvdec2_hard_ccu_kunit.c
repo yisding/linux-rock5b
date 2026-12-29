@@ -885,8 +885,6 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, core2);
 	group->reset_effect = RK_MPP_RESET_TRANSLATIONS_LOST;
 	group->reset_error = 41;
-	group->dma_group_count = 2;
-	group->dma_group_refresh_count = 2;
 	group->quiesced = true;
 	group->reusable = true;
 	*bad_group = *group;
@@ -1154,8 +1152,9 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_put(&successor_inspection));
 
+	hw->srv = srv;
 	mutex_lock(&hw->run_lock);
-	rk_mpp_hw_refresh_iommu(hw, job0, true);
+	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh(hw, true), 0);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 1);
 
@@ -1165,21 +1164,20 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	 * device-less core, so the restore shows as -ENODEV and its absence
 	 * as the counted flush.
 	 */
-	hw->srv = srv;
 	hw->iommu.provider = RK_MPP_IOMMU_ROCKCHIP;
 	mutex_lock(&hw->run_lock);
-	KUNIT_EXPECT_EQ(test, rk_mpp_hw_refresh_iommu(hw, job0, true), -ENODEV);
+	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh(hw, true), -ENODEV);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 1);
-	KUNIT_EXPECT_EQ(test, rk_mpp_hw_refresh_iommu(hw, job0, false), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh(hw, false), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 2);
 	mutex_unlock(&hw->run_lock);
 	hw->iommu.provider = RK_MPP_IOMMU_NONE;
-	hw->srv = NULL;
 
 	hw->iommu.domain = NULL;
 	mutex_lock(&hw->run_lock);
-	rk_mpp_hw_refresh_iommu(hw, job0, true);
+	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh(hw, true), 0);
 	mutex_unlock(&hw->run_lock);
+	hw->srv = NULL;
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 2);
 
 	successor2->resource_state = RK_MPP_ACTIVATION_RESOURCES_DRAINED;
@@ -1462,21 +1460,18 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	static const struct iommu_domain_ops iommu_ops = {
 		.flush_iotlb_all = rk_mpp_kunit_count_iotlb_flush,
 	};
-	struct rk_mpp_rkvdec2_stop_core cores[3] = {};
-	struct rk_mpp_cluster_recovery_result result;
-	struct rk_mpp_cluster_reset_request request;
-	struct rk_mpp_cluster_dma_set set;
+	struct rk_mpp_hw *hws[4];
 	struct rk_mpp_dma_group *group0;
 	struct rk_mpp_dma_group *group1;
 	struct rk_mpp_service *srv;
 	struct iommu_domain *domain0;
 	struct iommu_domain *domain1;
-	struct rk_mpp_hw *failed_hw;
+	struct rk_mpp_hw *failed = NULL;
 	struct rk_mpp_hw *core0;
 	struct rk_mpp_hw *core1;
 	struct rk_mpp_hw *core2;
 	struct rk_mpp_hw *ccu;
-	int ret;
+	atomic_t *refreshes;
 
 	srv = rk_mpp_kunit_alloc_service(test);
 	group0 = kunit_kzalloc(test, sizeof(*group0), GFP_KERNEL);
@@ -1515,74 +1510,45 @@ static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
 	core2->iommu.domain = domain1;
 	core2->iommu.provider = RK_MPP_IOMMU_NONE;
 	ccu->srv = srv;
-	cores[0].hw = core0;
-	cores[1].hw = core1;
-	cores[2].hw = core2;
-	request.ccu = ccu;
-	request.cores = cores;
-	request.count = ARRAY_SIZE(cores);
+	refreshes = &srv->counters.iommu_refresh_count;
 
-	rk_mpp_recovery_result_init(&result);
-	mutex_lock(&ccu->ccu_recovery_lock);
-	mutex_lock(&ccu->run_lock);
-	ret = rk_mpp_cluster_collect_dma(&request, &set);
-	result.dma_group_count = set.count;
-	if (!ret)
-		ret = rk_mpp_cluster_refresh_dma(&request, &set, &result,
-						 &failed_hw);
-	mutex_unlock(&ccu->run_lock);
-	mutex_unlock(&ccu->ccu_recovery_lock);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, set.count, 2U);
-	KUNIT_EXPECT_EQ(test, result.dma_group_count, 2U);
-	KUNIT_EXPECT_EQ(test, result.dma_group_refresh_count, 2U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 2);
+	/* The coordinator has no IOMMU here. */
+	hws[0] = ccu;
+	hws[1] = core0;
+	hws[2] = core1;
+	hws[3] = core2;
+	KUNIT_ASSERT_EQ(test, rk_mpp_iommu_refresh_group(hws, 4, &failed), 0);
+	KUNIT_EXPECT_PTR_EQ(test, failed, NULL);
 	/* core1 shares group0 with core0 but owns a separately reset MMU. */
 	KUNIT_EXPECT_EQ(test, atomic_read(&rk_mpp_kunit_iotlb_flush_count), 3);
-	KUNIT_EXPECT_PTR_EQ(test, failed_hw, NULL);
+	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 2);
 
 	WRITE_ONCE(group1->isolated, true);
-	rk_mpp_recovery_result_init(&result);
-	mutex_lock(&ccu->ccu_recovery_lock);
-	mutex_lock(&ccu->run_lock);
-	ret = rk_mpp_cluster_collect_dma(&request, &set);
-	result.dma_group_count = set.count;
-	if (!ret)
-		ret = rk_mpp_cluster_refresh_dma(&request, &set, &result,
-						 &failed_hw);
-	mutex_unlock(&ccu->run_lock);
-	mutex_unlock(&ccu->ccu_recovery_lock);
-	KUNIT_EXPECT_EQ(test, ret, -EIO);
-	KUNIT_EXPECT_EQ(test, result.dma_group_count, 2U);
-	KUNIT_EXPECT_EQ(test, result.dma_group_refresh_count, 1U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 3);
+	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh_group(hws, 4, &failed), -EIO);
+	KUNIT_EXPECT_PTR_EQ(test, failed, core2);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rk_mpp_kunit_iotlb_flush_count), 5);
-	KUNIT_EXPECT_PTR_EQ(test, failed_hw, core2);
-	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_isolated_dma_count(&set), 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 3);
+	WRITE_ONCE(group1->isolated, false);
+
+	/* A domain that is not the one of the group fails before any refresh. */
+	core0->iommu.domain = domain1;
+	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh_group(hws, 4, &failed),
+			-EXDEV);
+	KUNIT_EXPECT_PTR_EQ(test, failed, core0);
+	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 3);
+	core0->iommu.domain = domain0;
 
 	/*
 	 * A Rockchip restore can fail where the flush it replaced could not,
 	 * and a sibling's failure must fail the group its owner already
 	 * refreshed. The provider rejects the device-less core with -ENODEV.
 	 */
-	WRITE_ONCE(group1->isolated, false);
-	rk_mpp_recovery_result_init(&result);
-	mutex_lock(&ccu->ccu_recovery_lock);
-	mutex_lock(&ccu->run_lock);
-	ret = rk_mpp_cluster_collect_dma(&request, &set);
-	result.dma_group_count = set.count;
 	core1->iommu.provider = RK_MPP_IOMMU_ROCKCHIP;
-	if (!ret)
-		ret = rk_mpp_cluster_refresh_dma(&request, &set, &result,
-						 &failed_hw);
-	mutex_unlock(&ccu->run_lock);
-	mutex_unlock(&ccu->ccu_recovery_lock);
-	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
-	KUNIT_EXPECT_EQ(test, result.dma_group_count, 2U);
-	KUNIT_EXPECT_EQ(test, result.dma_group_refresh_count, 0U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 4);
+	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh_group(hws, 4, &failed),
+			-ENODEV);
+	KUNIT_EXPECT_PTR_EQ(test, failed, core1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rk_mpp_kunit_iotlb_flush_count), 6);
-	KUNIT_EXPECT_PTR_EQ(test, failed_hw, core1);
+	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 4);
 }
 
 /* A device that force_stop can stop: idle bus, reset line, open window. */

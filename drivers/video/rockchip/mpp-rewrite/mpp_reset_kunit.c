@@ -28,7 +28,7 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	hw->admit.online = true;
 
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_hw_stop_and_recover(hw, NULL, &result);
+	ret = rk_mpp_hw_stop_and_recover(hw, &result);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, result.reset_effect,
@@ -37,9 +37,6 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, result.reset_error, 0);
 	KUNIT_EXPECT_EQ(test, result.refresh_error, 0);
 	KUNIT_EXPECT_EQ(test, result.isolation_error, 0);
-	KUNIT_EXPECT_EQ(test, result.dma_group_count, 0U);
-	KUNIT_EXPECT_EQ(test, result.dma_group_refresh_count, 0U);
-	KUNIT_EXPECT_EQ(test, result.dma_group_isolation_count, 0U);
 	KUNIT_EXPECT_TRUE(test, result.quiesced);
 	KUNIT_EXPECT_TRUE(test, result.reusable);
 	KUNIT_EXPECT_EQ(test, trace->count, 2U);
@@ -73,7 +70,7 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 
 	WRITE_ONCE(hw->power.terminally_stopped, true);
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_hw_stop_and_recover(hw, NULL, &result);
+	ret = rk_mpp_hw_stop_and_recover(hw, &result);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, result.reset_effect,

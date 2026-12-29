@@ -18,6 +18,35 @@
 #include "mpp_session.h"
 #include "mpp_topology.h"
 
+/**
+ * struct rk_mpp_iommu_driver - what an IOMMU driver offers beyond the IOMMU API
+ * @set_fault_handler: call this on a fault; with NULL, call nothing from now on
+ * @sync_fault_handler: wait until no such call is running
+ * @refresh: translate again, with nothing cached, after the core was reset
+ * @refresh_bypasses: @refresh lets the core reach any address for a moment
+ */
+struct rk_mpp_iommu_driver {
+	int (*set_fault_handler)(struct device *dev,
+				 iommu_fault_handler_t handler, void *token);
+	int (*sync_fault_handler)(struct device *dev);
+	int (*refresh)(struct device *dev);
+	bool refresh_bypasses;
+};
+
+static const struct rk_mpp_iommu_driver rk_mpp_iommu_drivers[] = {
+	[RK_MPP_IOMMU_ROCKCHIP] = {
+		.set_fault_handler = rockchip_iommu_set_fault_handler,
+		.sync_fault_handler = rockchip_iommu_sync_fault_handler,
+		.refresh = rockchip_iommu_restore,
+		.refresh_bypasses = true,
+	},
+	[RK_MPP_IOMMU_VSI] = {
+		.set_fault_handler = vsi_iommu_set_fault_handler,
+		.sync_fault_handler = vsi_iommu_sync_fault_handler,
+		.refresh = vsi_iommu_refresh,
+	},
+};
+
 static struct rk_mpp_dma_group *
 rk_mpp_dma_group_find_locked(struct rk_mpp_service *srv,
 			     struct iommu_group *group)
@@ -290,84 +319,116 @@ void rk_mpp_iommu_flush(struct rk_mpp_hw *hw)
 }
 
 /*
- * Put the MMU serving @hw back into translation after @hw's reset. The reset
- * pulses the block that embeds the MMU, so this has to be a per-device
- * reprogram of directory address, fault interrupts and paging; a domain-wide
- * IOTLB flush restores none of those and cannot fail. The Rockchip restore
- * replays the provider's enable sequence, so its callers hold dma_group_lock
- * to keep the group-wide isolation attach out.
+ * Put the IOMMU of @hw back into translation.
  *
- * That sequence takes the MMU through paging off, which is bypass on this IP,
- * so it may run only behind a reset this driver issued on @hw (@core_reset):
- * the pulse is what proves the core's DMA stopped, and what makes a reprogram
- * necessary. A refresh that no reset of @hw precedes keeps the flush. Whoever
- * retired the job in that case either reset and restored the core or never
- * started it, and in HARD-CCU mode the coordinator may already be running a
- * peer's descriptor on the core.
+ * The reset of a core also resets the MMU inside it: directory address, fault
+ * interrupts and paging.  Flushing the IOTLB restores none of these, so the
+ * IOMMU driver has to program this one device again.
  *
- * Only a reset issued by this driver is followed by the restore. A core that
- * resets itself on a status its backend does not treat as an error, as RKVDEC2
- * does for a bus error outside err_mask, completes its job without a reset
- * pulse and so without a restore. Whether such a self-reset reaches the MMU
- * is not known.
+ * On the way the Rockchip MMU passes through "paging off", which is bypass.  So
+ * this may run only behind a reset that we did on @hw (@core_reset), which
+ * proves that the core does not access memory now.  Otherwise a flush has to
+ * do: whoever ended the job either reset the core and came through here, or
+ * never started it, and under hard CCU the coordinator may already be running
+ * another job on the core.
+ *
+ * A core that resets itself is not covered.  RKVDEC2 does so on a bus error
+ * outside err_mask, and that job completes without a reset from us.  Whether
+ * such a self-reset reaches the MMU is not known.
  */
-int
-__rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw, struct rk_mpp_service *srv,
-			  bool core_reset)
+static int rk_mpp_iommu_refresh_locked(struct rk_mpp_hw *hw, bool core_reset)
 {
-	int ret = 0;
+	const struct rk_mpp_iommu_driver *driver =
+		&rk_mpp_iommu_drivers[hw->iommu.provider];
 
-	if (!hw->iommu.domain)
-		return 0;
-
-	switch (hw->iommu.provider) {
-	case RK_MPP_IOMMU_VSI:
-		ret = vsi_iommu_refresh(hw->dev);
-		break;
-	case RK_MPP_IOMMU_ROCKCHIP:
-		if (core_reset) {
-			ret = rockchip_iommu_restore(hw->dev);
-			break;
-		}
-		fallthrough;
-	default:
-		rk_mpp_iommu_flush(hw);
-		break;
-	}
-	if (ret)
-		return ret;
-	if (srv)
-		atomic_inc(&srv->counters.iommu_refresh_count);
+	lockdep_assert_held(&hw->srv->dma_group_lock);
+	if (driver->refresh && (core_reset || !driver->refresh_bypasses))
+		return driver->refresh(hw->dev);
+	rk_mpp_iommu_flush(hw);
 
 	return 0;
 }
 
-int rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw,
-			    struct rk_mpp_job *job, bool core_reset)
+/*
+ * Refresh one core whose job has ended.  Another core of its IOMMU group can
+ * isolate the whole group while it holds only dma_group_lock, which programs
+ * this MMU too.  After that there is nothing left to refresh.
+ */
+int rk_mpp_iommu_refresh(struct rk_mpp_hw *hw, bool core_reset)
 {
-	struct rk_mpp_service *srv = job && job->session ?
-					     job->session->srv : hw->srv;
-	int ret = 0;
+	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
+	if (!hw->iommu.domain)
+		return 0;
+
+	guard(mutex)(&hw->srv->dma_group_lock);
 	if (READ_ONCE(hw->power.terminally_stopped) ||
 	    READ_ONCE(hw->power.terminally_drained))
 		return 0;
-	if (!core_reset || hw->iommu.provider != RK_MPP_IOMMU_ROCKCHIP)
-		return __rk_mpp_hw_refresh_iommu(hw, srv, core_reset);
-
-	/*
-	 * A sibling sharing this core's IOMMU group can attach the isolation
-	 * domain to every member while holding only dma_group_lock, which
-	 * reprograms this core's MMU too. Never interleave the restore with
-	 * that attach; once it has run there is nothing left to restore.
-	 */
-	mutex_lock(&hw->srv->dma_group_lock);
-	if (!READ_ONCE(hw->power.terminally_stopped))
-		ret = __rk_mpp_hw_refresh_iommu(hw, srv, true);
-	mutex_unlock(&hw->srv->dma_group_lock);
+	ret = rk_mpp_iommu_refresh_locked(hw, core_reset);
+	if (!ret)
+		atomic_inc(&hw->srv->counters.iommu_refresh_count);
 
 	return ret;
+}
+
+/* Is @hw still attached to the domain that its jobs were mapped for? */
+static int rk_mpp_iommu_check_attached_locked(struct rk_mpp_hw *hw)
+{
+	const struct rk_mpp_dma_group *group = hw->iommu.group;
+
+	lockdep_assert_held(&hw->srv->dma_group_lock);
+	if (!group || group->dma_domain != hw->iommu.domain)
+		return -EXDEV;
+	if (group->isolated || READ_ONCE(hw->power.terminally_stopped) ||
+	    READ_ONCE(hw->power.terminally_drained))
+		return -EIO;
+	if (hw->dev && iommu_get_domain_for_dev(hw->dev) != group->dma_domain)
+		return -EBUSY;
+
+	return 0;
+}
+
+/*
+ * Refresh all of @hws, which were reset together.  They may share a domain, but
+ * each one's MMU was reset with its own core.
+ *
+ * Return: 0, or the error of the first one that failed, which is @failed.
+ */
+int rk_mpp_iommu_refresh_group(struct rk_mpp_hw **hws, u32 count,
+			       struct rk_mpp_hw **failed)
+{
+	struct rk_mpp_service *srv = hws[0]->srv;
+	u32 first;
+	u32 i;
+	int ret;
+
+	guard(mutex)(&srv->dma_group_lock);
+	for (i = 0; i < count; i++) {
+		struct rk_mpp_hw *hw = hws[i];
+
+		/* A coordinator need not have an IOMMU. */
+		if (!hw->iommu.domain && !hw->iommu.group)
+			continue;
+
+		ret = rk_mpp_iommu_check_attached_locked(hw);
+		if (!ret)
+			ret = rk_mpp_iommu_refresh_locked(hw, true);
+		if (ret) {
+			*failed = hw;
+			return ret;
+		}
+
+		/* An IOMMU group counts once, with the first of its cores. */
+		first = 0;
+		while (hws[first]->iommu.group != hw->iommu.group)
+			first++;
+		if (first == i)
+			atomic_inc(&srv->counters.iommu_refresh_count);
+	}
+
+	return 0;
 }
 
 VISIBLE_IF_KUNIT struct rk_mpp_hw *
@@ -446,8 +507,9 @@ static int rk_mpp_iommu_fault_handler(struct iommu_domain *domain,
 int rk_mpp_iommu_register_fault_handler(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_service *srv = hw->srv;
+	enum rk_mpp_iommu_provider provider;
 	unsigned long flags;
-	int ret;
+	int ret = -ENODEV;
 
 	hw->iommu.domain = iommu_get_domain_for_dev(hw->dev);
 	if (!hw->iommu.domain)
@@ -462,14 +524,11 @@ int rk_mpp_iommu_register_fault_handler(struct rk_mpp_hw *hw)
 	list_add_tail(&hw->iommu.fault_link, &srv->fault_hws);
 	spin_unlock_irqrestore(&srv->fault_lock, flags);
 
-	WRITE_ONCE(hw->iommu.provider, RK_MPP_IOMMU_ROCKCHIP);
-	ret = rockchip_iommu_set_fault_handler(hw->dev,
-					       rk_mpp_iommu_fault_handler, srv);
-	if (ret == -ENODEV) {
-		WRITE_ONCE(hw->iommu.provider, RK_MPP_IOMMU_VSI);
-		ret = vsi_iommu_set_fault_handler(hw->dev,
-						  rk_mpp_iommu_fault_handler,
-						  srv);
+	for (provider = RK_MPP_IOMMU_ROCKCHIP;
+	     ret == -ENODEV && provider <= RK_MPP_IOMMU_VSI; provider++) {
+		WRITE_ONCE(hw->iommu.provider, provider);
+		ret = rk_mpp_iommu_drivers[provider].set_fault_handler(
+			hw->dev, rk_mpp_iommu_fault_handler, srv);
 	}
 	if (ret) {
 		WRITE_ONCE(hw->iommu.provider, RK_MPP_IOMMU_NONE);
@@ -479,21 +538,19 @@ int rk_mpp_iommu_register_fault_handler(struct rk_mpp_hw *hw)
 		return dev_err_probe(hw->dev, ret,
 				     "no supported unregisterable IOMMU fault handler\n");
 	}
-	hw->iommu.handler_registered = true;
 
 	return 0;
 }
 
-int
-rk_mpp_iommu_unregister_fault_handler(struct rk_mpp_hw *hw,
-				      bool dma_quiesced)
+/* The core must have stopped: a fault that the IOMMU still holds is dropped. */
+int rk_mpp_iommu_unregister_fault_handler(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_service *srv = hw->srv;
 	enum rk_mpp_iommu_provider provider = hw->iommu.provider;
+	struct rk_mpp_service *srv = hw->srv;
 	unsigned long flags;
 	int ret;
 
-	if (!hw->iommu.handler_registered)
+	if (provider == RK_MPP_IOMMU_NONE)
 		return 0;
 
 	/*
@@ -501,27 +558,15 @@ rk_mpp_iommu_unregister_fault_handler(struct rk_mpp_hw *hw,
 	 * already snapshotted the handler while fault_link is still visible,
 	 * then unpublish the lookup entry and finish its refresh owner work.
 	 */
-	switch (provider) {
-	case RK_MPP_IOMMU_ROCKCHIP:
-		ret = rockchip_iommu_set_fault_handler(hw->dev, NULL, NULL);
-		break;
-	case RK_MPP_IOMMU_VSI:
-		ret = vsi_iommu_set_fault_handler(hw->dev, NULL, NULL);
-		break;
-	default:
-		ret = -ENODEV;
-		break;
-	}
+	ret = rk_mpp_iommu_drivers[provider].set_fault_handler(hw->dev, NULL,
+							       NULL);
 	if (ret) {
 		dev_err(hw->dev, "failed to clear IOMMU fault handler: %pe\n",
 			ERR_PTR(ret));
 		return ret;
 	}
 
-	if (provider == RK_MPP_IOMMU_VSI)
-		ret = vsi_iommu_sync_fault_handler(hw->dev);
-	else
-		ret = rockchip_iommu_sync_fault_handler(hw->dev);
+	ret = rk_mpp_iommu_sync_fault_handler(hw);
 	if (ret) {
 		dev_err(hw->dev, "failed to synchronize IOMMU fault handler: %pe\n",
 			ERR_PTR(ret));
@@ -534,25 +579,19 @@ rk_mpp_iommu_unregister_fault_handler(struct rk_mpp_hw *hw,
 	spin_unlock_irqrestore(&srv->fault_lock, flags);
 
 	rk_mpp_hw_flush_iommu_fault(hw);
-	if (provider == RK_MPP_IOMMU_VSI && dma_quiesced)
+	if (provider == RK_MPP_IOMMU_VSI)
 		vsi_iommu_clear_fault(hw->dev);
 	WRITE_ONCE(hw->iommu.provider, RK_MPP_IOMMU_NONE);
-	hw->iommu.handler_registered = false;
 
 	return 0;
 }
 
-int rk_mpp_iommu_sync_registered_handler(struct rk_mpp_hw *hw)
+int rk_mpp_iommu_sync_fault_handler(struct rk_mpp_hw *hw)
 {
-	if (!hw->iommu.handler_registered)
+	enum rk_mpp_iommu_provider provider = hw->iommu.provider;
+
+	if (provider == RK_MPP_IOMMU_NONE)
 		return 0;
 
-	switch (READ_ONCE(hw->iommu.provider)) {
-	case RK_MPP_IOMMU_ROCKCHIP:
-		return rockchip_iommu_sync_fault_handler(hw->dev);
-	case RK_MPP_IOMMU_VSI:
-		return vsi_iommu_sync_fault_handler(hw->dev);
-	default:
-		return -ENODEV;
-	}
+	return rk_mpp_iommu_drivers[provider].sync_fault_handler(hw->dev);
 }

@@ -6,7 +6,6 @@
 #include "mpp_activation.h"
 #include "mpp_rkvdec2_link.h"
 
-#define RK_MPP_CLUSTER_MAX_DMA_GROUPS	(RK_MPP_RKVDEC_MAX_CCU_CORES + 1)
 #define RK_MPP_RKVDEC_LINK_ADD_CFG_NUM	1
 
 /**
@@ -64,23 +63,6 @@ struct rk_mpp_hard_ccu_job {
 	u32 ctrl;
 	u32 work;
 	u32 cfg_done;
-};
-
-struct rk_mpp_rkvdec2_stop_core {
-	struct rk_mpp_hw *hw;
-	bool irq_disabled;
-};
-
-struct rk_mpp_cluster_reset_request {
-	struct rk_mpp_hw *ccu;
-	struct rk_mpp_rkvdec2_stop_core *cores;
-	u32 count;
-};
-
-struct rk_mpp_cluster_dma_set {
-	struct rk_mpp_dma_group *groups[RK_MPP_CLUSTER_MAX_DMA_GROUPS];
-	struct rk_mpp_hw *owners[RK_MPP_CLUSTER_MAX_DMA_GROUPS];
-	u32 count;
 };
 
 /* Stack-local owning reference carried from retry publication to closure. */
@@ -165,16 +147,6 @@ rk_mpp_activation_finish_retry(struct rk_mpp_hw *hw,
 			       struct rk_mpp_activation_retry_token *token,
 			       int status,
 			       const struct rk_mpp_cluster_recovery_result *core);
-int
-rk_mpp_cluster_collect_dma(const struct rk_mpp_cluster_reset_request *request,
-			   struct rk_mpp_cluster_dma_set *set);
-int
-rk_mpp_cluster_refresh_dma(const struct rk_mpp_cluster_reset_request *request,
-			   const struct rk_mpp_cluster_dma_set *set,
-			   struct rk_mpp_cluster_recovery_result *result,
-			   struct rk_mpp_hw **failed_hw);
-u32
-rk_mpp_cluster_isolated_dma_count(const struct rk_mpp_cluster_dma_set *set);
 u32 rk_mpp_rkvdec2_stop_command(u32 core_work);
 #endif
 

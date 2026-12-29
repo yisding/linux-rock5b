@@ -666,7 +666,7 @@ rk_mpp_hw_stop_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	if (hw->ops->stop)
 		return hw->ops->stop(hw, job, result);
 
-	return rk_mpp_hw_stop_and_recover(hw, job, result);
+	return rk_mpp_hw_stop_and_recover(hw, result);
 }
 
 int rk_mpp_hw_begin_active_job(struct rk_mpp_hw *hw,

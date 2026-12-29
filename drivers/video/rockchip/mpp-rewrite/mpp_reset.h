@@ -27,9 +27,6 @@ struct rk_mpp_cluster_recovery_result {
 	int reset_error;
 	int refresh_error;
 	int isolation_error;
-	u32 dma_group_count;
-	u32 dma_group_refresh_count;
-	u32 dma_group_isolation_count;
 	bool quiesced;
 	bool reusable;
 };
@@ -54,7 +51,7 @@ rk_mpp_recovery_result_init(struct rk_mpp_cluster_recovery_result *result);
 void
 rk_mpp_recovery_result_terminal(struct rk_mpp_cluster_recovery_result *result);
 int
-rk_mpp_hw_stop_and_recover(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+rk_mpp_hw_stop_and_recover(struct rk_mpp_hw *hw,
 			   struct rk_mpp_cluster_recovery_result *result);
 int
 rk_mpp_hw_recover_iommu_fault(struct rk_mpp_hw *hw,

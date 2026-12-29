@@ -905,170 +905,6 @@ rk_mpp_activation_finish_retry(struct rk_mpp_hw *hw,
 	return false;
 }
 
-static int
-rk_mpp_cluster_dma_set_add(struct rk_mpp_cluster_dma_set *set,
-			   struct rk_mpp_hw *hw)
-{
-	struct rk_mpp_dma_group *group = READ_ONCE(hw->iommu.group);
-	struct iommu_domain *domain = READ_ONCE(hw->iommu.domain);
-	u32 i;
-
-	if (!domain)
-		return group ? -EXDEV : 0;
-	if (!group || READ_ONCE(group->dma_domain) != domain)
-		return -EXDEV;
-
-	for (i = 0; i < set->count; i++) {
-		if (set->groups[i] != group)
-			continue;
-		if (set->owners[i]->iommu.provider != hw->iommu.provider)
-			return -EXDEV;
-		return 0;
-	}
-	if (WARN_ON_ONCE(set->count >= ARRAY_SIZE(set->groups)))
-		return -E2BIG;
-
-	set->groups[set->count] = group;
-	set->owners[set->count] = hw;
-	set->count++;
-
-	return 0;
-}
-
-VISIBLE_IF_KUNIT int
-rk_mpp_cluster_collect_dma(const struct rk_mpp_cluster_reset_request *request,
-			   struct rk_mpp_cluster_dma_set *set)
-{
-	int ret;
-	u32 i;
-
-	lockdep_assert_held(&request->ccu->ccu_recovery_lock);
-	lockdep_assert_held(&request->ccu->run_lock);
-	memset(set, 0, sizeof(*set));
-
-	ret = rk_mpp_cluster_dma_set_add(set, request->ccu);
-	if (ret)
-		return ret;
-	for (i = 0; i < request->count; i++) {
-		ret = rk_mpp_cluster_dma_set_add(set, request->cores[i].hw);
-		if (ret)
-			return ret;
-	}
-
-	return 0;
-}
-
-/*
- * Refresh every reset participant attached to @group. The members share one
- * domain, but each one's MMU was reset with its own core and has to be
- * reprogrammed individually; refreshing the group owner alone leaves its
- * siblings without translation. The group still counts as one refresh.
- */
-static int
-rk_mpp_cluster_refresh_dma_group(const struct rk_mpp_cluster_reset_request *request,
-				 const struct rk_mpp_dma_group *group,
-				 struct rk_mpp_hw *owner,
-				 struct rk_mpp_hw **failed_hw)
-{
-	int ret;
-	u32 i;
-
-	lockdep_assert_held(&owner->srv->dma_group_lock);
-	ret = __rk_mpp_hw_refresh_iommu(owner, owner->srv, true);
-	if (ret) {
-		*failed_hw = owner;
-		return ret;
-	}
-	for (i = 0; i < request->count; i++) {
-		struct rk_mpp_hw *hw = request->cores[i].hw;
-
-		if (hw == owner || READ_ONCE(hw->iommu.group) != group)
-			continue;
-		ret = __rk_mpp_hw_refresh_iommu(hw, NULL, true);
-		if (ret) {
-			*failed_hw = hw;
-			return ret;
-		}
-	}
-
-	return 0;
-}
-
-VISIBLE_IF_KUNIT int
-rk_mpp_cluster_refresh_dma(const struct rk_mpp_cluster_reset_request *request,
-			   const struct rk_mpp_cluster_dma_set *set,
-			   struct rk_mpp_cluster_recovery_result *result,
-			   struct rk_mpp_hw **failed_hw)
-{
-	u32 i;
-
-	lockdep_assert_held(&request->ccu->ccu_recovery_lock);
-	lockdep_assert_held(&request->ccu->run_lock);
-	*failed_hw = NULL;
-
-	for (i = 0; i < set->count; i++) {
-		struct rk_mpp_dma_group *group = set->groups[i];
-		struct rk_mpp_hw *owner = set->owners[i];
-		int ret;
-
-		mutex_lock(&owner->srv->dma_group_lock);
-		if (READ_ONCE(owner->iommu.group) != group ||
-		    READ_ONCE(owner->iommu.domain) !=
-			    READ_ONCE(group->dma_domain) ||
-		    READ_ONCE(group->isolated) ||
-		    READ_ONCE(owner->power.terminally_stopped) ||
-		    READ_ONCE(owner->power.terminally_drained)) {
-			mutex_unlock(&owner->srv->dma_group_lock);
-			*failed_hw = owner;
-			return -EIO;
-		}
-		if (owner->dev &&
-		    iommu_get_domain_for_dev(owner->dev) != group->dma_domain) {
-			mutex_unlock(&owner->srv->dma_group_lock);
-			*failed_hw = owner;
-			return -EBUSY;
-		}
-
-		ret = rk_mpp_cluster_refresh_dma_group(request, group, owner,
-						       failed_hw);
-		mutex_unlock(&owner->srv->dma_group_lock);
-		if (ret)
-			return ret;
-		result->dma_group_refresh_count++;
-	}
-
-	return 0;
-}
-
-VISIBLE_IF_KUNIT u32
-rk_mpp_cluster_isolated_dma_count(const struct rk_mpp_cluster_dma_set *set)
-{
-	u32 count = 0;
-	u32 i;
-
-	for (i = 0; i < set->count; i++) {
-		if (READ_ONCE(set->groups[i]->isolated))
-			count++;
-	}
-
-	return count;
-}
-
-static bool
-rk_mpp_cluster_reset_usable(const struct rk_mpp_cluster_reset_request *request)
-{
-	u32 i;
-
-	if (!rk_mpp_hw_usable(request->ccu))
-		return false;
-	for (i = 0; i < request->count; i++) {
-		if (!rk_mpp_hw_usable(request->cores[i].hw))
-			return false;
-	}
-
-	return true;
-}
-
 int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_rkvdec2_link_info *link_info =
@@ -1258,7 +1094,7 @@ rk_mpp_rkvdec2_prepare_ccu_retry_job(struct rk_mpp_job *job,
 	}
 
 	rk_mpp_hw_disarm_watchdog(hw);
-	ret = rk_mpp_hw_stop_and_recover(hw, job, &recovery);
+	ret = rk_mpp_hw_stop_and_recover(hw, &recovery);
 	if (!rk_mpp_activation_finish_retry(hw, &token, ret, &recovery)) {
 		ret = ret ?: -EUCLEAN;
 		goto out_unlock;
@@ -1408,7 +1244,7 @@ u32 rk_mpp_rkvdec2_drain_ccu_done_jobs(struct rk_mpp_hw *ccu)
 
 		if (ccu_error)
 			reset_ret =
-				rk_mpp_hw_stop_and_recover(hw, job, &recovery);
+				rk_mpp_hw_stop_and_recover(hw, &recovery);
 		if (!ret)
 			ret = stop_ret ?: reset_ret;
 		if (ccu_error &&
@@ -1471,30 +1307,28 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_stop_command(u32 core_work)
 	return low | (low << 16);
 }
 
-static bool
-rk_mpp_rkvdec2_add_stop_core(struct rk_mpp_rkvdec2_stop_core *cores,
-			     u32 *count, struct rk_mpp_hw *hw)
+static bool rk_mpp_rkvdec2_add_stop_core(struct rk_mpp_hw **cores, u32 *count,
+					 struct rk_mpp_hw *hw)
 {
 	u32 i;
 
 	if (!hw)
 		return true;
 	for (i = 0; i < *count; i++) {
-		if (cores[i].hw == hw)
+		if (cores[i] == hw)
 			return true;
 	}
 	if (WARN_ON_ONCE(*count >= RK_MPP_RKVDEC_MAX_CCU_CORES))
 		return false;
 
 	rk_mpp_hw_get(hw);
-	cores[*count].hw = hw;
-	(*count)++;
+	cores[(*count)++] = hw;
 	return true;
 }
 
 static bool
 rk_mpp_hard_ccu_collect_stop_cores(struct rk_mpp_hw *ccu,
-				   struct rk_mpp_rkvdec2_stop_core *cores,
+				   struct rk_mpp_hw **cores,
 				   u32 *count, u32 *core_work)
 {
 	struct rk_mpp_job *job;
@@ -1537,6 +1371,30 @@ static int rk_mpp_rkvdec2_poll_reset_bus_idle(struct rk_mpp_hw *hw)
 }
 
 /*
+ * Cut the cores and their coordinator off from memory for good.  The cores drop
+ * their power references first: a coordinator without an IOMMU of its own is
+ * cut off only when the power domain that it shares with them turns off.
+ *
+ * Return: 0 if that is proved for every one of them, or the first error.
+ */
+static int rk_mpp_hard_ccu_isolate(struct rk_mpp_hw *ccu,
+				   struct rk_mpp_hw **cores, u32 count)
+{
+	int first_error = 0;
+	int ret;
+	u32 i;
+
+	for (i = 0; i < count; i++) {
+		ret = rk_mpp_hw_terminal_isolate(cores[i]);
+		if (ret && !first_error)
+			first_error = ret;
+	}
+	ret = rk_mpp_hw_terminal_isolate(ccu);
+
+	return first_error ?: ret;
+}
+
+/*
  * Stop one HARD-CCU chain and complete the reset's DMA disposition before
  * returning. The caller-pinned participants define the affected set; a zero
  * return proves cleanup-safe quiescence, while only result->reusable permits
@@ -1546,11 +1404,11 @@ int
 rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 			      struct rk_mpp_cluster_recovery_result *result)
 {
-	struct rk_mpp_rkvdec2_stop_core cores[RK_MPP_RKVDEC_MAX_CCU_CORES] = {};
-	struct rk_mpp_cluster_dma_set dma_set;
-	struct rk_mpp_cluster_reset_request reset_request;
-	struct rk_mpp_reset_line lines[RK_MPP_RKVDEC_MAX_CCU_CORES + 1];
-	struct rk_mpp_hw *refresh_failed_hw = NULL;
+	struct rk_mpp_hw *hws[RK_MPP_RKVDEC_MAX_CCU_CORES + 1] = { ccu };
+	struct rk_mpp_reset_line lines[ARRAY_SIZE(hws)];
+	bool irq_disabled[RK_MPP_RKVDEC_MAX_CCU_CORES];
+	struct rk_mpp_hw **cores = &hws[1];
+	struct rk_mpp_hw *failed;
 	void __iomem *regs;
 	u32 core_command;
 	u32 covered = 0;
@@ -1563,15 +1421,13 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 	bool collection_complete;
 	bool coverage_failed;
 	bool register_quiesced = false;
-	bool reset_quiesced = false;
 	bool terminal = false;
-	int dma_collect_ret = 0;
 	int idle_ret[ARRAY_SIZE(lines)];
-	int refresh_ret = 0;
 	int status_ret = -ENODEV;
 	int terminal_ret = 0;
 	int work_ret = -ENODEV;
 	int error = -EIO;
+	int ret;
 
 	if (WARN_ON_ONCE(!result))
 		return -EINVAL;
@@ -1594,18 +1450,13 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 						   &core_work);
 	if (!collection_complete)
 		terminal = true;
-	for (i = 0; i < count; i++) {
-		covered |= cores[i].hw->core_mask &
-			   RK_MPP_RKVDEC_CCU_CORE_LOW_MASK;
-	}
+	for (i = 0; i < count; i++)
+		covered |= cores[i]->core_mask & RK_MPP_RKVDEC_CCU_CORE_LOW_MASK;
 	uncovered_work = (core_work & RK_MPP_RKVDEC_CCU_CORE_LOW_MASK) &
 			 ~covered;
 	if (uncovered_work)
 		terminal = true;
 	coverage_failed = !collection_complete || uncovered_work;
-	reset_request.ccu = ccu;
-	reset_request.cores = cores;
-	reset_request.count = count;
 
 	/*
 	 * Once a previous terminal attempt drained coordinator power, MMIO is
@@ -1615,42 +1466,21 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 	 */
 	if (READ_ONCE(ccu->power.terminally_drained) ||
 	    READ_ONCE(ccu->power.terminally_stopped)) {
-		int ret;
-
-		mutex_lock(&ccu->run_lock);
-		dma_collect_ret =
-			rk_mpp_cluster_collect_dma(&reset_request, &dma_set);
-		mutex_unlock(&ccu->run_lock);
-		result->dma_group_count = dma_set.count;
-		result->refresh_error = dma_collect_ret;
-		if (!collection_complete || uncovered_work)
+		terminal_ret = rk_mpp_hard_ccu_isolate(ccu, cores, count);
+		if (coverage_failed)
 			terminal_ret = -ENODEV;
-		for (i = 0; i < count; i++) {
-			ret = rk_mpp_hw_terminal_isolate(cores[i].hw);
-			if (ret && !terminal_ret)
-				terminal_ret = ret;
-		}
-		ret = rk_mpp_hw_terminal_isolate(ccu);
-		if (ret && !terminal_ret)
-			terminal_ret = ret;
-		result->dma_group_isolation_count =
-			rk_mpp_cluster_isolated_dma_count(&dma_set);
-		if (!terminal_ret &&
-		    result->dma_group_isolation_count != result->dma_group_count)
-			terminal_ret = -EIO;
 		result->isolation_error = terminal_ret;
 		if (!terminal_ret)
 			rk_mpp_recovery_result_terminal(result);
 		for (i = 0; i < count; i++)
-			rk_mpp_hw_put(cores[i].hw);
+			rk_mpp_hw_put(cores[i]);
 
 		return terminal_ret;
 	}
 
 	for (i = 0; i < count; i++) {
-		cores[i].irq_disabled =
-			rk_mpp_hw_disable_irq_nosync(cores[i].hw);
-		rk_mpp_hw_synchronize_hardirq(cores[i].hw);
+		irq_disabled[i] = rk_mpp_hw_disable_irq_nosync(cores[i]);
+		rk_mpp_hw_synchronize_hardirq(cores[i]);
 	}
 
 	/*
@@ -1685,29 +1515,18 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 	 * all of them before the one pulse for all.
 	 */
 	for (i = 0; i < count; i++) {
-		struct rk_mpp_hw *hw = cores[i].hw;
-
-		if (READ_ONCE(hw->power.terminally_stopped))
+		if (READ_ONCE(cores[i]->power.terminally_stopped))
 			continue;
-		idle_ret[num_lines] = rk_mpp_rkvdec2_poll_reset_bus_idle(hw);
-		lines[num_lines++].hw = hw;
+		idle_ret[num_lines] = rk_mpp_rkvdec2_poll_reset_bus_idle(cores[i]);
+		lines[num_lines++].hw = cores[i];
 	}
 	idle_ret[num_lines] = work_ret ?: status_ret;
 	lines[num_lines++].hw = ccu;
 
-	dma_collect_ret =
-		rk_mpp_cluster_collect_dma(&reset_request, &dma_set);
-	result->dma_group_count = dma_set.count;
-	if (dma_collect_ret) {
-		result->refresh_error = dma_collect_ret;
-		error = dma_collect_ret;
-		terminal = true;
-	}
 	rk_mpp_reset_pulse(ccu->srv, lines, num_lines);
 	result->reset_effect = RK_MPP_RESET_TRANSLATIONS_LOST;
 	for (i = 0; i < num_lines; i++) {
-		int ret = lines[i].assert_ret;
-
+		ret = lines[i].assert_ret;
 		if (!ret)
 			continue;
 		/*
@@ -1729,48 +1548,25 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 		rk_mpp_hw_fail(lines[i].hw, error);
 		terminal = true;
 	}
-	reset_quiesced = !coverage_failed && !result->reset_error;
-	result->quiesced = reset_quiesced;
+	result->quiesced = !coverage_failed && !result->reset_error;
 
 	if (!terminal) {
-		refresh_ret =
-			rk_mpp_cluster_refresh_dma(&reset_request, &dma_set,
-						   result, &refresh_failed_hw);
-		if (refresh_ret) {
-			result->refresh_error = refresh_ret;
-			error = refresh_ret;
-			if (refresh_failed_hw)
-				rk_mpp_hw_fail(refresh_failed_hw, refresh_ret);
+		ret = rk_mpp_iommu_refresh_group(hws, count + 1, &failed);
+		if (ret) {
+			result->refresh_error = ret;
+			error = ret;
+			rk_mpp_hw_fail(failed, ret);
 			terminal = true;
 		}
 	}
 
 	if (terminal) {
-		int ret;
-
-		/*
-		 * An empty domain is attached per complete decoder IOMMU group,
-		 * permanently blocking every known DMA client before descriptors
-		 * can be released. Drain core power references first so the CCU's
-		 * shared genpd can turn off when it has no IOMMU of its own.
-		 */
+		/* Only after this may the descriptors be freed. */
 		if (!READ_ONCE(ccu->admit.failed))
 			rk_mpp_hw_fail(ccu, error);
-		for (i = 0; i < count; i++) {
-			ret = rk_mpp_hw_terminal_isolate(cores[i].hw);
-			if (ret && !terminal_ret)
-				terminal_ret = ret;
-		}
-		ret = rk_mpp_hw_terminal_isolate(ccu);
-		if (ret && !terminal_ret)
-			terminal_ret = ret;
-		result->dma_group_isolation_count =
-			rk_mpp_cluster_isolated_dma_count(&dma_set);
+		terminal_ret = rk_mpp_hard_ccu_isolate(ccu, cores, count);
 		if (uncovered_work && !register_quiesced && !terminal_ret)
 			terminal_ret = -ENODEV;
-		if (!terminal_ret &&
-		    result->dma_group_isolation_count != result->dma_group_count)
-			terminal_ret = -EIO;
 		result->isolation_error = terminal_ret;
 		if (!terminal_ret)
 			rk_mpp_recovery_result_terminal(result);
@@ -1779,23 +1575,20 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 			"CCU recovery used terminal isolation (work %d status %d assert %d deassert %d isolate %d)\n",
 			work_ret, status_ret, lines[num_lines - 1].assert_ret,
 			lines[num_lines - 1].deassert_ret, terminal_ret);
+	} else {
+		result->reusable = true;
+		for (i = 0; i <= count; i++)
+			result->reusable &= rk_mpp_hw_usable(hws[i]);
 	}
-	if (!terminal)
-		result->reusable = result->quiesced &&
-			result->dma_group_refresh_count ==
-				result->dma_group_count &&
-			rk_mpp_cluster_reset_usable(&reset_request);
 	mutex_unlock(&ccu->run_lock);
 
 	for (i = 0; i < count; i++) {
-		rk_mpp_hw_enable_irq(cores[i].hw, cores[i].irq_disabled);
-		rk_mpp_hw_put(cores[i].hw);
+		rk_mpp_hw_enable_irq(cores[i], irq_disabled[i]);
+		rk_mpp_hw_put(cores[i]);
 	}
 
-	if (terminal_ret && reset_quiesced)
-		return 0;
-
-	return terminal_ret;
+	/* Cores that were all reset have stopped, isolated or not. */
+	return result->quiesced ? 0 : terminal_ret;
 }
 
 static u32

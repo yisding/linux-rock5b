@@ -296,7 +296,7 @@ err_power_off:
 	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);
 	rk_mpp_hw_synchronize_hardirq(hw);
 	if (start_failed_untrusted && active_owned) {
-		stop_ret = rk_mpp_hw_stop_and_recover(hw, job, &recovery);
+		stop_ret = rk_mpp_hw_stop_and_recover(hw, &recovery);
 		if (stop_ret) {
 			rk_mpp_hw_fail(hw, stop_ret);
 			/*
@@ -439,7 +439,7 @@ static irqreturn_t rk_mpp_av1_thread(struct rk_mpp_hw *hw)
 	if (!ret && (irq_status & RK_MPP_AV1_ERR_MASK))
 		ret = -EIO;
 	if (irq_status & RK_MPP_AV1_ERR_MASK) {
-		reset_ret = rk_mpp_hw_stop_and_recover(hw, job, &recovery);
+		reset_ret = rk_mpp_hw_stop_and_recover(hw, &recovery);
 		if (reset_ret) {
 			rk_mpp_hw_restore_or_quarantine(hw, NULL, &claim, false,
 							reset_ret, reset_ret,

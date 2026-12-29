@@ -34,7 +34,6 @@ struct rk_mpp_hw_rcb {
 struct rk_mpp_hw_sleep {
 	bool was_online;
 	bool irq_disabled;
-	bool handler_unregistered;
 };
 
 extern const struct of_device_id rk_mpp_hw_of_match[];

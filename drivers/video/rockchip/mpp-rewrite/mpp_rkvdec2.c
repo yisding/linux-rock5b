@@ -514,7 +514,7 @@ rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	int ret;
 
 	if (!ccu)
-		return rk_mpp_hw_stop_and_recover(hw, job, result);
+		return rk_mpp_hw_stop_and_recover(hw, result);
 
 	core_mask = hw->core_mask & RK_MPP_RKVDEC_CCU_CORE_RW_MASK;
 	mutex_lock(&ccu->run_lock);
@@ -522,7 +522,7 @@ rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	rk_mpp_hw_assert_powered(ccu);
 	writel(hw->core_mask,
 	       ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_IDLE_BASE);
-	ret = rk_mpp_hw_stop_and_recover(hw, job, result);
+	ret = rk_mpp_hw_stop_and_recover(hw, result);
 	/*
 	 * Reconnect every core whose reset worked, also one an unbind has taken
 	 * offline: nothing else does, and a rebind would start it disconnected.

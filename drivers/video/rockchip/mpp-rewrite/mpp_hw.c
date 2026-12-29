@@ -470,7 +470,7 @@ err_unlock_identity:
 	mutex_unlock(&srv->hw_lock);
 	rk_mpp_dma_group_unregister(hw);
 err_unregister_fault_handler:
-	while (rk_mpp_iommu_unregister_fault_handler(hw, true)) {
+	while (rk_mpp_iommu_unregister_fault_handler(hw)) {
 		dev_crit(dev,
 			 "probe unwind blocked until IOMMU callback ownership is released\n");
 		msleep(1000);
@@ -583,7 +583,7 @@ retry_stop:
 		msleep(1000);
 		goto retry_stop;
 	}
-	while (rk_mpp_iommu_unregister_fault_handler(hw, true)) {
+	while (rk_mpp_iommu_unregister_fault_handler(hw)) {
 		if (!(stop_attempt++ % 10))
 			dev_crit(hw->dev,
 				 "unbind retrying until IOMMU callback ownership is released\n");
@@ -666,7 +666,7 @@ static int rk_mpp_hw_suspend(struct device *dev)
 		if (ret)
 			goto restore_online;
 	}
-	ret = rk_mpp_iommu_sync_registered_handler(hw);
+	ret = rk_mpp_iommu_sync_fault_handler(hw);
 	if (ret)
 		goto restore_online;
 	rk_mpp_hw_flush_iommu_fault(hw);
@@ -681,12 +681,11 @@ static int rk_mpp_hw_suspend(struct device *dev)
 		goto restore_online;
 	}
 
-	ret = rk_mpp_iommu_unregister_fault_handler(hw, true);
+	ret = rk_mpp_iommu_unregister_fault_handler(hw);
 	if (ret) {
 		rk_mpp_hw_fail(hw, ret);
 		goto restore_online;
 	}
-	hw->sleep.handler_unregistered = true;
 	hw->sleep.irq_disabled = rk_mpp_hw_disable_irq(hw);
 	ret = pm_runtime_force_suspend(dev);
 	if (ret) {
@@ -695,9 +694,7 @@ static int rk_mpp_hw_suspend(struct device *dev)
 		rk_mpp_hw_enable_irq(hw, hw->sleep.irq_disabled);
 		hw->sleep.irq_disabled = false;
 		register_ret = rk_mpp_iommu_register_fault_handler(hw);
-		if (!register_ret)
-			hw->sleep.handler_unregistered = false;
-		else
+		if (register_ret)
 			rk_mpp_hw_fail(hw, register_ret);
 		goto restore_online;
 	}
@@ -724,13 +721,10 @@ static int rk_mpp_hw_resume(struct device *dev)
 	ret = pm_runtime_force_resume(dev);
 	if (ret)
 		return ret;
-	if (hw->sleep.handler_unregistered) {
-		ret = rk_mpp_iommu_register_fault_handler(hw);
-		if (ret) {
-			rk_mpp_hw_fail(hw, ret);
-			return ret;
-		}
-		hw->sleep.handler_unregistered = false;
+	ret = rk_mpp_iommu_register_fault_handler(hw);
+	if (ret) {
+		rk_mpp_hw_fail(hw, ret);
+		return ret;
 	}
 	rk_mpp_hw_enable_irq(hw, hw->sleep.irq_disabled);
 	hw->sleep.irq_disabled = false;
@@ -781,7 +775,7 @@ retry_stop:
 	}
 
 	rk_mpp_hw_disable_irq(hw);
-	while (rk_mpp_iommu_unregister_fault_handler(hw, true)) {
+	while (rk_mpp_iommu_unregister_fault_handler(hw)) {
 		if (!(stop_attempt++ % 10))
 			dev_crit(hw->dev,
 				 "shutdown retrying until IOMMU callback ownership is released\n");

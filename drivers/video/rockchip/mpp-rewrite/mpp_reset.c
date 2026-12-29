@@ -198,7 +198,7 @@ rk_mpp_hw_stop_active(struct rk_mpp_hw *hw,
  * @core_reset says whether this recovery pulsed @hw's reset lines itself.
  */
 static int
-rk_mpp_hw_finish_recovery(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+rk_mpp_hw_finish_recovery(struct rk_mpp_hw *hw,
 			  struct rk_mpp_cluster_recovery_result *result,
 			  bool core_reset)
 {
@@ -213,7 +213,7 @@ rk_mpp_hw_finish_recovery(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 			 !result->quiesced))
 		return -EIO;
 
-	ret = rk_mpp_hw_refresh_iommu(hw, job, core_reset);
+	ret = rk_mpp_iommu_refresh(hw, core_reset);
 	if (!ret) {
 		result->reusable = rk_mpp_hw_usable(hw);
 		return 0;
@@ -230,7 +230,7 @@ rk_mpp_hw_finish_recovery(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 }
 
 int
-rk_mpp_hw_stop_and_recover(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+rk_mpp_hw_stop_and_recover(struct rk_mpp_hw *hw,
 			   struct rk_mpp_cluster_recovery_result *result)
 {
 	int ret;
@@ -239,7 +239,7 @@ rk_mpp_hw_stop_and_recover(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	if (ret)
 		return ret;
 
-	return rk_mpp_hw_finish_recovery(hw, job, result, true);
+	return rk_mpp_hw_finish_recovery(hw, result, true);
 }
 
 /*
@@ -255,5 +255,5 @@ rk_mpp_hw_recover_iommu_fault(struct rk_mpp_hw *hw,
 	result->reset_effect = RK_MPP_RESET_TRANSLATIONS_LOST;
 	result->quiesced = true;
 
-	return rk_mpp_hw_finish_recovery(hw, NULL, result, false);
+	return rk_mpp_hw_finish_recovery(hw, result, false);
 }
