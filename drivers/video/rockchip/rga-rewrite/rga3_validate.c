@@ -68,53 +68,6 @@ static int rk_rga3_plan_scaler(const struct rga_img_info_t *src,
 				 &profile->y);
 }
 
-VISIBLE_IF_KUNIT int rk_rga3_validate_image(const struct rga_img_info_t *img, bool write)
-{
-	u32 max_size = write ? RK_RGA3_OUTPUT_MAX_SIZE :
-			      RK_RGA3_INPUT_MAX_SIZE;
-	struct rk_rga_img_layout layout;
-	u32 width;
-	u32 height;
-	int ret;
-
-	if (!img->act_w || !img->act_h || !img->vir_w || !img->vir_h)
-		return -EINVAL;
-
-	/*
-	 * RGA3 declares a 68x2 minimum active window (BSP rga_hw_config.c
-	 * rga3_data input_range/output_range).  Report it as unsupported
-	 * rather than invalid so small windows fall back to RGA2 (min 2x2)
-	 * instead of failing the ioctl.  Only the active size needs the test:
-	 * the offsets are unsigned and only add, so the post-offset extent
-	 * cannot drop below a minimum the active size already cleared.
-	 */
-	if (img->act_w < RK_RGA3_MIN_WIDTH || img->act_h < RK_RGA3_MIN_HEIGHT)
-		return -EOPNOTSUPP;
-
-	if (check_add_overflow((u32)img->x_offset, (u32)img->act_w, &width) ||
-	    check_add_overflow((u32)img->y_offset, (u32)img->act_h, &height))
-		return -EOVERFLOW;
-
-	if (width > img->vir_w || height > img->vir_h)
-		return -EINVAL;
-	if (width > max_size || height > max_size)
-		return -EINVAL;
-	if (width > RK_RGA3_SIZE_MASK || height > RK_RGA3_SIZE_MASK)
-		return -EINVAL;
-	if (ALIGN(width, 16) > RK_RGA3_SIZE_MASK ||
-	    ALIGN(height, 16) > RK_RGA3_SIZE_MASK)
-		return -EINVAL;
-
-	ret = rk_rga_validate_virtual_row_strides(img);
-	if (ret)
-		return ret;
-
-	if (img->rd_mode && img->rd_mode != RK_RGA_RASTER_MODE)
-		return 0;
-
-	return rk_rga_raster_layout(img, 16, &layout);
-}
-
 VISIBLE_IF_KUNIT int rk_rga3_validate_tile_image(const struct rga_img_info_t *img,
 						 bool input)
 {
@@ -153,6 +106,33 @@ VISIBLE_IF_KUNIT int rk_rga3_validate_tile_image(const struct rga_img_info_t *im
 		return -EINVAL;
 
 	return 0;
+}
+
+VISIBLE_IF_KUNIT int rk_rga3_validate_image(const struct rga_img_info_t *img, bool write)
+{
+	u32 max_size = write ? RK_RGA3_OUTPUT_MAX_SIZE : RK_RGA3_INPUT_MAX_SIZE;
+	u32 width = img->x_offset + img->act_w;
+	u32 height = img->y_offset + img->act_h;
+	struct rk_rga_img_layout layout;
+	int ret;
+
+	if (!img->act_w || !img->act_h || !img->vir_w || !img->vir_h)
+		return -EINVAL;
+	/* The errno leaves smaller windows to RGA2, which goes down to 2x2. */
+	if (img->act_w < RK_RGA3_MIN_WIDTH || img->act_h < RK_RGA3_MIN_HEIGHT)
+		return -EOPNOTSUPP;
+	if (width > img->vir_w || height > img->vir_h)
+		return -EINVAL;
+	if (width > max_size || height > max_size)
+		return -EINVAL;
+
+	ret = rk_rga_validate_virtual_row_strides(img);
+	if (ret)
+		return ret;
+	if (img->rd_mode && img->rd_mode != RK_RGA_RASTER_MODE)
+		return rk_rga3_validate_tile_image(img, !write);
+
+	return rk_rga_raster_layout(img, 16, &layout);
 }
 
 static int rk_rga3_validate_yuv_geometry(const struct rga_img_info_t *img,
@@ -340,8 +320,7 @@ static int rk_rga3_choose_blend_layers(const struct rga_req *task,
 	bool src_fits = rk_rga3_img_can_be_bottom(&task->src, &task->dst);
 	bool pat_fits = rk_rga3_img_can_be_bottom(&task->pat, &task->dst);
 
-	if (!profile->pattern_blend ||
-	    (!task->dst.x_offset && !task->dst.y_offset))
+	if (!task->dst.x_offset && !task->dst.y_offset)
 		return 0;
 	if (!src_fits && !pat_fits)
 		return -EOPNOTSUPP;
@@ -350,31 +329,38 @@ static int rk_rga3_choose_blend_layers(const struct rga_req *task,
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int
-rk_rga3_validate_bitblt(const struct rga_req *task,
-			struct rk_rga3_bitblt_profile *profile)
+/* A pattern makes a blend of three images. */
+static int rk_rga3_validate_pattern(const struct rga_req *task,
+				    struct rk_rga3_bitblt_profile *profile)
+{
+	if (!profile->alpha_blend || task->pat.rotate_mode)
+		return -EOPNOTSUPP;
+	/* The BSP wire/canvas transform for pattern blend is not established. */
+	if (task->rotate_mode &&
+	    (task->rotate_mode != 1 || task->sina || task->cosa != 65536))
+		return -EOPNOTSUPP;
+
+	return rk_rga3_choose_blend_layers(task, profile);
+}
+
+/* What the task asks for, before its images are looked at. */
+static int rk_rga3_validate_request(const struct rga_req *task,
+				    struct rk_rga3_bitblt_profile *profile)
 {
 	bool has_pat = rk_rga_img_has_addr(&task->pat);
-	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
 	int ret;
 
-	memset(profile, 0, sizeof(*profile));
-
-	if (task->render_mode != RK_RGA_RENDER_BITBLT)
-		return -EOPNOTSUPP;
-	if (task->rop_mask_addr || task->LUT_addr)
+	if (task->render_mode != RK_RGA_RENDER_BITBLT ||
+	    task->rop_mask_addr || task->LUT_addr)
 		return -EOPNOTSUPP;
 	if (task->bsfilter_flag != has_pat)
 		return -EOPNOTSUPP;
 	if (!rk_rga_in_place_bitblt_allowed(task))
 		return -EOPNOTSUPP;
-	if (task->mosaic_info.enable ||
-	    task->osd_info.enable || task->pre_intr_info.enable ||
-	    task->gauss_config.size)
-		return -EOPNOTSUPP;
-	if (task->alpha_rop_flag & BIT(8))
-		return -EOPNOTSUPP;
-	if (task->rgba5551_alpha.flags)
+	/* RGA2 may have these. */
+	if (task->mosaic_info.enable || task->osd_info.enable ||
+	    task->pre_intr_info.enable || task->gauss_config.size ||
+	    (task->alpha_rop_flag & BIT(8)) || task->rgba5551_alpha.flags)
 		return -EOPNOTSUPP;
 
 	ret = rk_rga3_validate_alpha_blend(task);
@@ -383,79 +369,83 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 	ret = rk_rga3_validate_color_key(task, has_pat);
 	if (ret)
 		return ret;
+	ret = rk_rga_decode_transform(task, RK_RGA_MIRROR_CANCEL,
+				      &profile->transform);
+	if (ret)
+		return ret;
 
-	profile->alpha_blend = rk_rga3_task_uses_alpha_blend(task);
 	profile->pattern_blend = has_pat;
 	profile->color_key = rk_rga3_task_uses_color_key(task);
+	profile->alpha_blend = rk_rga3_task_uses_alpha_blend(task);
 	if (profile->alpha_blend) {
 		profile->top_factor = rk_rga3_alpha_factors[task->PD_mode].top;
 		profile->bottom_factor =
 			rk_rga3_alpha_factors[task->PD_mode].bottom;
+	} else {
+		profile->overlap_copy =
+			task->src.yrgb_addr == task->dst.yrgb_addr ||
+			task->dst.x_offset || task->dst.y_offset;
 	}
-	if (profile->pattern_blend && !profile->alpha_blend)
-		return -EOPNOTSUPP;
-	if (profile->pattern_blend && task->pat.rotate_mode)
-		return -EOPNOTSUPP;
-	ret = rk_rga3_choose_blend_layers(task, profile);
-	if (ret)
-		return ret;
 
-	ret = rk_rga_decode_transform(task, RK_RGA_MIRROR_CANCEL, &profile->transform);
-	if (ret)
-		return ret;
-	/* The BSP wire/canvas transform for pattern blend is not established. */
-	if (profile->pattern_blend &&
-	    task->rotate_mode &&
-	    (task->rotate_mode != 1 || task->sina || task->cosa != 65536))
-		return -EOPNOTSUPP;
+	return has_pat ? rk_rga3_validate_pattern(task, profile) : 0;
+}
+
+/* The second layer of a task that has two. */
+static const struct rga_img_info_t *
+rk_rga3_background(const struct rga_req *task, const struct rga_img_info_t *dst)
+{
+	return rk_rga_img_has_addr(&task->pat) ? &task->pat : dst;
+}
+
+/* Which image is raster, tiled or compressed, and what does not go with it. */
+static int rk_rga3_choose_modes(const struct rga_req *task,
+				const struct rga_img_info_t *dst,
+				struct rk_rga3_bitblt_profile *profile)
+{
+	int ret;
 
 	ret = rk_rga3_hw_rd_mode(task->src.rd_mode, &profile->src.mode);
 	if (ret)
 		return ret;
-	ret = rk_rga3_hw_rd_mode(task->dst.rd_mode, &profile->dst.mode);
+	ret = rk_rga3_hw_rd_mode(dst->rd_mode, &profile->dst.mode);
 	if (ret)
 		return ret;
-	if (profile->pattern_blend) {
-		ret = rk_rga3_hw_rd_mode(task->pat.rd_mode, &profile->bg.mode);
-		if (ret)
-			return ret;
-	} else {
-		profile->bg.mode = profile->dst.mode;
-	}
-	if (profile->src.mode == RK_RGA3_MODE_TILE ||
-	    profile->dst.mode == RK_RGA3_MODE_TILE ||
-	    profile->bg.mode == RK_RGA3_MODE_TILE) {
-		if (profile->alpha_blend || profile->pattern_blend ||
-		    profile->color_key)
-			return -EOPNOTSUPP;
-		if (task->src.yrgb_addr == task->dst.yrgb_addr)
-			return -EOPNOTSUPP;
-	}
+	ret = rk_rga3_hw_rd_mode(rk_rga3_background(task, dst)->rd_mode,
+				 &profile->bg.mode);
+	if (ret)
+		return ret;
+
+	if ((profile->src.mode == RK_RGA3_MODE_TILE ||
+	     profile->dst.mode == RK_RGA3_MODE_TILE ||
+	     profile->bg.mode == RK_RGA3_MODE_TILE) &&
+	    (profile->alpha_blend ||
+	     task->src.yrgb_addr == task->dst.yrgb_addr))
+		return -EOPNOTSUPP;
 	if (profile->dst.mode == RK_RGA3_MODE_TILE &&
-	    (task->dst.x_offset || task->dst.y_offset))
+	    (dst->x_offset || dst->y_offset))
 		return -EOPNOTSUPP;
-	if (profile->alpha_blend && !profile->pattern_blend &&
-	    profile->dst.mode == RK_RGA3_MODE_FBC)
+	/* An FBC image cannot be blended onto itself. */
+	if (profile->dst.mode == RK_RGA3_MODE_FBC && profile->alpha_blend &&
+	    !profile->pattern_blend)
 		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static int rk_rga3_validate_windows(const struct rga_req *task,
+				    const struct rga_img_info_t *dst,
+				    struct rk_rga3_bitblt_profile *profile)
+{
+	int ret;
 
 	ret = rk_rga3_validate_image(&task->src, false);
 	if (ret)
 		return ret;
-	ret = rk_rga3_validate_tile_image(&task->src, true);
-	if (ret)
-		return ret;
-
-	ret = rk_rga3_validate_image(&dst, true);
-	if (ret)
-		return ret;
-	ret = rk_rga3_validate_tile_image(&dst, false);
+	ret = rk_rga3_validate_image(dst, true);
 	if (ret)
 		return ret;
 	if (profile->pattern_blend) {
 		ret = rk_rga3_validate_image(&task->pat, false);
-		if (ret)
-			return ret;
-		ret = rk_rga3_validate_tile_image(&task->pat, true);
 		if (ret)
 			return ret;
 		if (task->pat.act_w != task->dst.act_w ||
@@ -463,19 +453,23 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 			return -EOPNOTSUPP;
 	}
 
-	ret = rk_rga3_plan_scaler(&task->src, &dst, profile);
-	if (ret)
-		return ret;
+	return rk_rga3_plan_scaler(&task->src, dst, profile);
+}
+
+static int rk_rga3_decode_images(const struct rga_req *task,
+				 const struct rga_img_info_t *dst,
+				 struct rk_rga3_bitblt_profile *profile)
+{
+	int ret;
 
 	ret = rk_rga3_decode_image(&task->src, false, &profile->src);
 	if (ret)
 		return ret;
 	/* The engine cannot turn a 4:2:2 source by 90 or 270 degrees. */
-	if (profile->transform.rot_90 &&
-	    rk_rga3_is_yuv(&profile->src) &&
+	if (profile->transform.rot_90 && rk_rga3_is_yuv(&profile->src) &&
 	    profile->src.fmt.info->vsub != 2)
 		return -EOPNOTSUPP;
-	ret = rk_rga3_decode_image(&dst, true, &profile->dst);
+	ret = rk_rga3_decode_image(dst, true, &profile->dst);
 	if (ret)
 		return ret;
 	/* The one full-CSC request RGA3's own R2Y conversion covers. */
@@ -485,21 +479,37 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 	     rk_rga3_is_yuv(&profile->src) || !rk_rga3_is_yuv(&profile->dst)))
 		return -EOPNOTSUPP;
 	if (profile->color_key &&
-	    (profile->src.mode || profile->dst.mode ||
+	    (profile->src.mode != RK_RGA3_MODE_RASTER ||
+	     profile->dst.mode != RK_RGA3_MODE_RASTER ||
 	     rk_rga3_is_yuv(&profile->src) || rk_rga3_is_yuv(&profile->dst)))
 		return -EOPNOTSUPP;
-	profile->overlap_copy = !profile->alpha_blend &&
-				(task->src.yrgb_addr == task->dst.yrgb_addr ||
-				 task->dst.x_offset || task->dst.y_offset);
 	if (!profile->alpha_blend && !profile->overlap_copy)
 		return 0;
 
-	ret = rk_rga3_decode_image(profile->pattern_blend ? &task->pat : &dst,
-				   false, &profile->bg);
+	return rk_rga3_decode_image(rk_rga3_background(task, dst), false,
+				    &profile->bg);
+}
+
+VISIBLE_IF_KUNIT int
+rk_rga3_validate_bitblt(const struct rga_req *task,
+			struct rk_rga3_bitblt_profile *profile)
+{
+	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
+	int ret;
+
+	memset(profile, 0, sizeof(*profile));
+	ret = rk_rga3_validate_request(task, profile);
 	if (ret)
 		return ret;
-	if (!profile->alpha_blend)
-		return 0;
+	ret = rk_rga3_choose_modes(task, &dst, profile);
+	if (ret)
+		return ret;
+	ret = rk_rga3_validate_windows(task, &dst, profile);
+	if (ret)
+		return ret;
+	ret = rk_rga3_decode_images(task, &dst, profile);
+	if (ret)
+		return ret;
 
 	/*
 	 * What librga and ffmpeg blend: a pattern that is RGB with anything;
@@ -507,7 +517,7 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 	 */
 	if (profile->pattern_blend)
 		return rk_rga3_is_yuv(&profile->bg) ? -EOPNOTSUPP : 0;
-	if (rk_rga3_is_yuv(&profile->dst) &&
+	if (profile->alpha_blend && rk_rga3_is_yuv(&profile->dst) &&
 	    (!profile->src.fmt.info->chroma || !profile->dst.fmt.info->chroma))
 		return -EOPNOTSUPP;
 
