@@ -658,7 +658,7 @@ static void rk_mpp_hw_end_at_the_pulse_kunit(struct kunit *test)
 	struct rk_mpp_job *job;
 
 	hw->ops = &ops;
-	hw->pair_lock = &srv->rkvenc_dchs_lifecycle_lock;
+	hw->pair_lock = &srv->rkvenc_dchs_lock;
 	rk_mpp_kunit_add_reset(trace, hw);
 	job = rk_mpp_kunit_start_on(test, hw);
 	hw->io.window_open = true;

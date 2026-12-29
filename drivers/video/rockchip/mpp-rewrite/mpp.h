@@ -71,7 +71,6 @@ struct rk_mpp_request {
 
 #define RK_MPP_MAX_JOB_PAYLOAD		(128 * 1024)
 #define RK_MPP_MAX_RCB_ELEMS		16
-#define RK_MPP_RKVENC_MAX_DCHS_CORES	4
 #define RK_MPP_RKVDEC_MAX_CCU_CORES	4
 #define RK_MPP_RKVDEC_PERF_SEL_NUM	64
 #define RK_MPP_CODEC_INFO_MAX		11
@@ -113,16 +112,6 @@ struct rk_mpp_session;
 #include "mpp_power.h"
 #include "mpp_reset.h"
 #include "mpp_topology.h"
-
-/*
- * The encoder job that uses a channel between the two encoder cores, its session
- * and register value, and the transmit number that userspace gave it.
- */
-struct rk_mpp_rkvenc_dchs_entry {
-	struct rk_mpp_job *job;
-	u64 val;
-	u8 txid_orig;
-};
 
 /**
  * struct rk_mpp_hw_match - what a device tree compatible stands for
@@ -261,7 +250,7 @@ struct rk_mpp_group_ops {
  * @hw_id: value of the version register
  * @run_lock: held to start or to end this core's job
  * @pair_lock: an encoder core that can work on a frame together with its
- *	       sibling: srv->rkvenc_dchs_lifecycle_lock, taken inside @run_lock.
+ *	       sibling: srv->rkvenc_dchs_lock, taken inside @run_lock.
  *	       NULL for every other core
  * @slot: that job, see mpp_slot.h
  * @io: when an interrupt handler may touch registers
@@ -328,11 +317,10 @@ struct rk_mpp_hw {
  * @sched_scan_stamp: number of the last search in @queued_jobs, see
  *		      session->sched_defer_stamp
  * @sched_work: starts queued jobs
- * @rkvenc_dchs_lifecycle_lock: held from giving an encoder job its channel until
- *				the job runs, and to end, reset or power off a
- *				core that uses one; taken after run_lock
- * @rkvenc_dchs_lock: guards @rkvenc_dchs
- * @rkvenc_dchs: the channels between the two encoder cores
+ * @rkvenc_dchs_lock: guards @rkvenc_dchs.  Held from working out what an encoder
+ *		      job waits for until the job runs, and to end, reset or power
+ *		      off a core that takes part; taken after run_lock
+ * @rkvenc_dchs: the encoder jobs that take part in the handshake, by core
  * @counters: what debugfs shows
  * @next_session_id: number of the last session
  * @debug_ready: events are recorded
@@ -372,9 +360,8 @@ struct rk_mpp_service {
 	struct work_struct sched_work;
 
 	/* Encoder jobs that hand rows to each other. */
-	struct mutex rkvenc_dchs_lifecycle_lock; /* order of the two cores */
-	spinlock_t rkvenc_dchs_lock; /* rkvenc_dchs */
-	struct rk_mpp_rkvenc_dchs_entry rkvenc_dchs[RK_MPP_RKVENC_MAX_DCHS_CORES];
+	struct mutex rkvenc_dchs_lock;
+	struct rk_mpp_job *rkvenc_dchs[RK_MPP_CORE_COUNTER_COUNT];
 
 	/* For people. */
 	struct rk_mpp_counters counters;

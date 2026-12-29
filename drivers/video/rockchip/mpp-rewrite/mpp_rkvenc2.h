@@ -14,11 +14,10 @@
  * @slice_lock: guards @slice_done, @slice_carry and @slice_fifo
  * @slice_fifo: lengths of finished slices
  * @bs_overflow: the output buffer was too small; under the core's run_lock
- * @dchs_active: the job has a channel between the two encoder cores, and an
- *		 entry in srv->rkvenc_dchs that points to it
- * @dchs_core_id: index of that entry
+ * @dchs_active: the job takes part in the handshake of the encoder cores, so it
+ *		 is in srv->rkvenc_dchs
  * @dchs_override_valid: @dchs_value replaces what userspace put in the register
- * @dchs_value: the value of the channel register
+ * @dchs_value: the value of the handshake register
  */
 struct rk_mpp_rkvenc2_job {
 	bool slice_mode;
@@ -28,7 +27,6 @@ struct rk_mpp_rkvenc2_job {
 	DECLARE_KFIFO(slice_fifo, u32, RK_MPP_RKVENC_MAX_SLICE_FIFO);
 	bool bs_overflow;
 	bool dchs_active;
-	u32 dchs_core_id;
 	bool dchs_override_valid;
 	u32 dchs_value;
 };

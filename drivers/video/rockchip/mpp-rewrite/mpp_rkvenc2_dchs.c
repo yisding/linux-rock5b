@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * The dual-core encoder handshake: which channel a frame waits on.
+ * The handshake of the two encoder cores (DCHS).  A frame that needs rows of the
+ * frame before it waits for them on a channel, while the other core encodes that one.
  *
- * Locking: rkvenc_dchs_lifecycle_lock covers patch-to-START against the peer's end.
+ * Locking: srv->rkvenc_dchs_lock, which the start and the end of an encoder job take.
  * Does not: start the encoder.
  */
+
+#include <linux/bitfield.h>
 
 #include "mpp.h"
 #include "mpp_image.h"
@@ -13,191 +16,134 @@
 #include "mpp_rkvenc2_regs.h"
 #include "mpp_session.h"
 
-#define RK_MPP_RKVENC_MAX_DCHS_ID	4
+#define RK_MPP_RKVENC_DCHS_IDS	4
 
-static u32 rk_mpp_rkvenc_dchs_txid(u32 val)
+/*
+ * The job whose rows @job asks for with @rxid.  Userspace numbers the frames of a
+ * session, so compare with the number that the other frame had there.
+ *
+ * Return: the job, or NULL if it is not running any more
+ */
+static const struct rk_mpp_job *
+rk_mpp_rkvenc2_dchs_find_producer(const struct rk_mpp_job *job, u32 rxid)
 {
-	return (val & RK_MPP_RKVENC_DCHS_TXID_MASK) >>
-	       RK_MPP_RKVENC_DCHS_TXID_SHIFT;
-}
+	struct rk_mpp_service *srv = job->session->srv;
+	const struct rk_mpp_job *peer;
+	u32 word;
+	u32 i;
 
-static u32 rk_mpp_rkvenc_dchs_rxid(u32 val)
-{
-	return (val & RK_MPP_RKVENC_DCHS_RXID_MASK) >>
-	       RK_MPP_RKVENC_DCHS_RXID_SHIFT;
-}
-
-static u32 rk_mpp_rkvenc_dchs_set_txid(u32 val, u32 id)
-{
-	val &= ~RK_MPP_RKVENC_DCHS_TXID_MASK;
-	val |= (id << RK_MPP_RKVENC_DCHS_TXID_SHIFT) &
-	       RK_MPP_RKVENC_DCHS_TXID_MASK;
-
-	return val;
-}
-
-static u32 rk_mpp_rkvenc_dchs_set_rxid(u32 val, u32 id)
-{
-	val &= ~RK_MPP_RKVENC_DCHS_RXID_MASK;
-	val |= (id << RK_MPP_RKVENC_DCHS_RXID_SHIFT) &
-	       RK_MPP_RKVENC_DCHS_RXID_MASK;
-
-	return val;
-}
-
-static int rk_mpp_rkvenc_dchs_find_id(u32 valid)
-{
-	u32 id;
-
-	for (id = 0; id < RK_MPP_RKVENC_MAX_DCHS_ID; id++) {
-		if (valid & BIT(id))
-			return id;
+	for (i = 0; i < ARRAY_SIZE(srv->rkvenc_dchs); i++) {
+		peer = srv->rkvenc_dchs[i];
+		if (!peer || peer->session != job->session)
+			continue;
+		word = peer->reg_image.regs[RK_MPP_RKVENC_DCHS_WORD];
+		if (FIELD_GET(RK_MPP_RKVENC_DCHS_TXID_MASK, word) == rxid)
+			return peer;
 	}
 
-	return -ENOSPC;
+	return NULL;
 }
 
+/* A number that no running job sends or waits on, or -ENOSPC. */
+static int rk_mpp_rkvenc2_dchs_free_id(struct rk_mpp_service *srv)
+{
+	const struct rk_mpp_job *job;
+	u32 used = 0;
+	u32 value;
+	int id;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(srv->rkvenc_dchs); i++) {
+		job = srv->rkvenc_dchs[i];
+		if (!job)
+			continue;
+		value = job->rkvenc2.dchs_value;
+		used |= BIT(FIELD_GET(RK_MPP_RKVENC_DCHS_TXID_MASK, value));
+		if (value & RK_MPP_RKVENC_DCHS_RXE)
+			used |= BIT(FIELD_GET(RK_MPP_RKVENC_DCHS_RXID_MASK, value));
+	}
+
+	id = ffz(used);
+
+	return id < RK_MPP_RKVENC_DCHS_IDS ? id : -ENOSPC;
+}
+
+/**
+ * rk_mpp_rkvenc2_dchs_patch - work out the handshake register of a job
+ * @job: an encoder job that is about to start on its core
+ *
+ * Frames of several sessions may be on the cores, and all of them number theirs
+ * from 0.  So the job gets a number that is free, and waits for the one that its
+ * producer got.  If that has finished, there is nothing to wait for.
+ *
+ * Return: 0, or a negative error; then the job has no channel
+ */
 int rk_mpp_rkvenc2_dchs_patch(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_service *srv = job->session->srv;
+	const struct rk_mpp_job *producer = NULL;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
-	struct rk_mpp_rkvenc_dchs_entry *entry;
-	unsigned long flags;
-	u32 id_valid = GENMASK(RK_MPP_RKVENC_MAX_DCHS_ID - 1, 0);
-	u32 low;
-	u32 patched;
-	u32 core_id;
-	u32 txid_orig;
-	u32 rxid_orig;
-	int txid_map;
-	int rxid_map = -1;
-	bool rxe_map;
-	u32 i;
+	const struct rk_mpp_job *owner;
+	u32 value;
+	int id;
 
-	if (job->client_type != RK_MPP_DEVICE_RKVENC || !hw)
-		return 0;
 	if (image->reg_words <= RK_MPP_RKVENC_DCHS_WORD)
 		return 0;
 
-	low = image->regs[RK_MPP_RKVENC_DCHS_WORD] | RK_MPP_RKVENC_DCHS_TXE;
-	job->rkvenc2.dchs_value = low;
+	value = image->regs[RK_MPP_RKVENC_DCHS_WORD] | RK_MPP_RKVENC_DCHS_TXE;
+	job->rkvenc2.dchs_value = value;
 	job->rkvenc2.dchs_override_valid = true;
-
 	if (!hw->ccu_node)
 		return 0;
 
-	lockdep_assert_held(&srv->rkvenc_dchs_lifecycle_lock);
-
-	core_id = hw->core_id;
-	if (core_id >= RK_MPP_RKVENC_MAX_DCHS_CORES) {
-		dev_err_ratelimited(hw->dev,
-				    "reject DCHS core %u: %d (max %u)\n",
-				    core_id, -EINVAL,
-				    RK_MPP_RKVENC_MAX_DCHS_CORES);
-		return -EINVAL;
-	}
-
-	txid_orig = rk_mpp_rkvenc_dchs_txid(low);
-	rxid_orig = rk_mpp_rkvenc_dchs_rxid(low);
-	rxe_map = low & RK_MPP_RKVENC_DCHS_RXE;
-
-	spin_lock_irqsave(&srv->rkvenc_dchs_lock, flags);
-
-	entry = &srv->rkvenc_dchs[core_id];
-	if (entry->job) {
-		u32 owner_job = entry->job->id;
-		u32 owner_session = upper_32_bits(entry->val);
-
-		spin_unlock_irqrestore(&srv->rkvenc_dchs_lock, flags);
+	lockdep_assert_held(&srv->rkvenc_dchs_lock);
+	owner = srv->rkvenc_dchs[hw->core_id];
+	if (owner) {
 		dev_err_ratelimited(hw->dev,
 				    "reject DCHS core %u: %d (held by job %u session %u)\n",
-				    core_id, -EBUSY, owner_job, owner_session);
+				    hw->core_id, -EBUSY, owner->id,
+				    owner->session->id);
 		return -EBUSY;
 	}
-
-	for (i = 0; i < RK_MPP_RKVENC_MAX_DCHS_CORES; i++) {
-		u32 busy = lower_32_bits(srv->rkvenc_dchs[i].val);
-
-		if (!srv->rkvenc_dchs[i].job)
-			continue;
-
-		id_valid &= ~BIT(rk_mpp_rkvenc_dchs_txid(busy));
-		if (busy & RK_MPP_RKVENC_DCHS_RXE)
-			id_valid &= ~BIT(rk_mpp_rkvenc_dchs_rxid(busy));
-	}
-
-	if (low & RK_MPP_RKVENC_DCHS_RXE) {
-		for (i = 0; i < RK_MPP_RKVENC_MAX_DCHS_CORES; i++) {
-			struct rk_mpp_rkvenc_dchs_entry *busy_entry =
-				&srv->rkvenc_dchs[i];
-			u32 busy = lower_32_bits(busy_entry->val);
-
-			if (!busy_entry->job || i == core_id)
-				continue;
-			if ((u32)(busy_entry->val >> 32) != job->session->id)
-				continue;
-			if (rxid_orig != busy_entry->txid_orig)
-				continue;
-
-			rxid_map = rk_mpp_rkvenc_dchs_txid(busy);
-			break;
-		}
-	}
-
-	txid_map = rk_mpp_rkvenc_dchs_find_id(id_valid);
-	if (txid_map < 0) {
-		spin_unlock_irqrestore(&srv->rkvenc_dchs_lock, flags);
+	id = rk_mpp_rkvenc2_dchs_free_id(srv);
+	if (id < 0) {
 		dev_err_ratelimited(hw->dev,
-				    "reject DCHS tx id for job %u session %u: %d (free id mask %#x)\n",
-				    job->id, job->session->id, txid_map,
-				    id_valid);
-		return txid_map;
+				    "reject DCHS tx id for job %u session %u: %d\n",
+				    job->id, job->session->id, id);
+		return id;
 	}
 
-	id_valid &= ~BIT(txid_map);
+	if (value & RK_MPP_RKVENC_DCHS_RXE)
+		producer = rk_mpp_rkvenc2_dchs_find_producer(job,
+				FIELD_GET(RK_MPP_RKVENC_DCHS_RXID_MASK, value));
+	value &= ~(RK_MPP_RKVENC_DCHS_TXID_MASK | RK_MPP_RKVENC_DCHS_RXID_MASK |
+		   RK_MPP_RKVENC_DCHS_RXE);
+	value |= FIELD_PREP(RK_MPP_RKVENC_DCHS_TXID_MASK, id);
+	if (producer) {
+		id = FIELD_GET(RK_MPP_RKVENC_DCHS_TXID_MASK,
+			       producer->rkvenc2.dchs_value);
+		value |= RK_MPP_RKVENC_DCHS_RXE |
+			 FIELD_PREP(RK_MPP_RKVENC_DCHS_RXID_MASK, id);
+	}
 
-	if (rxid_map < 0)
-		rxe_map = false;
-
-	patched = rk_mpp_rkvenc_dchs_set_txid(low, txid_map);
-	patched = rk_mpp_rkvenc_dchs_set_rxid(patched,
-					       rxid_map >= 0 ? rxid_map : 0);
-	if (rxe_map)
-		patched |= RK_MPP_RKVENC_DCHS_RXE;
-	else
-		patched &= ~RK_MPP_RKVENC_DCHS_RXE;
-
-	entry->job = job;
-	entry->val = ((u64)job->session->id << 32) | patched;
-	entry->txid_orig = txid_orig;
-	job->rkvenc2.dchs_core_id = core_id;
+	job->rkvenc2.dchs_value = value;
 	job->rkvenc2.dchs_active = true;
-	job->rkvenc2.dchs_value = patched;
-
-	spin_unlock_irqrestore(&srv->rkvenc_dchs_lock, flags);
+	srv->rkvenc_dchs[hw->core_id] = job;
 
 	return 0;
 }
 
+/* Give back what the function above gave to @job, if it did. */
 void rk_mpp_rkvenc2_dchs_release(struct rk_mpp_job *job)
 {
 	struct rk_mpp_service *srv = job->session->srv;
-	unsigned long flags;
-	u32 core_id = job->rkvenc2.dchs_core_id;
 
-	if (job->rkvenc2.dchs_active)
-		lockdep_assert_held(&srv->rkvenc_dchs_lifecycle_lock);
-
-	spin_lock_irqsave(&srv->rkvenc_dchs_lock, flags);
 	if (job->rkvenc2.dchs_active) {
-		if (core_id < RK_MPP_RKVENC_MAX_DCHS_CORES &&
-		    srv->rkvenc_dchs[core_id].job == job)
-			memset(&srv->rkvenc_dchs[core_id], 0,
-			       sizeof(srv->rkvenc_dchs[core_id]));
-		job->rkvenc2.dchs_active = false;
+		lockdep_assert_held(&srv->rkvenc_dchs_lock);
+		srv->rkvenc_dchs[rk_mpp_job_hw(job)->core_id] = NULL;
 	}
+	job->rkvenc2.dchs_active = false;
 	job->rkvenc2.dchs_override_valid = false;
 	job->rkvenc2.dchs_value = 0;
-	spin_unlock_irqrestore(&srv->rkvenc_dchs_lock, flags);
 }

@@ -233,7 +233,7 @@ static void rk_mpp_rkvenc2_drain_int_status(struct rk_mpp_hw *hw)
 static int rk_mpp_rkvenc2_init(struct rk_mpp_hw *hw)
 {
 	if (hw->ccu_node)
-		hw->pair_lock = &hw->srv->rkvenc_dchs_lifecycle_lock;
+		hw->pair_lock = &hw->srv->rkvenc_dchs_lock;
 
 	return 0;
 }

@@ -44,9 +44,8 @@ VISIBLE_IF_KUNIT void rk_mpp_service_state_init(struct rk_mpp_service *srv)
 	mutex_init(&srv->reset_lock);
 	mutex_init(&srv->dma_group_lock);
 	mutex_init(&srv->sched_lock);
-	mutex_init(&srv->rkvenc_dchs_lifecycle_lock);
+	mutex_init(&srv->rkvenc_dchs_lock);
 	spin_lock_init(&srv->fault_lock);
-	spin_lock_init(&srv->rkvenc_dchs_lock);
 	raw_spin_lock_init(&srv->debug_lock);
 	WRITE_ONCE(srv->debug_ready, true);
 	INIT_LIST_HEAD(&srv->hw_list);

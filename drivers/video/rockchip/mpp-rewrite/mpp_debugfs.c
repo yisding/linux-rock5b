@@ -148,12 +148,6 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 	struct rk_mpp_service *srv = s->private;
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_job *job;
-	struct {
-		u64 val;
-		u32 session_id;
-		u32 job_id;
-		bool active;
-	} dchs[RK_MPP_RKVENC_MAX_DCHS_CORES] = {};
 	unsigned long flags;
 	u64 next_event_seq;
 	u64 snapshot_ns = ktime_get_mono_fast_ns();
@@ -223,22 +217,19 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 	}
 	mutex_unlock(&srv->sched_lock);
 
-	spin_lock_irqsave(&srv->rkvenc_dchs_lock, flags);
-	for (i = 0; i < RK_MPP_RKVENC_MAX_DCHS_CORES; i++) {
-		job = srv->rkvenc_dchs[i].job;
-		dchs[i].active = !!job;
-		dchs[i].val = srv->rkvenc_dchs[i].val;
-		if (job) {
-			dchs[i].session_id = job->session->id;
-			dchs[i].job_id = job->id;
-		}
-	}
-	spin_unlock_irqrestore(&srv->rkvenc_dchs_lock, flags);
-
 	seq_puts(s, "\n# dchs: core active session job value\n");
-	for (i = 0; i < RK_MPP_RKVENC_MAX_DCHS_CORES; i++)
-		seq_printf(s, "%u %u %u %u %#llx\n", i, dchs[i].active,
-			   dchs[i].session_id, dchs[i].job_id, dchs[i].val);
+	if (!mutex_trylock(&srv->rkvenc_dchs_lock))
+		return -EBUSY;
+	for (i = 0; i < ARRAY_SIZE(srv->rkvenc_dchs); i++) {
+		job = srv->rkvenc_dchs[i];
+		if (job)
+			seq_printf(s, "%u 1 %u %u %#llx\n", i, job->session->id,
+				   job->id, (u64)job->session->id << 32 |
+				   job->rkvenc2.dchs_value);
+		else
+			seq_printf(s, "%u 0 0 0 0x0\n", i);
+	}
+	mutex_unlock(&srv->rkvenc_dchs_lock);
 
 	return 0;
 }
