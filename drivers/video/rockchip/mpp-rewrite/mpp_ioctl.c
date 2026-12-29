@@ -448,7 +448,7 @@ static int rk_mpp_batch_submit_job(struct rk_mpp_job *job)
 	return 0;
 
 release_hw:
-	WARN_ON_ONCE(!rk_mpp_job_drop_hw(job));
+	rk_mpp_job_drop_hw(job);
 refused:
 	/*
 	 * One count per job refused during assembly, before any hardware work.

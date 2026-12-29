@@ -33,6 +33,7 @@ struct rk_mpp_kunit_vp9_cleanup {
  * @count: how many moves there were
  * @fail_at: number of the move that fails, U32_MAX for none
  * @fail_error: with this
+ * @at_pulse: called when a device goes into reset; may be NULL
  */
 struct rk_mpp_kunit_reset_trace {
 	struct rk_mpp_hw *hws[RK_MPP_RKVDEC_MAX_CCU_CORES + 1];
@@ -42,6 +43,7 @@ struct rk_mpp_kunit_reset_trace {
 	u32 count;
 	u32 fail_at;
 	int fail_error;
+	void (*at_pulse)(struct kunit *test, struct rk_mpp_hw *hw);
 };
 
 void rk_mpp_kunit_dma_buf_put(void *data);
@@ -70,6 +72,9 @@ u64 rk_mpp_kunit_run_job(struct kunit *test, struct rk_mpp_hw *hw,
 void rk_mpp_kunit_drop_job(struct kunit *test, struct rk_mpp_hw *hw,
 			   struct rk_mpp_job *job);
 struct device *rk_mpp_kunit_device(struct kunit *test, const char *name);
+/* Give @hw a device, so that rk_mpp_hw_power_on() works.  It is off now. */
+void rk_mpp_kunit_add_power(struct kunit *test, struct rk_mpp_hw *hw,
+			    const char *name);
 void rk_mpp_kunit_cancel_service_work(void *data);
 struct rk_mpp_service *
 rk_mpp_kunit_alloc_service(struct kunit *test);

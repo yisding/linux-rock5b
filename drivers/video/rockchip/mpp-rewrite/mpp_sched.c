@@ -17,40 +17,22 @@
 #include "mpp_session.h"
 #include "mpp_topology.h"
 
-static bool
-rk_mpp_activation_selectable_locked(struct rk_mpp_job *job,
-				    struct rk_mpp_activation *activation)
-{
-	lockdep_assert_held(&job->session->lock);
-
-	return job->state == RK_MPP_JOB_STAGED && activation &&
-	       activation == READ_ONCE(job->activation) &&
-	       activation->job == job &&
-	       activation->slot_state == RK_MPP_ACTIVATION_UNINSTALLED;
-}
-
 int rk_mpp_job_select_hw(struct rk_mpp_job *job)
 {
 	struct rk_mpp_session *session = job->session;
 	struct rk_mpp_service *srv = session->srv;
-	struct rk_mpp_activation *activation;
 	struct rk_mpp_hw *selected = NULL;
 	struct device *map_dev = NULL;
-	bool already_selected = false;
-	bool explicit_iova = job->flags & MPP_FLAGS_REG_FD_NO_TRANS;
 	int ret = 0;
 
-	mutex_lock(&session->lock);
-	activation = READ_ONCE(job->activation);
-	if (!rk_mpp_activation_selectable_locked(job, activation))
-		ret = -EINVAL;
-	else if (activation->selected_hw)
-		already_selected = true;
-	mutex_unlock(&session->lock);
-	if (ret || already_selected)
-		return ret;
+	scoped_guard(mutex, &session->lock) {
+		if (job->state != RK_MPP_JOB_STAGED)
+			return -EINVAL;
+		if (rk_mpp_job_hw(job))
+			return 0;
+	}
 
-	if (explicit_iova) {
+	if (job->flags & MPP_FLAGS_REG_FD_NO_TRANS) {
 		mutex_lock(&session->explicit_map_lock);
 		map_dev = rk_mpp_session_get_explicit_map_dev(session);
 		if (map_dev)
@@ -64,16 +46,13 @@ int rk_mpp_job_select_hw(struct rk_mpp_job *job)
 	if (!selected)
 		return -ENODEV;
 
-	mutex_lock(&session->lock);
-	if (!rk_mpp_activation_selectable_locked(job, activation)) {
-		ret = -ECANCELED;
-	} else if (activation->selected_hw) {
-		ret = 0;
-	} else {
-		activation->selected_hw = selected;
-		selected = NULL;
+	scoped_guard(mutex, &session->lock) {
+		if (job->state != RK_MPP_JOB_STAGED)
+			ret = -ECANCELED;
+		else if (!rk_mpp_job_hw(job))
+			WRITE_ONCE(job->activation->selected_hw,
+				   no_free_ptr(selected));
 	}
-	mutex_unlock(&session->lock);
 	rk_mpp_hw_put(selected);
 
 	return ret;
@@ -226,7 +205,7 @@ static void rk_mpp_hw_abort_queued_matching(struct rk_mpp_hw *target,
 		mutex_lock(&job->session->lock);
 		WARN_ON_ONCE(!rk_mpp_job_note_end_locked(job, reason, result));
 		mutex_unlock(&job->session->lock);
-		rk_mpp_job_complete(job, result);
+		rk_mpp_job_complete(job, reason, result);
 		rk_mpp_job_put(job);
 	}
 }
@@ -319,7 +298,7 @@ void rk_mpp_scheduler_work(struct work_struct *work)
 				atomic_inc(&srv->counters.unsupported_count);
 			rk_mpp_debug_record_job(job, RK_MPP_DEBUG_SUBMIT_FAIL,
 						ret, 0, 0);
-			rk_mpp_job_complete(job, ret);
+			rk_mpp_job_complete(job, RK_MPP_END_START_FAILURE, ret);
 		}
 
 		rk_mpp_hw_put(hw);

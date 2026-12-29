@@ -140,29 +140,18 @@ rk_mpp_kunit_alloc_job(struct kunit *test, struct rk_mpp_session *session,
 u64 rk_mpp_kunit_run_job(struct kunit *test, struct rk_mpp_hw *hw,
 			 struct rk_mpp_job *job)
 {
-	unsigned long flags;
-	u64 generation;
+	guard(spinlock_irqsave)(&hw->slot->lock);
+	KUNIT_ASSERT_PTR_EQ(test, hw->slot->job, NULL);
 
-	spin_lock_irqsave(&hw->slot->lock, flags);
-	generation = rk_mpp_hw_install_active_locked(hw, job);
-	spin_unlock_irqrestore(&hw->slot->lock, flags);
-	KUNIT_ASSERT_NE(test, generation, 0ULL);
-
-	return generation;
+	return rk_mpp_slot_install_locked(hw->slot, job);
 }
 
 void rk_mpp_kunit_drop_job(struct kunit *test, struct rk_mpp_hw *hw,
 			   struct rk_mpp_job *job)
 {
-	struct rk_mpp_activation_claim_token claim = {};
-	bool cleared;
-
-	mutex_lock(&hw->run_lock);
-	cleared = rk_mpp_hw_clear_active_job(hw, job, RK_MPP_END_START_FAILURE,
-					     &claim);
-	mutex_unlock(&hw->run_lock);
-	KUNIT_ASSERT_TRUE(test, cleared);
-	rk_mpp_activation_claim_put(&claim);
+	guard(mutex)(&hw->run_lock);
+	KUNIT_ASSERT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
+	rk_mpp_hw_forget_job(hw);
 }
 
 struct device *rk_mpp_kunit_device(struct kunit *test, const char *name)
@@ -172,6 +161,19 @@ struct device *rk_mpp_kunit_device(struct kunit *test, const char *name)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 
 	return dev;
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(rk_mpp_kunit_pm_disable, pm_runtime_disable,
+			    struct device *);
+
+void rk_mpp_kunit_add_power(struct kunit *test, struct rk_mpp_hw *hw,
+			    const char *name)
+{
+	hw->dev = rk_mpp_kunit_device(test, name);
+	pm_runtime_enable(hw->dev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, rk_mpp_kunit_pm_disable,
+						  hw->dev), 0);
 }
 
 struct rk_mpp_kunit_service {
@@ -333,6 +335,8 @@ static int rk_mpp_kunit_reset_assert(struct rk_mpp_hw *hw)
 	/* No handler may read a register from now on, not even of a later one. */
 	for (i = 0; i < trace->num_hws; i++)
 		KUNIT_EXPECT_FALSE(test, trace->hws[i]->io.window_open);
+	if (trace->at_pulse)
+		trace->at_pulse(test, hw);
 
 	return rk_mpp_kunit_record_reset(hw, false);
 }

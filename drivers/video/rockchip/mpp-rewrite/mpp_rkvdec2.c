@@ -578,7 +578,6 @@ void rk_mpp_rkvdec2_release(struct rk_mpp_job *job)
 int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_activation_claim_token claim = {};
 	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
 	struct rk_mpp_hw *ccu = NULL;
 	struct rk_mpp_hw *soft_ccu = NULL;
@@ -614,20 +613,20 @@ int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job)
 	if (hard_ccu) {
 		/*
 		 * Keep one coordinator reference in the job and one in this
-		 * submit transaction. Publish the active activation only after its
-		 * coordinator association exists, so abort/fault recovery can
-		 * never observe a hard job without the serialization target.
+		 * submit transaction.  Install the job only after it has its
+		 * coordinator, so that nobody finds a hard-CCU job without the
+		 * lock that ending it needs.
 		 */
 		rk_mpp_hw_get(ccu);
 		job->rkvdec2.ccu = ccu;
 	}
-	ret = rk_mpp_hw_begin_active_job(hw, job, &generation);
+	ret = rk_mpp_hw_install_job(hw, job, &generation);
 	if (ret)
 		goto err_unlock;
 
 	ret = rk_mpp_hw_power_on(hw);
 	if (ret)
-		goto err_clear_active;
+		goto err_forget;
 	if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
 		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 		goto err_power_off;
@@ -737,20 +736,11 @@ err_unlock_soft_ccu:
 		mutex_unlock(&soft_ccu->run_lock);
 err_power_off:
 	rk_mpp_hw_power_off(hw);
-err_clear_active:
-	rk_mpp_hw_clear_active_job(hw, job, RK_MPP_END_START_FAILURE, &claim);
-	hw->ops->release(job);
-	rk_mpp_activation_claim_put(&claim);
-	goto out_unlock;
+err_forget:
+	/* Before the coordinator goes: who finds the job here also needs that. */
+	rk_mpp_hw_forget_job(hw);
 err_unlock:
-	/*
-	 * Resolve descriptor/CCU ownership before the active activation becomes
-	 * externally absent. The scheduler worker that called this submit is
-	 * the job's only completer, and its completion drain then finds
-	 * nothing left to tear down.
-	 */
 	hw->ops->release(job);
-out_unlock:
 	mutex_unlock(&hw->run_lock);
 	if (ccu)
 		mutex_unlock(&ccu->ccu_recovery_lock);
@@ -795,14 +785,14 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 {
 	const struct rk_mpp_rkvdec2_link_info *link_info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
+	struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ };
 	struct rk_mpp_job *job;
-	struct rk_mpp_activation_claim_token claim = {};
 	bool fault_pending = false;
+	bool decode_error;
 	u32 irq_status = 0;
-	int ret;
 
 	mutex_lock(&hw->run_lock);
-	job = rk_mpp_hw_take_irq_job(hw, &irq_status, &fault_pending, &claim);
+	job = rk_mpp_hw_take_irq_job(hw, &irq_status, &fault_pending);
 	if (!job) {
 		if (fault_pending) {
 			mutex_unlock(&hw->run_lock);
@@ -818,12 +808,12 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 	}
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, 0, irq_status, 0);
 	rk_mpp_hw_disarm_watchdog(hw);
-	ret = rk_mpp_job_read_regs(job);
-	if (!ret)
-		ret = rk_mpp_job_store_result_word(job,
-						   RK_MPP_RKVDEC_INT_STA_BASE,
-						   irq_status);
-	if (!ret &&
+	end.result = rk_mpp_job_read_regs(job);
+	if (!end.result)
+		end.result = rk_mpp_job_store_result_word(job,
+							  RK_MPP_RKVDEC_INT_STA_BASE,
+							  irq_status);
+	if (!end.result &&
 	    job->reg_result.regions[0].reg_words > RK_MPP_RKVDEC_RLC_WORD) {
 		u32 dec_get = readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_RLC_BASE);
 		u32 stream_addr = job->rkvdec2.stream_addr;
@@ -833,15 +823,10 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 		job->reg_result.regions[0].regs[RK_MPP_RKVDEC_RLC_WORD] = dec_length;
 	}
 
-	if (irq_status & link_info->err_mask &&
-	    rk_mpp_rkvdec2_stop(hw, job)) {
-		rk_mpp_hw_restore_job(hw, &claim, false);
-		goto out_unlock;
-	}
-	rk_mpp_rkvdec2_wait_bus_idle(hw);
-	rk_mpp_hw_power_off(hw);
-	rk_mpp_activation_complete_claim(&claim, ret);
-out_unlock:
+	decode_error = irq_status & link_info->err_mask;
+	if (!decode_error)
+		rk_mpp_rkvdec2_wait_bus_idle(hw);
+	rk_mpp_hw_retire(hw, job, &end, decode_error);
 	mutex_unlock(&hw->run_lock);
 
 	return IRQ_HANDLED;

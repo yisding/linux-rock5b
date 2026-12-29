@@ -94,7 +94,7 @@ struct rk_mpp_rcb_desc {
 	u32 size;
 };
 
-struct rk_mpp_activation;
+struct rk_mpp_end;
 struct rk_mpp_backend_ops;
 struct rk_mpp_codec;
 struct rk_mpp_hw;
@@ -198,6 +198,14 @@ struct rk_mpp_backend_ops {
  *		 reported.  @fault_hws lists all cores and is locked;
  *		 @descriptor gets the descriptor the hardware was working on, or
  *		 stays 0.  Runs in hard interrupt context.
+ * @lock: lock the engine that @hw belongs to and return it, or NULL if there is
+ *	  none.  Taken before the run_lock of a core.
+ * @unlock: undo @lock
+ * @stop: stop @group to end @job.  It may find that the job is finished, and then
+ *	  sets the result in @end.  Returns 0 or an error.  The run_lock of the
+ *	  job's core is held as well.
+ * @ended: @ret says how ending the job of @hw went.  If @stop was called for it,
+ *	   get the engine going again, or end what else it was working on.
  *
  * Only a decoder whose coordinator schedules the frames by itself (hard CCU)
  * has these; rk_mpp_hw.group_ops is NULL for every other core.
@@ -207,6 +215,12 @@ struct rk_mpp_group_ops {
 	struct rk_mpp_hw *(*fault_owner)(struct rk_mpp_hw *source,
 					 struct list_head *fault_hws,
 					 u32 *descriptor);
+	struct rk_mpp_hw *(*lock)(struct rk_mpp_hw *hw);
+	void (*unlock)(struct rk_mpp_hw *group);
+	int (*stop)(struct rk_mpp_hw *group, struct rk_mpp_job *job,
+		    struct rk_mpp_end *end);
+	void (*ended)(struct rk_mpp_hw *group, struct rk_mpp_hw *hw,
+		      const struct rk_mpp_end *end, int ret);
 };
 
 /**
@@ -226,6 +240,9 @@ struct rk_mpp_group_ops {
  * @core_mask: the bit that means this core in the coordinator's registers
  * @hw_id: value of the version register
  * @run_lock: held to start or to end this core's job
+ * @pair_lock: an encoder core that can work on a frame together with its
+ *	       sibling: srv->rkvenc_dchs_lifecycle_lock, taken inside @run_lock.
+ *	       NULL for every other core
  * @slot: that job, see mpp_slot.h
  * @io: when an interrupt handler may touch registers
  * @power: clocks, resets, power domain
@@ -239,8 +256,7 @@ struct rk_mpp_group_ops {
  *	  see mpp_rkvdec2_hard_ccu.h
  * @ccu_recovery_lock: of a decoder's coordinator; taken before a core's
  *		       run_lock.  Under hard CCU it is held to start and to stop
- *		       the chain.  Under soft CCU only some of the paths that
- *		       stop a core take it, so nothing may rely on it there.
+ *		       the chain.  Under soft CCU nothing may rely on it.
  */
 struct rk_mpp_hw {
 	struct device *dev;
@@ -258,6 +274,7 @@ struct rk_mpp_hw {
 	u32 hw_id;
 
 	struct mutex run_lock; /* start and end of a job */
+	struct mutex *pair_lock;
 	struct rk_mpp_slot *slot;
 	struct rk_mpp_hw_io io;
 	struct rk_mpp_hw_power power;

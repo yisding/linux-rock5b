@@ -199,13 +199,12 @@ static int rk_mpp_av1_validate(struct rk_mpp_job *job)
 static int rk_mpp_av1_submit(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_activation_claim_token claim = {};
 	struct rk_mpp_av1_afbc_config config;
 	struct rk_mpp_hw *hw;
 	u32 start_value = 0;
-	bool active_owned = false;
+	bool installed = false;
 	bool iommu_reserved = false;
-	bool irq_disabled;
+	bool irq_paused;
 	bool start_failed_untrusted = false;
 	u64 generation = 0;
 	int stop_ret;
@@ -256,10 +255,10 @@ static int rk_mpp_av1_submit(struct rk_mpp_job *job)
 		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 		goto err_power_off;
 	}
-	ret = rk_mpp_hw_begin_active_job(hw, job, &generation);
+	ret = rk_mpp_hw_install_job(hw, job, &generation);
 	if (ret)
 		goto err_power_off;
-	active_owned = true;
+	installed = true;
 	if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
 		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 		goto err_power_off;
@@ -287,32 +286,26 @@ static int rk_mpp_av1_submit(struct rk_mpp_job *job)
 err_power_off:
 	if (iommu_reserved)
 		vsi_iommu_release_dma(hw->dev);
-	if (active_owned)
-		rk_mpp_hw_disarm_watchdog(hw);
-	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);
-	rk_mpp_hw_synchronize_hardirq(hw);
-	if (start_failed_untrusted && active_owned) {
+	irq_paused = rk_mpp_hw_pause_irq_nosync(hw);
+	if (start_failed_untrusted) {
 		stop_ret = rk_mpp_hw_stop_and_recover(hw);
 		if (stop_ret) {
 			rk_mpp_hw_fail(hw, stop_ret);
 			/*
-			 * Submission retains the failed active slot. Report acceptance
-			 * so the scheduler does not complete it and drop the selected
-			 * hardware while DMA quiescence remains unproved.
-			 * Remove/shutdown retains and retries this ownership.
+			 * The job stays in the slot, because the hardware may
+			 * still work on it.  Say that it was started, or the
+			 * scheduler completes it.  Remove and shutdown try to
+			 * end it again.
 			 */
 			mutex_unlock(&hw->run_lock);
 			rk_mpp_hw_put(hw);
 			return 0;
 		}
 	}
-	if (active_owned)
-		rk_mpp_hw_clear_active_job(hw, job, RK_MPP_END_START_FAILURE,
-					   &claim);
 	rk_mpp_hw_power_off(hw);
-	if (active_owned)
-		rk_mpp_activation_claim_put(&claim);
-	rk_mpp_hw_enable_irq(hw, irq_disabled);
+	if (installed)
+		rk_mpp_hw_forget_job(hw);
+	rk_mpp_hw_resume_irq(hw, irq_paused);
 	mutex_unlock(&hw->run_lock);
 	rk_mpp_hw_put(hw);
 	return ret;
@@ -343,13 +336,12 @@ static irqreturn_t rk_mpp_av1_irq(struct rk_mpp_hw *hw)
 
 static irqreturn_t rk_mpp_av1_thread(struct rk_mpp_hw *hw)
 {
+	struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ };
 	struct rk_mpp_job *job;
-	struct rk_mpp_activation_claim_token claim = {};
 	bool fault_pending = false;
 	u64 generation = 0;
 	u32 irq_status = 0;
 	u32 pp_config = 0;
-	int ret;
 
 	mutex_lock(&hw->run_lock);
 	job = rk_mpp_hw_peek_irq_job(hw, &irq_status,
@@ -357,7 +349,7 @@ static irqreturn_t rk_mpp_av1_thread(struct rk_mpp_hw *hw)
 	if (job && job->av1.afbc_enabled &&
 	    !(irq_status & RK_MPP_AV1_ERR_MASK))
 		rk_mpp_av1_observe_afbc_at_vcd(hw, generation);
-	job = rk_mpp_hw_take_irq_job(hw, &irq_status, &fault_pending, &claim);
+	job = rk_mpp_hw_take_irq_job(hw, &irq_status, &fault_pending);
 	if (!job) {
 		if (fault_pending) {
 			mutex_unlock(&hw->run_lock);
@@ -381,21 +373,14 @@ static irqreturn_t rk_mpp_av1_thread(struct rk_mpp_hw *hw)
 	    (pp_config & RK_MPP_AV1_PP_TILE_MASK) ==
 	    RK_MPP_AV1_PP_TILE_16X16)
 		rk_mpp_av1_afbc_ack(hw);
-	ret = rk_mpp_job_read_regs(job);
-	if (!ret)
-		ret = rk_mpp_job_store_result_word(job, RK_MPP_AV1_IRQ_BASE,
-						   irq_status);
-
-	if (!ret && (irq_status & RK_MPP_AV1_ERR_MASK))
-		ret = -EIO;
-	if (irq_status & RK_MPP_AV1_ERR_MASK &&
-	    rk_mpp_hw_stop_and_recover(hw)) {
-		rk_mpp_hw_restore_job(hw, &claim, false);
-		goto out_unlock;
-	}
-	rk_mpp_hw_power_off(hw);
-	rk_mpp_activation_complete_claim(&claim, ret);
-out_unlock:
+	end.result = rk_mpp_job_read_regs(job);
+	if (!end.result)
+		end.result = rk_mpp_job_store_result_word(job,
+							  RK_MPP_AV1_IRQ_BASE,
+							  irq_status);
+	if (!end.result && (irq_status & RK_MPP_AV1_ERR_MASK))
+		end.result = -EIO;
+	rk_mpp_hw_retire(hw, job, &end, irq_status & RK_MPP_AV1_ERR_MASK);
 	mutex_unlock(&hw->run_lock);
 
 	return IRQ_HANDLED;

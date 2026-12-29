@@ -305,7 +305,7 @@ int rk_mpp_hw_terminal_isolate(struct rk_mpp_hw *hw)
 	dev_crit(hw->dev,
 		 "cannot prove terminal DMA isolation (IOMMU %d, genpd on)\n",
 		 dma_ret);
-	return dma_ret == -ENODEV ? -EIO : dma_ret;
+	return -EIO;
 }
 
 /*

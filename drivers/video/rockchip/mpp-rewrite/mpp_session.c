@@ -55,8 +55,8 @@ void rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
 	rk_mpp_session_poll_notify(session);
 
 	list_for_each_entry_safe(job, tmp, &aborted, session_link) {
-		bool dispatch_retired;
 		bool queue_owner;
+		bool over;
 
 		list_del_init(&job->session_link);
 		if (job->state == RK_MPP_JOB_DONE) {
@@ -65,11 +65,11 @@ void rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
 		}
 		atomic_inc(&session->srv->counters.aborted_job_count);
 		queue_owner = rk_mpp_job_dequeue(job);
-		dispatch_retired = rk_mpp_hw_abort_job(job, reason,
-						       -ECANCELED, queue_owner);
+		over = rk_mpp_hw_abort_job(job, reason, -ECANCELED,
+					   queue_owner);
 		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_ABORT, -ECANCELED,
 					0, 0);
-		WARN_ON_ONCE(!dispatch_retired);
+		WARN_ON_ONCE(!over);
 		rk_mpp_job_put(job);
 	}
 }

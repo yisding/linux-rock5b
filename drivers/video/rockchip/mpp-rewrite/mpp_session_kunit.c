@@ -112,7 +112,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	WRITE_ONCE(srv->debug_ready, true);
 
 	/* The worker's submit fails on the canceled job; it completes it. */
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_complete(active, -ECANCELED));
+	rk_mpp_job_complete(active, RK_MPP_END_START_FAILURE, -ECANCELED);
 	for (i = 0; i < srv->debug_event_count; i++)
 		if (srv->debug_events[i].type == RK_MPP_DEBUG_DONE)
 			done = &srv->debug_events[i];
@@ -229,7 +229,7 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active->result, -EINPROGRESS);
 	KUNIT_EXPECT_EQ(test, active->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_ACTIVE);
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_complete(active, -ECANCELED));
+	rk_mpp_job_complete(active, RK_MPP_END_START_FAILURE, -ECANCELED);
 	KUNIT_EXPECT_EQ(test, active->result, -ECANCELED);
 	KUNIT_EXPECT_EQ(test, active->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
@@ -327,7 +327,7 @@ static void rk_mpp_file_release_public_cleanup_kunit(struct kunit *test)
 	struct rk_mpp_import *import;
 	struct rk_mpp_job *active;
 	struct file file = {};
-	int final_result = -EINPROGRESS;
+	int result = 0;
 
 	srv = rk_mpp_kunit_alloc_service(test);
 
@@ -362,9 +362,9 @@ static void rk_mpp_file_release_public_cleanup_kunit(struct kunit *test)
 	 * has not published DONE yet.  It holds the second job reference.
 	 */
 	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_finalize_result(active, 0,
-							    &final_result));
-	KUNIT_EXPECT_EQ(test, final_result, 0);
+			  rk_mpp_job_fix_result(active, RK_MPP_END_IRQ,
+						&result));
+	KUNIT_EXPECT_EQ(test, result, 0);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_release(NULL, &file), 0);
 	KUNIT_EXPECT_PTR_EQ(test, file.private_data, NULL);

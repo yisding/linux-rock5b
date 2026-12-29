@@ -57,35 +57,6 @@ static int rk_mpp_rkvenc_dchs_find_id(u32 valid)
 	return -ENOSPC;
 }
 
-/*
- * Returns the mutex it took, or NULL when @job needs no DCHS serialization.
- * Most holders complete the job before unlocking, and completion can drop
- * the last job reference: once RK_MPP_JOB_DONE is published a poll, session
- * reset or close releases the session-list reference without taking any lock
- * held here, leaving the completing claim's put as the final one.  Unlock
- * through the returned pointer, which lives in the service, never through
- * @job.
- */
-struct mutex *rk_mpp_rkvenc2_dchs_lifecycle_lock(struct rk_mpp_job *job)
-{
-	struct rk_mpp_service *srv;
-
-	if (job->client_type != RK_MPP_DEVICE_RKVENC || !rk_mpp_job_hw(job) ||
-	    !rk_mpp_job_hw(job)->ccu_node)
-		return NULL;
-
-	srv = job->session->srv;
-	mutex_lock(&srv->rkvenc_dchs_lifecycle_lock);
-
-	return &srv->rkvenc_dchs_lifecycle_lock;
-}
-
-void rk_mpp_rkvenc2_dchs_lifecycle_unlock(struct mutex *lock)
-{
-	if (lock)
-		mutex_unlock(lock);
-}
-
 int rk_mpp_rkvenc2_dchs_patch(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;

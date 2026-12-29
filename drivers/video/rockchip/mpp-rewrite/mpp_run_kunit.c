@@ -10,384 +10,270 @@
 #include "mpp_run.h"
 #include "mpp_slot.h"
 
-static void rk_mpp_hw_take_active_if_kunit(struct kunit *test)
+/* A core whose stop does what the case wants, and how often it gave a job back. */
+static int rk_mpp_kunit_stop_ret;
+static u32 rk_mpp_kunit_releases;
+
+static int rk_mpp_kunit_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
 {
-	static const enum rk_mpp_end_reason blocked[] = {
-		RK_MPP_END_IRQ,
-		RK_MPP_END_CCU_DONE,
-		RK_MPP_END_TIMEOUT,
-	};
-	static const enum rk_mpp_end_reason allowed[] = {
-		RK_MPP_END_START_FAILURE,
-		RK_MPP_END_IOMMU_FAULT,
-		RK_MPP_END_SESSION_RESET,
-		RK_MPP_END_SESSION_CLOSE,
-		RK_MPP_END_REMOVE,
-		RK_MPP_END_SHUTDOWN,
-		RK_MPP_END_CCU_DEPENDENT_ABORT,
-	};
-	struct rk_mpp_hw *hw;
-	struct rk_mpp_job *job0;
-	struct rk_mpp_job *job1;
-	struct rk_mpp_activation *active;
-	struct rk_mpp_activation *claimed;
-	struct rk_mpp_activation_claim_token claim = {};
-	struct rk_mpp_activation_claim_token other_claim = {};
-	unsigned long flags;
-	bool collision_restored;
-	bool restored;
-	u64 refused_generation;
-	u64 refused_sequence;
+	return rk_mpp_kunit_stop_ret;
+}
+
+static void rk_mpp_kunit_release(struct rk_mpp_job *job)
+{
+	rk_mpp_kunit_releases++;
+}
+
+static const struct rk_mpp_backend_ops rk_mpp_kunit_stop_ops = {
+	.stop = rk_mpp_kunit_stop,
+	.release = rk_mpp_kunit_release,
+};
+
+static struct rk_mpp_hw *
+rk_mpp_kunit_alloc_core(struct kunit *test, struct rk_mpp_service *srv,
+			const char *name)
+{
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+
+	hw->srv = srv;
+	hw->match = &rk_mpp_rkvenc2_core;
+	hw->ops = &rk_mpp_kunit_stop_ops;
+	hw->admit.online = true;
+	rk_mpp_kunit_add_power(test, hw, name);
+	rk_mpp_kunit_stop_ret = 0;
+	rk_mpp_kunit_releases = 0;
+
+	return hw;
+}
+
+/* A new job that runs on @hw, with power.  The caller holds one reference. */
+static struct rk_mpp_job *
+rk_mpp_kunit_start_on(struct kunit *test, struct rk_mpp_hw *hw)
+{
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, hw->srv);
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session, hw);
 	u64 generation;
-	u32 irq_status = 0;
+
+	rk_mpp_hw_get(hw);
+	guard(mutex)(&hw->run_lock);
+	KUNIT_ASSERT_EQ(test, rk_mpp_hw_install_job(hw, job, &generation), 0);
+	KUNIT_ASSERT_EQ(test, rk_mpp_hw_power_on(hw), 0);
+	rk_mpp_hw_arm_watchdog(hw);
+
+	return job;
+}
+
+struct rk_mpp_kunit_claim {
+	enum rk_mpp_end_reason reason;
+	bool fault_pending;
+	bool other_job;
+	bool overdue;
+	int ret;
+};
+
+/* Who may end a job, and who comes too late. */
+static const struct rk_mpp_kunit_claim rk_mpp_kunit_claims[] = {
+	{ .reason = RK_MPP_END_IRQ },
+	{ .reason = RK_MPP_END_IRQ, .other_job = true, .ret = -ENOENT },
+	{ .reason = RK_MPP_END_IRQ, .fault_pending = true, .ret = -ENOENT },
+	{ .reason = RK_MPP_END_TIMEOUT, .ret = -ENOENT },
+	{ .reason = RK_MPP_END_TIMEOUT, .overdue = true },
+	{ .reason = RK_MPP_END_TIMEOUT, .overdue = true, .fault_pending = true,
+	  .ret = -ENOENT },
+	{ .reason = RK_MPP_END_IOMMU_FAULT, .ret = -EALREADY },
+	{ .reason = RK_MPP_END_IOMMU_FAULT, .fault_pending = true },
+	{ .reason = RK_MPP_END_START_FAILURE, .fault_pending = true },
+	{ .reason = RK_MPP_END_SESSION_RESET, .fault_pending = true },
+	{ .reason = RK_MPP_END_SESSION_RESET, .other_job = true, .ret = -ENOENT },
+	{ .reason = RK_MPP_END_SESSION_CLOSE, .fault_pending = true },
+	{ .reason = RK_MPP_END_SESSION_CLOSE, .other_job = true, .ret = -ENOENT },
+	{ .reason = RK_MPP_END_REMOVE, .fault_pending = true },
+	{ .reason = RK_MPP_END_SHUTDOWN, .fault_pending = true },
+	{ .reason = RK_MPP_END_CCU_DEPENDENT_ABORT, .fault_pending = true },
+};
+
+static void rk_mpp_slot_claim_kunit(struct kunit *test)
+{
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_job *other = rk_mpp_kunit_alloc_job(test, session, hw);
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session, hw);
+	struct rk_mpp_slot *slot = hw->slot;
+	struct rk_mpp_hw_activity activity;
+	struct rk_mpp_job *claimed;
+	u64 generation;
 	u32 i;
 
-	hw = rk_mpp_kunit_alloc_hw(test, false);
-	job0 = rk_mpp_kunit_alloc_job(test, NULL, hw);
-	job1 = rk_mpp_kunit_alloc_job(test, NULL, hw);
-
-	active = job0->activation;
-	hw->slot->last_generation = U64_MAX;
-	spin_lock_irqsave(&hw->slot->lock, flags);
-	generation = rk_mpp_hw_install_active_locked(hw, job0);
-	spin_unlock_irqrestore(&hw->slot->lock, flags);
+	hw->srv = srv;
+	hw->admit.online = true;
+	/* Even here no run gets the number that stands for none. */
+	slot->generation = U64_MAX;
+	generation = rk_mpp_kunit_run_job(test, hw, job);
 	KUNIT_EXPECT_EQ(test, generation, 1ULL);
-	KUNIT_EXPECT_EQ(test, hw->slot->last_generation, 1ULL);
-	KUNIT_EXPECT_PTR_EQ(test, job0->activation->job, job0);
-	KUNIT_EXPECT_EQ(test, job0->activation->generation, 1ULL);
-	KUNIT_EXPECT_EQ(test, job0->activation->watchdog_deadline, 0UL);
-	KUNIT_EXPECT_FALSE(test, job0->activation->watchdog_deadline_valid);
-	KUNIT_EXPECT_EQ(test, job0->activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_SLOTTED);
-	KUNIT_EXPECT_EQ(test, job0->activation->transition_reason,
-			(enum rk_mpp_end_reason)RK_MPP_END_NONE);
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_activation_storage_released(job0->activation));
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_activation_storage_released(job1->activation));
-	hw->io.irq_status = 0x1234;
 
-	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_take_active_if(hw, job1,
-							  &irq_status, &claim));
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, job0->activation);
-	KUNIT_EXPECT_EQ(test, irq_status, 0U);
-	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0x1234U);
-	KUNIT_EXPECT_EQ(test, job0->activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_SLOTTED);
-	KUNIT_EXPECT_EQ(test, job0->activation->transition_reason,
-			(enum rk_mpp_end_reason)RK_MPP_END_NONE);
-	spin_lock_irqsave(&hw->slot->lock, flags);
-	claimed = rk_mpp_hw_claim_active_locked(hw, active, generation,
-						RK_MPP_END_NONE, &claim);
-	spin_unlock_irqrestore(&hw->slot->lock, flags);
-	KUNIT_EXPECT_PTR_EQ(test, claimed, NULL);
-	spin_lock_irqsave(&hw->slot->lock, flags);
-	claimed = rk_mpp_hw_claim_active_locked(hw, active, generation,
-						RK_MPP_END_COUNT, &claim);
-	spin_unlock_irqrestore(&hw->slot->lock, flags);
-	KUNIT_EXPECT_PTR_EQ(test, claimed, NULL);
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, active);
-	KUNIT_EXPECT_EQ(test, job0->activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_SLOTTED);
-	KUNIT_EXPECT_EQ(test, job0->activation->transition_reason,
-			(enum rk_mpp_end_reason)RK_MPP_END_NONE);
+	mutex_lock(&hw->run_lock);
+	for (i = 0; i < ARRAY_SIZE(rk_mpp_kunit_claims); i++) {
+		const struct rk_mpp_kunit_claim *claim = &rk_mpp_kunit_claims[i];
+		struct rk_mpp_end end = {
+			.reason = claim->reason,
+			.job = claim->other_job ? other : NULL,
+		};
 
-	hw->slot->fault_pending = true;
-	for (i = 0; i < ARRAY_SIZE(blocked); i++) {
-		spin_lock_irqsave(&hw->slot->lock, flags);
-		claimed = rk_mpp_hw_claim_active_locked(hw, active, generation,
-							blocked[i], &claim);
-		spin_unlock_irqrestore(&hw->slot->lock, flags);
-		KUNIT_EXPECT_PTR_EQ(test, claimed, NULL);
-		KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation,
-				    job0->activation);
-		KUNIT_EXPECT_EQ(test, job0->activation->slot_state,
-				(enum rk_mpp_activation_slot_state)
-				RK_MPP_ACTIVATION_SLOTTED);
-		KUNIT_EXPECT_EQ(test,
-				job0->activation->transition_reason,
-				(enum rk_mpp_end_reason)RK_MPP_END_NONE);
+		kunit_info(test, "claim %u for reason %d\n", i, claim->reason);
+		slot->deadline = claim->overdue ? jiffies : jiffies + HZ;
+		slot->fault_pending = claim->fault_pending;
+		slot->fault_generation = claim->fault_pending ? generation : 0;
+		hw->io.irq_status = 0x1234;
+		claimed = rk_mpp_slot_claim(hw, &end);
+		if (claim->ret) {
+			KUNIT_EXPECT_EQ(test, PTR_ERR(claimed), claim->ret);
+			KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0x1234U);
+			KUNIT_EXPECT_EQ(test, slot->fault_pending,
+					claim->fault_pending);
+			KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
+			continue;
+		}
+		KUNIT_ASSERT_PTR_EQ(test, claimed, job);
+		KUNIT_EXPECT_EQ(test, end.irq_status, 0x1234U);
+		KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0U);
+
+		/* The job stays, but whatever comes now misses it. */
+		KUNIT_EXPECT_PTR_EQ(test, slot->job, job);
+		KUNIT_EXPECT_FALSE(test, rk_mpp_hw_runs_job(hw, job));
+		KUNIT_EXPECT_FALSE(test, rk_mpp_hw_runs_generation(hw, generation));
+		rk_mpp_hw_get_activity(hw, &activity);
+		KUNIT_EXPECT_EQ(test, activity.client_type,
+				(u32)RK_MPP_DEVICE_BUTT);
+		end.reason = RK_MPP_END_REMOVE;
+		KUNIT_EXPECT_EQ(test, PTR_ERR(rk_mpp_slot_claim(hw, &end)),
+				-ENOENT);
+		slot->fault_pending = false;
+		KUNIT_EXPECT_FALSE(test, rk_mpp_hw_mark_iommu_fault(hw));
+		/* Nor does the core look idle, or take another job. */
+		KUNIT_EXPECT_FALSE(test, rk_mpp_hw_is_idle(hw));
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, other, &generation),
+				-EBUSY);
+
+		/* The core did not stop, so everything is as before. */
+		end.reason = claim->reason;
+		rk_mpp_slot_unclaim(hw, &end);
+		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_generation(hw, generation));
+		KUNIT_EXPECT_EQ(test, slot->fault_pending,
+				claim->reason == RK_MPP_END_IOMMU_FAULT);
 	}
-	for (i = 0; i < ARRAY_SIZE(allowed); i++) {
-		spin_lock_irqsave(&hw->slot->lock, flags);
-		claimed = rk_mpp_hw_claim_active_locked(hw, active, generation,
-							allowed[i], &claim);
-		spin_unlock_irqrestore(&hw->slot->lock, flags);
-		KUNIT_ASSERT_PTR_EQ(test, claimed, job0->activation);
-		KUNIT_EXPECT_EQ(test, job0->activation->slot_state,
-				(enum rk_mpp_activation_slot_state)
-				RK_MPP_ACTIVATION_CLAIMED);
-		KUNIT_EXPECT_EQ(test,
-				job0->activation->transition_reason,
-				(enum rk_mpp_end_reason)allowed[i]);
-		spin_lock_irqsave(&hw->slot->lock, flags);
-		restored = rk_mpp_hw_restore_active_locked(hw, &claim);
-		spin_unlock_irqrestore(&hw->slot->lock, flags);
-		KUNIT_ASSERT_TRUE(test, restored);
-	}
-	hw->slot->fault_pending = false;
-
-	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_take_active_if(hw, job0,
-							 &irq_status, &claim));
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, NULL);
-	KUNIT_EXPECT_EQ(test, irq_status, 0x1234U);
-	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0U);
-	KUNIT_EXPECT_EQ(test, job0->activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_CLAIMED);
-	KUNIT_EXPECT_EQ(test, job0->activation->transition_reason,
-			(enum rk_mpp_end_reason)RK_MPP_END_CCU_DONE);
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_activation_storage_released(job0->activation));
-
-	spin_lock_irqsave(&hw->slot->lock, flags);
-	refused_generation = rk_mpp_hw_install_active_locked(hw, job0);
-	refused_sequence = hw->slot->last_generation;
-	rk_mpp_hw_install_active_locked(hw, job1);
-	collision_restored =
-		rk_mpp_hw_restore_active_locked(hw, &claim);
-	claimed = rk_mpp_hw_claim_active_locked(hw, job1->activation, 0,
-						RK_MPP_END_START_FAILURE,
-						&other_claim);
-	spin_unlock_irqrestore(&hw->slot->lock, flags);
-	KUNIT_EXPECT_EQ(test, refused_generation, 0ULL);
-	KUNIT_EXPECT_EQ(test, refused_sequence, 1ULL);
-	KUNIT_EXPECT_FALSE(test, collision_restored);
-	KUNIT_EXPECT_PTR_EQ(test, claimed, job1->activation);
-	KUNIT_EXPECT_EQ(test, job0->activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_CLAIMED);
-	KUNIT_EXPECT_EQ(test, job0->activation->transition_reason,
-			(enum rk_mpp_end_reason)RK_MPP_END_CCU_DONE);
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_activation_storage_released(job1->activation));
-	rk_mpp_activation_claim_put(&other_claim);
-	KUNIT_EXPECT_EQ(test, refcount_read(&job1->refs), 1);
-
-	spin_lock_irqsave(&hw->slot->lock, flags);
-	restored = rk_mpp_hw_restore_active_locked(hw, &claim);
-	spin_unlock_irqrestore(&hw->slot->lock, flags);
-	KUNIT_ASSERT_TRUE(test, restored);
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, job0->activation);
-	KUNIT_EXPECT_EQ(test, job0->activation->generation, 1ULL);
-	KUNIT_EXPECT_EQ(test, job0->activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_SLOTTED);
-	KUNIT_EXPECT_EQ(test, job0->activation->transition_reason,
-			(enum rk_mpp_end_reason)RK_MPP_END_NONE);
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_activation_storage_released(job0->activation));
-	spin_lock_irqsave(&hw->slot->lock, flags);
-	claimed = rk_mpp_hw_claim_active_locked(hw, job0->activation, 0,
-						RK_MPP_END_START_FAILURE,
-						&claim);
-	spin_unlock_irqrestore(&hw->slot->lock, flags);
-	KUNIT_ASSERT_PTR_EQ(test, claimed, job0->activation);
-	rk_mpp_activation_claim_put(&claim);
-	KUNIT_EXPECT_EQ(test, refcount_read(&job0->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&job0->activation->refs), 1);
-}
-
-static void rk_mpp_activation_ref_ownership_kunit(struct kunit *test)
-{
-	struct rk_mpp_activation_ref active = {};
-	struct rk_mpp_activation_ref timeout = {};
-	struct rk_mpp_activation_ref moved = {};
-	struct rk_mpp_activation_ref refused = {};
-	struct rk_mpp_job *job;
-	struct rk_mpp_activation *activation;
-
-	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
-	activation = job->activation;
-	activation->generation = 17;
-
-	KUNIT_EXPECT_TRUE(test, rk_mpp_activation_ref_empty(&active));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_activation_refs_released(activation));
-	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_get(&active, activation));
-	KUNIT_EXPECT_EQ(test, refcount_read(&activation->refs), 2);
-	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_activation_ref_get(&active, activation));
-
-	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_clone(&timeout, &active));
-	KUNIT_EXPECT_EQ(test, refcount_read(&activation->refs), 3);
-	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 3);
-	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_clone(&refused, &active));
-	KUNIT_EXPECT_EQ(test, refcount_read(&activation->refs), 4);
-	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 4);
-	refused.generation++;
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_activation_ref_clone(&moved, &refused));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_activation_ref_empty(&moved));
-	refused.generation--;
-
-	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_ref_move(&moved, &active));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_activation_ref_empty(&active));
-	KUNIT_EXPECT_EQ(test, refcount_read(&activation->refs), 4);
-	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 4);
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_activation_ref_move(&timeout, &moved));
-
-	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_ref_put(&timeout));
-	KUNIT_EXPECT_EQ(test, refcount_read(&activation->refs), 3);
-	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 3);
-	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_ref_put(&refused));
-	KUNIT_EXPECT_EQ(test, refcount_read(&activation->refs), 2);
-	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
-	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_ref_put(&moved));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_activation_ref_empty(&moved));
-	KUNIT_EXPECT_EQ(test, refcount_read(&activation->refs), 1);
+	slot->fault_pending = false;
+	rk_mpp_hw_forget_job(hw);
+	mutex_unlock(&hw->run_lock);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
-	KUNIT_EXPECT_TRUE(test, rk_mpp_activation_refs_released(activation));
+	KUNIT_EXPECT_EQ(test, refcount_read(&other->refs), 1);
 }
 
+/* An interrupt that finds no job is reported once and then forgotten. */
 static void rk_mpp_hw_take_spurious_irq_kunit(struct kunit *test)
 {
-	struct rk_mpp_activation_claim_token claim = {};
-	struct rk_mpp_hw *hw;
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	bool fault_pending;
+	u32 irq_status;
 
-	hw = rk_mpp_kunit_alloc_hw(test, false);
 	hw->io.irq_status = 0x1234;
-
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_hw_take_active_job(hw,
-							    RK_MPP_END_REMOVE,
-							    &claim), NULL);
+	mutex_lock(&hw->run_lock);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    rk_mpp_hw_take_irq_job(hw, &irq_status,
+						   &fault_pending), NULL);
+	mutex_unlock(&hw->run_lock);
+	KUNIT_EXPECT_EQ(test, irq_status, 0x1234U);
+	KUNIT_EXPECT_FALSE(test, fault_pending);
 	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0U);
 }
 
 static void rk_mpp_iommu_fault_generation_kunit(struct kunit *test)
 {
-	struct rk_mpp_activation_ref active_ref = {};
-	struct rk_mpp_activation_claim_token fault_claim = {};
-	struct rk_mpp_activation_claim_token irq_claim = {};
-	struct rk_mpp_hw *hw;
-	struct rk_mpp_job *target;
-	struct rk_mpp_job *replacement;
-	struct rk_mpp_job *taken;
-	bool consumed = false;
+	struct rk_mpp_end fault = {
+		.reason = RK_MPP_END_IOMMU_FAULT,
+		.result = -EIO,
+	};
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_job *target = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	struct rk_mpp_job *next = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	struct rk_mpp_slot *slot = hw->slot;
 	bool fault_pending = false;
-	bool queued;
-	bool moved;
 	u32 irq_status = 0;
+	u64 generation;
 
-	hw = rk_mpp_kunit_alloc_hw(test, false);
-	target = rk_mpp_kunit_alloc_job(test, NULL, hw);
-	replacement = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	/* Nothing was running, and this provider has nothing to repair then. */
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_mark_iommu_fault(hw));
 
-	target->activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-	target->activation->generation = 1;
-	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_get(&hw->slot->active,
-						    target->activation));
+	/* A fault takes the job away from the interrupt that comes with it. */
+	generation = rk_mpp_kunit_run_job(test, hw, target);
 	hw->io.irq_status = 0x1234;
 	KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
-	KUNIT_EXPECT_TRUE(test, hw->slot->fault_pending);
+	KUNIT_EXPECT_EQ(test, slot->fault_generation, generation);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_mark_iommu_fault(hw));
-	taken = rk_mpp_hw_take_irq_job(hw, &irq_status, &fault_pending,
-				       &irq_claim);
-	KUNIT_EXPECT_PTR_EQ(test, taken, NULL);
-	KUNIT_EXPECT_TRUE(test, fault_pending);
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, target->activation);
-	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0x1234U);
-	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_is_idle(hw));
-	taken = rk_mpp_hw_take_iommu_fault_job(hw, &consumed, &fault_claim);
-	KUNIT_EXPECT_TRUE(test, consumed);
-	KUNIT_EXPECT_PTR_EQ(test, taken, target);
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, NULL);
-	KUNIT_EXPECT_EQ(test, target->activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_CLAIMED);
-	KUNIT_EXPECT_EQ(test, target->activation->transition_reason,
-			(enum rk_mpp_end_reason)RK_MPP_END_IOMMU_FAULT);
-	KUNIT_EXPECT_FALSE(test, hw->slot->fault_pending);
-	KUNIT_EXPECT_EQ(test, hw->slot->fault_generation, 0ULL);
 	mutex_lock(&hw->run_lock);
-	rk_mpp_hw_restore_job(hw, &fault_claim, true);
-	mutex_unlock(&hw->run_lock);
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, target->activation);
-	KUNIT_EXPECT_EQ(test, target->activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_SLOTTED);
-	KUNIT_EXPECT_EQ(test, target->activation->transition_reason,
-			(enum rk_mpp_end_reason)RK_MPP_END_NONE);
-	KUNIT_EXPECT_TRUE(test, hw->slot->fault_pending);
-	KUNIT_EXPECT_EQ(test, hw->slot->fault_generation, 1ULL);
-	taken = rk_mpp_hw_take_irq_job(hw, &irq_status, &fault_pending,
-				       &irq_claim);
-	KUNIT_EXPECT_PTR_EQ(test, taken, NULL);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    rk_mpp_hw_take_irq_job(hw, &irq_status,
+						   &fault_pending), NULL);
 	KUNIT_EXPECT_TRUE(test, fault_pending);
-	taken = rk_mpp_hw_take_iommu_fault_job(hw, &consumed, &fault_claim);
-	KUNIT_EXPECT_TRUE(test, consumed);
-	KUNIT_EXPECT_PTR_EQ(test, taken, target);
-	rk_mpp_activation_claim_put(&fault_claim);
-	KUNIT_EXPECT_EQ(test, refcount_read(&target->refs), 1);
+	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0x1234U);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_slot_claim(hw, &fault), target);
+	KUNIT_EXPECT_FALSE(test, slot->fault_pending);
 
+	/* As long as the core does not stop, there is still a fault to handle. */
+	rk_mpp_slot_unclaim(hw, &fault);
+	KUNIT_EXPECT_TRUE(test, slot->fault_pending);
+	KUNIT_EXPECT_EQ(test, slot->fault_generation, generation);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    rk_mpp_hw_take_irq_job(hw, &irq_status,
+						   &fault_pending), NULL);
+	KUNIT_EXPECT_TRUE(test, fault_pending);
+
+	/* Somebody else ended the job.  The fault still keeps the core. */
+	rk_mpp_hw_forget_job(hw);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_is_idle(hw));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(rk_mpp_slot_claim(hw, &fault)), -ENOENT);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(rk_mpp_slot_claim(hw, &fault)), -EALREADY);
+
+	/* VSI masks the source of the fault, so an idle core needs care too. */
 	hw->iommu.provider = RK_MPP_IOMMU_VSI;
 	KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
-	KUNIT_EXPECT_TRUE(test, hw->slot->fault_pending);
-	KUNIT_EXPECT_EQ(test, hw->slot->fault_generation, 0ULL);
+	KUNIT_EXPECT_EQ(test, slot->fault_generation, 0ULL);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_is_idle(hw));
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_mark_iommu_fault(hw));
-	taken = rk_mpp_hw_take_iommu_fault_job(hw, &consumed, &irq_claim);
-	KUNIT_EXPECT_TRUE(test, consumed);
-	KUNIT_EXPECT_PTR_EQ(test, taken, NULL);
-	KUNIT_EXPECT_FALSE(test, hw->slot->fault_pending);
+	KUNIT_EXPECT_EQ(test, PTR_ERR(rk_mpp_slot_claim(hw, &fault)), -ENOENT);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
 
-	replacement->activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-	replacement->activation->generation = 2;
-	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_get(&hw->slot->active,
-						    replacement->activation));
-	queued = schedule_delayed_work(&hw->slot->timeout_work,
-				       msecs_to_jiffies(60000));
-	KUNIT_ASSERT_TRUE(test, queued);
-
-	hw->slot->fault_work.func(&hw->slot->fault_work);
-
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation,
-			    replacement->activation);
-	KUNIT_EXPECT_EQ(test, replacement->activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_SLOTTED);
-	KUNIT_EXPECT_EQ(test,
-			replacement->activation->transition_reason,
-			(enum rk_mpp_end_reason)RK_MPP_END_NONE);
-	KUNIT_EXPECT_FALSE(test, hw->slot->fault_pending);
-	KUNIT_EXPECT_EQ(test, hw->slot->fault_generation, 0ULL);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->slot->timeout_work));
-	kunit_release_action(test, rk_mpp_kunit_cancel_hw_work, hw);
-	spin_lock_irq(&hw->slot->lock);
-	moved = rk_mpp_activation_ref_move(&active_ref, &hw->slot->active);
-	spin_unlock_irq(&hw->slot->lock);
-	KUNIT_ASSERT_TRUE(test, moved);
-	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_ref_put(&active_ref));
+	/* A worker that comes late does not harm the next job. */
+	generation = rk_mpp_kunit_run_job(test, hw, next);
+	rk_mpp_hw_arm_watchdog(hw);
+	mutex_unlock(&hw->run_lock);
+	slot->fault_work.func(&slot->fault_work);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_generation(hw, generation));
+	KUNIT_EXPECT_FALSE(test, slot->fault_pending);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&slot->timeout_work));
+	rk_mpp_kunit_drop_job(test, hw, next);
+	KUNIT_EXPECT_EQ(test, refcount_read(&target->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&next->refs), 1);
 }
 
 /* A resend keeps the job where it is, but nothing from the last run may hit it. */
 static void rk_mpp_hw_renew_job_kunit(struct kunit *test)
 {
+	struct rk_mpp_end timeout = { .reason = RK_MPP_END_TIMEOUT };
+	struct rk_mpp_end fault = { .reason = RK_MPP_END_IOMMU_FAULT };
 	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, NULL);
 	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
 	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session, hw);
-	struct rk_mpp_activation_claim_token claim = {};
-	struct rk_mpp_activation_ref last_run;
-	unsigned long deadline;
+	struct rk_mpp_slot *slot = hw->slot;
+	int result = 0;
 	u64 generation;
-	bool consumed;
 
 	generation = rk_mpp_kunit_run_job(test, hw, job);
-	last_run = hw->slot->active;
+	mutex_lock(&hw->run_lock);
 	rk_mpp_hw_arm_watchdog(hw);
-	/* As if it had run for a while. */
-	job->activation->watchdog_deadline -= msecs_to_jiffies(400);
-	deadline = job->activation->watchdog_deadline;
+	slot->deadline = jiffies;
 	KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
 	hw->io.irq_status = 0x1234;
 	scoped_guard(mutex, &session->lock)
@@ -396,11 +282,8 @@ static void rk_mpp_hw_renew_job_kunit(struct kunit *test)
 							     RK_MPP_END_SESSION_RESET,
 							     -ECANCELED));
 
-	mutex_lock(&hw->run_lock);
 	rk_mpp_hw_renew_job(hw);
-	mutex_unlock(&hw->run_lock);
-
-	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_active_job_is(hw, job));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), hw);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_runs_generation(hw, generation));
@@ -408,128 +291,207 @@ static void rk_mpp_hw_renew_job_kunit(struct kunit *test)
 
 	/* Its interrupt, its fault and its watchdog are too late now. */
 	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0U);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_mpp_hw_take_iommu_fault_job(hw, &consumed, &claim),
-			    NULL);
-	KUNIT_EXPECT_FALSE(test, consumed);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->slot->timeout_work));
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_hw_take_active_if_generation(hw, &last_run,
-							       &claim));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(rk_mpp_slot_claim(hw, &fault)), -EALREADY);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&slot->timeout_work));
 
 	/* The next run has all of its time, and its own faults. */
 	rk_mpp_hw_arm_watchdog(hw);
-	KUNIT_EXPECT_TRUE(test,
-			  time_after(job->activation->watchdog_deadline,
-				     deadline));
+	KUNIT_EXPECT_TRUE(test, time_after(slot->deadline, jiffies));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(rk_mpp_slot_claim(hw, &timeout)), -ENOENT);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
-	KUNIT_EXPECT_EQ(test, hw->slot->fault_generation, generation + 1);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_mpp_hw_take_iommu_fault_job(hw, &consumed, &claim),
-			    job);
-	rk_mpp_hw_disarm_watchdog(hw);
-	rk_mpp_activation_claim_put(&claim);
+	KUNIT_EXPECT_EQ(test, slot->fault_generation, generation + 1);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_slot_claim(hw, &fault), job);
+	rk_mpp_hw_forget_job(hw);
+	mutex_unlock(&hw->run_lock);
 
 	/* A cancellation from before the resend still counts. */
-	KUNIT_EXPECT_EQ(test, job->activation->outcome_reason,
-			(enum rk_mpp_end_reason)RK_MPP_END_SESSION_RESET);
+	KUNIT_ASSERT_TRUE(test, rk_mpp_job_fix_result(job, RK_MPP_END_IRQ,
+						      &result));
+	KUNIT_EXPECT_EQ(test, result, -ECANCELED);
 }
 
-static void rk_mpp_timeout_target_replacement_kunit(struct kunit *test)
+/* The watchdog of a job that is gone leaves the next one alone. */
+static void rk_mpp_old_timer_new_job_kunit(struct kunit *test)
 {
-	struct rk_mpp_activation_ref active_ref = {};
-	struct rk_mpp_hw *hw;
-	struct rk_mpp_job *target;
-	struct rk_mpp_job *replacement;
-	unsigned long deadline;
-	bool moved;
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_core(test, srv, "mpp-timer");
+	struct delayed_work *timer = &hw->slot->timeout_work;
+	struct rk_mpp_job *job;
+
+	timer->work.func(&timer->work);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+
+	job = rk_mpp_kunit_start_on(test, hw);
+	timer->work.func(&timer->work);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(timer));
+
+	/* Its own watchdog still works. */
+	scoped_guard(spinlock_irq, &hw->slot->lock)
+		hw->slot->deadline = jiffies;
+	mod_delayed_work(system_wq, timer, 0);
+	flush_delayed_work(timer);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+	KUNIT_EXPECT_EQ(test, job->result, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.timeout_count), 1);
+}
+
+static const struct rk_mpp_end rk_mpp_kunit_ends[] = {
+	{ .reason = RK_MPP_END_TIMEOUT, .result = -ETIMEDOUT },
+	{ .reason = RK_MPP_END_IOMMU_FAULT, .result = -EIO },
+	{ .reason = RK_MPP_END_SESSION_RESET, .result = -ECANCELED },
+	{ .reason = RK_MPP_END_SESSION_CLOSE, .result = -ECANCELED },
+	{ .reason = RK_MPP_END_REMOVE, .result = -ENODEV },
+	{ .reason = RK_MPP_END_SHUTDOWN, .result = -ESHUTDOWN },
+	{ .reason = RK_MPP_END_CCU_DEPENDENT_ABORT, .result = -EIO },
+};
+
+/* A core that does not stop keeps its job, and may be asked again. */
+static void rk_mpp_kunit_check_failed_stop(struct kunit *test,
+					   struct rk_mpp_hw *hw,
+					   struct rk_mpp_job *job,
+					   const struct rk_mpp_end *end)
+{
+	u32 releases = rk_mpp_kunit_releases;
+
+	rk_mpp_kunit_stop_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, end), -EIO);
+	rk_mpp_kunit_stop_ret = 0;
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
+	KUNIT_EXPECT_NE(test, job->state, (enum rk_mpp_job_state)RK_MPP_JOB_DONE);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_releases, releases);
+	KUNIT_EXPECT_EQ(test, hw->io.count, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), hw);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 2);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
+}
+
+/* Every way to end a job from outside, on a core that stops and one that does not. */
+static void rk_mpp_hw_end_job_kunit(struct kunit *test)
+{
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_core(test, srv, "mpp-end");
+	atomic_t *completed = &srv->counters.completed_job_count;
+	struct rk_mpp_job *job;
+	u32 i;
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &rk_mpp_kunit_ends[4]),
+			-ENOENT);
+	for (i = 0; i < 2 * ARRAY_SIZE(rk_mpp_kunit_ends); i++) {
+		const struct rk_mpp_end *end = &rk_mpp_kunit_ends[i / 2];
+
+		kunit_info(test, "reason %d, stop %s first\n", end->reason,
+			   i % 2 ? "fails" : "works");
+		job = rk_mpp_kunit_start_on(test, hw);
+		scoped_guard(spinlock_irq, &hw->slot->lock)
+			hw->slot->deadline = jiffies;
+		if (end->reason == RK_MPP_END_IOMMU_FAULT)
+			KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
+		if (i % 2)
+			rk_mpp_kunit_check_failed_stop(test, hw, job, end);
+
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, end), 0);
+		KUNIT_EXPECT_EQ(test, job->state,
+				(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
+		KUNIT_EXPECT_EQ(test, job->result, end->result);
+		KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+		KUNIT_EXPECT_EQ(test, atomic_read(completed), i + 1);
+		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_releases, i + 1);
+		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+		KUNIT_EXPECT_FALSE(test,
+				   delayed_work_pending(&hw->slot->timeout_work));
+		KUNIT_EXPECT_EQ(test, hw->io.count, 0U);
+		KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 1);
+		hw->admit.failed = false;
+	}
+}
+
+/* The core may work on the job until the pulse, so the job must still have it all. */
+static void rk_mpp_kunit_at_the_pulse(struct kunit *test, struct rk_mpp_hw *hw)
+{
+	KUNIT_EXPECT_NOT_NULL(test, hw->slot->job);
+	KUNIT_EXPECT_TRUE(test, hw->slot->ending);
+	KUNIT_EXPECT_EQ(test, hw->io.count, 1U);
+	KUNIT_EXPECT_FALSE(test, hw->io.window_open);
+	KUNIT_EXPECT_TRUE(test, mutex_is_locked(&hw->run_lock));
+	KUNIT_EXPECT_TRUE(test, mutex_is_locked(hw->pair_lock));
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_releases, 0U);
+}
+
+/* What a job holds is given back when its core is off, and before it is done. */
+static void rk_mpp_kunit_release_after_stop(struct rk_mpp_job *job)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
+
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	KUNIT_EXPECT_EQ(test, hw->io.count, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, hw->slot->job, NULL);
+	KUNIT_EXPECT_TRUE(test, mutex_is_locked(hw->pair_lock));
+	KUNIT_EXPECT_NE(test, job->state, (enum rk_mpp_job_state)RK_MPP_JOB_DONE);
+	rk_mpp_kunit_releases++;
+}
+
+static void rk_mpp_hw_end_at_the_pulse_kunit(struct kunit *test)
+{
+	static const struct rk_mpp_backend_ops ops = {
+		.release = rk_mpp_kunit_release_after_stop,
+	};
+	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_core(test, srv, "mpp-pulse");
+	struct rk_mpp_job *job;
+
+	hw->ops = &ops;
+	hw->pair_lock = &srv->rkvenc_dchs_lifecycle_lock;
+	rk_mpp_kunit_add_reset(trace, hw);
+	job = rk_mpp_kunit_start_on(test, hw);
+	hw->io.window_open = true;
+	rk_mpp_kunit_restart_trace(trace, U32_MAX);
+	trace->at_pulse = rk_mpp_kunit_at_the_pulse;
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &rk_mpp_kunit_ends[2]), 0);
+	KUNIT_EXPECT_EQ(test, trace->count, 2U);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_releases, 1U);
+	KUNIT_EXPECT_EQ(test, job->result, -ECANCELED);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(hw->pair_lock));
+}
+
+/* A core that cannot be reset is cut off from memory, and is out of use then. */
+static void rk_mpp_hw_failed_core_isolated_kunit(struct kunit *test)
+{
+	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_core(test, srv, "mpp-isolate");
+	/* As if switching the group to its empty domain had just worked. */
+	struct rk_mpp_dma_group group = { .isolated = true };
+	struct rk_mpp_job *next;
+	struct rk_mpp_job *job;
 	u64 generation;
 
-	hw = rk_mpp_kunit_alloc_hw(test, false);
-	target = rk_mpp_kunit_alloc_job(test, NULL, hw);
-	replacement = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	hw->ops = &(const struct rk_mpp_backend_ops) {};
+	hw->iommu.group = &group;
+	rk_mpp_kunit_add_reset(trace, hw);
+	job = rk_mpp_kunit_start_on(test, hw);
+	rk_mpp_kunit_restart_trace(trace, 0);
 
-	hw->slot->last_generation = 2;
-	target->activation->slot_state = RK_MPP_ACTIVATION_CLAIMED;
-	target->activation->transition_reason = RK_MPP_END_IRQ;
-	target->activation->generation = 1;
-	replacement->activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-	replacement->activation->generation = 2;
-	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_get(&hw->slot->active,
-						    replacement->activation));
-	KUNIT_ASSERT_TRUE(test,
-			  rk_mpp_activation_ref_get(&hw->slot->timeout,
-						    target->activation));
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &rk_mpp_kunit_ends[2]), 0);
+	KUNIT_EXPECT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_EQ(test, job->result, -ECANCELED);
+	KUNIT_EXPECT_TRUE(test, hw->power.terminally_stopped);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_EQ(test, hw->io.count, 0U);
 
-	hw->slot->timeout_work.work.func(&hw->slot->timeout_work.work);
-
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation,
-			    replacement->activation);
-	KUNIT_EXPECT_EQ(test, replacement->activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_SLOTTED);
-	KUNIT_EXPECT_EQ(test,
-			replacement->activation->transition_reason,
-			(enum rk_mpp_end_reason)RK_MPP_END_NONE);
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->timeout.activation, NULL);
-	KUNIT_EXPECT_EQ(test, refcount_read(&target->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 2);
-	KUNIT_EXPECT_EQ(test,
-			refcount_read(&replacement->activation->refs), 2);
-
-	rk_mpp_hw_arm_watchdog(hw);
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->timeout.activation,
-			    replacement->activation);
-	KUNIT_EXPECT_EQ(test, hw->slot->timeout.generation, 2ULL);
-	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 3);
-	KUNIT_EXPECT_EQ(test,
-			refcount_read(&replacement->activation->refs), 3);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->slot->timeout_work));
-
-	/* A worker left over from the job before finds a watchdog not yet due. */
-	hw->slot->timeout_work.work.func(&hw->slot->timeout_work.work);
-	KUNIT_EXPECT_EQ(test, replacement->activation->slot_state,
-			(enum rk_mpp_activation_slot_state)
-			RK_MPP_ACTIVATION_SLOTTED);
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->timeout.activation,
-			    replacement->activation);
-	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 3);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->slot->timeout_work));
-
-	/*
-	 * Cancel and restore the watchdog for the same activation, as
-	 * rk_mpp_hw_abort_job() does for a job it does not own. The deadline
-	 * must stay where the activation put it: a restore that re-armed a
-	 * fresh window would let an unrelated session postpone this job's
-	 * watchdog forever.
-	 */
-	deadline = replacement->activation->watchdog_deadline;
-	KUNIT_EXPECT_TRUE(test,
-			  replacement->activation->watchdog_deadline_valid);
-	rk_mpp_hw_disarm_watchdog_sync(hw);
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->timeout.activation, NULL);
-	rk_mpp_hw_arm_watchdog(hw);
-	KUNIT_EXPECT_EQ(test, replacement->activation->watchdog_deadline,
-			deadline);
-	KUNIT_EXPECT_EQ(test, replacement->activation->generation, 2ULL);
-	KUNIT_EXPECT_TRUE(test,
-			  replacement->activation->watchdog_deadline_valid);
-
-	rk_mpp_hw_disarm_watchdog_sync(hw);
-	KUNIT_EXPECT_PTR_EQ(test, hw->slot->timeout.activation, NULL);
-	generation = replacement->activation->generation;
-	KUNIT_EXPECT_EQ(test, generation, 2ULL);
-	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 2);
-	kunit_release_action(test, rk_mpp_kunit_cancel_hw_work, hw);
-	spin_lock_irq(&hw->slot->lock);
-	moved = rk_mpp_activation_ref_move(&active_ref, &hw->slot->active);
-	spin_unlock_irq(&hw->slot->lock);
-	KUNIT_ASSERT_TRUE(test, moved);
-	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_ref_put(&active_ref));
-	KUNIT_EXPECT_EQ(test, refcount_read(&replacement->refs), 1);
-	KUNIT_EXPECT_EQ(test,
-			refcount_read(&replacement->activation->refs), 1);
+	next = rk_mpp_kunit_alloc_job(test, job->session, hw);
+	mutex_lock(&hw->run_lock);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, next, &generation),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_power_on(hw), -EIO);
+	mutex_unlock(&hw->run_lock);
+	hw->iommu.group = NULL;
 }
 
 static void rk_mpp_hw_abort_defers_to_frame_kunit(struct kunit *test)
@@ -671,12 +633,14 @@ static void rk_mpp_hw_start_order_kunit(struct kunit *test)
 }
 
 static struct kunit_case rk_mpp_run_test_cases[] = {
-	KUNIT_CASE(rk_mpp_hw_take_active_if_kunit),
-	KUNIT_CASE(rk_mpp_activation_ref_ownership_kunit),
+	KUNIT_CASE(rk_mpp_slot_claim_kunit),
 	KUNIT_CASE(rk_mpp_hw_take_spurious_irq_kunit),
 	KUNIT_CASE(rk_mpp_iommu_fault_generation_kunit),
 	KUNIT_CASE(rk_mpp_hw_renew_job_kunit),
-	KUNIT_CASE(rk_mpp_timeout_target_replacement_kunit),
+	KUNIT_CASE(rk_mpp_old_timer_new_job_kunit),
+	KUNIT_CASE(rk_mpp_hw_end_job_kunit),
+	KUNIT_CASE(rk_mpp_hw_end_at_the_pulse_kunit),
+	KUNIT_CASE(rk_mpp_hw_failed_core_isolated_kunit),
 	KUNIT_CASE(rk_mpp_hw_abort_defers_to_frame_kunit),
 	KUNIT_CASE(rk_mpp_hw_start_order_kunit),
 	{}

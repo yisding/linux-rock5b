@@ -105,7 +105,6 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	struct rk_mpp_hw *rebound;
 	struct device *map_dev;
 	struct device *other_dev;
-	bool released;
 
 	srv = rk_mpp_kunit_alloc_service(test);
 	session = rk_mpp_kunit_alloc_session(test, srv);
@@ -138,8 +137,7 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	session->explicit_map_dev = get_device(map_dev);
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), 0);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), original);
-	released = rk_mpp_job_drop_hw(job);
-	KUNIT_ASSERT_TRUE(test, released);
+	rk_mpp_job_drop_hw(job);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), NULL);
 
 	original->admit.online = false;
@@ -154,8 +152,7 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), 0);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), rebound);
-	released = rk_mpp_job_drop_hw(job);
-	KUNIT_ASSERT_TRUE(test, released);
+	rk_mpp_job_drop_hw(job);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), NULL);
 
 	put_device(session->explicit_map_dev);

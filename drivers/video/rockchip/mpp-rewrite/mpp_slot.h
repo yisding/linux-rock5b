@@ -3,17 +3,17 @@
 #define __MPP_SLOT_H__
 
 #include "mpp.h"
-#include "mpp_activation.h"
 
 /**
  * struct rk_mpp_slot - the one job that a core can run, and its watchers
  * @hw: the core
  * @lock: guards everything but the two works.  Interrupt handlers take it.
- * @active: the job on the core; empty while the core is idle or its job is
- *	    being ended
- * @timeout: the job that @timeout_work watches
- * @last_generation: number of the last run.  Every run gets a new one, so that an
- *		     event that comes late cannot hit the next one.
+ * @job: the job on the core, or NULL.  Holds a reference.  It stays until the
+ *	 hardware has provably stopped working on it.
+ * @generation: number of the run.  Every run gets a new one, so that an event
+ *		that comes late cannot hit the next one.
+ * @ending: somebody is ending @job, so no other event may act on it
+ * @deadline: when @job is overdue
  * @fault_pending: an IOMMU fault waits for @fault_work; nothing may start
  * @fault_generation: the run it hit, or 0 if the core was idle
  * @timeout_work: the watchdog
@@ -24,9 +24,10 @@
 struct rk_mpp_slot {
 	struct rk_mpp_hw *hw;
 	spinlock_t lock; /* everything but the works */
-	struct rk_mpp_activation_ref active;
-	struct rk_mpp_activation_ref timeout;
-	u64 last_generation;
+	struct rk_mpp_job *job;
+	u64 generation;
+	bool ending;
+	unsigned long deadline;
 	bool fault_pending;
 	u64 fault_generation;
 	struct delayed_work timeout_work;

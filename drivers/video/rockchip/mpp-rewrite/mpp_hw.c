@@ -484,11 +484,14 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 {
 	struct rk_mpp_hw *hw = platform_get_drvdata(pdev);
 	struct rk_mpp_service *srv = hw->srv;
+	const struct rk_mpp_end end = {
+		.reason = RK_MPP_END_REMOVE,
+		.result = -ENODEV,
+	};
 	struct rk_mpp_hw *ccu = NULL;
 	bool ccu_was_online = false;
-	bool dma_unquiesced = false;
 	unsigned int stop_attempt = 0;
-	int stop_ret = 0;
+	int stop_ret;
 
 	mutex_lock(&srv->hw_lock);
 	WRITE_ONCE(hw->admit.online, false);
@@ -497,17 +500,9 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 	mutex_unlock(&srv->hw_lock);
 
 	/* Only a hard-CCU chain can hold this core's work in another core's job. */
-	if (hw->group_ops) {
-		/*
-		 * An active job pins its exact coordinator even after that CCU
-		 * has been made offline or removed from the service list.
-		 */
-		ccu = rk_mpp_hw_get_active_ccu_if(hw, NULL, 0);
-		if (!ccu)
-			ccu = rk_mpp_hw_get_ccu_for_core(srv, hw);
-	}
+	if (hw->group_ops)
+		ccu = rk_mpp_hard_ccu_get(hw);
 retry_stop:
-	dma_unquiesced = false;
 	stop_ret = 0;
 	if (ccu) {
 		mutex_lock(&srv->hw_lock);
@@ -521,44 +516,25 @@ retry_stop:
 
 	if (ccu) {
 		mutex_lock(&ccu->ccu_recovery_lock);
-		stop_ret = rk_mpp_rkvdec2_force_stop_ccu(ccu);
-		if (!stop_ret)
-			stop_ret = rk_mpp_hw_abort_ccu_dependents(ccu, -ENODEV,
-								  RK_MPP_END_REMOVE);
-		if (stop_ret) {
-			dma_unquiesced = true;
+		stop_ret = rk_mpp_hard_ccu_end_all(ccu, hw, &end);
+		if (stop_ret)
 			rk_mpp_hw_fail(hw, stop_ret);
-		}
 		mutex_unlock(&ccu->ccu_recovery_lock);
 	} else if (rk_mpp_hw_is_coordinator(hw)) {
-		/*
-		 * Encoder and soft-CCU jobs run outside the coordinator and are
-		 * stopped core by core; only a chain has a group stop to prove.
-		 */
 		mutex_lock(&hw->ccu_recovery_lock);
-		if (rk_mpp_hw_has_ccu_chain(hw))
-			stop_ret = rk_mpp_rkvdec2_force_stop_ccu(hw);
-		if (!stop_ret)
-			stop_ret = rk_mpp_hw_abort_ccu_dependents(hw, -ENODEV,
-								  RK_MPP_END_REMOVE);
-		if (stop_ret)
-			dma_unquiesced = true;
+		stop_ret = rk_mpp_hard_ccu_end_all(hw, NULL, &end);
 		mutex_unlock(&hw->ccu_recovery_lock);
 	}
-	rk_mpp_hw_abort_queued(hw, -ENODEV, RK_MPP_END_REMOVE);
-	if (!dma_unquiesced) {
-		stop_ret = rk_mpp_hw_abort_active(hw, -ENODEV,
-						  RK_MPP_END_REMOVE);
-		if (stop_ret)
-			dma_unquiesced = true;
-	}
+	rk_mpp_hw_abort_queued(hw, end.result, end.reason);
+	if (!stop_ret)
+		stop_ret = rk_mpp_hw_abort_active(hw, end.result, end.reason);
 	/*
-	 * A submitter already holding run_lock can arm timeout_work after
-	 * rk_mpp_hw_abort_active() stopped it but before its job is taken.
-	 * With online already false, no new submit can pass after this drain.
+	 * The watchdog may have come too late for the job and still be running,
+	 * and the slot goes away with the device.  Nothing arms it again: with
+	 * @online false no job starts.
 	 */
 	rk_mpp_hw_disarm_watchdog_sync(hw);
-	if (dma_unquiesced) {
+	if (stop_ret) {
 		if (!(stop_attempt++ % 10))
 			dev_crit(hw->dev,
 				 "unbind retrying: active DMA is not yet stopped or isolated\n");
@@ -577,7 +553,7 @@ retry_stop:
 		msleep(1000);
 	}
 	if (ccu) {
-		if (ccu_was_online && !dma_unquiesced) {
+		if (ccu_was_online) {
 			mutex_lock(&srv->hw_lock);
 			if (!list_empty(&ccu->admit.link))
 				WRITE_ONCE(ccu->admit.online, true);
@@ -673,12 +649,12 @@ static int rk_mpp_hw_suspend(struct device *dev)
 		rk_mpp_hw_fail(hw, ret);
 		goto restore_online;
 	}
-	hw->sleep.irq_disabled = rk_mpp_hw_disable_irq(hw);
+	hw->sleep.irq_disabled = rk_mpp_hw_pause_irq(hw);
 	ret = pm_runtime_force_suspend(dev);
 	if (ret) {
 		int register_ret;
 
-		rk_mpp_hw_enable_irq(hw, hw->sleep.irq_disabled);
+		rk_mpp_hw_resume_irq(hw, hw->sleep.irq_disabled);
 		hw->sleep.irq_disabled = false;
 		register_ret = rk_mpp_iommu_register_fault_handler(hw);
 		if (register_ret)
@@ -713,7 +689,7 @@ static int rk_mpp_hw_resume(struct device *dev)
 		rk_mpp_hw_fail(hw, ret);
 		return ret;
 	}
-	rk_mpp_hw_enable_irq(hw, hw->sleep.irq_disabled);
+	rk_mpp_hw_resume_irq(hw, hw->sleep.irq_disabled);
 	hw->sleep.irq_disabled = false;
 
 	if (hw->sleep.was_online && !READ_ONCE(hw->admit.failed) &&
@@ -755,7 +731,7 @@ retry_stop:
 		goto retry_stop;
 	}
 
-	rk_mpp_hw_disable_irq(hw);
+	rk_mpp_hw_pause_irq(hw);
 	while (rk_mpp_iommu_unregister_fault_handler(hw)) {
 		if (!(stop_attempt++ % 10))
 			dev_crit(hw->dev,

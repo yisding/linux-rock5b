@@ -19,39 +19,52 @@ void rk_mpp_hw_quarantine_irq(struct rk_mpp_hw *hw)
 	disable_irq_nosync(hw->irq.line);
 }
 
-bool rk_mpp_hw_disable_irq(struct rk_mpp_hw *hw)
+static bool rk_mpp_hw_mask_irq(struct rk_mpp_hw *hw, bool wait_for_thread)
 {
-	if (!hw->irq.registered || READ_ONCE(hw->admit.failed))
-		return false;
+	bool masked = hw->irq.registered && !READ_ONCE(hw->admit.failed);
 
-	atomic_inc(&hw->irq.disable_depth);
-	disable_irq(hw->irq.line);
-	return true;
+	if (masked) {
+		atomic_inc(&hw->irq.disable_depth);
+		if (wait_for_thread)
+			disable_irq(hw->irq.line);
+		else
+			disable_irq_nosync(hw->irq.line);
+	}
+	/* The line of a failed core is masked already, but not waited for. */
+	if (hw->irq.registered)
+		synchronize_hardirq(hw->irq.line);
+
+	return masked;
 }
 
-bool rk_mpp_hw_disable_irq_nosync(struct rk_mpp_hw *hw)
+/**
+ * rk_mpp_hw_pause_irq - keep the interrupt of a core from being handled
+ * @hw: the core
+ *
+ * Waits until its handlers have returned, the threaded one as well.  So the caller
+ * must not hold a lock that they take.
+ *
+ * Return: what rk_mpp_hw_resume_irq() has to know
+ */
+bool rk_mpp_hw_pause_irq(struct rk_mpp_hw *hw)
 {
-	if (!hw->irq.registered || READ_ONCE(hw->admit.failed))
-		return false;
-
-	atomic_inc(&hw->irq.disable_depth);
-	disable_irq_nosync(hw->irq.line);
-	return true;
+	return rk_mpp_hw_mask_irq(hw, true);
 }
 
-void rk_mpp_hw_enable_irq(struct rk_mpp_hw *hw, bool disabled)
+/* The same without waiting for the threaded handler. */
+bool rk_mpp_hw_pause_irq_nosync(struct rk_mpp_hw *hw)
 {
-	if (!disabled || READ_ONCE(hw->admit.failed))
+	return rk_mpp_hw_mask_irq(hw, false);
+}
+
+/* A core that has failed since then keeps its interrupt masked. */
+void rk_mpp_hw_resume_irq(struct rk_mpp_hw *hw, bool paused)
+{
+	if (!paused || READ_ONCE(hw->admit.failed))
 		return;
 
 	atomic_dec(&hw->irq.disable_depth);
 	enable_irq(hw->irq.line);
-}
-
-void rk_mpp_hw_synchronize_hardirq(struct rk_mpp_hw *hw)
-{
-	if (hw->irq.registered)
-		synchronize_hardirq(hw->irq.line);
 }
 
 void rk_mpp_hw_restore_irq_depth(struct rk_mpp_hw *hw)

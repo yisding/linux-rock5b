@@ -4,6 +4,7 @@
 #include "mpp.h"
 #include "mpp_fixtures_kunit.h"
 #include "mpp_job.h"
+#include "mpp_rkvdec2.h"
 #include "mpp_run.h"
 #include "mpp_session.h"
 #include "mpp_topology.h"
@@ -12,9 +13,8 @@ static int
 rk_mpp_kunit_outcome(struct kunit *test, enum rk_mpp_end_reason a, int result_a,
 		     enum rk_mpp_end_reason b, int result_b)
 {
-	struct rk_mpp_activation activation;
+	struct rk_mpp_activation activation = {};
 
-	rk_mpp_activation_storage_init(&activation, NULL);
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_activation_note_reason(&activation, a, result_a));
 	KUNIT_EXPECT_TRUE(test,
@@ -28,7 +28,6 @@ static void rk_mpp_activation_reason_arbitration_kunit(struct kunit *test)
 	static const enum rk_mpp_end_reason reasons[] = {
 		RK_MPP_END_START_FAILURE,
 		RK_MPP_END_IRQ,
-		RK_MPP_END_CCU_DONE,
 		RK_MPP_END_TIMEOUT,
 		RK_MPP_END_IOMMU_FAULT,
 		RK_MPP_END_SESSION_RESET,
@@ -38,7 +37,7 @@ static void rk_mpp_activation_reason_arbitration_kunit(struct kunit *test)
 		RK_MPP_END_CCU_DEPENDENT_ABORT,
 	};
 	static const int results[] = {
-		-ENODEV, -EIO, -EIO, -ETIMEDOUT, -EIO,
+		-ENODEV, -EIO, -ETIMEDOUT, -EIO,
 		-ECANCELED, -ECANCELED, -ENODEV, -ESHUTDOWN, -EIO,
 	};
 	u32 i;
@@ -72,56 +71,57 @@ static void rk_mpp_activation_reason_arbitration_kunit(struct kunit *test)
 						   RK_MPP_END_IRQ, 0), -EIO);
 }
 
-static void
-rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
+struct rk_mpp_kunit_done_watch {
+	struct rk_mpp_job *job;
+	struct rk_mpp_hw *hw;
+	unsigned int hw_refs;
+	struct completion ready;
+};
+
+/* Note what a waiter finds at the moment it sees that the job is done. */
+static int rk_mpp_kunit_watch_done(void *data)
 {
-	struct rk_mpp_session session = {};
-	struct rk_mpp_hw *uninstalled_hw;
-	struct rk_mpp_hw *terminal_hw;
-	struct rk_mpp_job *uninstalled_job;
-	struct rk_mpp_job *terminal_job;
-	struct rk_mpp_activation *uninstalled;
-	struct rk_mpp_activation *terminal;
-	bool released;
+	struct rk_mpp_kunit_done_watch *watch = data;
 
-	rk_mpp_session_init(&session, NULL);
-	uninstalled_hw = kunit_kzalloc(test, sizeof(*uninstalled_hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, uninstalled_hw);
-	terminal_hw = kunit_kzalloc(test, sizeof(*terminal_hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, terminal_hw);
-	refcount_set(&uninstalled_hw->admit.refs, 1);
-	refcount_set(&terminal_hw->admit.refs, 1);
-	init_completion(&uninstalled_hw->admit.released);
-	init_completion(&terminal_hw->admit.released);
+	complete(&watch->ready);
+	while (READ_ONCE(watch->job->state) != RK_MPP_JOB_DONE &&
+	       !kthread_should_stop())
+		cond_resched();
+	watch->hw_refs = refcount_read(&watch->hw->admit.refs);
+	while (!kthread_should_stop())
+		schedule_timeout_interruptible(1);
 
-	uninstalled_job = rk_mpp_kunit_alloc_job(test, &session, NULL);
-	uninstalled = uninstalled_job->activation;
-	uninstalled->selected_hw = uninstalled_hw;
-	released = rk_mpp_activation_release_selected_hw(uninstalled);
-	KUNIT_ASSERT_TRUE(test, released);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    uninstalled->selected_hw,
-			    NULL);
-	KUNIT_EXPECT_TRUE(test, completion_done(&uninstalled_hw->admit.released));
-	/* A second exact cleanup is a count-neutral completion/abort race. */
-	released = rk_mpp_activation_release_selected_hw(uninstalled);
-	KUNIT_EXPECT_TRUE(test, released);
+	return 0;
+}
 
-	terminal_job = rk_mpp_kunit_alloc_job(test, &session, NULL);
-	terminal = terminal_job->activation;
-	terminal->selected_hw = terminal_hw;
-	terminal->generation = 3;
-	terminal->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-	released = rk_mpp_activation_release_selected_hw(terminal);
-	KUNIT_EXPECT_FALSE(test, released);
-	terminal->slot_state = RK_MPP_ACTIVATION_CLAIMED;
-	terminal->transition_reason = RK_MPP_END_IRQ;
-	released = rk_mpp_activation_release_selected_hw(terminal);
-	KUNIT_EXPECT_FALSE(test, released);
-	terminal->slot_state = RK_MPP_ACTIVATION_RETIRED;
-	released = rk_mpp_activation_release_selected_hw(terminal);
-	KUNIT_ASSERT_TRUE(test, released);
-	KUNIT_EXPECT_TRUE(test, completion_done(&terminal_hw->admit.released));
+/* Whoever waits for the last job of a core may let the core go then. */
+static void rk_mpp_job_release_before_done_kunit(struct kunit *test)
+{
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_kunit_done_watch watch = { .hw = hw };
+	struct task_struct *task;
+	int round;
+
+	hw->srv = srv;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
+	for (round = 0; round < 32; round++) {
+		watch.job = rk_mpp_kunit_alloc_job(test, session, hw);
+		rk_mpp_hw_get(hw);
+		init_completion(&watch.ready);
+		task = kthread_run(rk_mpp_kunit_watch_done, &watch,
+				   "mpp-done-watch");
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+		wait_for_completion(&watch.ready);
+		rk_mpp_job_complete(watch.job, RK_MPP_END_IRQ, 0);
+		kthread_stop(task);
+		KUNIT_EXPECT_EQ(test, watch.hw_refs, 1U);
+		KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(watch.job), NULL);
+		/* To drop the core once more is harmless. */
+		rk_mpp_job_drop_hw(watch.job);
+		KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 1);
+	}
 }
 
 static void rk_mpp_job_hw_pin_kunit(struct kunit *test)
@@ -130,7 +130,6 @@ static void rk_mpp_job_hw_pin_kunit(struct kunit *test)
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_job *job;
 	struct rk_mpp_hw *pinned;
-	bool released;
 
 	rk_mpp_session_init(&session, NULL);
 	hw = rk_mpp_kunit_alloc_hw(test, false);
@@ -140,8 +139,7 @@ static void rk_mpp_job_hw_pin_kunit(struct kunit *test)
 	KUNIT_ASSERT_PTR_EQ(test, pinned, hw);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 2);
 
-	released = rk_mpp_job_drop_hw(job);
-	KUNIT_ASSERT_TRUE(test, released);
+	rk_mpp_job_drop_hw(job);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 1);
 	KUNIT_EXPECT_FALSE(test, completion_done(&hw->admit.released));
@@ -153,7 +151,7 @@ static void rk_mpp_job_hw_pin_kunit(struct kunit *test)
 
 static struct kunit_case rk_mpp_job_test_cases[] = {
 	KUNIT_CASE(rk_mpp_activation_reason_arbitration_kunit),
-	KUNIT_CASE(rk_mpp_activation_selected_hw_release_kunit),
+	KUNIT_CASE(rk_mpp_job_release_before_done_kunit),
 	KUNIT_CASE(rk_mpp_job_hw_pin_kunit),
 	{}
 };

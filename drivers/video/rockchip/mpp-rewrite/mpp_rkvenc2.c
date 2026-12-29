@@ -230,14 +230,50 @@ static void rk_mpp_rkvenc2_drain_int_status(struct rk_mpp_hw *hw)
 		writel(status, hw->regs[0] + RK_MPP_RKVENC_INT_CLR_BASE);
 }
 
+static int rk_mpp_rkvenc2_init(struct rk_mpp_hw *hw)
+{
+	if (hw->ccu_node)
+		hw->pair_lock = &hw->srv->rkvenc_dchs_lifecycle_lock;
+
+	return 0;
+}
+
+/*
+ * Let @job wait for the frame on the other core if it needs to, and start it.
+ *
+ * pair_lock is held: that frame must not give up its channel, be reset or lose
+ * its power between the moment this job copies its transmit number and START.
+ */
+static int rk_mpp_rkvenc2_pair_and_start(struct rk_mpp_job *job, u64 generation)
+{
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
+	u32 start_value = 0;
+	int ret;
+
+	ret = rk_mpp_rkvenc2_dchs_patch(job);
+	if (!ret)
+		ret = rk_mpp_job_write_regs(job, &job->reg_image,
+					    RK_MPP_RKVENC_START_BASE,
+					    &start_value);
+	if (!ret)
+		ret = rk_mpp_rkvenc2_program_watchdog(hw);
+	if (!ret && READ_ONCE(job->canceled))
+		ret = -ECANCELED;
+	if (!ret && !rk_mpp_hw_usable(hw))
+		ret = -ENODEV;
+	if (!ret)
+		ret = rk_mpp_hw_start(hw, generation, start_value,
+				      RK_MPP_RKVENC_START_BASE);
+	if (ret)
+		rk_mpp_rkvenc2_dchs_release(job);
+
+	return ret;
+}
+
 static int rk_mpp_rkvenc2_submit(struct rk_mpp_job *job)
 {
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_activation_claim_token claim = {};
 	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
-	u32 start_value = 0;
-	struct mutex *dchs_lock = NULL;
-	bool irq_disabled;
+	bool irq_paused;
 	u64 generation;
 	int ret;
 
@@ -250,13 +286,13 @@ static int rk_mpp_rkvenc2_submit(struct rk_mpp_job *job)
 		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 		goto err_unlock;
 	}
-	ret = rk_mpp_hw_begin_active_job(hw, job, &generation);
+	ret = rk_mpp_hw_install_job(hw, job, &generation);
 	if (ret)
 		goto err_unlock;
 
 	ret = rk_mpp_hw_power_on(hw);
 	if (ret)
-		goto err_clear_active;
+		goto err_forget;
 	if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
 		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 		goto err_power_off;
@@ -282,66 +318,33 @@ static int rk_mpp_rkvenc2_submit(struct rk_mpp_job *job)
 	rk_mpp_rkvenc2_drain_int_status(hw);
 	writel_relaxed(0x2, hw->regs[0] + RK_MPP_RKVENC_COUNTER_CLR_BASE);
 
-	/*
-	 * A producer completion runs on another core's IRQ thread. Keep its
-	 * DCHS release, reset, and power-off outside the interval in which this
-	 * consumer copies the producer's TX id and makes RXE live in hardware.
-	 */
-	dchs_lock = rk_mpp_rkvenc2_dchs_lifecycle_lock(job);
-	ret = rk_mpp_rkvenc2_dchs_patch(job);
-	if (ret)
-		goto err_power_off;
-
-	ret = rk_mpp_job_write_regs(job, image, RK_MPP_RKVENC_START_BASE,
-				    &start_value);
-	if (ret)
-		goto err_power_off;
-	ret = rk_mpp_rkvenc2_program_watchdog(hw);
-	if (ret)
-		goto err_power_off;
-	if (!rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
-		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
-		goto err_power_off;
-	}
-
-	ret = rk_mpp_hw_start(hw, generation, start_value,
-			      RK_MPP_RKVENC_START_BASE);
+	if (hw->pair_lock)
+		mutex_lock(hw->pair_lock);
+	ret = rk_mpp_rkvenc2_pair_and_start(job, generation);
+	if (hw->pair_lock)
+		mutex_unlock(hw->pair_lock);
 	if (ret)
 		goto err_power_off;
 	rk_mpp_count_started_core(job);
-	rk_mpp_rkvenc2_dchs_lifecycle_unlock(dchs_lock);
 	mutex_unlock(&hw->run_lock);
 	rk_mpp_hw_put(hw);
 
 	return 0;
 
 err_power_off:
-	rk_mpp_rkvenc2_dchs_release(job);
 	/*
-	 * The encoder's hard IRQ handler takes a temporary job reference and
-	 * reads core MMIO.  Drain it before gating the clocks or dropping the
-	 * active-slot reference: otherwise it can touch a powered-off register
-	 * window, or its put can be the last one and run the sleeping dma-buf
-	 * teardown from hardirq context.  _nosync is required -- disable_irq()
-	 * would wait for the threaded handler, which takes the run_lock we
-	 * already hold.
+	 * No interrupt may be handled between these two.  The threaded handler
+	 * takes run_lock, so this cannot wait for it.
 	 */
-	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);
-	rk_mpp_hw_synchronize_hardirq(hw);
+	irq_paused = rk_mpp_hw_pause_irq_nosync(hw);
 	rk_mpp_hw_power_off(hw);
-	rk_mpp_hw_clear_active_job(hw, job, RK_MPP_END_START_FAILURE, &claim);
-	rk_mpp_activation_claim_put(&claim);
-	rk_mpp_hw_enable_irq(hw, irq_disabled);
-	rk_mpp_rkvenc2_dchs_lifecycle_unlock(dchs_lock);
-	mutex_unlock(&hw->run_lock);
-	rk_mpp_hw_put(hw);
-	return ret;
-err_clear_active:
-	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);
-	rk_mpp_hw_synchronize_hardirq(hw);
-	rk_mpp_hw_clear_active_job(hw, job, RK_MPP_END_START_FAILURE, &claim);
-	rk_mpp_activation_claim_put(&claim);
-	rk_mpp_hw_enable_irq(hw, irq_disabled);
+	rk_mpp_hw_forget_job(hw);
+	rk_mpp_hw_resume_irq(hw, irq_paused);
+	goto err_unlock;
+err_forget:
+	irq_paused = rk_mpp_hw_pause_irq_nosync(hw);
+	rk_mpp_hw_forget_job(hw);
+	rk_mpp_hw_resume_irq(hw, irq_paused);
 err_unlock:
 	mutex_unlock(&hw->run_lock);
 	rk_mpp_hw_put(hw);
@@ -482,13 +485,12 @@ static irqreturn_t rk_mpp_rkvenc2_irq(struct rk_mpp_hw *hw)
 
 static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_activation_claim_token claim = {};
+	struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ };
 	struct rk_mpp_job *job;
-	struct mutex *dchs_lock;
 	bool fault_pending = false;
 	bool slice_ready = false;
+	bool needs_reset;
 	u32 irq_status = 0;
-	int ret;
 
 	mutex_lock(&hw->run_lock);
 	job = rk_mpp_hw_peek_irq_job(hw, &irq_status, NULL,
@@ -531,7 +533,7 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 	if (job->rkvenc2.bs_overflow)
 		irq_status |= RK_MPP_RKVENC_INT_BS_OVERFLOW;
 
-	job = rk_mpp_hw_take_irq_job(hw, NULL, &fault_pending, &claim);
+	job = rk_mpp_hw_take_irq_job(hw, NULL, &fault_pending);
 	if (!job) {
 		if (!fault_pending) {
 			atomic_inc(&hw->srv->counters.spurious_irq_count);
@@ -547,35 +549,24 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, 0, irq_status, 0);
 	rk_mpp_hw_disarm_watchdog(hw);
 
-	ret = rk_mpp_job_read_regs(job);
-	if (!ret)
-		ret = rk_mpp_job_store_result_word(job,
-						   RK_MPP_RKVENC_INT_STA_BASE,
-						   irq_status);
+	end.result = rk_mpp_job_read_regs(job);
+	if (!end.result)
+		end.result = rk_mpp_job_store_result_word(job,
+							  RK_MPP_RKVENC_INT_STA_BASE,
+							  irq_status);
 
-	dchs_lock = rk_mpp_rkvenc2_dchs_lifecycle_lock(job);
-	if (rk_mpp_rkvenc2_irq_needs_reset(irq_status)) {
-		if (rk_mpp_hw_stop_and_recover(hw)) {
-			rk_mpp_hw_restore_job(hw, &claim, false);
-			goto out_unlock;
-		}
-	} else {
-		/*
-		 * Not after a reset: that cleared the status, and one that
-		 * ended in terminal isolation has gated the clocks as well.
-		 */
+	/* A reset clears the status, and it may leave the clocks off. */
+	needs_reset = rk_mpp_rkvenc2_irq_needs_reset(irq_status);
+	if (!needs_reset)
 		rk_mpp_rkvenc2_drain_int_status(hw);
-	}
-	rk_mpp_hw_power_off(hw);
-	rk_mpp_activation_complete_claim(&claim, ret);
-out_unlock:
-	rk_mpp_rkvenc2_dchs_lifecycle_unlock(dchs_lock);
+	rk_mpp_hw_retire(hw, job, &end, needs_reset);
 	mutex_unlock(&hw->run_lock);
 
 	return IRQ_HANDLED;
 }
 
 static const struct rk_mpp_backend_ops rk_mpp_rkvenc2_backend_ops = {
+	.init = rk_mpp_rkvenc2_init,
 	.prepare = rk_mpp_rkvenc2_prepare,
 	.validate = rk_mpp_rkvenc2_validate,
 	.submit = rk_mpp_rkvenc2_submit,

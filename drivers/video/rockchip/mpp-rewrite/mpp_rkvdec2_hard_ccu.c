@@ -25,7 +25,6 @@
 #include "mpp_run.h"
 #include "mpp_sched.h"
 #include "mpp_session.h"
-#include "mpp_slot.h"
 #include "mpp_topology.h"
 
 /*
@@ -715,22 +714,21 @@ static bool rk_mpp_hard_ccu_job_was_started(struct rk_mpp_hw *hw,
 	lockdep_assert_held(&hw->run_lock);
 
 	return READ_ONCE(job->rkvdec2.hard.started) &&
-	       rk_mpp_hw_active_job_is(hw, job);
+	       rk_mpp_hw_runs_job(hw, job);
 }
 
 /* The chain has been stopped.  Reset the core of @job and renew the job. */
 static int rk_mpp_hard_ccu_renew_job(struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
-	bool irq_disabled;
+	bool irq_paused;
 	int ret = -ENOENT;
 
 	if (!hw)
 		return ret;
 
 	/* The interrupt thread may be waiting for the chain, so do not wait for it. */
-	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);
-	rk_mpp_hw_synchronize_hardirq(hw);
+	irq_paused = rk_mpp_hw_pause_irq_nosync(hw);
 	mutex_lock(&hw->run_lock);
 	if (rk_mpp_hard_ccu_job_was_started(hw, job)) {
 		rk_mpp_hw_renew_job(hw);
@@ -738,7 +736,7 @@ static int rk_mpp_hard_ccu_renew_job(struct rk_mpp_job *job)
 		if (!ret && !rk_mpp_hw_usable(hw))
 			ret = -EIO;
 	}
-	rk_mpp_hw_enable_irq(hw, irq_disabled);
+	rk_mpp_hw_resume_irq(hw, irq_paused);
 	mutex_unlock(&hw->run_lock);
 	rk_mpp_hw_put(hw);
 
@@ -843,39 +841,44 @@ rk_mpp_hw_collect_ccu_dependents(struct rk_mpp_hw *ccu,
 	return count;
 }
 
-int rk_mpp_hw_abort_ccu_dependents(struct rk_mpp_hw *ccu, int result,
-				   enum rk_mpp_end_reason reason)
+/*
+ * End the jobs of every online core below @ccu, the queued ones as well.  Their
+ * hardware has stopped.  Return: 0, or why one of them could not be ended.
+ */
+VISIBLE_IF_KUNIT int
+rk_mpp_hw_abort_ccu_dependents(struct rk_mpp_hw *ccu,
+			       const struct rk_mpp_end *end)
 {
 	struct rk_mpp_hw *deps[RK_MPP_CORE_COUNTER_COUNT];
 	u32 count;
 	u32 i;
-	int ret = 0;
+	int first_error = 0;
+	int ret;
 
 	lockdep_assert_held(&ccu->ccu_recovery_lock);
 	count = rk_mpp_hw_collect_ccu_dependents(ccu, deps,
 						 ARRAY_SIZE(deps));
 
 	for (i = 0; i < count; i++) {
-		int abort_ret;
-
-		rk_mpp_hw_abort_queued(deps[i], result, reason);
-		abort_ret =
-			rk_mpp_hw_abort_active_recovery_locked(deps[i], result,
-							       reason);
-		if (abort_ret && !ret)
-			ret = abort_ret;
+		rk_mpp_hw_abort_queued(deps[i], end->result, end->reason);
+		ret = rk_mpp_hw_end_job_nosync(deps[i], end);
+		if (ret != -ENOENT && !first_error)
+			first_error = ret;
 		rk_mpp_hw_put(deps[i]);
 	}
 
-	return ret;
+	return first_error;
 }
 
+/* The same for what runs now, except on @skip. */
 VISIBLE_IF_KUNIT void
 rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
 				      struct rk_mpp_hw *skip, int result)
 {
-	const enum rk_mpp_end_reason reason =
-		RK_MPP_END_CCU_DEPENDENT_ABORT;
+	const struct rk_mpp_end end = {
+		.reason = RK_MPP_END_CCU_DEPENDENT_ABORT,
+		.result = result,
+	};
 	struct rk_mpp_hw *deps[RK_MPP_CORE_COUNTER_COUNT];
 	u32 count;
 	u32 i;
@@ -886,94 +889,9 @@ rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
 
 	for (i = 0; i < count; i++) {
 		if (deps[i] != skip)
-			rk_mpp_hw_abort_active_recovery_locked(deps[i], result,
-							       reason);
+			rk_mpp_hw_end_job_nosync(deps[i], &end);
 		rk_mpp_hw_put(deps[i]);
 	}
-}
-
-static u32 rk_mpp_rkvdec2_drain_ccu_done_jobs(struct rk_mpp_hw *ccu)
-{
-	const struct rk_mpp_rkvdec2_link_info *link_info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
-	struct rk_mpp_job *job;
-	u32 completed = 0;
-
-	while ((job = rk_mpp_hard_ccu_first_done(ccu))) {
-		struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
-		struct rk_mpp_activation_claim_token claim = {};
-		bool ccu_error;
-		void *link_vaddr;
-		u32 completed_status;
-		u32 irq_status = 0;
-		int reset_ret = 0;
-		int stop_ret = 0;
-		int ret;
-
-		if (!hw || !READ_ONCE(job->rkvdec2.hard.started)) {
-			rk_mpp_hw_put(hw);
-			rk_mpp_job_put(job);
-			break;
-		}
-		mutex_lock(&hw->run_lock);
-
-		if (!rk_mpp_hw_take_active_if(hw, job, &irq_status, &claim)) {
-			mutex_unlock(&hw->run_lock);
-			rk_mpp_hw_put(hw);
-			rk_mpp_job_put(job);
-			break;
-		}
-
-		rk_mpp_hw_disarm_watchdog(hw);
-		link_vaddr = job->rkvdec2.hard.desc;
-		completed_status = rk_mpp_rkvdec2_link_table_irq_status(link_info,
-									link_vaddr, irq_status);
-		ret = rk_mpp_rkvdec2_read_ccu_link_table(job, link_info,
-							 irq_status);
-		if (!ret &&
-		    job->reg_result.regions[0].reg_words >
-			RK_MPP_RKVDEC_LINK_STATUS_WORD)
-			completed_status =
-				job->reg_result.regions[0].regs[
-					RK_MPP_RKVDEC_LINK_STATUS_WORD];
-		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, ret,
-					completed_status, 0);
-		ccu_error = !!(completed_status & link_info->err_mask);
-		if (ccu_error)
-			stop_ret = rk_mpp_rkvdec2_force_stop_ccu(ccu);
-		if (stop_ret) {
-			/*
-			 * The descriptor may still be DMA-visible. Transfer the
-			 * detached active reference back to the slot and retain
-			 * every resource that makes that descriptor valid.
-			 */
-			rk_mpp_hw_restore_job(hw, &claim, false);
-			mutex_unlock(&hw->run_lock);
-			rk_mpp_job_put(job);
-			rk_mpp_hw_put(hw);
-			break;
-		}
-
-		if (ccu_error)
-			reset_ret = rk_mpp_hw_stop_and_recover(hw);
-		/*
-		 * The CCU can run a descriptor on a core other than its
-		 * software owner, so this says nothing about the other core.
-		 */
-		rk_mpp_rkvdec2_wait_bus_idle(hw);
-		rk_mpp_hw_power_off(hw);
-		rk_mpp_activation_complete_claim(&claim, ret ?: reset_ret);
-		mutex_unlock(&hw->run_lock);
-		rk_mpp_job_put(job);
-		completed++;
-		if (ccu_error)
-			rk_mpp_hw_abort_ccu_active_dependents(ccu, hw, -EIO);
-		rk_mpp_hw_put(hw);
-		if (ccu_error)
-			break;
-	}
-
-	return completed;
 }
 
 VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_stop_command(u32 core_work)
@@ -1077,11 +995,11 @@ static int rk_mpp_hard_ccu_isolate(struct rk_mpp_hw *ccu,
  * Return: 0 if none of them accesses memory any more, so that the jobs can be
  * ended.  Whether the chain can run again is what rk_mpp_hard_ccu_usable() says.
  */
-int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu)
+VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu)
 {
 	struct rk_mpp_hw *hws[RK_MPP_RKVDEC_MAX_CCU_CORES + 1] = { ccu };
 	struct rk_mpp_reset_line lines[ARRAY_SIZE(hws)];
-	bool irq_disabled[RK_MPP_RKVDEC_MAX_CCU_CORES];
+	bool irq_paused[RK_MPP_RKVDEC_MAX_CCU_CORES];
 	struct rk_mpp_hw **cores = &hws[1];
 	struct rk_mpp_hw *failed;
 	void __iomem *regs;
@@ -1140,10 +1058,8 @@ int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu)
 		return terminal_ret;
 	}
 
-	for (i = 0; i < count; i++) {
-		irq_disabled[i] = rk_mpp_hw_disable_irq_nosync(cores[i]);
-		rk_mpp_hw_synchronize_hardirq(cores[i]);
-	}
+	for (i = 0; i < count; i++)
+		irq_paused[i] = rk_mpp_hw_pause_irq_nosync(cores[i]);
 
 	/*
 	 * Core masks are hiword-update pairs. CORE_IDLE needs both the low
@@ -1232,7 +1148,7 @@ int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu)
 	mutex_unlock(&ccu->run_lock);
 
 	for (i = 0; i < count; i++) {
-		rk_mpp_hw_enable_irq(cores[i], irq_disabled[i]);
+		rk_mpp_hw_resume_irq(cores[i], irq_paused[i]);
 		rk_mpp_hw_put(cores[i]);
 	}
 
@@ -1241,19 +1157,191 @@ int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu)
 }
 
 /*
- * The chain has been stopped to end the job of @hw.  Complete what was done by
- * then.  Send the rest again if @resend, or end it with @result.
+ * The hardware has finished @job, which @hw holds.  Read its results and retire
+ * it.  After a decode error, that takes a stop of the whole chain first; @stopped
+ * says that this worked.
+ *
+ * Return: 0 if the job is gone
  */
-void rk_mpp_hard_ccu_finish_stop(struct rk_mpp_hw *ccu, struct rk_mpp_hw *hw,
-				 bool resend, int result)
+static int rk_mpp_hard_ccu_finish_job(struct rk_mpp_hw *ccu,
+				      struct rk_mpp_hw *hw,
+				      struct rk_mpp_job *job, bool *stopped)
 {
-	int ret = -EIO;
+	const struct rk_mpp_rkvdec2_link_info *link_info =
+		&rk_mpp_rkvdec2_vdpu381_link_info;
+	const struct rk_mpp_reg_region *region = &job->reg_result.regions[0];
+	struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ, .job = job };
+	bool decode_error;
+	u32 status;
+	int ret;
+
+	guard(mutex)(&hw->run_lock);
+	if (IS_ERR(rk_mpp_slot_claim(hw, &end)))
+		return -ENOENT;
+	rk_mpp_hw_disarm_watchdog(hw);
+
+	status = rk_mpp_rkvdec2_link_table_irq_status(link_info,
+						      job->rkvdec2.hard.desc,
+						      end.irq_status);
+	end.result = rk_mpp_rkvdec2_read_ccu_link_table(job, link_info,
+							end.irq_status);
+	if (!end.result && region->reg_words > RK_MPP_RKVDEC_LINK_STATUS_WORD)
+		status = region->regs[RK_MPP_RKVDEC_LINK_STATUS_WORD];
+	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, end.result, status, 0);
+
+	decode_error = status & link_info->err_mask;
+	if (decode_error) {
+		ret = rk_mpp_rkvdec2_force_stop_ccu(ccu);
+		if (ret) {
+			rk_mpp_slot_unclaim(hw, &end);
+			return ret;
+		}
+		*stopped = true;
+	} else {
+		/*
+		 * The CCU can run a descriptor on a core other than its
+		 * software owner, so this says nothing about the other core.
+		 */
+		rk_mpp_rkvdec2_wait_bus_idle(hw);
+	}
+
+	return rk_mpp_hw_retire(hw, job, &end, decode_error);
+}
+
+/*
+ * Complete what the hardware has finished.  A decode error ends the rest of the
+ * chain as well.  Return: how many jobs the hardware had finished
+ */
+static u32 rk_mpp_rkvdec2_drain_ccu_done_jobs(struct rk_mpp_hw *ccu)
+{
+	struct rk_mpp_job *job;
+	bool stopped = false;
+	u32 completed = 0;
+
+	while (!stopped && (job = rk_mpp_hard_ccu_first_done(ccu))) {
+		struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
+		int ret = -ENOENT;
+
+		if (hw)
+			ret = rk_mpp_hard_ccu_finish_job(ccu, hw, job, &stopped);
+		if (stopped)
+			rk_mpp_hw_abort_ccu_active_dependents(ccu, hw, -EIO);
+		rk_mpp_hw_put(hw);
+		rk_mpp_job_put(job);
+		if (ret)
+			break;
+		completed++;
+	}
+
+	return completed;
+}
+
+/*
+ * The coordinator whose chain the jobs of @hw belong to, or NULL.  A job that is
+ * on the core keeps its coordinator, also when that is offline already.  The
+ * caller puts it.
+ */
+struct rk_mpp_hw *rk_mpp_hard_ccu_get(struct rk_mpp_hw *hw)
+{
+	return rk_mpp_hw_get_active_ccu(hw) ?:
+	       rk_mpp_hw_get_ccu_for_core(hw->srv, hw);
+}
+
+static struct rk_mpp_hw *rk_mpp_hard_ccu_lock(struct rk_mpp_hw *hw)
+{
+	struct rk_mpp_hw *ccu = rk_mpp_hard_ccu_get(hw);
+
+	if (ccu)
+		mutex_lock(&ccu->ccu_recovery_lock);
+
+	return ccu;
+}
+
+static void rk_mpp_hard_ccu_unlock(struct rk_mpp_hw *ccu)
+{
+	mutex_unlock(&ccu->ccu_recovery_lock);
+	rk_mpp_hw_put(ccu);
+}
+
+/* What the other jobs of a chain get if ending one of them ends them as well. */
+static int rk_mpp_hard_ccu_peer_result(const struct rk_mpp_end *end)
+{
+	switch (end->reason) {
+	case RK_MPP_END_TIMEOUT:
+		return -ETIMEDOUT;
+	case RK_MPP_END_IOMMU_FAULT:
+		return -EIO;
+	default:
+		return -ECANCELED;
+	}
+}
+
+/* May the frames behind the one that ended be sent again? */
+static bool rk_mpp_hard_ccu_may_resend(enum rk_mpp_end_reason reason)
+{
+	return reason == RK_MPP_END_TIMEOUT ||
+	       reason == RK_MPP_END_SESSION_RESET ||
+	       reason == RK_MPP_END_SESSION_CLOSE;
+}
+
+/*
+ * Stop the chain, to end @job.  A job whose watchdog expired may turn out to be
+ * finished, and only its interrupt is missing: then it gets its real result.
+ */
+static int rk_mpp_hard_ccu_stop(struct rk_mpp_hw *ccu, struct rk_mpp_job *job,
+				struct rk_mpp_end *end)
+{
+	const struct rk_mpp_rkvdec2_link_info *link_info =
+		&rk_mpp_rkvdec2_vdpu381_link_info;
+	int ret;
+
+	lockdep_assert_held(&ccu->ccu_recovery_lock);
+	if (!job->rkvdec2.hard.started)
+		return 0;
+	ret = rk_mpp_rkvdec2_force_stop_ccu(ccu);
+	if (ret)
+		return ret;
+	ccu->hard->peer_result = rk_mpp_hard_ccu_peer_result(end);
+
+	if ((end->reason != RK_MPP_END_TIMEOUT &&
+	     end->reason != RK_MPP_END_IOMMU_FAULT) ||
+	    !rk_mpp_rkvdec2_ccu_job_done(job, link_info))
+		return 0;
+	ret = rk_mpp_rkvdec2_read_ccu_link_table(job, link_info, 0);
+	if (end->reason != RK_MPP_END_TIMEOUT)
+		return 0;
+
+	end->result = ret;
+	if (ret)
+		dev_err_ratelimited(rk_mpp_job_hw(job)->dev,
+				    "client %u job %u hard-CCU readback failed: %d\n",
+				    job->client_type, job->id, ret);
+	else if (rk_mpp_rkvdec2_ccu_job_error(job, link_info))
+		ccu->hard->peer_result = -EIO;
+
+	return 0;
+}
+
+/*
+ * Ending the job of @hw is over.  If the chain was stopped for it, complete what
+ * was done by then, and send the rest again or end it.
+ */
+static void rk_mpp_hard_ccu_ended(struct rk_mpp_hw *ccu, struct rk_mpp_hw *hw,
+				  const struct rk_mpp_end *end, int ret)
+{
+	int peer_result = ccu->hard->peer_result;
+
+	lockdep_assert_held(&ccu->ccu_recovery_lock);
+	if (!peer_result)
+		return;
+	ccu->hard->peer_result = 0;
 
 	rk_mpp_rkvdec2_drain_ccu_done_jobs(ccu);
-	if (resend && rk_mpp_hw_usable(hw))
-		ret = rk_mpp_hard_ccu_resend(ccu);
-	if (ret && !rk_mpp_rkvdec2_force_stop_ccu(ccu))
-		rk_mpp_hw_abort_ccu_active_dependents(ccu, hw, result);
+	if (!ret && rk_mpp_hard_ccu_may_resend(end->reason) &&
+	    rk_mpp_hw_usable(hw) && !rk_mpp_hard_ccu_resend(ccu))
+		return;
+	if (!rk_mpp_rkvdec2_force_stop_ccu(ccu))
+		rk_mpp_hw_abort_ccu_active_dependents(ccu, hw, peer_result);
 }
 
 /* The descriptor that @hw is working on, if its registers can be read now. */
@@ -1299,27 +1387,17 @@ rk_mpp_rkvdec2_hard_ccu_fault_owner(struct rk_mpp_hw *source,
 	struct rk_mpp_hw *hw;
 
 	list_for_each_entry(hw, fault_hws, iommu.fault_link) {
-		struct rk_mpp_job *job;
-		unsigned long flags;
-		bool active;
-		bool exact;
+		struct rk_mpp_hw_activity activity;
 
 		if (hw->iommu.domain != source->iommu.domain ||
 		    hw->ccu_node != source->ccu_node ||
 		    hw->group_ops != source->group_ops)
 			continue;
 
-		spin_lock_irqsave(&hw->slot->lock, flags);
-		job = rk_mpp_hw_active_job_locked(hw);
-		active = job && READ_ONCE(job->rkvdec2.hard.started);
-		exact = active && known &&
-			lower_32_bits(job->rkvdec2.hard.desc_iova) ==
-			*descriptor;
-		spin_unlock_irqrestore(&hw->slot->lock, flags);
-
-		if (!active)
+		rk_mpp_hw_get_activity(hw, &activity);
+		if (!activity.descriptor)
 			continue;
-		if (exact)
+		if (known && activity.descriptor == *descriptor)
 			return hw;
 		if (!fallback)
 			fallback = hw;
@@ -1410,6 +1488,10 @@ VISIBLE_IF_KUNIT const struct rk_mpp_group_ops
 rk_mpp_rkvdec2_hard_ccu_group_ops = {
 	.can_serve = rk_mpp_rkvdec2_hard_ccu_can_serve,
 	.fault_owner = rk_mpp_rkvdec2_hard_ccu_fault_owner,
+	.lock = rk_mpp_hard_ccu_lock,
+	.unlock = rk_mpp_hard_ccu_unlock,
+	.stop = rk_mpp_hard_ccu_stop,
+	.ended = rk_mpp_hard_ccu_ended,
 };
 
 VISIBLE_IF_KUNIT void rk_mpp_hard_ccu_hw_init(struct rk_mpp_hard_ccu_hw *hard)
@@ -1503,30 +1585,56 @@ int rk_mpp_rkvdec2_hard_ccu_init(struct rk_mpp_hw *hw)
  * Is a HARD-CCU descriptor chain in flight on this coordinator?  Only HARD
  * jobs are ever listed on one, and a job stays listed until it is retired.
  */
-bool rk_mpp_hw_has_ccu_chain(struct rk_mpp_hw *ccu)
+VISIBLE_IF_KUNIT bool rk_mpp_hw_has_ccu_chain(struct rk_mpp_hw *ccu)
 {
 	lockdep_assert_held(&ccu->ccu_recovery_lock);
 
 	return ccu->hard && rk_mpp_hard_ccu_has_jobs(ccu);
 }
 
-/*
- * A HARD-CCU chain is one DMA engine spanning every core its coordinator may
- * dispatch to, including a peer whose software active slot is empty.  The
- * per-core abort only pulses the owner core's reset, which proves nothing
- * about the peer executing the descriptor, so shutting down any member has to
- * end the whole chain first: stop the coordinator and reset the group as
- * remove and recovery do, then retire every listed job on that group proof.
+/**
+ * rk_mpp_hard_ccu_end_all - end every job below a coordinator
+ * @ccu: the coordinator; its ccu_recovery_lock is held
+ * @hw: the core that is about to go, or NULL if that is @ccu.  It is offline, so
+ *	it is not found among the others.
+ * @end: why, and the result
  *
- * Only HARD jobs are ever listed on a coordinator and a job stays listed
- * until it has been retired, so an empty list means no chain is in flight.
- * Nothing is touched then: with @hw already offline no later chain can start
- * on it or include it in a work mask, and the remaining members repeat this
- * from their own shutdown.  SOFT and direct cores never list a job and keep
- * the plain per-core abort.
+ * A chain is one DMA engine that spans all of its cores: a core may work on the
+ * job of another one.  So the whole chain has to be stopped before the first of
+ * its jobs is ended.  Without a chain, each core is stopped on its own.
+ *
+ * Return: 0, or why something did not stop
+ */
+int rk_mpp_hard_ccu_end_all(struct rk_mpp_hw *ccu, struct rk_mpp_hw *hw,
+			    const struct rk_mpp_end *end)
+{
+	int ret = 0;
+
+	lockdep_assert_held(&ccu->ccu_recovery_lock);
+	if (rk_mpp_hw_has_ccu_chain(ccu))
+		ret = rk_mpp_rkvdec2_force_stop_ccu(ccu);
+	if (!ret)
+		ret = rk_mpp_hw_abort_ccu_dependents(ccu, end);
+	if (!ret && hw) {
+		ret = rk_mpp_hw_end_job_nosync(hw, end);
+		if (ret == -ENOENT)
+			ret = 0;
+	}
+
+	return ret;
+}
+
+/*
+ * End the chain that @hw belongs to because of a shutdown.  Nothing is touched if
+ * there is none: with @hw offline no later chain can start on it, and the other
+ * cores get their own shutdown.
  */
 int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw)
 {
+	const struct rk_mpp_end end = {
+		.reason = RK_MPP_END_SHUTDOWN,
+		.result = -ESHUTDOWN,
+	};
 	struct rk_mpp_hw *ccu = NULL;
 	int ret = 0;
 
@@ -1534,26 +1642,14 @@ int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw)
 		ccu = hw;
 		rk_mpp_hw_get(ccu);
 	} else if (hw->group_ops) {
-		/* An active job pins its exact coordinator even once offline. */
-		ccu = rk_mpp_hw_get_active_ccu_if(hw, NULL, 0);
-		if (!ccu)
-			ccu = rk_mpp_hw_get_ccu_for_core(hw->srv, hw);
+		ccu = rk_mpp_hard_ccu_get(hw);
 	}
 	if (!ccu)
 		return 0;
 
 	mutex_lock(&ccu->ccu_recovery_lock);
-	if (rk_mpp_hw_has_ccu_chain(ccu)) {
-		ret = rk_mpp_rkvdec2_force_stop_ccu(ccu);
-		if (!ret)
-			ret = rk_mpp_hw_abort_ccu_dependents(ccu, -ESHUTDOWN,
-							     RK_MPP_END_SHUTDOWN);
-		/* @hw is offline, so it is not among those dependents. */
-		if (!ret && ccu != hw)
-			ret = rk_mpp_hw_abort_active_recovery_locked(hw,
-								     -ESHUTDOWN,
-								     RK_MPP_END_SHUTDOWN);
-	}
+	if (rk_mpp_hw_has_ccu_chain(ccu))
+		ret = rk_mpp_hard_ccu_end_all(ccu, ccu == hw ? NULL : hw, &end);
 	mutex_unlock(&ccu->ccu_recovery_lock);
 	rk_mpp_hw_put(ccu);
 

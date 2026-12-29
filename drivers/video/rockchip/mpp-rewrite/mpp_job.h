@@ -109,8 +109,7 @@ static inline struct rk_mpp_hw *rk_mpp_job_hw(const struct rk_mpp_job *job)
 }
 
 int rk_mpp_job_alloc_result(struct rk_mpp_job *job);
-bool
-rk_mpp_transition_yields_to_fault(enum rk_mpp_end_reason reason);
+void rk_mpp_activation_init(struct rk_mpp_job *job);
 void rk_mpp_job_get(struct rk_mpp_job *job);
 void rk_mpp_job_put(struct rk_mpp_job *job);
 void rk_mpp_job_init(struct rk_mpp_job *job,
@@ -118,15 +117,17 @@ void rk_mpp_job_init(struct rk_mpp_job *job,
 bool rk_mpp_job_note_end_locked(struct rk_mpp_job *job,
 				enum rk_mpp_end_reason reason, int result);
 bool rk_mpp_job_result_fixed_locked(struct rk_mpp_job *job);
-bool rk_mpp_job_complete(struct rk_mpp_job *job, int result);
+struct rk_mpp_hw *rk_mpp_job_get_hw(struct rk_mpp_job *job);
+void rk_mpp_job_drop_hw(struct rk_mpp_job *job);
+void rk_mpp_job_complete(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
+			 int result);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 void rk_mpp_reg_result_release(struct rk_mpp_reg_result *result);
 bool rk_mpp_activation_note_reason(struct rk_mpp_activation *activation,
 				   enum rk_mpp_end_reason reason, int result);
-bool
-rk_mpp_activation_finalize_result(struct rk_mpp_job *job, int result,
-				  int *final_result);
+bool rk_mpp_job_fix_result(struct rk_mpp_job *job,
+			   enum rk_mpp_end_reason reason, int *result);
 #endif
 
 #endif /* __MPP_JOB_H__ */

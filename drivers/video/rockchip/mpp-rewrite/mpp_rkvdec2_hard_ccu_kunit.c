@@ -684,6 +684,10 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	struct rk_mpp_hw *core1;
 	struct rk_mpp_job *queued;
 	struct rk_mpp_job *active;
+	const struct rk_mpp_end end = {
+		.reason = RK_MPP_END_REMOVE,
+		.result = -ENODEV,
+	};
 	int ret;
 
 	srv = rk_mpp_kunit_alloc_service(test);
@@ -790,7 +794,7 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, queued->result, -EINPROGRESS);
 
 	mutex_lock(&ccu->ccu_recovery_lock);
-	ret = rk_mpp_hw_abort_ccu_dependents(ccu, -ENODEV, RK_MPP_END_REMOVE);
+	ret = rk_mpp_hw_abort_ccu_dependents(ccu, &end);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	mutex_unlock(&ccu->ccu_recovery_lock);
 	flush_work(&srv->sched_work);
@@ -831,7 +835,8 @@ static struct rk_mpp_job *
 rk_mpp_kunit_run_chain_job(struct kunit *test, struct rk_mpp_hw *hw,
 			   dma_addr_t desc_iova)
 {
-	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, NULL);
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session, hw);
 
 	job->rkvdec2.hard.started = true;
 	job->rkvdec2.hard.desc_iova = desc_iova;
@@ -1154,6 +1159,7 @@ static void rk_mpp_hard_ccu_resend_kunit(struct kunit *test)
 {
 	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_end end = { .reason = RK_MPP_END_TIMEOUT };
 	struct rk_mpp_kunit_lock_holder holder;
 	struct rk_mpp_hw *cores[2];
 	struct rk_mpp_hw *ccu;
@@ -1203,7 +1209,9 @@ static void rk_mpp_hard_ccu_resend_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, rk_mpp_rkvdec2_force_stop_ccu(ccu), 0);
 	schedule_work(&holder.work);
 	wait_for_completion(&holder.held);
-	rk_mpp_hard_ccu_finish_stop(ccu, cores[0], true, -ETIMEDOUT);
+	ccu->hard->peer_result = -ETIMEDOUT;
+	rk_mpp_rkvdec2_hard_ccu_group_ops.ended(ccu, cores[0], &end, 0);
+	KUNIT_EXPECT_EQ(test, ccu->hard->peer_result, 0);
 	mutex_unlock(&ccu->ccu_recovery_lock);
 	flush_work(&holder.work);
 	destroy_work_on_stack(&holder.work);

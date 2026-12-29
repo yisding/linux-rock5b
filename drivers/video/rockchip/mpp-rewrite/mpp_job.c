@@ -53,30 +53,13 @@ int rk_mpp_job_alloc_result(struct rk_mpp_job *job)
 	return 0;
 }
 
-bool
-rk_mpp_transition_yields_to_fault(enum rk_mpp_end_reason reason)
-{
-	return reason == RK_MPP_END_IRQ ||
-	       reason == RK_MPP_END_CCU_DONE ||
-	       reason == RK_MPP_END_TIMEOUT;
-}
-
-static bool
-rk_mpp_transition_reason_valid(enum rk_mpp_end_reason reason)
-{
-	return reason > RK_MPP_END_NONE &&
-	       reason < RK_MPP_END_COUNT;
-}
-
 /*
- * Result arbitration is independent of arrival order.  A proved DMA fault or
- * watchdog expiry outranks administrative cancellation; an observed backend
- * error outranks cancellation too, while a clean IRQ/CCU completion does not.
- * Equal classes fall back to the stable reason number so A+B and B+A choose
- * exactly the same result.
+ * When several things end a job, the one with the highest number wins, whatever
+ * came first.  A proved fault or an expired watchdog outranks a cancellation.  So
+ * does an error of the core, but not a clean completion.
  */
-static unsigned int
-rk_mpp_transition_priority(enum rk_mpp_end_reason reason, int result)
+static unsigned int rk_mpp_end_priority(enum rk_mpp_end_reason reason,
+					int result)
 {
 	switch (reason) {
 	case RK_MPP_END_IOMMU_FAULT:
@@ -84,7 +67,6 @@ rk_mpp_transition_priority(enum rk_mpp_end_reason reason, int result)
 	case RK_MPP_END_TIMEOUT:
 		return 800;
 	case RK_MPP_END_IRQ:
-	case RK_MPP_END_CCU_DONE:
 		return result ? 700 : 100;
 	case RK_MPP_END_CCU_DEPENDENT_ABORT:
 		return 650;
@@ -107,32 +89,31 @@ VISIBLE_IF_KUNIT bool
 rk_mpp_activation_note_reason(struct rk_mpp_activation *activation,
 			      enum rk_mpp_end_reason reason, int result)
 {
-	enum rk_mpp_end_reason winner =
-		activation->outcome_reason;
 	int previous = activation->outcome_result;
-	unsigned int old_priority;
-	unsigned int new_priority;
 
-	if (activation->outcome_finalized ||
-	    !rk_mpp_transition_reason_valid(reason))
+	if (activation->outcome_finalized || reason <= RK_MPP_END_NONE ||
+	    reason >= RK_MPP_END_COUNT)
 		return false;
 
 	/* The same reason again: an error replaces success or a lesser error. */
-	if (reason == winner) {
+	if (reason == activation->outcome_reason) {
 		if (!previous || (result && result < previous))
 			activation->outcome_result = result;
 		return true;
 	}
 
-	old_priority = rk_mpp_transition_priority(winner, previous);
-	new_priority = rk_mpp_transition_priority(reason, result);
-	if (new_priority > old_priority ||
-	    (new_priority == old_priority && reason > winner)) {
+	if (rk_mpp_end_priority(reason, result) >
+	    rk_mpp_end_priority(activation->outcome_reason, previous)) {
 		activation->outcome_reason = reason;
 		activation->outcome_result = result;
 	}
 
 	return true;
+}
+
+void rk_mpp_activation_init(struct rk_mpp_job *job)
+{
+	job->activation = &job->first_activation;
 }
 
 void rk_mpp_job_get(struct rk_mpp_job *job)
@@ -152,7 +133,7 @@ static void rk_mpp_job_release(struct rk_mpp_job *job)
 {
 	u32 i;
 
-	if (WARN_ON_ONCE(!rk_mpp_activation_storage_released(job->activation)))
+	if (WARN_ON_ONCE(rk_mpp_job_hw(job)))
 		return;
 	if (WARN_ON_ONCE(rk_mpp_job_is_referenced(job)))
 		return;
@@ -194,115 +175,101 @@ void rk_mpp_job_init(struct rk_mpp_job *job,
 	INIT_LIST_HEAD(&job->rkvdec2.hard.node);
 }
 
-static void rk_mpp_job_publish_outcome_locked(struct rk_mpp_job *job,
-					      int result)
+/* The core that @job was given to, or NULL.  The caller puts it. */
+struct rk_mpp_hw *rk_mpp_job_get_hw(struct rk_mpp_job *job)
 {
-	lockdep_assert_held(&job->session->lock);
+	struct rk_mpp_hw *hw;
 
-	job->result = result;
-	job->state = RK_MPP_JOB_DONE;
+	guard(mutex)(&job->session->lock);
+	hw = rk_mpp_job_hw(job);
+	rk_mpp_hw_get(hw);
+
+	return hw;
 }
 
-static void rk_mpp_job_publish_outcome(struct rk_mpp_job *job, int result)
+/* Give back the core that @job was given to.  It does not work on the job. */
+void rk_mpp_job_drop_hw(struct rk_mpp_job *job)
 {
-	struct rk_mpp_session *session = job->session;
+	struct rk_mpp_hw *hw;
 
-	mutex_lock(&session->lock);
-	rk_mpp_job_publish_outcome_locked(job, result);
-	mutex_unlock(&session->lock);
+	scoped_guard(mutex, &job->session->lock)
+		hw = xchg(&job->activation->selected_hw, NULL);
+	rk_mpp_hw_put(hw);
 }
 
+/* Note one more thing that ends @job.  Return: false if the result is fixed */
 bool rk_mpp_job_note_end_locked(struct rk_mpp_job *job,
 				enum rk_mpp_end_reason reason, int result)
 {
-	struct rk_mpp_activation *activation =
-		READ_ONCE(job->activation);
-
 	lockdep_assert_held(&job->session->lock);
-	if (!activation || activation->job != job)
-		return false;
 
-	return rk_mpp_activation_note_reason(activation, reason, result);
+	return rk_mpp_activation_note_reason(job->activation, reason, result);
 }
 
 /*
  * True once a completer has fixed this job's result.  DONE is published only
- * after that completer has drained the activation, so a job can be finalized
- * and not yet DONE.  It then has nothing left to cancel and accepts no
+ * after that completer has given back what the job held, so a job can be
+ * finalized and not yet DONE.  It then has nothing left to cancel and accepts no
  * further terminal reason.
  */
 bool rk_mpp_job_result_fixed_locked(struct rk_mpp_job *job)
 {
-	struct rk_mpp_activation *activation =
-		READ_ONCE(job->activation);
-
 	lockdep_assert_held(&job->session->lock);
 
-	return activation && activation->job == job &&
-	       activation->outcome_finalized;
+	return job->activation->outcome_finalized;
 }
 
-VISIBLE_IF_KUNIT bool
-rk_mpp_activation_finalize_result(struct rk_mpp_job *job, int result,
-				  int *final_result)
+/* Choose between @result and what was noted before, for good. */
+VISIBLE_IF_KUNIT bool rk_mpp_job_fix_result(struct rk_mpp_job *job,
+					    enum rk_mpp_end_reason reason,
+					    int *result)
 {
-	struct rk_mpp_activation *activation =
-		READ_ONCE(job->activation);
-	struct rk_mpp_session *session = job->session;
-	enum rk_mpp_end_reason reason;
-	bool finalized = false;
-
-	if (!activation || activation->job != job || !final_result)
+	guard(mutex)(&job->session->lock);
+	if (!rk_mpp_job_note_end_locked(job, reason, *result))
 		return false;
-	mutex_lock(&session->lock);
-	if (activation->outcome_finalized)
-		goto unlock;
-	reason = rk_mpp_transition_reason_valid(activation->transition_reason) ?
-		 activation->transition_reason : RK_MPP_END_START_FAILURE;
-	if (!rk_mpp_job_note_end_locked(job, reason, result))
-		goto unlock;
-	activation->outcome_finalized = true;
-	*final_result = activation->outcome_result;
-	finalized = true;
-unlock:
-	mutex_unlock(&session->lock);
+	job->activation->outcome_finalized = true;
+	*result = job->activation->outcome_result;
 
-	return finalized;
+	return true;
 }
 
-/*
- * The one way for a job to end: fix the result, give back what the backend holds
- * for the job and the core, and only then publish DONE.
+/**
+ * rk_mpp_job_complete - the one way for a job to be done
+ * @job: a job that no core works on; the caller is the only one to complete it
+ * @reason: what ended it
+ * @result: what userspace gets, unless something worse has been noted
+ *
+ * Fix the result, give back what the backend holds for the job and the core, and
+ * only then publish DONE.
  */
-bool rk_mpp_job_complete(struct rk_mpp_job *job, int result)
+void rk_mpp_job_complete(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
+			 int result)
 {
 	struct rk_mpp_session *session = job->session;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	u64 hw_elapsed_ns;
-	int final_result;
 
 	rk_mpp_job_note_hw_done(job);
 	hw_elapsed_ns = job->hw_elapsed_ns;
 	rk_mpp_job_record_hw_stats(job);
-	if (WARN_ON_ONCE(!rk_mpp_activation_finalize_result(job, result,
-							    &final_result)))
-		return false;
+	if (WARN_ON_ONCE(!rk_mpp_job_fix_result(job, reason, &result)))
+		return;
 	if (hw && hw->ops->release)
 		hw->ops->release(job);
 	/*
 	 * Record DONE while the job still has its core; without one, the event
 	 * could not name it.
 	 */
-	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_DONE, final_result, 0,
+	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_DONE, result, 0,
 				hw_elapsed_ns);
-	if (WARN_ON_ONCE(!rk_mpp_job_drop_hw(job)))
-		return false;
-	rk_mpp_job_publish_outcome(job, final_result);
+	rk_mpp_job_drop_hw(job);
+	scoped_guard(mutex, &session->lock) {
+		job->result = result;
+		job->state = RK_MPP_JOB_DONE;
+	}
 	atomic_inc(&session->srv->counters.completed_job_count);
-	if (final_result)
+	if (result)
 		atomic_inc(&session->srv->counters.failed_job_count);
 	rk_mpp_session_poll_notify(session);
 	schedule_work(&session->srv->sched_work);
-
-	return true;
 }
