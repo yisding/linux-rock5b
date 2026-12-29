@@ -1392,12 +1392,13 @@ static void rk_mpp_iommu_hard_ccu_fault_target_kunit(struct kunit *test)
 	source->regs[RK_MPP_RKVDEC_LINK_REGION] = (void __iomem *)link;
 	source->reg_size[RK_MPP_RKVDEC_LINK_REGION] = 2 * sizeof(*link);
 	link[RK_MPP_RKVDEC_LINK_CFG_ADDR_BASE / sizeof(*link)] = 0x12345678;
-	/* Nobody runs a chain, and the registers of @source must not be read. */
+	/* Nobody runs a chain.  Being powered is not enough: it may be in reset. */
+	source->io.count = 1;
 	descriptor = 0xa5a5a5a5;
 	target = source->group_ops->fault_owner(source, &fault_hws, &descriptor);
 	KUNIT_EXPECT_PTR_EQ(test, target, source);
 	KUNIT_EXPECT_EQ(test, descriptor, 0xa5a5a5a5U);
-	source->io.count = 1;
+	KUNIT_ASSERT_EQ(test, rk_mpp_hw_open_window(source, 0), 0);
 	target = source->group_ops->fault_owner(source, &fault_hws, &descriptor);
 	KUNIT_EXPECT_PTR_EQ(test, target, source);
 	KUNIT_EXPECT_EQ(test, descriptor, 0x12345678U);
@@ -1412,12 +1413,12 @@ static void rk_mpp_iommu_hard_ccu_fault_target_kunit(struct kunit *test)
 	link[RK_MPP_RKVDEC_LINK_CFG_ADDR_BASE / sizeof(*link)] = 0xdead;
 	target = source->group_ops->fault_owner(source, &fault_hws, &descriptor);
 	KUNIT_EXPECT_PTR_EQ(test, target, owner);
-	source->io.count = 0;
+	rk_mpp_hw_close_window(source);
 	target = source->group_ops->fault_owner(source, &fault_hws, &descriptor);
 	KUNIT_EXPECT_PTR_EQ(test, target, owner);
 
 	source_job = rk_mpp_kunit_run_chain_job(test, source, 0x1000);
-	source->io.count = 1;
+	KUNIT_ASSERT_EQ(test, rk_mpp_hw_open_window(source, 0), 0);
 	link[RK_MPP_RKVDEC_LINK_CFG_ADDR_BASE / sizeof(*link)] = 0x1000;
 	target = source->group_ops->fault_owner(source, &fault_hws, &descriptor);
 	KUNIT_EXPECT_PTR_EQ(test, target, source);

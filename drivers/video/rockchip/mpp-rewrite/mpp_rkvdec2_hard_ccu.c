@@ -1678,12 +1678,12 @@ static bool rk_mpp_rkvdec2_current_descriptor(struct rk_mpp_hw *hw,
 		return false;
 
 	/*
-	 * The IOMMU callback races completion and timeout power-off.  Reading a
-	 * gated RK3588 register file can stall the interconnect, and the clocks
-	 * cannot stop while io.lock is held.
+	 * The IOMMU callback races completion, reset and power-off, and nobody
+	 * disables the interrupt line of the IOMMU for them.  So it may read a
+	 * register only as every other interrupt handler does.
 	 */
 	raw_spin_lock_irqsave(&hw->io.lock, flags);
-	if (hw->io.count) {
+	if (hw->io.window_open) {
 		*descriptor = readl_relaxed(hw->regs[RK_MPP_RKVDEC_LINK_REGION] +
 					    RK_MPP_RKVDEC_LINK_CFG_ADDR_BASE);
 		valid = true;
