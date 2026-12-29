@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* KUnit tests for mpp_ioctl.c. */
 
+#include <linux/anon_inodes.h>
+
 #include "mpp.h"
+#include "mpp_drv.h"
 #include "mpp_fixtures_kunit.h"
 #include "mpp_ioctl.h"
 #include "mpp_run.h"
@@ -373,6 +376,64 @@ static void rk_mpp_poll_interrupt_result_kunit(struct kunit *test)
 			   rk_mpp_find_command(MPP_CMD_POLL_HW_FINISH)->restart_unsafe);
 }
 
+/* What a command does to the batch around it, and what it needs before that. */
+static void rk_mpp_command_effects_kunit(struct kunit *test)
+{
+	static const struct {
+		u32 cmd;
+		bool needs_client;
+		bool ends_job;
+		bool restart_unsafe;
+	} cmds[] = {
+		{ MPP_CMD_QUERY_HW_SUPPORT },
+		{ MPP_CMD_INIT_DRIVER_DATA, .needs_client = true },
+		{ MPP_CMD_INIT_TRANS_TABLE, .ends_job = true },
+		{ MPP_CMD_RESET_SESSION, .needs_client = true,
+		  .ends_job = true, .restart_unsafe = true },
+		{ MPP_CMD_SEND_CODEC_INFO, .needs_client = true,
+		  .ends_job = true },
+		{ MPP_CMD_SET_ERR_REF_HACK, .needs_client = true },
+	};
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_job *cur_job = (struct rk_mpp_job *)0x1;
+	struct rk_mpp_request req = { .size = sizeof(u64) };
+	u64 payload = 0;
+	u32 i;
+
+	req.data = rk_mpp_kunit_user_payload(test, &payload, sizeof(payload));
+	KUNIT_ASSERT_NOT_NULL(test, req.data);
+
+	for (i = 0; i < ARRAY_SIZE(cmds); i++) {
+		struct rk_mpp_session *session =
+			rk_mpp_kunit_alloc_session(test, srv);
+		struct rk_mpp_batch_state batch = {
+			.jobs = LIST_HEAD_INIT(batch.jobs),
+			.cur_job = cur_job,
+		};
+
+		req.cmd = cmds[i].cmd;
+		if (cmds[i].needs_client) {
+			KUNIT_EXPECT_EQ_MSG(test,
+					    rk_mpp_process_request(session, &req,
+								   &batch),
+					    -EINVAL, "%#x", req.cmd);
+			KUNIT_EXPECT_PTR_EQ(test, batch.cur_job, cur_job);
+			KUNIT_EXPECT_FALSE(test, batch.restart_unsafe);
+		}
+
+		session->client_type = RK_MPP_DEVICE_RKVDEC;
+		session->initialized = true;
+		KUNIT_EXPECT_EQ_MSG(test,
+				    rk_mpp_process_request(session, &req,
+							   &batch),
+				    0, "%#x", req.cmd);
+		KUNIT_EXPECT_EQ_MSG(test, !batch.cur_job, cmds[i].ends_job,
+				    "%#x", req.cmd);
+		KUNIT_EXPECT_EQ_MSG(test, batch.restart_unsafe,
+				    cmds[i].restart_unsafe, "%#x", req.cmd);
+	}
+}
+
 /*
  * A refused job must leave the rest of its batch alone: the completion another
  * session is waiting for is still collected, and the refusal is what the ioctl
@@ -475,6 +536,108 @@ static void rk_mpp_switch_session_status_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, out.ret, 77);
 	KUNIT_EXPECT_EQ(test, out.fd, U32_MAX);
 	KUNIT_EXPECT_EQ(test, out.flag, (__u64)MPP_BAT_MSG_DONE);
+}
+
+static void rk_mpp_kunit_close_fd(void *data)
+{
+	close_fd((unsigned long)data);
+}
+
+/* Open the device of @srv.  The file may be released after the test. */
+static int rk_mpp_kunit_open(struct kunit *test, struct rk_mpp_service *srv,
+			     struct file **file)
+{
+	int fd;
+
+	*file = anon_inode_getfile("kunit-mpp", &rk_mpp_fops, &srv->miscdev,
+				   O_RDWR);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, *file);
+	if (rk_mpp_open(file_inode(*file), *file)) {
+		(*file)->private_data = NULL;
+		fput(*file);
+		KUNIT_FAIL_AND_ABORT(test, "no session");
+	}
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		fput(*file);
+		KUNIT_FAIL_AND_ABORT(test, "no file descriptor");
+	}
+	fd_install(fd, *file);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, rk_mpp_kunit_close_fd,
+						  (void *)(unsigned long)fd), 0);
+
+	return fd;
+}
+
+/*
+ * MPP_CMD_SET_SESSION_FD sends the messages behind it to another open file.  The
+ * batch keeps that file open while it needs it, and no longer.
+ */
+static void rk_mpp_switch_session_files_kunit(struct kunit *test)
+{
+	struct {
+		struct rk_mpp_msg_v1 msgs[9];
+		struct mpp_bat_msg targets[4];
+		u16 table[5];
+	} user = {};
+	/* The odd messages switch: to a file, another, none, and the first. */
+	static const u8 target_of[] = { 0, 1, 2, 0 };
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_session *others[2];
+	struct dma_buf *dmabuf = NULL;
+	struct file *files[2];
+	void __user *umsgs;
+	uintptr_t base;
+	long users;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(files); i++) {
+		user.targets[i].fd = rk_mpp_kunit_open(test, srv, &files[i]);
+		others[i] = files[i]->private_data;
+	}
+	user.targets[2].fd = U32_MAX;
+	user.targets[3].fd = rk_mpp_kunit_dmabuf_fd(test, PAGE_SIZE, &dmabuf);
+	KUNIT_ASSERT_NOT_NULL(test, dmabuf);
+	users = file_count(dmabuf->file);
+
+	umsgs = rk_mpp_kunit_user_payload(test, &user, sizeof(user));
+	KUNIT_ASSERT_NOT_NULL(test, umsgs);
+	base = (uintptr_t)umsgs;
+	/* Message i sends a table of i / 2 + 1 registers, so it can be told. */
+	for (i = 0; i < ARRAY_SIZE(user.msgs); i++) {
+		struct rk_mpp_msg_v1 *msg = &user.msgs[i];
+
+		msg->flags = MPP_FLAGS_MULTI_MSG;
+		if (i % 2) {
+			msg->cmd = MPP_CMD_SET_SESSION_FD;
+			msg->size = sizeof(user.targets[0]);
+			msg->data_ptr = base + offsetof(typeof(user), targets) +
+					target_of[i / 2] * msg->size;
+		} else {
+			msg->cmd = MPP_CMD_INIT_TRANS_TABLE;
+			msg->size = (i / 2 + 1) * sizeof(user.table[0]);
+			msg->data_ptr = base + offsetof(typeof(user), table);
+		}
+	}
+	user.msgs[8].flags |= MPP_FLAGS_LAST_MSG;
+	KUNIT_ASSERT_EQ(test, copy_to_user(umsgs, &user, sizeof(user)), 0UL);
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_collect_msgs(session, umsgs), 0);
+	KUNIT_EXPECT_EQ(test, session->trans_count, 1U);
+	KUNIT_EXPECT_EQ(test, others[0]->trans_count, 5U);
+	KUNIT_EXPECT_EQ(test, others[1]->trans_count, 3U);
+	KUNIT_EXPECT_EQ(test, file_count(files[0]), 1);
+	KUNIT_EXPECT_EQ(test, file_count(files[1]), 1);
+
+	/* The second switch is to a file of another driver. */
+	user.msgs[3].data_ptr = base + offsetof(typeof(user), targets[3]);
+	KUNIT_ASSERT_EQ(test, copy_to_user(umsgs, &user, sizeof(user)), 0UL);
+	KUNIT_EXPECT_EQ(test, rk_mpp_collect_msgs(session, umsgs), -EINVAL);
+	KUNIT_EXPECT_EQ(test, others[0]->trans_count, 2U);
+	KUNIT_EXPECT_EQ(test, file_count(files[0]), 1);
+	KUNIT_EXPECT_EQ(test, file_count(dmabuf->file), users);
 }
 
 static void rk_mpp_batch_server_wait_detect_kunit(struct kunit *test)
@@ -603,6 +766,11 @@ static void rk_mpp_collect_msg_limit_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_collect_msgs(&session, user),
 			-EINVAL);
+
+	/* One less is the most there can be. */
+	layout->reqs[RK_MPP_MAX_BATCH_MSGS - 1].flags |= MPP_FLAGS_LAST_MSG;
+	KUNIT_ASSERT_EQ(test, copy_to_user(user, layout, sizeof(*layout)), 0UL);
+	KUNIT_EXPECT_EQ(test, rk_mpp_collect_msgs(&session, user), 0);
 }
 
 static void rk_mpp_batch_session_switch_split_kunit(struct kunit *test)
@@ -823,8 +991,10 @@ static struct kunit_case rk_mpp_ioctl_test_cases[] = {
 	KUNIT_CASE(rk_mpp_init_trans_table_kunit),
 	KUNIT_CASE(rk_mpp_poll_request_limit_kunit),
 	KUNIT_CASE(rk_mpp_poll_interrupt_result_kunit),
+	KUNIT_CASE(rk_mpp_command_effects_kunit),
 	KUNIT_CASE(rk_mpp_batch_refused_job_kunit),
 	KUNIT_CASE(rk_mpp_switch_session_status_kunit),
+	KUNIT_CASE(rk_mpp_switch_session_files_kunit),
 	KUNIT_CASE(rk_mpp_batch_server_wait_detect_kunit),
 	KUNIT_CASE(rk_mpp_batch_server_wait_collect_reject_kunit),
 	KUNIT_CASE(rk_mpp_collect_msg_limit_kunit),
