@@ -4,7 +4,8 @@
  *
  * hw->job_lock protects a queue.  Only rk_rga_sched_dispatch() takes a job from
  * the queue into the core's slot, under hw->run_lock.  It runs whenever that
- * could have become possible: after queueing, after a run, after resume.
+ * could have become possible: after queueing, after a run or its abort, after
+ * resume.
  *
  * It does not touch registers; that is behind rga_run.c.
  */

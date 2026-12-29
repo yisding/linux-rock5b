@@ -7,7 +7,8 @@
  * imports of the job, once, at submit, and refuses requests that name the same
  * memory in a way that two mappings would corrupt.
  *
- * Called with session->lock held, which protects the handles.
+ * Resolving needs session->lock, which protects the handles.  The rest only
+ * reads imports that the job already holds, and needs no lock.
  */
 
 #include "rga_drv.h"

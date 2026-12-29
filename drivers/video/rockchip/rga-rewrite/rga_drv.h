@@ -337,7 +337,8 @@ struct rk_rga_plan {
  * @ack_progress; only RGA3 has @finish_plan.
  *
  * hw->run_lock is held from @emit to @report_error, hw->job_lock from
- * @read_irq on.  The registers are live from @map_image on.
+ * @read_irq on.  The registers are live from @map_image on, and in
+ * @read_version.
  */
 struct rk_rga_engine {
 	const char *name;

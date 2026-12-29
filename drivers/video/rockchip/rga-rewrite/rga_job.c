@@ -4,7 +4,9 @@
  *
  * It is counted.  The session's list, the scheduler and every reference to one
  * of its runs hold it, and the last one frees all that it owns, sleeping.
- * session->job_lock protects the session's list and its closing flag.
+ * session->job_lock protects what a closing session has to see: its list, its
+ * closing flag, how many jobs are on their way to a core, and which jobs still
+ * wait for a fence.
  *
  * How a task gets a core is in rga_sched.c, what happens there in rga_run.c.
  */
