@@ -77,6 +77,9 @@ void rk_rga_kunit_img_10b_stride(struct rga_img_info_t *img);
 struct rga_req rk_rga_ffmpeg_bitblt_task(u32 src_format,
 					 u32 dst_format);
 struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test);
+void rk_rga_kunit_install(struct kunit *test, struct rk_rga_hw *hw,
+			  struct rk_rga_run *run);
+struct rk_rga_run *rk_rga_kunit_run(struct kunit *test, struct rk_rga_hw *hw);
 void rk_rga_kunit_use_handles(struct rga_req *task, u32 src, u32 dst);
 void rk_rga_kunit_add_imports(struct kunit *test,
 			      struct rk_rga_session *session,

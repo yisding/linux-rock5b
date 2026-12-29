@@ -375,6 +375,34 @@ struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test)
 	return hw;
 }
 
+/* Put @run into the slot of @hw, as dispatch does. */
+void rk_rga_kunit_install(struct kunit *test, struct rk_rga_hw *hw,
+			  struct rk_rga_run *run)
+{
+	bool installed;
+
+	mutex_lock(&hw->run_lock);
+	spin_lock_irq(&hw->job_lock);
+	installed = rk_rga_hw_install_active_locked(hw, run);
+	spin_unlock_irq(&hw->job_lock);
+	mutex_unlock(&hw->run_lock);
+	KUNIT_ASSERT_TRUE(test, installed);
+}
+
+/* The run of a new job without tasks, in the slot of @hw if there is one. */
+struct rk_rga_run *rk_rga_kunit_run(struct kunit *test, struct rk_rga_hw *hw)
+{
+	/* A job embeds work items, so it cannot live on the stack. */
+	struct rk_rga_job *job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	rk_rga_job_init(job);
+	if (hw)
+		rk_rga_kunit_install(test, hw, job->run);
+
+	return job->run;
+}
+
 /* Turn an address task into one that names two imported buffers. */
 void rk_rga_kunit_use_handles(struct rga_req *task, u32 src, u32 dst)
 {
