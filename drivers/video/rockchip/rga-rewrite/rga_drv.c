@@ -212,7 +212,7 @@ static int rk_rga_hw_identify(struct rk_rga_hw *hw)
 	u32 raw_version = 0;
 	int ret;
 
-	ret = rk_rga_hw_power_on_internal(hw, false);
+	ret = rk_rga_hw_power_on(hw);
 	if (!ret) {
 		ret = rk_rga_hw_read_version(hw, &raw_version);
 		rk_rga_hw_power_off(hw);

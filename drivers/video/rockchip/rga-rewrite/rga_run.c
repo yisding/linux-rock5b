@@ -279,6 +279,7 @@ static int rk_rga_run_prepare(struct rk_rga_hw *hw, struct rk_rga_run *run)
 	if (ret)
 		return ret;
 	run->powered = true;
+	atomic_inc(&hw->rga->stats.power_cycle_count);
 
 	ret = rk_rga_run_map(hw, run);
 	if (ret)

@@ -43,16 +43,9 @@ VISIBLE_IF_KUNIT int rk_rga_sched_queue_on_hw(struct rk_rga_job *job,
 
 static u32 rk_rga_hw_load(struct rk_rga_hw *hw)
 {
-	unsigned long flags;
-	u32 load;
+	guard(spinlock_irqsave)(&hw->job_lock);
 
-	spin_lock_irqsave(&hw->job_lock, flags);
-	load = hw->queued_jobs;
-	if (hw->active && load < U32_MAX)
-		load++;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-
-	return load;
+	return hw->queued_jobs + !!hw->active;
 }
 
 /*
@@ -63,8 +56,6 @@ static u32 rk_rga_hw_load(struct rk_rga_hw *hw)
 static bool rk_rga_hw_tie_better(const struct rk_rga_hw *best,
 				 const struct rk_rga_hw *hw, u32 rr_start)
 {
-	if (!best)
-		return true;
 	if (hw->engine != best->engine)
 		return best->engine->scattered;
 
@@ -77,26 +68,22 @@ rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start)
 {
 	struct rk_rga_hw *best = NULL;
 	struct rk_rga_hw *hw;
-	u32 best_load = U32_MAX;
+	u32 best_load = 0;
 
 	list_for_each_entry(hw, hw_list, node) {
 		u32 load;
 
-		if (!rk_rga_hw_accepting_jobs(hw) ||
-		    !(core_mask & hw->core_mask))
+		if (!(core_mask & hw->core_mask) ||
+		    !rk_rga_hw_accepting_jobs(hw))
 			continue;
 
 		load = rk_rga_hw_load(hw);
-		if (best) {
-			if (load > best_load)
-				continue;
-			if (load == best_load &&
-			    !rk_rga_hw_tie_better(best, hw, rr_start))
-				continue;
+		if (!best || load < best_load ||
+		    (load == best_load &&
+		     rk_rga_hw_tie_better(best, hw, rr_start))) {
+			best = hw;
+			best_load = load;
 		}
-
-		best = hw;
-		best_load = load;
 	}
 
 	return best;

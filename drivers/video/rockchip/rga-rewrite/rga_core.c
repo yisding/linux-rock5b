@@ -46,7 +46,7 @@ bool rk_rga_hw_unreferenced(struct rk_rga_hw *hw)
 	return idle;
 }
 
-int rk_rga_hw_power_on_internal(struct rk_rga_hw *hw, bool count_cycle)
+int rk_rga_hw_power_on(struct rk_rga_hw *hw)
 {
 	unsigned long flags;
 	int ret;
@@ -65,15 +65,7 @@ int rk_rga_hw_power_on_internal(struct rk_rga_hw *hw, bool count_cycle)
 	hw->regs_live_count++;
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
-	if (count_cycle)
-		atomic_inc(&hw->rga->stats.power_cycle_count);
-
 	return 0;
-}
-
-int rk_rga_hw_power_on(struct rk_rga_hw *hw)
-{
-	return rk_rga_hw_power_on_internal(hw, true);
 }
 
 void rk_rga_hw_power_off(struct rk_rga_hw *hw)

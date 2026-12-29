@@ -7,8 +7,14 @@
 #include "rga3_regs.h"
 
 #include <linux/iopoll.h>
+#include <linux/kthread.h>
 #include <linux/mman.h>
 #include <kunit/test.h>
+
+/* Linux 6.18 does not have it. */
+#ifndef kzalloc_obj
+#define kzalloc_obj(obj, flags)	kzalloc(sizeof(obj), flags)
+#endif
 
 struct rk_rga_kunit_sync_ioctl {
 	struct work_struct work;
@@ -41,6 +47,11 @@ static inline struct rk_rga_kunit_engine *
 rk_rga_kunit_engine_of(const struct rk_rga_hw *hw)
 {
 	return container_of(hw->engine, struct rk_rga_kunit_engine, ops);
+}
+
+static inline struct rk_rga_run *rk_rga_job_run(struct rk_rga_job *job)
+{
+	return &job->run;
 }
 
 /* A second thread, which does one thing in every round of a race. */

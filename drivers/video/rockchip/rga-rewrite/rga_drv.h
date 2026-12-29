@@ -7,7 +7,6 @@
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
-#include <linux/cache.h>
 #include <linux/clk.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
@@ -25,11 +24,9 @@
 #include <linux/interrupt.h>
 #include <linux/iova.h>
 #include <linux/jiffies.h>
-#include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/log2.h>
-#include <linux/math64.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -51,9 +48,6 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <soc/rockchip/rockchip_iommu.h>
-#ifndef kzalloc_obj
-#define kzalloc_obj(obj, flags)	kzalloc(sizeof(obj), flags)
-#endif
 
 #include "rga_uapi.h"
 #include "rga_debugfs.h"
@@ -64,10 +58,11 @@
 
 #define RK_RGA_RESET_TIMEOUT_US		1000
 #define RK_RGA_SCHED_PRIORITY_MAX	6
-#define RK_RGA_MMU_SRC0		BIT(8)
-#define RK_RGA_MMU_SRC1		BIT(9)
-#define RK_RGA_MMU_DST		BIT(10)
-#define RK_RGA_MMU_ELSE		BIT(11)
+/* In mmu_info.mmu_flag: this image is virtual memory. */
+#define RK_RGA_MMU_SRC0			BIT(8)
+#define RK_RGA_MMU_SRC1			BIT(9)
+#define RK_RGA_MMU_DST			BIT(10)
+#define RK_RGA_MMU_ELSE			BIT(11)
 
 /* The fences that a job waits for, one after the other. */
 struct rk_rga_acquire {
@@ -156,32 +151,34 @@ struct rk_rga_task {
 };
 
 struct rk_rga_job {
-	struct list_head node;
-	struct list_head session_node;
-	struct rk_rga_run run;		/* of the current task */
+	refcount_t refs;
 	struct rk_rga_session *session;
 	struct rk_rga_service *rga;
-	struct rk_rga_acquire acquire;
-	refcount_t refs;
+	struct list_head session_node;	/* in session->jobs */
+
+	/* What was asked for.  It does not change any more. */
 	struct rga_req *reqs;		/* one allocation for all tasks */
 	struct rk_rga_task *tasks;
+	u32 task_count;
 	struct rk_rga_import **imports;
+	u32 import_count;
+	__u32 sync_mode;
+
+	struct rk_rga_acquire acquire;
+
+	/* Of whoever has the job: a queue, a slot, or who took it out there. */
+	struct list_head node;		/* in hw->job_queue */
+	u8 priority;
+	u32 current_task;
+	struct rk_rga_run run;		/* of the current task */
+	u64 total_hw_elapsed_ns;
+
+	/* What came out of it. */
 	struct dma_fence *release_fence;
 	wait_queue_head_t wait;
-	u32 task_count;
-	u32 current_task;
-	u32 import_count;
-	u64 total_hw_elapsed_ns;
-	__u32 sync_mode;
-	u8 priority;
 	int result;
 	bool done;
 };
-
-static inline struct rk_rga_run *rk_rga_job_run(struct rk_rga_job *job)
-{
-	return &job->run;
-}
 
 static inline struct rk_rga_task *rk_rga_run_task(const struct rk_rga_run *run)
 {
@@ -238,37 +235,45 @@ struct rk_rga_hw {
 	bool recovery_failed;		/* dead, see rk_rga_hw_mark_dead() */
 };
 
+/* One open file. */
 struct rk_rga_session {
-	struct mutex lock;
-	spinlock_t job_lock;
-	wait_queue_head_t job_wait;
-	struct idr imports;
-	struct idr requests;
 	struct rk_rga_service *rga;
-	struct list_head service_node;
+	struct list_head service_node;	/* in rga->sessions */
+
+	struct mutex lock;		/* both tables */
+	struct idr imports;		/* by handle */
+	struct idr requests;		/* only the ids are of interest */
+
+	spinlock_t job_lock;		/* the rest, and how its jobs wait */
 	struct list_head jobs;
+	wait_queue_head_t job_wait;	/* woken when a job is complete */
 	bool closing;
 };
 
+/* One /dev/rga. */
 struct rk_rga_service {
 	struct miscdevice miscdev;
-	struct dentry *debugfs_root;
-	struct mutex hw_lock;
-	struct mutex session_lock;
+
+	struct mutex hw_lock;		/* the cores */
 	struct list_head hw_list;
+	u32 hw_count;
+	u32 core_select_seq;		/* where the next search begins */
+
+	struct mutex session_lock;
 	struct list_head sessions;
+
+	spinlock_t fence_lock;		/* of every release fence */
+	atomic_long_t pinned_userptr_pages;
+	bool route_b_force_remap;
+
+	struct dentry *debugfs_root;
+	raw_spinlock_t debug_lock;	/* the ring of events */
 	struct rk_rga_debug_event *debug_events;
-	raw_spinlock_t debug_lock; /* the debug_events ring */
 	u64 debug_event_next_seq;
 	u32 debug_event_head;
 	u32 debug_event_count;
 	u32 debug_trace_mask;
-	u32 hw_count;
-	u32 core_select_seq;
-	spinlock_t fence_lock;
-	atomic_long_t pinned_userptr_pages;
 	struct rk_rga_stats stats;
-	bool route_b_force_remap;
 };
 
 static inline u32 rk_rga_read(struct rk_rga_hw *hw, u32 offset)
@@ -368,7 +373,6 @@ static inline void rk_rga_cmd_write(u32 *cmd, u32 offset, u32 value)
 extern const struct file_operations rk_rga_fops;
 
 /* rga_job.c */
-void rk_rga_job_get(struct rk_rga_job *job);
 void rk_rga_job_put(struct rk_rga_job *job);
 struct rk_rga_job *
 rk_rga_job_create(struct rk_rga_session *session,
@@ -428,7 +432,6 @@ void rk_rga_hw_recover_work(struct work_struct *work);
 /* rga_core.c */
 void rk_rga_hw_put(struct rk_rga_hw *hw);
 bool rk_rga_hw_unreferenced(struct rk_rga_hw *hw);
-int rk_rga_hw_power_on_internal(struct rk_rga_hw *hw, bool count_cycle);
 int rk_rga_hw_power_on(struct rk_rga_hw *hw);
 void rk_rga_hw_power_off(struct rk_rga_hw *hw);
 int rk_rga_hw_reset_controls(struct rk_rga_hw *hw);

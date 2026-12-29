@@ -10,7 +10,6 @@
  */
 
 #include "rga_drv.h"
-#include <kunit/visibility.h>
 #include "rga3_regs.h"
 
 static void rk_rga3_read_irq(struct rk_rga_hw *hw, struct rk_rga_irq *irq)

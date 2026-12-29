@@ -6,6 +6,7 @@
  * one of who has to complete it.  That one goes along from the wait for fences
  * to a queue, into the slot of a core and to the next task's queue.  The last
  * reference frees all that the job owns, sleeping.
+ *
  * session->job_lock protects what a closing session has to see: its list, its
  * closing flag, and which jobs still wait for a fence.
  *
@@ -26,15 +27,8 @@ static void rk_rga_job_free(struct rk_rga_job *job)
 	kfree(job);
 }
 
-void rk_rga_job_get(struct rk_rga_job *job)
-{
-	refcount_inc(&job->refs);
-}
-
 void rk_rga_job_put(struct rk_rga_job *job)
 {
-	if (!job)
-		return;
 	if (refcount_dec_and_test(&job->refs))
 		rk_rga_job_free(job);
 }
@@ -53,7 +47,7 @@ VISIBLE_IF_KUNIT int rk_rga_session_track_job(struct rk_rga_session *session,
 	job->session = session;
 	job->rga = session->rga;
 	list_add_tail(&job->session_node, &session->jobs);
-	rk_rga_job_get(job);
+	refcount_inc(&job->refs);
 
 	return 0;
 }
