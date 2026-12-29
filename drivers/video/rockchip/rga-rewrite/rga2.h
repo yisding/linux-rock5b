@@ -59,6 +59,20 @@ struct rk_rga2_format {
 	bool uv_swap;
 };
 
+/**
+ * struct rk_rga2_axis - what one axis of the scaler has to do
+ * @mode: RK_RGA2_SCALE_*
+ * @factor: for the factor register
+ * @active: source pixels to fetch
+ * @bilinear: use the bilinear filter
+ */
+struct rk_rga2_axis {
+	u32 mode;
+	u32 factor;
+	u32 active;
+	bool bilinear;
+};
+
 /* RGA2 runs at most one of these per task. */
 enum rk_rga2_feature {
 	RK_RGA2_FEATURE_NONE,
@@ -79,6 +93,8 @@ struct rk_rga2_bitblt_profile {
 	struct rk_rga_img_layout pat_layout;
 	struct rk_rga_img_layout dst_layout;
 	struct rk_rga_transform transform;
+	struct rk_rga2_axis x;
+	struct rk_rga2_axis y;
 	enum rk_rga2_feature feature;
 };
 
@@ -128,16 +144,15 @@ int rk_rga2_validate_bitblt(const struct rga_req *task,
 			    struct rk_rga2_bitblt_profile *profile);
 void rk_rga2_emit_mmu(const struct rk_rga_plan *plan, u32 *cmd);
 int rk_rga2_validate_quantize(const struct rga_req *task);
-int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp);
-int rk_rga2_check_scale(const struct rga_req *task);
+int rk_rga2_plan_axis(u32 src, u32 dst, u8 interp, struct rk_rga2_axis *axis);
+int rk_rga2_plan_scaler(const struct rga_req *task,
+			struct rk_rga2_bitblt_profile *profile);
 void
 rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
 			     const struct rk_rga2_format *fmt,
 			     const struct rk_rga_transform *transform,
 			     u32 stride, u32 uv_stride,
 			     __u64 *y_addr, __u64 *u_addr, __u64 *v_addr);
-void rk_rga2_scale_factor(u32 src, u32 dst, u8 interp, u32 *mode,
-			  u32 *factor, bool *filter, u32 *active_src);
 u32 rk_rga2_pack_nn_quantize(__s16 r, __s16 g, __s16 b);
 u32 rk_rga2_alpha_bitmap_ctrl1(void);
 u32 rk_rga2_osd_alpha_ctrl1(void);

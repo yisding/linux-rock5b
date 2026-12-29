@@ -644,43 +644,115 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img,
 	return rk_rga_raster_layout(img, 4, layout);
 }
 
-/*
- * RGA2E's scaler covers 1/16x..16x per axis.  Mirror the BSP
- * rga_check_scale() policy gate so an out-of-range request drops the RGA2
- * bit from the eligible type mask instead of reaching rk_rga2_scale_factor().
- * The comparisons are strict so an exact 16x ratio stays accepted, matching
- * the BSP, except for a bilinear downscale: rk_rga2_scale_factor() refuses
- * one whose 4.12 step does not fit 16 bits, which is 16x and beyond, so the
- * gate refuses it too rather than letting the emitter fail the job later.
- */
-VISIBLE_IF_KUNIT int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp)
+/* A bilinear step has 4.12 bits, so there is none for 16x and beyond. */
+static int rk_rga2_plan_bilinear_down(u32 src, u32 dst,
+				      struct rk_rga2_axis *axis)
 {
-	if (src > dst && (src >> RK_RGA2_SCALE_SHIFT) > dst)
-		return -EOPNOTSUPP;
-	if (dst > src && (src << RK_RGA2_SCALE_SHIFT) < dst)
-		return -EOPNOTSUPP;
-	if (src > dst && dst && interp == RK_RGA2_INTERP_LINEAR &&
-	    div_u64((u64)src << RK_RGA2_BILINEAR_PREC, dst) > 0xffff)
+	const u32 pixel = 1 << RK_RGA2_BILINEAR_PREC;
+	u32 start = pixel / 2;
+	u32 step = src * pixel / dst;
+	u32 last;
+
+	if (step > U16_MAX)
 		return -EOPNOTSUPP;
 
+	/*
+	 * The last destination point must fall strictly between two source
+	 * pixels, and inside the source; land on one and the step is too big.
+	 */
+	for (;; step--) {
+		last = start + step * (dst - 1);
+		if (last < (src - 1) * pixel && last % pixel)
+			break;
+	}
+	axis->factor = step | (start << 16);
+	axis->active = DIV_ROUND_UP(last, pixel) + 1;
+
 	return 0;
+}
+
+/*
+ * One axis of the scaler.  A ratio that the engine cannot run has no value.
+ *
+ * RGA2E covers 1/16x..16x.  The limits are the vendor driver's, which round: an
+ * exact 16x passes, and downwards a little more.  Sizes have 16 bits, so nothing
+ * here overflows.
+ */
+VISIBLE_IF_KUNIT int rk_rga2_plan_axis(u32 src, u32 dst, u8 interp,
+				       struct rk_rga2_axis *axis)
+{
+	*axis = (struct rk_rga2_axis) { .active = src };
+	if (src == dst) {
+		axis->mode = RK_RGA2_SCALE_BYPASS;
+		return 0;
+	}
+
+	axis->bilinear = interp == RK_RGA2_INTERP_LINEAR;
+	if (src < dst) {
+		axis->mode = RK_RGA2_SCALE_UP;
+		axis->factor = ((src - 1) << 16) / (dst - 1) << 16;
+		return (src << RK_RGA2_SCALE_SHIFT) < dst ? -EOPNOTSUPP : 0;
+	}
+
+	axis->mode = RK_RGA2_SCALE_DOWN;
+	if ((src >> RK_RGA2_SCALE_SHIFT) > dst)
+		return -EOPNOTSUPP;
+	if (axis->bilinear)
+		return rk_rga2_plan_bilinear_down(src, dst, axis);
+	/* Averaging: the last step must not leave the source. */
+	axis->factor = min((dst << 16) / src + 1, (dst << 16) / (src - 1));
+
+	return 0;
+}
+
+/* 10-bit and 4:4:4 semiplanar images need the scaler in the path. */
+static bool rk_rga2_format_needs_tile(const struct rk_rga2_format *fmt)
+{
+	return (fmt->info->flags & RK_RGA_FMT_YUV10) ||
+	       (fmt->info->chroma && fmt->info->hsub == 1);
 }
 
 /*
  * The scaler runs before the turn, so it pairs the source window with the raw
  * wire destination window, which librga submits pre-swapped.
  */
-VISIBLE_IF_KUNIT int rk_rga2_check_scale(const struct rga_req *task)
+VISIBLE_IF_KUNIT int rk_rga2_plan_scaler(const struct rga_req *task,
+					 struct rk_rga2_bitblt_profile *profile)
 {
+	struct rk_rga2_axis *x = &profile->x;
+	struct rk_rga2_axis *y = &profile->y;
 	int ret;
 
-	ret = rk_rga2_check_scale_axis(task->src.act_w, task->dst.act_w,
-				       task->interp.horiz);
+	ret = rk_rga2_plan_axis(task->src.act_w, task->dst.act_w,
+				task->interp.horiz, x);
+	if (ret)
+		return ret;
+	ret = rk_rga2_plan_axis(task->src.act_h, task->dst.act_h,
+				task->interp.verti, y);
 	if (ret)
 		return ret;
 
-	return rk_rga2_check_scale_axis(task->src.act_h, task->dst.act_h,
-					task->interp.verti);
+	if (x->mode == RK_RGA2_SCALE_BYPASS &&
+	    y->mode == RK_RGA2_SCALE_BYPASS &&
+	    !profile->transform.turns && !profile->transform.mirror &&
+	    (rk_rga2_format_needs_tile(&profile->src_fmt) ||
+	     rk_rga2_format_needs_tile(&profile->dst_fmt))) {
+		x->mode = RK_RGA2_SCALE_FORCE_TILE;
+		y->mode = RK_RGA2_SCALE_FORCE_TILE;
+	}
+
+	/*
+	 * Upscaling, the bicubic filter keeps rows in a line buffer, and X is
+	 * scaled before that if it makes the line shorter.  Where the line is
+	 * too long the vendor driver takes the bilinear filter instead.  It has
+	 * no such rule for the average filter.
+	 */
+	if (y->mode == RK_RGA2_SCALE_UP &&
+	    task->interp.verti != RK_RGA2_INTERP_AVERAGE &&
+	    min(task->src.act_w, task->dst.act_w) >= RK_RGA2_VSP_BICUBIC_LIMIT)
+		y->bilinear = true;
+
+	return 0;
 }
 
 static bool rk_rga2_is_8888_alpha(const struct rk_rga2_format *fmt)
@@ -780,7 +852,7 @@ rk_rga2_validate_bitblt(const struct rga_req *task,
 				     &profile->dst_layout);
 	if (ret)
 		return ret;
-	ret = rk_rga2_check_scale(task);
+	ret = rk_rga2_plan_scaler(task, profile);
 	if (ret)
 		return ret;
 	if (uses_pat) {

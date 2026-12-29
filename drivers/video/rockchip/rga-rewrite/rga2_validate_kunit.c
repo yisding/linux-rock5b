@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
+#include <linux/prandom.h>
 
 /*
  * rk_rga2_validate_bitblt() runs exactly one validator, so a task that sets
@@ -210,54 +211,96 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 			-EOPNOTSUPP);
 }
 
-static void rk_rga2_bilinear_downscale_gate_kunit(struct kunit *test)
+static void rk_rga2_plan_axis_kunit(struct kunit *test)
 {
-	struct rga_req task = {
-		.src = { .act_w = 1280, .act_h = 64 },
-		.dst = { .act_w = 80, .act_h = 64 },
-		.interp = { .horiz = RK_RGA2_INTERP_LINEAR },
-	};
-	bool filter;
-	u32 active;
-	u32 factor;
-	u32 mode;
+	const u8 linear = RK_RGA2_INTERP_LINEAR;
+	struct rk_rga2_axis axis;
 
-	/* 16x bilinear: the emitter cannot program it, so the gate refuses. */
-	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale_axis(1280, 80,
-						       RK_RGA2_INTERP_LINEAR),
+	/* A bilinear step for 16x does not fit its field, one below it does. */
+	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(1280, 80, linear, &axis),
 			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale(&task), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(1279, 80, linear, &axis), 0);
 
-	/* Just under 16x, both accept it. */
-	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale_axis(1279, 80,
-						       RK_RGA2_INTERP_LINEAR),
-			0);
+	/* The other filters go to 16x, like the vendor driver. */
+	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(1280, 80, 0, &axis), 0);
+	KUNIT_EXPECT_EQ(test, axis.mode, RK_RGA2_SCALE_DOWN);
+	KUNIT_EXPECT_FALSE(test, axis.bilinear);
+	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(1360, 80, 0, &axis),
+			-EOPNOTSUPP);
 
-	/* The average filter keeps the BSP's exact-16x acceptance. */
-	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale_axis(1280, 80, 0), 0);
-	task.interp.horiz = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale(&task), 0);
-
-	/* The vertical axis uses its own filter. */
-	task.src.act_w = 80;
-	task.src.act_h = 1280;
-	task.dst.act_h = 80;
-	task.interp.verti = RK_RGA2_INTERP_LINEAR;
-	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale(&task), -EOPNOTSUPP);
-
-	/* A bilinear upscale is not affected. */
-	KUNIT_EXPECT_EQ(test, rk_rga2_check_scale_axis(80, 1280,
-						       RK_RGA2_INTERP_LINEAR),
-			0);
+	/* Upwards the filter makes no difference. */
+	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(80, 1280, linear, &axis), 0);
+	KUNIT_EXPECT_EQ(test, axis.mode, RK_RGA2_SCALE_UP);
+	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(80, 1281, linear, &axis),
+			-EOPNOTSUPP);
 
 	/*
 	 * At 2.5x the last point lands on a source pixel, so the step drops by
 	 * one more; the vendor driver programs 10239 here too.
 	 */
-	rk_rga2_scale_factor(1280, 512, RK_RGA2_INTERP_LINEAR, &mode, &factor,
-			     &filter, &active);
-	KUNIT_EXPECT_EQ(test, factor & 0xffff, 10239U);
-	KUNIT_EXPECT_EQ(test, active, 1279U);
+	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(1280, 512, linear, &axis), 0);
+	KUNIT_EXPECT_EQ(test, axis.factor & 0xffff, 10239U);
+	KUNIT_EXPECT_EQ(test, axis.active, 1279U);
+
+	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(1280, 1280, linear, &axis), 0);
+	KUNIT_EXPECT_EQ(test, axis.mode, RK_RGA2_SCALE_BYPASS);
+	KUNIT_EXPECT_EQ(test, axis.active, 1280U);
+	KUNIT_EXPECT_FALSE(test, axis.bilinear);
+}
+
+static void rk_rga2_plan_scaler_kunit(struct kunit *test)
+{
+	struct rk_rga2_bitblt_profile profile;
+	struct rga_req task = {
+		.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
+					1280, 64),
+		.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
+					80, 64),
+		.interp = { .horiz = RK_RGA2_INTERP_LINEAR },
+	};
+
+	/* Each axis goes by its own filter. */
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile),
+			-EOPNOTSUPP);
+	task.interp.horiz = RK_RGA2_INTERP_DEFAULT;
+	task.interp.verti = RK_RGA2_INTERP_LINEAR;
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
+	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
+				    80, 1280);
+	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
+				    80, 80);
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile),
+			-EOPNOTSUPP);
+
+	/* Upwards a line of 1996 pixels is too long for the bicubic filter... */
+	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
+				    1996, 64);
+	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
+				    1996, 128);
+	task.interp.verti = RK_RGA2_INTERP_BICUBIC;
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
+	KUNIT_EXPECT_TRUE(test, profile.y.bilinear);
+	/* ... unless scaling in X has made it shorter first. */
+	task.dst.act_w = 1995;
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
+	KUNIT_EXPECT_FALSE(test, profile.y.bilinear);
+	task.dst.act_w = 1996;
+	task.interp.verti = RK_RGA2_INTERP_AVERAGE;
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
+	KUNIT_EXPECT_FALSE(test, profile.y.bilinear);
+
+	/* 4:4:4 semiplanar needs the scaler even for a copy, not for a turn. */
+	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_YCBCR_444_SP,
+				    128, 128);
+	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
+				    128, 128);
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
+	KUNIT_EXPECT_EQ(test, profile.x.mode, RK_RGA2_SCALE_FORCE_TILE);
+	KUNIT_EXPECT_EQ(test, profile.y.mode, RK_RGA2_SCALE_FORCE_TILE);
+	task.rotate_mode = 1;
+	task.sina = 65536;
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
+	KUNIT_EXPECT_EQ(test, profile.x.mode, RK_RGA2_SCALE_BYPASS);
 }
 
 struct rk_rga2_format_case {
@@ -329,13 +372,253 @@ static void rk_rga2_format_table_kunit(struct kunit *test)
 	}
 }
 
+static int rk_rga2_old_check_scale_axis(u32 src, u32 dst, u8 interp)
+{
+	if (src > dst && (src >> RK_RGA2_SCALE_SHIFT) > dst)
+		return -EOPNOTSUPP;
+	if (dst > src && (src << RK_RGA2_SCALE_SHIFT) < dst)
+		return -EOPNOTSUPP;
+	if (src > dst && dst && interp == RK_RGA2_INTERP_LINEAR &&
+	    div_u64((u64)src << RK_RGA2_BILINEAR_PREC, dst) > 0xffff)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static void rk_rga2_old_scale_down_bilinear_protect(u32 src, u32 dst,
+						u32 *factor,
+						u32 *active_src)
+{
+	u32 offset = (1 << RK_RGA2_BILINEAR_PREC) >> 1;
+	u32 param = ((u64)src << RK_RGA2_BILINEAR_PREC) / dst;
+	u64 final_coor;
+	u64 final_limit = (u64)(src - 1) << RK_RGA2_BILINEAR_PREC;
+	u32 final_steps;
+
+	/*
+	 * The last destination point must fall strictly between two source
+	 * pixels, and inside the source; land on one and the step is too big.
+	 */
+	for (;;) {
+		final_coor = offset + (u64)param * (dst - 1);
+		if (final_coor < final_limit &&
+		    (final_coor & ((1 << RK_RGA2_BILINEAR_PREC) - 1)))
+			break;
+		param--;
+	}
+
+	final_steps = DIV_ROUND_UP_ULL(final_coor,
+				       1 << RK_RGA2_BILINEAR_PREC);
+	*factor = param | (offset << 16);
+	*active_src = final_steps + 1;
+}
+
+static u32 rk_rga2_old_scale_down_average_factor(u32 src, u32 dst)
+{
+	u32 param = div_u64((u64)dst << 16, src) + 1;
+
+	while (param && (u64)param * (src - 1) > (u64)dst << 16)
+		param--;
+
+	return param;
+}
+
+static void rk_rga2_old_scale_factor(u32 src, u32 dst, u8 interp, u32 *mode,
+				     u32 *factor, bool *filter, u32 *active_src)
+{
+	*filter = src != dst && interp == RK_RGA2_INTERP_LINEAR;
+	*active_src = src;
+	if (src == dst) {
+		*mode = RK_RGA2_SCALE_BYPASS;
+		*factor = 0;
+	} else if (src < dst) {
+		*mode = RK_RGA2_SCALE_UP;
+		*factor = ((src - 1) << 16) / (dst - 1) << 16;
+	} else {
+		*mode = RK_RGA2_SCALE_DOWN;
+		if (*filter)
+			rk_rga2_old_scale_down_bilinear_protect(src, dst, factor,
+							    active_src);
+		else
+			*factor = rk_rga2_old_scale_down_average_factor(src, dst);
+	}
+}
+
+/* 10-bit and 4:4:4 semiplanar images need the scaler in the path. */
+static bool rk_rga2_old_format_needs_force_tile(const struct rk_rga2_format *fmt)
+{
+	return (fmt->info->flags & RK_RGA_FMT_YUV10) ||
+	       (fmt->info->chroma && fmt->info->hsub == 1);
+}
+
+static bool rk_rga2_old_plan_needs_force_tile(const struct rga_req *task,
+				     const struct rk_rga2_bitblt_profile *profile,
+				     u32 dst_w, u32 dst_h)
+{
+	const struct rk_rga_transform *transform = &profile->transform;
+
+	if (task->src.act_w != dst_w || task->src.act_h != dst_h)
+		return false;
+	if (transform->turns || transform->mirror)
+		return false;
+
+	return rk_rga2_old_format_needs_force_tile(&profile->src_fmt) ||
+	       rk_rga2_old_format_needs_force_tile(&profile->dst_fmt);
+}
+
+/* Temporary: the gate and the computation that rk_rga2_plan_axis() replaces. */
+static void rk_rga2_old_axis_expect(struct kunit *test, u32 src, u32 dst,
+				    u8 interp, u32 *accepted)
+{
+	int ret = rk_rga2_old_check_scale_axis(src, dst, interp);
+	struct rk_rga2_axis new;
+	u32 factor = 0;
+	u32 active = 0;
+	u32 mode = 0;
+	bool filter;
+
+	KUNIT_ASSERT_EQ_MSG(test, rk_rga2_plan_axis(src, dst, interp, &new),
+			    ret, "%u to %u interp %u", src, dst, interp);
+	if (ret)
+		return;
+	(*accepted)++;
+	rk_rga2_old_scale_factor(src, dst, interp, &mode, &factor, &filter,
+				 &active);
+	KUNIT_ASSERT_TRUE_MSG(test,
+			      new.mode == mode && new.factor == factor &&
+			      new.active == active && new.bilinear == filter,
+			      "%u to %u interp %u", src, dst, interp);
+}
+
+static void rk_rga2_old_axis_kunit(struct kunit *test)
+{
+	struct rnd_state rnd;
+	u32 accepted = 0;
+	u32 pairs = 0;
+
+	for (u32 src = 1; src <= 512; src++) {
+		for (u32 dst = 1; dst <= 512; dst++) {
+			for (u8 i = 0; i < 4; i++, pairs++)
+				rk_rga2_old_axis_expect(test, src, dst, i,
+							&accepted);
+		}
+		cond_resched();
+	}
+	prandom_seed_state(&rnd, 72739);
+	for (u32 n = 0; n < 100000; n++, pairs++) {
+		u32 src = 1 + prandom_u32_state(&rnd) % 8192;
+		u32 dst = 1 + prandom_u32_state(&rnd) % 8192;
+
+		rk_rga2_old_axis_expect(test, src, dst, n % 4, &accepted);
+	}
+	kunit_info(test, "%u of %u axes accepted\n", accepted, pairs);
+}
+
+/* Temporary: the rules that rk_rga2_plan_scaler() took from the emitter. */
+static void rk_rga2_old_scaler_kunit(struct kunit *test)
+{
+	static const u16 sizes[] = {
+		64, 720, 1994, 1996, 1998, 2160, 3840, 4096,
+	};
+	static const u32 formats[] = {
+		RK_RGA_FORMAT_RGBA_8888, RK_RGA_FORMAT_YCBCR_420_SP,
+		RK_RGA_FORMAT_YCBCR_444_SP, RK_RGA_FORMAT_YCBCR_420_SP_10B,
+	};
+	static const s32 angles[][2] = {
+		{ 0, 65536 }, { 65536, 0 }, { 0, -65536 }, { -65536, 0 },
+	};
+	const u32 n = ARRAY_SIZE(sizes);
+	u32 forced = 0;
+	u32 clamped = 0;
+	u32 plans = 0;
+
+	for (u32 i = 0; i < n * n * n * n * 256; i++) {
+		struct rk_rga2_bitblt_profile p = { };
+		struct rga_req task = {
+			.rotate_mode = 1 | ((i >> 10 & 1) << 5),
+			.sina = angles[i & 3][0],
+			.cosa = angles[i & 3][1],
+			.src.format = formats[i >> 2 & 3],
+			.dst.format = formats[i >> 4 & 3],
+			.interp.horiz = i >> 6 & 3,
+			.interp.verti = i >> 8 & 3,
+			.src.act_w = sizes[i / 2048 % n],
+			.src.act_h = sizes[i / 2048 / n % n],
+			.dst.act_w = sizes[(i / 7) % n],
+			.dst.act_h = sizes[(i / 11) % n],
+		};
+		u32 h_mode, v_mode, x_factor, y_factor, active_w, active_h;
+		struct rga_req canvas = task;
+		bool h_filter, v_filter;
+		u32 dst_w, dst_h;
+		int ret;
+
+		if (!(i & 0xffff))
+			cond_resched();
+		canvas.dst = rk_rga_canvas_dst(&task);
+		if (rk_rga2_find_format(task.src.format, false, &p.src_fmt) ||
+		    rk_rga2_find_format(task.dst.format, true, &p.dst_fmt))
+			continue;
+		KUNIT_ASSERT_EQ(test,
+				rk_rga_decode_transform(&task, RK_RGA_MIRROR_ONCE,
+							&p.transform), 0);
+		dst_w = p.transform.rot_90 ? canvas.dst.act_h : canvas.dst.act_w;
+		dst_h = p.transform.rot_90 ? canvas.dst.act_w : canvas.dst.act_h;
+
+		ret = rk_rga2_old_check_scale_axis(task.src.act_w, task.dst.act_w,
+						   task.interp.horiz) ?:
+		      rk_rga2_old_check_scale_axis(task.src.act_h, task.dst.act_h,
+						   task.interp.verti);
+		KUNIT_ASSERT_EQ(test, rk_rga2_plan_scaler(&task, &p), ret);
+		if (ret)
+			continue;
+		rk_rga2_old_scale_factor(task.src.act_w, dst_w, task.interp.horiz,
+					 &h_mode, &x_factor, &h_filter, &active_w);
+		rk_rga2_old_scale_factor(task.src.act_h, dst_h, task.interp.verti,
+					 &v_mode, &y_factor, &v_filter, &active_h);
+		if (rk_rga2_old_plan_needs_force_tile(&canvas, &p, dst_w, dst_h)) {
+			h_mode = RK_RGA2_SCALE_FORCE_TILE;
+			v_mode = RK_RGA2_SCALE_FORCE_TILE;
+			x_factor = 0;
+			y_factor = 0;
+			h_filter = false;
+			v_filter = false;
+			active_w = task.src.act_w;
+			active_h = task.src.act_h;
+			forced++;
+		}
+		if (v_mode == RK_RGA2_SCALE_UP && !v_filter &&
+		    task.interp.verti != RK_RGA2_INTERP_AVERAGE &&
+		    !((h_mode == RK_RGA2_SCALE_DOWN &&
+		       dst_w < RK_RGA2_VSP_BICUBIC_LIMIT) ||
+		      task.src.act_w < RK_RGA2_VSP_BICUBIC_LIMIT)) {
+			v_filter = true;
+			clamped++;
+		}
+		KUNIT_ASSERT_TRUE_MSG(test,
+				      p.x.mode == h_mode && p.y.mode == v_mode &&
+				      p.x.factor == x_factor &&
+				      p.y.factor == y_factor &&
+				      p.x.active == active_w &&
+				      p.y.active == active_h &&
+				      p.x.bilinear == h_filter &&
+				      p.y.bilinear == v_filter, "plan %u", i);
+		plans++;
+	}
+	kunit_info(test, "%u plans equal, %u tiled, %u clamped\n", plans,
+		   forced, clamped);
+}
+
 static struct kunit_case rk_rga_rga2_validate_test_cases[] = {
+	KUNIT_CASE(rk_rga2_old_axis_kunit),
+	KUNIT_CASE(rk_rga2_old_scaler_kunit),
 	KUNIT_CASE(rk_rga2_format_table_kunit),
 	KUNIT_CASE(rk_rga2_validator_chain_exclusions_kunit),
 	KUNIT_CASE(rk_rga2_img_base_align_kunit),
 	KUNIT_CASE(rk_rga2_compact_10bit_profile_kunit),
 	KUNIT_CASE(rk_rga2_565_dither_feature_flags_kunit),
-	KUNIT_CASE(rk_rga2_bilinear_downscale_gate_kunit),
+	KUNIT_CASE(rk_rga2_plan_axis_kunit),
+	KUNIT_CASE(rk_rga2_plan_scaler_kunit),
 	{ }
 };
 

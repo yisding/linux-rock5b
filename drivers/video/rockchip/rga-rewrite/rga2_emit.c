@@ -70,87 +70,6 @@ rk_rga2_select_dst_addresses(const struct rga_img_info_t *dst,
 	*v_addr += uv;
 }
 
-static void rk_rga2_scale_down_bilinear_protect(u32 src, u32 dst,
-						u32 *factor,
-						u32 *active_src)
-{
-	u32 offset = (1 << RK_RGA2_BILINEAR_PREC) >> 1;
-	u32 param = ((u64)src << RK_RGA2_BILINEAR_PREC) / dst;
-	u64 final_coor;
-	u64 final_limit = (u64)(src - 1) << RK_RGA2_BILINEAR_PREC;
-	u32 final_steps;
-
-	/*
-	 * The last destination point must fall strictly between two source
-	 * pixels, and inside the source; land on one and the step is too big.
-	 */
-	for (;;) {
-		final_coor = offset + (u64)param * (dst - 1);
-		if (final_coor < final_limit &&
-		    (final_coor & ((1 << RK_RGA2_BILINEAR_PREC) - 1)))
-			break;
-		param--;
-	}
-
-	final_steps = DIV_ROUND_UP_ULL(final_coor,
-				       1 << RK_RGA2_BILINEAR_PREC);
-	*factor = param | (offset << 16);
-	*active_src = final_steps + 1;
-}
-
-static u32 rk_rga2_scale_down_average_factor(u32 src, u32 dst)
-{
-	u32 param = div_u64((u64)dst << 16, src) + 1;
-
-	while (param && (u64)param * (src - 1) > (u64)dst << 16)
-		param--;
-
-	return param;
-}
-
-VISIBLE_IF_KUNIT void rk_rga2_scale_factor(u32 src, u32 dst, u8 interp, u32 *mode,
-					   u32 *factor, bool *filter, u32 *active_src)
-{
-	*filter = src != dst && interp == RK_RGA2_INTERP_LINEAR;
-	*active_src = src;
-	if (src == dst) {
-		*mode = RK_RGA2_SCALE_BYPASS;
-		*factor = 0;
-	} else if (src < dst) {
-		*mode = RK_RGA2_SCALE_UP;
-		*factor = ((src - 1) << 16) / (dst - 1) << 16;
-	} else {
-		*mode = RK_RGA2_SCALE_DOWN;
-		if (*filter)
-			rk_rga2_scale_down_bilinear_protect(src, dst, factor,
-							    active_src);
-		else
-			*factor = rk_rga2_scale_down_average_factor(src, dst);
-	}
-}
-
-/* 10-bit and 4:4:4 semiplanar images need the scaler in the path. */
-static bool rk_rga2_format_needs_force_tile(const struct rk_rga2_format *fmt)
-{
-	return (fmt->info->flags & RK_RGA_FMT_YUV10) ||
-	       (fmt->info->chroma && fmt->info->hsub == 1);
-}
-
-static bool rk_rga2_plan_needs_force_tile(const struct rga_req *task,
-				     const struct rk_rga2_bitblt_profile *profile,
-				     u32 dst_w, u32 dst_h)
-{
-	const struct rk_rga_transform *transform = &profile->transform;
-
-	if (task->src.act_w != dst_w || task->src.act_h != dst_h)
-		return false;
-	if (transform->turns || transform->mirror)
-		return false;
-
-	return rk_rga2_format_needs_force_tile(&profile->src_fmt) ||
-	       rk_rga2_format_needs_force_tile(&profile->dst_fmt);
-}
-
 static void rk_rga2_emit_src(u32 *cmd, const struct rga_req *task,
 			     const struct rk_rga2_bitblt_profile *profile)
 {
@@ -158,56 +77,17 @@ static void rk_rga2_emit_src(u32 *cmd, const struct rga_req *task,
 	const struct rk_rga_img_layout *layout = &profile->src_layout;
 	const struct rk_rga_transform *transform = &profile->transform;
 	bool color_key = profile->feature == RK_RGA2_FEATURE_COLOR_KEY;
+	const struct rk_rga2_axis *x = &profile->x;
+	const struct rk_rga2_axis *y = &profile->y;
 	u32 y_offset;
 	u32 uv_offset;
-	/* The scaler runs before the turn. */
-	u32 dst_w = transform->rot_90 ? task->dst.act_h : task->dst.act_w;
-	u32 dst_h = transform->rot_90 ? task->dst.act_w : task->dst.act_h;
-	u32 h_mode;
-	u32 v_mode;
-	u32 x_factor;
-	u32 y_factor;
 	u32 src_info;
 	__u64 y_addr;
 	u32 u_addr = 0;
 	u32 v_addr = 0;
-	bool h_filter;
-	bool v_filter;
-	u32 active_w;
-	u32 active_h;
 
 	rk_rga2_image_offsets(&task->src, src_fmt, layout, &y_offset,
 			      &uv_offset);
-	rk_rga2_scale_factor(task->src.act_w, dst_w, task->interp.horiz,
-			     &h_mode, &x_factor, &h_filter, &active_w);
-	rk_rga2_scale_factor(task->src.act_h, dst_h, task->interp.verti,
-			     &v_mode, &y_factor, &v_filter, &active_h);
-	if (rk_rga2_plan_needs_force_tile(task, profile, dst_w, dst_h)) {
-		h_mode = RK_RGA2_SCALE_FORCE_TILE;
-		v_mode = RK_RGA2_SCALE_FORCE_TILE;
-		x_factor = 0;
-		y_factor = 0;
-		h_filter = false;
-		v_filter = false;
-		active_w = task->src.act_w;
-		active_h = task->src.act_h;
-	}
-
-	/*
-	 * The RGA2 vertical scale-up bicubic filter runs out of a fixed line
-	 * buffer.  The BSP forces bilinear once the line feeding it reaches
-	 * RK_RGA2_VSP_BICUBIC_LIMIT pixels (rga2_reg_info.c) rather than
-	 * programming a mode the scaler cannot execute.  RK_RGA2_INTERP_AVERAGE
-	 * is excluded because the BSP switch has no case for it and leaves the
-	 * selection unclamped.  Force-tile never yields SCALE_UP, so this
-	 * cannot undo the block above.
-	 */
-	if (v_mode == RK_RGA2_SCALE_UP && !v_filter &&
-	    task->interp.verti != RK_RGA2_INTERP_AVERAGE &&
-	    !((h_mode == RK_RGA2_SCALE_DOWN &&
-	       dst_w < RK_RGA2_VSP_BICUBIC_LIMIT) ||
-	      task->src.act_w < RK_RGA2_VSP_BICUBIC_LIMIT))
-		v_filter = true;
 
 	src_info = FIELD_PREP(RK_RGA2_SRC_RB_SWAP, src_fmt->rb_swap) |
 		   FIELD_PREP(RK_RGA2_SRC_ALPHA_SWAP, src_fmt->alpha_swap) |
@@ -217,20 +97,14 @@ static void rk_rga2_emit_src(u32 *cmd, const struct rga_req *task,
 			      transform->turns) |
 		   FIELD_PREP(RK_RGA2_SRC_MIR_MODE,
 			      transform->mirror) |
-		   FIELD_PREP(RK_RGA2_SRC_HSCL_MODE, h_mode) |
-		   FIELD_PREP(RK_RGA2_SRC_VSCL_MODE, v_mode);
-	if (h_filter) {
-		if (h_mode == RK_RGA2_SCALE_UP)
-			src_info |= RK_RGA2_SRC_HSP_MODE_SEL;
-		else if (h_mode == RK_RGA2_SCALE_DOWN)
-			src_info |= RK_RGA2_SRC_HSD_MODE_SEL;
-	}
-	if (v_filter) {
-		if (v_mode == RK_RGA2_SCALE_UP)
-			src_info |= RK_RGA2_SRC_VSP_MODE_SEL;
-		else if (v_mode == RK_RGA2_SCALE_DOWN)
-			src_info |= RK_RGA2_SRC_VSD_MODE_SEL;
-	}
+		   FIELD_PREP(RK_RGA2_SRC_HSCL_MODE, x->mode) |
+		   FIELD_PREP(RK_RGA2_SRC_VSCL_MODE, y->mode);
+	if (x->bilinear)
+		src_info |= x->mode == RK_RGA2_SCALE_UP ?
+			    RK_RGA2_SRC_HSP_MODE_SEL : RK_RGA2_SRC_HSD_MODE_SEL;
+	if (y->bilinear)
+		src_info |= y->mode == RK_RGA2_SCALE_UP ?
+			    RK_RGA2_SRC_VSP_MODE_SEL : RK_RGA2_SRC_VSD_MODE_SEL;
 	if (src_fmt->info->flags & RK_RGA_FMT_YUV10)
 		src_info |= RK_RGA2_SRC_YUV10_EN |
 			    RK_RGA2_SRC_YUV10_ROUND_EN;
@@ -259,9 +133,9 @@ static void rk_rga2_emit_src(u32 *cmd, const struct rga_req *task,
 	rk_rga_cmd_write(cmd, RK_RGA2_SRC_VIR_INFO_OFFSET,
 			 layout->yrgb_stride >> 2);
 	rk_rga_cmd_write(cmd, RK_RGA2_SRC_ACT_INFO_OFFSET,
-			 (active_w - 1) | ((active_h - 1) << 16));
-	rk_rga_cmd_write(cmd, RK_RGA2_SRC_X_FACTOR_OFFSET, x_factor);
-	rk_rga_cmd_write(cmd, RK_RGA2_SRC_Y_FACTOR_OFFSET, y_factor);
+			 (x->active - 1) | ((y->active - 1) << 16));
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_X_FACTOR_OFFSET, x->factor);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_Y_FACTOR_OFFSET, y->factor);
 	rk_rga_cmd_write(cmd, RK_RGA2_SRC_BG_COLOR_OFFSET, 0);
 	rk_rga_cmd_write(cmd, RK_RGA2_SRC_FG_COLOR_OFFSET, 0);
 	rk_rga_cmd_write(cmd, RK_RGA2_SRC_TR_COLOR0_OFFSET,
