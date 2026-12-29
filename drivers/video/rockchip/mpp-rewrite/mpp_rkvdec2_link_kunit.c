@@ -125,12 +125,12 @@ static void rk_mpp_rkvdec2_fill_link_table_kunit(struct kunit *test)
 			rk_mpp_rkvdec2_read_link_table(job, info, table), 0);
 	/* The word that says how the frame ended comes along. */
 	KUNIT_EXPECT_EQ(test, info->irq_status_word, (u16)180);
-	KUNIT_EXPECT_EQ(test, readback[RK_MPP_RKVDEC_INT_STA_WORD],
+	KUNIT_EXPECT_EQ(test, readback[RK_MPP_RKVDEC_INT_STA_BASE / sizeof(u32)],
 			0x11111111U);
 	KUNIT_EXPECT_EQ(test, readback[258], 0xbb000000U);
 	KUNIT_EXPECT_EQ(test, readback[285], 0xbb00001bU);
-	KUNIT_EXPECT_EQ(test, regs[RK_MPP_RKVDEC_INT_STA_WORD],
-			0xa5000000U | RK_MPP_RKVDEC_INT_STA_WORD);
+	KUNIT_EXPECT_EQ(test, regs[RK_MPP_RKVDEC_INT_STA_BASE / sizeof(u32)],
+			0xa5000000U | RK_MPP_RKVDEC_INT_STA_BASE / sizeof(u32));
 
 	image->reg_words = 285;
 	job->reg_result.regions[0].reg_words = 285;

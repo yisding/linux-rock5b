@@ -4,7 +4,6 @@
 
 #include "mpp.h"
 
-#define RK_MPP_MAX_REG_IMAGE_BYTES	RK_MPP_MAX_JOB_PAYLOAD
 
 /* A block of registers: its place in the offsets that userspace uses, its size. */
 struct rk_mpp_reg_region_desc {
@@ -173,9 +172,8 @@ int rk_mpp_job_translate_reg_image(struct rk_mpp_job *job);
 int rk_mpp_job_materialize_request(struct rk_mpp_job *job,
 				   const struct rk_mpp_request *req,
 				   const void *payload);
-int rk_mpp_reg_image_word(const struct rk_mpp_job *job,
-			  const struct rk_mpp_reg_image *image,
-			  u32 index, const u32 **word);
+int rk_mpp_job_reg_image_word(const struct rk_mpp_job *job, u32 index,
+			      const u32 **word);
 struct rk_mpp_reg_binding *
 rk_mpp_job_find_reg_binding(struct rk_mpp_job *job, u32 index);
 

@@ -189,19 +189,10 @@ static int rk_mpp_rkvenc2_program_watchdog(struct rk_mpp_hw *hw)
 
 static int rk_mpp_rkvenc2_validate(struct rk_mpp_job *job)
 {
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
-	int ret;
-
-	if (!rk_mpp_hw_find_clk(hw, "clk_core"))
+	if (!rk_mpp_hw_find_clk(rk_mpp_job_hw(job), "clk_core"))
 		return -ENODEV;
 
-	ret = rk_mpp_job_validate_readbacks(job, image, hw);
-	if (ret)
-		return ret;
-
-	return rk_mpp_job_validate_write_regs(job, image,
-					      RK_MPP_RKVENC_START_BASE);
+	return rk_mpp_job_validate_regs(job, RK_MPP_RKVENC_START_BASE);
 }
 
 /*
@@ -252,8 +243,7 @@ static int rk_mpp_rkvenc2_pair_and_start(struct rk_mpp_hw *hw,
 
 	ret = rk_mpp_rkvenc2_dchs_patch(job);
 	if (!ret)
-		ret = rk_mpp_job_write_regs(job, &job->reg_image,
-					    RK_MPP_RKVENC_START_BASE,
+		ret = rk_mpp_job_write_regs(job, RK_MPP_RKVENC_START_BASE,
 					    &start_value);
 	if (!ret)
 		ret = rk_mpp_rkvenc2_program_watchdog(hw);

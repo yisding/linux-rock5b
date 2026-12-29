@@ -684,7 +684,7 @@ static void rk_mpp_batch_server_wait_detect_kunit(struct kunit *test)
 							     &layout.reqs[0]));
 
 	layout.reqs[0].data_ptr = base +
-		(RK_MPP_MAX_BATCH_WAIT_MSGS + 2) * sizeof(struct rk_mpp_msg_v1);
+		(RK_MPP_MAX_BATCH_MSGS + 2) * sizeof(struct rk_mpp_msg_v1);
 	uncopied = copy_to_user(user, &layout, sizeof(layout));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_FALSE(test,

@@ -547,8 +547,7 @@ static int rk_mpp_rkvdec2_program_and_start(struct rk_mpp_hw *hw,
 	 */
 	if (job->rkvdec2.ccu)
 		rk_mpp_iommu_flush(hw);
-	ret = rk_mpp_job_write_regs(job, &job->reg_image,
-				    RK_MPP_RKVDEC_START_BASE, &start_value);
+	ret = rk_mpp_job_write_regs(job, RK_MPP_RKVDEC_START_BASE, &start_value);
 	if (ret)
 		return ret;
 
@@ -632,16 +631,7 @@ static int rk_mpp_rkvdec2_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 
 int rk_mpp_rkvdec2_validate(struct rk_mpp_job *job)
 {
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
-	int ret;
-
-	ret = rk_mpp_job_validate_readbacks(job, image, hw);
-	if (ret)
-		return ret;
-
-	return rk_mpp_job_validate_write_regs(job, image,
-					      RK_MPP_RKVDEC_START_BASE);
+	return rk_mpp_job_validate_regs(job, RK_MPP_RKVDEC_START_BASE);
 }
 
 irqreturn_t rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw)

@@ -21,7 +21,7 @@ static void rk_mpp_kunit_set_write(struct kunit *test, struct rk_mpp_job *job,
 				   u32 i, u32 offset)
 {
 	struct rk_mpp_span *span = &job->reg_image.writes[i];
-	struct rk_mpp_request *req = &job->reqs[i].req;
+	struct rk_mpp_request *req = &job->reqs[i];
 
 	req->cmd = MPP_CMD_SET_REG_WRITE;
 	req->offset = offset;
@@ -83,8 +83,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	rk_mpp_kunit_set_write(test, job, 0, RK_MPP_RKVDEC_START_BASE);
 
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_job_write_regs(job, image,
-					      RK_MPP_RKVDEC_START_BASE,
+			rk_mpp_job_write_regs(job, RK_MPP_RKVDEC_START_BASE,
 					      &start_value), 0);
 	KUNIT_EXPECT_EQ(test, start_value, (u32)RK_MPP_RKVDEC_START_EN);
 	KUNIT_EXPECT_EQ(test,
@@ -117,8 +116,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	rk_mpp_kunit_set_write(test, job, 1, 164 * sizeof(u32));
 
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_job_write_regs(job, image,
-					      RK_MPP_RKVDEC_START_BASE,
+			rk_mpp_job_write_regs(job, RK_MPP_RKVDEC_START_BASE,
 					      &start_value), 0);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_kunit_hw_word(hw, 0, RK_MPP_RKVDEC_REG_FMT),
@@ -148,8 +146,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	job->rkvenc2.dchs_override_valid = true;
 
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_job_write_regs(job, image,
-					      RK_MPP_RKVENC_START_BASE,
+			rk_mpp_job_write_regs(job, RK_MPP_RKVENC_START_BASE,
 					      &start_value), 0);
 	KUNIT_EXPECT_EQ(test, start_value, 0x101U);
 	KUNIT_EXPECT_EQ(test,
@@ -199,7 +196,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	cache_image[8] = 0x1;
 
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_job_write_regs(job, image, RK_MPP_AV1_IRQ_BASE,
+			rk_mpp_job_write_regs(job, RK_MPP_AV1_IRQ_BASE,
 					      &start_value), 0);
 	KUNIT_EXPECT_EQ(test, start_value, 0x1U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_hw_word(hw, 0, 505), 0x80004000U);
@@ -228,7 +225,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	regs[RK_MPP_AV1_PADDING_WORD] = 8U << 20;
 
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_job_write_regs(job, image, RK_MPP_AV1_IRQ_BASE,
+			rk_mpp_job_write_regs(job, RK_MPP_AV1_IRQ_BASE,
 					      &start_value), 0);
 	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_hw_word(hw, 1, 8), 0x1U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_hw_word(hw, 1, 13), 0U);
@@ -278,7 +275,7 @@ static void rk_mpp_job_alloc_result_kunit(struct kunit *test)
 static void rk_mpp_kunit_add_span(struct kunit *test, struct rk_mpp_job *job,
 				  u32 cmd, u32 offset, u32 words)
 {
-	struct rk_mpp_request *req = &job->reqs[job->req_cnt++].req;
+	struct rk_mpp_request *req = &job->reqs[job->req_cnt++];
 	u32 *payload = kunit_kcalloc(test, words, sizeof(u32), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, payload);
@@ -342,32 +339,21 @@ static void rk_mpp_job_validate_spans_kunit(struct kunit *test)
 			      RK_MPP_AV1_CACHE_ABI_OFFSET + 0x20, 2);
 	rk_mpp_kunit_add_span(test, job, MPP_CMD_SET_REG_WRITE,
 			      RK_MPP_AV1_CACHE_ABI_OFFSET + 0x20, 2);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_validate_readbacks(job, &job->reg_image, hw),
-			0);
 	/* Nothing would start the core. */
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_validate_write_regs(job, &job->reg_image,
-						       RK_MPP_AV1_IRQ_BASE),
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_validate_regs(job, RK_MPP_AV1_IRQ_BASE),
 			-EINVAL);
 	rk_mpp_kunit_add_span(test, job, MPP_CMD_SET_REG_WRITE, 0, 2);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_validate_write_regs(job, &job->reg_image,
-						       RK_MPP_AV1_IRQ_BASE),
-			0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_validate_regs(job, RK_MPP_AV1_IRQ_BASE), 0);
 
 	hw->reg_size[1] = 0x24;
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_validate_readbacks(job, &job->reg_image, hw),
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_validate_regs(job, RK_MPP_AV1_IRQ_BASE),
 			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_validate_write_regs(job, &job->reg_image,
-						       RK_MPP_AV1_IRQ_BASE),
+	job->reg_image.read_count = 0;
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_validate_regs(job, RK_MPP_AV1_IRQ_BASE),
 			-EINVAL);
+	job->reg_image.read_count = 1;
 	hw->reg_size[1] = 0x28;
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_validate_readbacks(job, &job->reg_image, hw),
-			0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_validate_regs(job, RK_MPP_AV1_IRQ_BASE), 0);
 
 	/* The counters need their four registers, wherever userspace has them. */
 	job = rk_mpp_kunit_alloc_mmio_job(test, RK_MPP_DEVICE_RKVDEC);
@@ -375,12 +361,13 @@ static void rk_mpp_job_validate_spans_kunit(struct kunit *test)
 	rk_mpp_kunit_add_span(test, job, MPP_CMD_SET_REG_READ,
 			      RK_MPP_RKVDEC_PERF_SEL_OFFSET, 1);
 	KUNIT_EXPECT_EQ(test, job->reg_image.reg_bytes, 0U);
+	rk_mpp_kunit_add_span(test, job, MPP_CMD_SET_REG_WRITE,
+			      RK_MPP_RKVDEC_START_BASE, 1);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_validate_readbacks(job, &job->reg_image, hw),
-			0);
+			rk_mpp_job_validate_regs(job, RK_MPP_RKVDEC_START_BASE), 0);
 	hw->reg_size[0] = RK_MPP_RKVDEC_SEL_VAL2_BASE;
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_validate_readbacks(job, &job->reg_image, hw),
+			rk_mpp_job_validate_regs(job, RK_MPP_RKVDEC_START_BASE),
 			-EOPNOTSUPP);
 }
 
@@ -418,15 +405,15 @@ static void rk_mpp_job_read_regs_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, rk_mpp_job_copy_readback(job), 0);
 
 	KUNIT_ASSERT_EQ(test,
-			copy_from_user(values, job->reqs[0].req.data, 8), 0UL);
+			copy_from_user(values, job->reqs[0].data, 8), 0UL);
 	KUNIT_EXPECT_EQ(test, values[0], 0x22U);
 	/* What the interrupt handler read, not what is there now. */
 	KUNIT_EXPECT_EQ(test, values[1], 0x44U);
 	KUNIT_ASSERT_EQ(test,
-			copy_from_user(values, job->reqs[1].req.data, 4), 0UL);
+			copy_from_user(values, job->reqs[1].data, 4), 0UL);
 	KUNIT_EXPECT_EQ(test, values[0], 0x11U);
 	KUNIT_ASSERT_EQ(test,
-			copy_from_user(values, job->reqs[2].req.data,
+			copy_from_user(values, job->reqs[2].data,
 				       sizeof(values)), 0UL);
 	for (i = 0; i < ARRAY_SIZE(values); i++)
 		KUNIT_EXPECT_EQ(test, values[i], 0xa0 + i % 3);
@@ -459,8 +446,7 @@ static void rk_mpp_job_write_regs_sent_words_kunit(struct kunit *test)
 	job->reg_image.regs[RK_MPP_RKVENC_DCHS_WORD + 1] = 0x77;
 
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_job_write_regs(job, &job->reg_image,
-					      RK_MPP_RKVENC_START_BASE,
+			rk_mpp_job_write_regs(job, RK_MPP_RKVENC_START_BASE,
 					      &start_value), 0);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_kunit_hw_word(hw, 0, RK_MPP_RKVENC_DCHS_WORD),
@@ -472,8 +458,7 @@ static void rk_mpp_job_write_regs_sent_words_kunit(struct kunit *test)
 	job->rkvenc2.dchs_value = RK_MPP_RKVENC_DCHS_TXE;
 	job->rkvenc2.dchs_override_valid = true;
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_job_write_regs(job, &job->reg_image,
-					      RK_MPP_RKVENC_START_BASE,
+			rk_mpp_job_write_regs(job, RK_MPP_RKVENC_START_BASE,
 					      &start_value), 0);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_kunit_hw_word(hw, 0, RK_MPP_RKVENC_DCHS_WORD),
@@ -488,8 +473,7 @@ static void rk_mpp_job_write_regs_sent_words_kunit(struct kunit *test)
 			      RK_MPP_AV1_AFBC_ABI_OFFSET, 2);
 	job->reg_image.regions[RK_MPP_AV1_AFBC_REGION].regs[1] = 0x80001000;
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_job_write_regs(job, &job->reg_image,
-					      RK_MPP_AV1_IRQ_BASE,
+			rk_mpp_job_write_regs(job, RK_MPP_AV1_IRQ_BASE,
 					      &start_value), 0);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_kunit_hw_word(hw, RK_MPP_AV1_AFBC_REGION, 1), 0U);

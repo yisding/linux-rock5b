@@ -208,7 +208,7 @@ static int rk_mpp_job_take_request(struct rk_mpp_job *job,
 	}
 
 	/* The image refers to the job's copy of the message. */
-	job_req = &job->reqs[job->req_cnt].req;
+	job_req = &job->reqs[job->req_cnt];
 	*job_req = *req;
 	ret = rk_mpp_job_materialize_request(job, job_req, payload);
 	kfree(payload);
@@ -275,7 +275,7 @@ static int rk_mpp_batch_submit_job(struct rk_mpp_job *job)
 
 	ret = rk_mpp_job_session_status(job);
 	if (ret) {
-		/* The epoch ties the refusal to the reset that superseded it. */
+		/* The number says which reset came in between. */
 		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_SUBMIT_FAIL, ret, 0,
 					job->session_seq);
 		goto refused;
@@ -716,7 +716,7 @@ rk_mpp_is_batch_server_wait_ioctl(void __user *msg_base,
 		return false;
 
 	limit = span / sizeof(struct rk_mpp_msg_v1);
-	if (limit < 2 || limit > RK_MPP_MAX_BATCH_WAIT_MSGS || limit % 2)
+	if (limit < 2 || limit > RK_MPP_MAX_BATCH_MSGS || limit % 2)
 		return false;
 
 	status_base = (struct mpp_bat_msg __user *)(uintptr_t)first->data_ptr;

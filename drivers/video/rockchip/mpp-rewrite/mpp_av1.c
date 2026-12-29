@@ -181,19 +181,8 @@ static void rk_mpp_av1_clear_cache(struct rk_mpp_hw *hw)
 
 static int rk_mpp_av1_validate(struct rk_mpp_job *job)
 {
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
-	int ret;
-
-	ret = rk_mpp_job_validate_readbacks(job, image, hw);
-	if (ret)
-		return ret;
-	ret = rk_mpp_job_validate_write_regs(job, image,
-					     RK_MPP_AV1_IRQ_BASE);
-	if (ret)
-		return ret;
-
-	return rk_mpp_av1_build_afbc_config(job);
+	return rk_mpp_job_validate_regs(job, RK_MPP_AV1_IRQ_BASE) ?:
+	       rk_mpp_av1_build_afbc_config(job);
 }
 
 /* The registers are written, and an IOMMU of this core is ready for its DMA. */
@@ -233,8 +222,7 @@ static int rk_mpp_av1_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 			return ret;
 	}
 
-	ret = rk_mpp_job_write_regs(job, &job->reg_image, RK_MPP_AV1_IRQ_BASE,
-				    &start_value);
+	ret = rk_mpp_job_write_regs(job, RK_MPP_AV1_IRQ_BASE, &start_value);
 	if (ret)
 		return ret;
 	rk_mpp_av1_program_afbc(hw, &job->av1.afbc);

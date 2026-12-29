@@ -40,7 +40,7 @@ static int rk_mpp_av1_required_word(const struct rk_mpp_job *job, u32 index,
 	const u32 *word;
 	int ret;
 
-	ret = rk_mpp_reg_image_word(job, &job->reg_image, index, &word);
+	ret = rk_mpp_job_reg_image_word(job, index, &word);
 	if (ret)
 		return ret;
 	if (!word)
@@ -200,8 +200,8 @@ int rk_mpp_av1_build_afbc_config(struct rk_mpp_job *job)
 	int ret;
 
 	memset(config, 0, sizeof(*config));
-	ret = rk_mpp_reg_image_word(job, &job->reg_image,
-				    RK_MPP_AV1_PP_CONFIG_WORD, &pp_config);
+	ret = rk_mpp_job_reg_image_word(job, RK_MPP_AV1_PP_CONFIG_WORD,
+					&pp_config);
 	if (ret)
 		return ret;
 	if (!pp_config || (*pp_config & RK_MPP_AV1_PP_TILE_MASK) !=

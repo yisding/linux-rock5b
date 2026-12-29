@@ -77,8 +77,8 @@ int rk_mpp_job_find_regs(const struct rk_mpp_job *job, u32 offset, u32 size,
 		return rk_mpp_reg_region_for_span(&codec->layout, offset, size,
 						  region, region_offset);
 
-	if (offset > RK_MPP_MAX_REG_IMAGE_BYTES ||
-	    size > RK_MPP_MAX_REG_IMAGE_BYTES - offset)
+	if (offset > RK_MPP_MAX_JOB_PAYLOAD ||
+	    size > RK_MPP_MAX_JOB_PAYLOAD - offset)
 		return -ENOMEM;
 	*region = 0;
 	*region_offset = offset;
@@ -837,9 +837,8 @@ int rk_mpp_job_materialize_request(struct rk_mpp_job *job,
 	}
 }
 
-int rk_mpp_reg_image_word(const struct rk_mpp_job *job,
-			  const struct rk_mpp_reg_image *image,
-			  u32 index, const u32 **word)
+int rk_mpp_job_reg_image_word(const struct rk_mpp_job *job, u32 index,
+			      const u32 **word)
 {
 	u32 region;
 	u32 offset;
@@ -849,7 +848,7 @@ int rk_mpp_reg_image_word(const struct rk_mpp_job *job,
 	ret = rk_mpp_job_find_word(job, index, &region, &offset);
 	if (ret)
 		return ret;
-	*word = rk_mpp_region_word(&image->regions[region], offset);
+	*word = rk_mpp_region_word(&job->reg_image.regions[region], offset);
 
 	return 0;
 }

@@ -49,12 +49,6 @@ struct rk_mpp_outcome {
 	bool fixed;
 };
 
-/* A message that belongs to a job, and the kernel's copy of its data. */
-struct rk_mpp_job_req {
-	struct rk_mpp_request req;
-	void *payload;
-};
-
 /**
  * struct rk_mpp_job - one frame to decode or encode
  * @link: in the batch of the ioctl that is building the job
@@ -133,7 +127,7 @@ struct rk_mpp_job {
 	struct rk_mpp_rkvenc2_job rkvenc2;
 	struct rk_mpp_rkvdec2_job rkvdec2;
 	struct rk_mpp_av1_job av1;
-	struct rk_mpp_job_req reqs[RK_MPP_MAX_MSG_NUM];
+	struct rk_mpp_request reqs[RK_MPP_MAX_MSG_NUM];
 };
 
 /* The core that @job was given to, or NULL. */

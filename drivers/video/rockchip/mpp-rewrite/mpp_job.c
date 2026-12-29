@@ -106,8 +106,6 @@ static void rk_mpp_job_release(struct rk_mpp_job *job)
 	if (WARN_ON_ONCE(rk_mpp_job_is_referenced(job)))
 		return;
 
-	for (i = 0; i < job->req_cnt; i++)
-		kfree(job->reqs[i].payload);
 	for (i = 0; i < job->reg_image.binding_count; i++)
 		rk_mpp_import_put(job->reg_image.bindings[i].import);
 	for (i = 0; i < RK_MPP_MAX_REGIONS; i++)

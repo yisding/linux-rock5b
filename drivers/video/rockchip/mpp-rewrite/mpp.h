@@ -98,7 +98,6 @@ struct rk_mpp_hw;
 struct rk_mpp_hw_match;
 struct rk_mpp_import;
 struct rk_mpp_job;
-struct rk_mpp_job_req;
 struct rk_mpp_reg_image;
 struct rk_mpp_reg_layout;
 struct rk_mpp_reg_result;

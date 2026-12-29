@@ -43,20 +43,6 @@ static bool rk_mpp_hw_has_span(struct rk_mpp_hw *hw,
 					 span->req->size);
 }
 
-int rk_mpp_job_validate_readbacks(struct rk_mpp_job *job,
-				  const struct rk_mpp_reg_image *image,
-				  struct rk_mpp_hw *hw)
-{
-	u32 i;
-
-	for (i = 0; i < image->read_count; i++) {
-		if (!rk_mpp_hw_has_span(hw, &image->reads[i]))
-			return -EOPNOTSUPP;
-	}
-
-	return 0;
-}
-
 static bool rk_mpp_image_write_covers(const struct rk_mpp_reg_image *image,
 				      u32 offset)
 {
@@ -72,14 +58,26 @@ static bool rk_mpp_image_write_covers(const struct rk_mpp_reg_image *image,
 	return false;
 }
 
-int rk_mpp_job_validate_write_regs(struct rk_mpp_job *job,
-				   const struct rk_mpp_reg_image *image,
-				   u32 start_offset)
+/**
+ * rk_mpp_job_validate_regs - does the core have the registers that a job names?
+ * @job: a job that has a core
+ * @start_offset: the register that starts this kind of core
+ *
+ * Return: 0; -EOPNOTSUPP if there is nothing to read back where userspace wants
+ * it; -EINVAL if there is nothing to write, or if nothing would start the core
+ */
+int rk_mpp_job_validate_regs(struct rk_mpp_job *job, u32 start_offset)
 {
+	const struct rk_mpp_reg_image *image = &job->reg_image;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	u32 i;
 
+	for (i = 0; i < image->read_count; i++) {
+		if (!rk_mpp_hw_has_span(hw, &image->reads[i]))
+			return -EOPNOTSUPP;
+	}
 	for (i = 0; i < image->write_count; i++) {
-		if (!rk_mpp_hw_has_span(rk_mpp_job_hw(job), &image->writes[i]))
+		if (!rk_mpp_hw_has_span(hw, &image->writes[i]))
 			return -EINVAL;
 	}
 
@@ -260,10 +258,14 @@ static int rk_mpp_job_write_owned_regs(struct rk_mpp_job *job,
 				     rk_mpp_job_write_owned_word, owned);
 }
 
-int rk_mpp_job_write_regs(struct rk_mpp_job *job,
-			  const struct rk_mpp_reg_image *image,
-			  u32 start_offset, u32 *start_value)
+/*
+ * Program the core with the image of @job, except for the register that would
+ * start it, at @start_offset: its value goes to @start_value.
+ */
+int rk_mpp_job_write_regs(struct rk_mpp_job *job, u32 start_offset,
+			  u32 *start_value)
 {
+	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_owned_write owned = { .start_offset = start_offset };
 	u32 i;

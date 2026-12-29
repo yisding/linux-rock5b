@@ -489,11 +489,11 @@ static void rk_mpp_request_check_reg_span_kunit(struct kunit *test)
 		u32 size;
 		int ret;
 	} spans[] = {
-		{ 0, RK_MPP_MAX_REG_IMAGE_BYTES, 0 },
-		{ RK_MPP_MAX_REG_IMAGE_BYTES - 4, 4, 0 },
-		{ RK_MPP_MAX_REG_IMAGE_BYTES - 4, 5, -ENOMEM },
-		{ RK_MPP_MAX_REG_IMAGE_BYTES, 1, -ENOMEM },
-		{ RK_MPP_MAX_REG_IMAGE_BYTES + 1, 1, -ENOMEM },
+		{ 0, RK_MPP_MAX_JOB_PAYLOAD, 0 },
+		{ RK_MPP_MAX_JOB_PAYLOAD - 4, 4, 0 },
+		{ RK_MPP_MAX_JOB_PAYLOAD - 4, 5, -ENOMEM },
+		{ RK_MPP_MAX_JOB_PAYLOAD, 1, -ENOMEM },
+		{ RK_MPP_MAX_JOB_PAYLOAD + 1, 1, -ENOMEM },
 	};
 	struct rk_mpp_request req = { .cmd = MPP_CMD_SET_REG_READ };
 	struct rk_mpp_job *job;
@@ -517,7 +517,7 @@ static void rk_mpp_request_check_reg_span_kunit(struct kunit *test)
 	/* A message without registers is good, wherever it points. */
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_materialize_request(job, &req, NULL),
 			0);
-	req.offset = RK_MPP_MAX_REG_IMAGE_BYTES + 1;
+	req.offset = RK_MPP_MAX_JOB_PAYLOAD + 1;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_materialize_request(job, &req, NULL),
 			0);
 	KUNIT_EXPECT_EQ(test, job->reg_image.read_count, 0U);
@@ -619,17 +619,17 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	job->reg_image.regs[160] = raw_vp9_160;
 	job->reg_image.regs[162] = raw_vp9_162;
 	job->reg_image.regs[173] = raw_h264_only_173;
-	job->reqs[0].req.cmd = MPP_CMD_SET_REG_WRITE;
-	job->reqs[0].req.offset = RK_MPP_RKVDEC_START_BASE;
-	job->reqs[0].req.size = sizeof(u32);
-	job->reqs[1].req.cmd = MPP_CMD_SET_REG_READ;
-	job->reqs[1].req.offset = RK_MPP_RKVDEC_INT_STA_BASE;
-	job->reqs[1].req.size = sizeof(u32);
+	job->reqs[0].cmd = MPP_CMD_SET_REG_WRITE;
+	job->reqs[0].offset = RK_MPP_RKVDEC_START_BASE;
+	job->reqs[0].size = sizeof(u32);
+	job->reqs[1].cmd = MPP_CMD_SET_REG_READ;
+	job->reqs[1].offset = RK_MPP_RKVDEC_INT_STA_BASE;
+	job->reqs[1].size = sizeof(u32);
 	job->reg_image.write_count = 1;
-	job->reg_image.writes[0].req = &job->reqs[0].req;
+	job->reg_image.writes[0].req = &job->reqs[0];
 	job->reg_image.writes[0].offset = RK_MPP_RKVDEC_START_BASE;
 	job->reg_image.read_count = 1;
-	job->reg_image.reads[0].req = &job->reqs[1].req;
+	job->reg_image.reads[0].req = &job->reqs[1];
 	job->reg_image.reads[0].offset = RK_MPP_RKVDEC_INT_STA_BASE;
 
 	KUNIT_ASSERT_EQ(test, rk_mpp_job_translate_reg_image(job), 0);
@@ -853,7 +853,7 @@ static void rk_mpp_rcb_invalid_index_kunit(struct kunit *test)
 {
 	struct rk_mpp_session session = {};
 	struct rk_mpp_hw *hw;
-	u32 max_words = RK_MPP_MAX_REG_IMAGE_BYTES / sizeof(u32);
+	u32 max_words = RK_MPP_MAX_JOB_PAYLOAD / sizeof(u32);
 	struct rk_mpp_job *job;
 
 	rk_mpp_session_init(&session, NULL);
