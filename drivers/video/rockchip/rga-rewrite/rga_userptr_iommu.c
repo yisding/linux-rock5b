@@ -10,7 +10,7 @@
  * of it, so its cache maintenance is done here, too.  view->sgt still lists the
  * pages, but its DMA fields are void.
  *
- * debugfs route_b/ counts it, and force_remap there makes every mapping take
+ * debugfs route_b/ counts it, and force_remap there makes all user memory take
  * this way.
  */
 
