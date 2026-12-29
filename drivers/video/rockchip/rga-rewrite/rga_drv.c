@@ -20,12 +20,9 @@
 #include "rga3_regs.h"
 
 #define RK_RGA_REWRITE_VERSION		"rk3588-rga-rewrite-0.1"
-#define RK_RGA_QUIRK_SHARED_IOMMU_IRQ	BIT(2)
 #define RK_RGA_VERSION_REVISION	GENMASK(19, 0)
 
 struct rk_rga_service rk_rga;
-
-static bool rk_rga_runtime_registered;
 
 VISIBLE_IF_KUNIT void rk_rga_service_state_init(struct rk_rga_service *rga)
 {
@@ -110,24 +107,6 @@ VISIBLE_IF_KUNIT unsigned int
 rk_rga_hw_min_dma_align_mask(enum rk_rga_hw_type type)
 {
 	return type == RK_RGA_HW_RGA2 ? PAGE_SIZE - 1 : 0;
-}
-
-VISIBLE_IF_KUNIT int rk_rga_validate_clock_count(int count)
-{
-	if (count < 0)
-		return count;
-
-	return count ?: -EINVAL;
-}
-
-VISIBLE_IF_KUNIT int rk_rga_validate_mmio_size(u32 minimum, resource_size_t size)
-{
-	return size < minimum ? -EINVAL : 0;
-}
-
-static unsigned long rk_rga_irq_flags(u32 quirks)
-{
-	return quirks & RK_RGA_QUIRK_SHARED_IOMMU_IRQ ? IRQF_SHARED : IRQF_ONESHOT;
 }
 
 VISIBLE_IF_KUNIT struct rk_rga_hw *
@@ -271,7 +250,6 @@ static const struct rk_rga_hw_match rk_rga2_match = {
 	.version_minor = 2,
 	.version_revision = 0x63318,
 	.min_reg_size = RK_RGA2_MIN_REG_SIZE,
-	.quirks = RK_RGA_QUIRK_RGA2_DISABLE_AUTO_RST,
 };
 
 static const struct rk_rga_hw_match rk_rga3_match = {
@@ -281,8 +259,6 @@ static const struct rk_rga_hw_match rk_rga3_match = {
 	.version_minor = 0,
 	.version_revision = 0x76831,
 	.min_reg_size = RK_RGA3_MIN_REG_SIZE,
-	.quirks = RK_RGA_QUIRK_RGA3_LOGIC_CLK_ON |
-		  RK_RGA_QUIRK_SHARED_IOMMU_IRQ,
 };
 
 static const struct of_device_id rk_rga_of_match[] = {
@@ -352,10 +328,8 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	ret = rk_rga_validate_mmio_size(match->min_reg_size,
-					res ? resource_size(res) : 0);
-	if (ret)
-		return dev_err_probe(dev, ret,
+	if (!res || resource_size(res) < match->min_reg_size)
+		return dev_err_probe(dev, -EINVAL,
 				     "%s register window is missing or too small\n",
 				     match->name);
 
@@ -368,11 +342,9 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 		return irq;
 	hw->irq = irq;
 
-	ret = rk_rga_validate_clock_count(devm_clk_bulk_get_all(dev,
-								&hw->clks));
-	if (ret < 0)
-		return ret;
-	hw->num_clks = ret;
+	hw->num_clks = devm_clk_bulk_get_all(dev, &hw->clks);
+	if (hw->num_clks <= 0)
+		return hw->num_clks ?: -EINVAL;
 
 	hw->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(hw->resets))
@@ -448,8 +420,7 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 	 * masking the entire shared line until that thread exits is unnecessary
 	 * and conflicts with rockchip-iommu's non-oneshot IRQ registration.
 	 */
-	irq_flags = rk_rga_irq_flags(match->quirks);
-
+	irq_flags = hw->type == RK_RGA_HW_RGA3 ? IRQF_SHARED : IRQF_ONESHOT;
 	ret = devm_request_threaded_irq(dev, hw->irq, rk_rga_irq_handler,
 					rk_rga_irq_thread, irq_flags,
 					dev_name(dev), hw);
@@ -912,7 +883,6 @@ static int rk_rga_runtime_register(void)
 	pr_info("registered /dev/rga (%s), hw_count=%u\n",
 		RK_RGA_REWRITE_VERSION, rk_rga.hw_count);
 
-	rk_rga_runtime_registered = true;
 	return 0;
 
 err_unregister_platform:
@@ -924,10 +894,6 @@ err_unregister_platform:
 
 static void rk_rga_runtime_unregister(void)
 {
-	if (!rk_rga_runtime_registered)
-		return;
-
-	rk_rga_runtime_registered = false;
 	debugfs_remove_recursive(rk_rga.debugfs_root);
 	misc_deregister(&rk_rga.miscdev);
 	platform_driver_unregister(&rk_rga_platform_driver);

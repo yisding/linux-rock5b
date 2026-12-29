@@ -1,34 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
 
-static void rk_rga_clock_count_kunit(struct kunit *test)
-{
-	KUNIT_EXPECT_EQ(test, rk_rga_validate_clock_count(-EPROBE_DEFER),
-			-EPROBE_DEFER);
-	KUNIT_EXPECT_EQ(test, rk_rga_validate_clock_count(0), -EINVAL);
-	KUNIT_EXPECT_EQ(test, rk_rga_validate_clock_count(3), 3);
-}
-
-static void rk_rga_mmio_size_kunit(struct kunit *test)
-{
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_mmio_size(RK_RGA2_MIN_REG_SIZE,
-						  RK_RGA2_MIN_REG_SIZE - 1),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_mmio_size(RK_RGA2_MIN_REG_SIZE,
-						  RK_RGA2_MIN_REG_SIZE),
-			0);
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_mmio_size(RK_RGA3_MIN_REG_SIZE,
-						  RK_RGA3_MIN_REG_SIZE - 1),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_validate_mmio_size(RK_RGA3_MIN_REG_SIZE,
-						  RK_RGA3_MIN_REG_SIZE),
-			0);
-}
-
 static void rk_rga_hw_version_kunit(struct kunit *test)
 {
 	const struct rk_rga_hw_match rga2_match = {
@@ -155,8 +127,6 @@ static void rk_rga_iommu_fault_match_kunit(struct kunit *test)
 }
 
 static struct kunit_case rk_rga_drv_test_cases[] = {
-	KUNIT_CASE(rk_rga_clock_count_kunit),
-	KUNIT_CASE(rk_rga_mmio_size_kunit),
 	KUNIT_CASE(rk_rga_hw_version_kunit),
 	KUNIT_CASE(rk_rga_iommu_fault_match_kunit),
 	{ }

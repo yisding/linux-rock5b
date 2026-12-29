@@ -9,7 +9,6 @@
 
 struct rk_rga3_alpha_factor;
 struct rk_rga_hw;
-struct rk_rga_hw_match;
 struct rk_rga_job;
 struct rk_rga_task_exec;
 struct rk_rga_task_plan;
@@ -76,7 +75,6 @@ void rk_rga3_emit_simple_bitblt(struct rk_rga_job *job,
 				const struct rk_rga_task_plan *plan);
 
 #if IS_ENABLED(CONFIG_KUNIT)
-u32 rk_rga3_start_sys_ctrl(const struct rk_rga_hw_match *match);
 int rk_rga3_hw_rd_mode(u32 user_mode, u32 *hw_mode);
 int rk_rga3_validate_image(const struct rga_img_info_t *img, bool write);
 int rk_rga3_validate_tile_image(const struct rga_img_info_t *img,

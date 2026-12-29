@@ -140,17 +140,6 @@ int rk_rga2_soft_reset(struct rk_rga_hw *hw)
 	return -ETIMEDOUT;
 }
 
-VISIBLE_IF_KUNIT u32 rk_rga2_start_sys_ctrl(const struct rk_rga_hw_match *match)
-{
-	u32 sys_ctrl = RK_RGA2_SYS_CTRL_AUTO_CKG |
-		       RK_RGA2_SYS_CTRL_CMD_MODE;
-
-	if (!(match->quirks & RK_RGA_QUIRK_RGA2_DISABLE_AUTO_RST))
-		sys_ctrl |= RK_RGA2_SYS_CTRL_AUTO_RST;
-
-	return sys_ctrl;
-}
-
 static const struct rga_pre_intr_info *
 rk_rga_task_exec_pre_intr(const struct rk_rga_task_exec *exec);
 
@@ -161,7 +150,7 @@ int rk_rga2_execution_publish_and_start(struct rk_rga_hw *hw,
 					struct rk_rga_task_exec *exec)
 {
 	const struct rga_pre_intr_info *intr = rk_rga_task_exec_pre_intr(exec);
-	u32 sys_ctrl = rk_rga2_start_sys_ctrl(hw->match);
+	u32 sys_ctrl = RK_RGA2_SYS_CTRL_AUTO_CKG | RK_RGA2_SYS_CTRL_CMD_MODE;
 	u32 int_enable = RK_RGA2_INT_ENABLE_MASK |
 			 rk_rga2_pre_intr_int_enable(intr);
 	int ret;
@@ -175,11 +164,14 @@ int rk_rga2_execution_publish_and_start(struct rk_rga_hw *hw,
 		goto err_start;
 	dma_wmb();
 
-	if (hw->match->quirks & RK_RGA_QUIRK_RGA2_DISABLE_AUTO_RST) {
-		ret = rk_rga2_soft_reset(hw);
-		if (ret)
-			goto err_timeout;
-	}
+	/*
+	 * The engine's own reset after a job (AUTO_RST) makes later jobs time
+	 * out at low voltage, so it stays off and every job starts with a
+	 * reset instead.
+	 */
+	ret = rk_rga2_soft_reset(hw);
+	if (ret)
+		goto err_timeout;
 
 	rk_rga_task_exec_forget_irq(hw, exec);
 	ret = rk_rga_task_exec_write_full_csc(hw, exec);

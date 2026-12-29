@@ -337,8 +337,6 @@ static void rk_rga_hw_abort_queued_jobs_kunit(struct kunit *test)
 	rk_rga_job_get(job1);
 	job0->current_exec->hw = hw;
 	job1->current_exec->hw = hw;
-	job0->queued = true;
-	job1->queued = true;
 
 	fence0 = rk_rga_kunit_alloc_fence(test);
 	KUNIT_ASSERT_NOT_NULL(test, fence0);
@@ -357,8 +355,8 @@ static void rk_rga_hw_abort_queued_jobs_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
-	KUNIT_EXPECT_FALSE(test, job0->queued);
-	KUNIT_EXPECT_FALSE(test, job1->queued);
+	KUNIT_EXPECT_TRUE(test, list_empty(&job0->node));
+	KUNIT_EXPECT_TRUE(test, list_empty(&job1->node));
 	KUNIT_EXPECT_TRUE(test, job0->done);
 	KUNIT_EXPECT_TRUE(test, job1->done);
 	KUNIT_EXPECT_EQ(test, job0->result, -ENODEV);
@@ -399,7 +397,7 @@ static void rk_rga_queue_on_removing_hw_kunit(struct kunit *test)
 			-ENODEV);
 	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
-	KUNIT_EXPECT_FALSE(test, job->queued);
+	KUNIT_EXPECT_TRUE(test, list_empty(&job->node));
 	KUNIT_EXPECT_TRUE(test, job->done);
 	KUNIT_EXPECT_EQ(test, job->result, -ENODEV);
 	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(job), NULL);
@@ -438,7 +436,7 @@ static void rk_rga_queue_on_suspended_hw_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, rk_rga_hw_accepting_jobs(hw));
 	KUNIT_EXPECT_EQ(test, rk_rga_job_queue_on_hw(job, hw, true), 0);
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 1U);
-	KUNIT_EXPECT_TRUE(test, job->queued);
+	KUNIT_EXPECT_FALSE(test, list_empty(&job->node));
 	KUNIT_EXPECT_FALSE(test, job->done);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.exec, NULL);
 	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(job), hw);
@@ -450,7 +448,7 @@ static void rk_rga_queue_on_suspended_hw_kunit(struct kunit *test)
 	rk_rga_hw_fail_resume(hw);
 	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
-	KUNIT_EXPECT_FALSE(test, job->queued);
+	KUNIT_EXPECT_TRUE(test, list_empty(&job->node));
 	KUNIT_EXPECT_TRUE(test, job->done);
 	KUNIT_EXPECT_EQ(test, job->result, -EIO);
 	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(job), NULL);
@@ -505,7 +503,7 @@ static void rk_rga_queue_on_recovery_failed_hw_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga_job_queue_on_hw(job, hw, true), -EIO);
 	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
-	KUNIT_EXPECT_FALSE(test, job->queued);
+	KUNIT_EXPECT_TRUE(test, list_empty(&job->node));
 	KUNIT_EXPECT_TRUE(test, job->done);
 	KUNIT_EXPECT_EQ(test, job->result, -EIO);
 	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(job), NULL);
@@ -539,8 +537,6 @@ static void rk_rga_recovery_failed_dispatch_kunit(struct kunit *test)
 	rk_rga_job_get(job1);
 	job0->current_exec->hw = &hw;
 	job1->current_exec->hw = &hw;
-	job0->queued = true;
-	job1->queued = true;
 	list_add_tail(&job0->node, &hw.job_queue);
 	list_add_tail(&job1->node, &hw.job_queue);
 	hw.queued_jobs = 2;

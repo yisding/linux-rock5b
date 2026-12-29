@@ -14,8 +14,8 @@ struct rk_rga_service;
  * Rejection diagnostics.
  *
  * RGA has 121 -EINVAL and 221 -EOPNOTSUPP return sites, and
- * rk_rga_request_ioctl_ret() normalizes every preparation failure to -EFAULT
- * for BSP ioctl-wrapper compatibility (ABI.rst). That normalization is
+ * rk_rga_ioctl_request_submit() normalizes every failure to -EFAULT for BSP
+ * ioctl-wrapper compatibility (ABI.rst). That normalization is
  * deliberate and stays, but it left an operator with an incremented counter
  * and nothing else for ~340 distinct causes -- no dev_dbg anywhere in the
  * driver, no event ring, while the sibling MPP driver has both and the vendor

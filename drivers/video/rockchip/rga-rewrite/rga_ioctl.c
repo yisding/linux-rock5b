@@ -223,11 +223,6 @@ VISIBLE_IF_KUNIT int rk_rga_request_check(const struct rga_user_request *user)
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int rk_rga_request_ioctl_ret(int ret)
-{
-	return ret ? -EFAULT : 0;
-}
-
 /* CONFIG builds the job only to report what a submit of these tasks would. */
 VISIBLE_IF_KUNIT long rk_rga_ioctl_request_submit(unsigned long arg,
 						  struct rk_rga_session *session,
@@ -275,7 +270,7 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl_request_submit(unsigned long arg,
 	}
 	rk_rga_job_put(job);
 
-	return rk_rga_request_ioctl_ret(ret);
+	return ret ? -EFAULT : 0;
 }
 
 VISIBLE_IF_KUNIT long rk_rga_ioctl_request_cancel(unsigned long arg,

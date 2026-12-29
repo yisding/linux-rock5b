@@ -37,16 +37,6 @@ int rk_rga3_soft_reset(struct rk_rga_hw *hw)
 	return i == RK_RGA_RESET_TIMEOUT_US ? -ETIMEDOUT : 0;
 }
 
-VISIBLE_IF_KUNIT u32 rk_rga3_start_sys_ctrl(const struct rk_rga_hw_match *match)
-{
-	u32 sys_ctrl = RK_RGA3_SYS_CTRL_CMD_MODE;
-
-	if (match->quirks & RK_RGA_QUIRK_RGA3_LOGIC_CLK_ON)
-		sys_ctrl |= RK_RGA3_SYS_CTRL_RGA_LGC_CLK_ON;
-
-	return sys_ctrl;
-}
-
 int rk_rga3_execution_publish_and_start(struct rk_rga_hw *hw,
 					struct rk_rga_task_exec *exec)
 {
@@ -67,7 +57,9 @@ int rk_rga3_execution_publish_and_start(struct rk_rga_hw *hw,
 	rk_rga_write(hw, RK_RGA3_INT_DONE_MASK | RK_RGA3_INT_ERROR_MASK,
 		     RK_RGA3_INT_EN);
 	rk_rga_write(hw, lower_32_bits(exec->cmd_dma), RK_RGA3_CMD_ADDR);
-	rk_rga_write(hw, rk_rga3_start_sys_ctrl(hw->match), RK_RGA3_SYS_CTRL);
+	/* Without its logic clock forced on, the engine fails at low voltage. */
+	rk_rga_write(hw, RK_RGA3_SYS_CTRL_CMD_MODE |
+		     RK_RGA3_SYS_CTRL_RGA_LGC_CLK_ON, RK_RGA3_SYS_CTRL);
 	rk_rga_write(hw, RK_RGA3_CMD_CTRL_LINE_START, RK_RGA3_CMD_CTRL);
 	atomic_inc(&hw->rga->started_job_count);
 	rk_rga_count_core(hw->rga->started_core_count, hw);

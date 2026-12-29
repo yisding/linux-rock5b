@@ -234,7 +234,6 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 		job = list_first_entry(&hw->job_queue, struct rk_rga_job,
 				       node);
 		list_del_init(&job->node);
-		job->queued = false;
 		hw->queued_jobs--;
 		recovery_failed = hw->recovery_failed;
 		exec = READ_ONCE(job->current_exec);
@@ -251,7 +250,7 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 		atomic_inc(&rga->dispatched_job_count);
 		rk_rga_count_core(rga->dispatched_core_count, hw);
 		ret = rk_rga_backend_start(hw, job);
-		if (ret == RK_RGA_BACKEND_QUEUED) {
+		if (!ret) {
 			mutex_unlock(&hw->run_lock);
 			return;
 		}
@@ -313,9 +312,8 @@ void rk_rga_hw_dispatch(struct rk_rga_hw *hw)
 			}
 		}
 
-		if (ret)
-			rk_rga_debug_record(rga, RK_RGA_DEBUG_JOB_FAIL, job,
-					    job->current_task, ret, 0, 0);
+		rk_rga_debug_record(rga, RK_RGA_DEBUG_JOB_FAIL, job,
+				    job->current_task, ret, 0, 0);
 
 		rk_rga_job_complete_queued(job, ret);
 		mutex_unlock(&hw->run_lock);
@@ -342,7 +340,6 @@ VISIBLE_IF_KUNIT void rk_rga_hw_enqueue_job_locked(struct rk_rga_hw *hw,
 {
 	struct rk_rga_job *pos;
 
-	job->queued = true;
 	if (job->priority) {
 		list_for_each_entry(pos, &hw->job_queue, node) {
 			if (job->priority > pos->priority) {
@@ -434,8 +431,6 @@ void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result)
 
 	spin_lock_irqsave(&hw->job_lock, flags);
 	list_splice_init(&hw->job_queue, &aborted);
-	list_for_each_entry(job, &aborted, node)
-		job->queued = false;
 	hw->queued_jobs = 0;
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
@@ -483,7 +478,6 @@ int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
 		active = active_exec->job;
 	list_for_each_entry_safe(job, tmp, &hw->job_queue, node) {
 		list_del_init(&job->node);
-		job->queued = false;
 		list_add_tail(&job->node, &aborted);
 	}
 	hw->queued_jobs = 0;
@@ -548,7 +542,6 @@ VISIBLE_IF_KUNIT bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 			continue;
 
 		list_del_init(&job->node);
-		job->queued = false;
 		hw->queued_jobs--;
 		list_add_tail(&job->node, &aborted);
 	}

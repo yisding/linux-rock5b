@@ -125,7 +125,6 @@ static void rk_rga_release_queued_job_kunit(struct kunit *test)
 
 	job->current_exec->hw = hw;
 	rk_rga_job_get(job);
-	job->queued = true;
 	list_add_tail(&job->node, &hw->job_queue);
 	hw->queued_jobs = 1;
 
@@ -137,11 +136,11 @@ static void rk_rga_release_queued_job_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, file.private_data, NULL);
 	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
 	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
-	KUNIT_EXPECT_FALSE(test, job->queued);
+	KUNIT_EXPECT_TRUE(test, list_empty(&job->node));
 	KUNIT_EXPECT_TRUE(test, job->done);
 	KUNIT_EXPECT_EQ(test, job->result, -EFAULT);
 	KUNIT_EXPECT_PTR_EQ(test, job->session, NULL);
-	KUNIT_EXPECT_FALSE(test, job->session_linked);
+	KUNIT_EXPECT_TRUE(test, list_empty(&job->session_node));
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
 	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -EFAULT);

@@ -267,14 +267,12 @@ rk_rga_incompatible_pending_acquire_walk_kunit(struct kunit *test)
 	compatible->acquires.waiting = true;
 	compatible->session = session;
 	compatible->rga = session->rga;
-	compatible->session_linked = true;
 
 	incompatible->task_imports = &incompatible_cores;
 	incompatible->task_count = 1;
 	incompatible->acquires.waiting = true;
 	incompatible->session = session;
 	incompatible->rga = session->rga;
-	incompatible->session_linked = true;
 
 	list_add_tail(&compatible->session_node, &session->jobs);
 	list_add_tail(&incompatible->session_node, &session->jobs);

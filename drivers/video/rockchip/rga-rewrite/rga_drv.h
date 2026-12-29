@@ -63,10 +63,7 @@
 #include "rga3.h"
 
 #define RK_RGA_RESET_TIMEOUT_US		1000
-#define RK_RGA_QUIRK_RGA3_LOGIC_CLK_ON	BIT(0)
-#define RK_RGA_QUIRK_RGA2_DISABLE_AUTO_RST	BIT(1)
 #define RK_RGA_SCHED_PRIORITY_MAX	6
-#define RK_RGA_BACKEND_QUEUED		1
 #define RK_RGA_MMU_SRC0		BIT(8)
 #define RK_RGA_MMU_SRC1		BIT(9)
 #define RK_RGA_MMU_DST		BIT(10)
@@ -165,8 +162,6 @@ struct rk_rga_job {
 	__u32 sync_mode;
 	u8 priority;
 	int result;
-	bool queued;
-	bool session_linked;
 	bool done;
 };
 
@@ -190,7 +185,6 @@ struct rk_rga_hw_match {
 	__u32 version_minor;
 	__u32 version_revision;
 	u32 min_reg_size;
-	u32 quirks;
 };
 
 struct rk_rga_hw {
@@ -492,8 +486,6 @@ int rk_rga_validate_hw_version(const struct rk_rga_hw_match *match,
 			       struct rga_version_t *version);
 unsigned int
 rk_rga_hw_min_dma_align_mask(enum rk_rga_hw_type type);
-int rk_rga_validate_clock_count(int count);
-int rk_rga_validate_mmio_size(u32 minimum, resource_size_t size);
 bool rk_rga_job_release_exec_storage(struct rk_rga_job *job);
 void rk_rga_job_free(struct rk_rga_job *job);
 int rk_rga_session_track_job(struct rk_rga_session *session,
@@ -551,7 +543,6 @@ long rk_rga_ioctl_release_buffer(unsigned long arg,
 long rk_rga_ioctl_request_create(unsigned long arg,
 				 struct rk_rga_session *session);
 int rk_rga_request_check(const struct rga_user_request *user);
-int rk_rga_request_ioctl_ret(int ret);
 long rk_rga_ioctl_request_submit(unsigned long arg,
 				 struct rk_rga_session *session,
 				 bool run);

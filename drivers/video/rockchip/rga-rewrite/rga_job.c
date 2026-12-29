@@ -79,7 +79,6 @@ VISIBLE_IF_KUNIT int rk_rga_session_track_job(struct rk_rga_session *session,
 	} else {
 		job->session = session;
 		job->rga = session->rga;
-		job->session_linked = true;
 		list_add_tail(&job->session_node, &session->jobs);
 	}
 	spin_unlock_irqrestore(&session->job_lock, flags);
@@ -154,9 +153,8 @@ static void rk_rga_job_unlink_session(struct rk_rga_job *job)
 		return;
 
 	spin_lock_irqsave(&session->job_lock, flags);
-	if (job->session_linked) {
+	if (job->session == session) {
 		list_del_init(&job->session_node);
-		job->session_linked = false;
 		job->session = NULL;
 		linked = true;
 		/*

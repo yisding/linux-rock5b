@@ -10,27 +10,6 @@ static void rk_rga_kunit_cancel_delayed_work(void *data)
 	cancel_delayed_work_sync(data);
 }
 
-static void rk_rga_start_quirks_kunit(struct kunit *test)
-{
-	struct rk_rga_hw_match match = { };
-
-	KUNIT_EXPECT_EQ(test, rk_rga2_start_sys_ctrl(&match),
-			RK_RGA2_SYS_CTRL_AUTO_CKG |
-			RK_RGA2_SYS_CTRL_AUTO_RST |
-			RK_RGA2_SYS_CTRL_CMD_MODE);
-	KUNIT_EXPECT_EQ(test, rk_rga3_start_sys_ctrl(&match),
-			RK_RGA3_SYS_CTRL_CMD_MODE);
-
-	match.quirks = RK_RGA_QUIRK_RGA2_DISABLE_AUTO_RST;
-	KUNIT_EXPECT_EQ(test, rk_rga2_start_sys_ctrl(&match),
-			RK_RGA2_SYS_CTRL_AUTO_CKG |
-			RK_RGA2_SYS_CTRL_CMD_MODE);
-	match.quirks = RK_RGA_QUIRK_RGA3_LOGIC_CLK_ON;
-	KUNIT_EXPECT_EQ(test, rk_rga3_start_sys_ctrl(&match),
-			RK_RGA3_SYS_CTRL_CMD_MODE |
-			RK_RGA3_SYS_CTRL_RGA_LGC_CLK_ON);
-}
-
 /*
  * The doorbell may ring only once the deadline is armed, or an engine that
  * hangs at once would never be recovered.  A start whose deadline is refused
@@ -42,20 +21,22 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		struct rk_rga_hw_match match;
 		int (*start)(struct rk_rga_hw *hw,
 			     struct rk_rga_task_exec *exec);
+		u32 sys_ctrl;
 		u32 doorbell;
 		u32 ring;
 	} engines[] = {
 		{
-			.match = {
-				.type = RK_RGA_HW_RGA2,
-				.quirks = RK_RGA_QUIRK_RGA2_DISABLE_AUTO_RST,
-			},
+			.match = { .type = RK_RGA_HW_RGA2 },
 			.start = rk_rga2_execution_publish_and_start,
+			.sys_ctrl = RK_RGA2_SYS_CTRL_AUTO_CKG |
+				    RK_RGA2_SYS_CTRL_CMD_MODE,
 			.doorbell = RK_RGA2_CMD_CTRL,
 			.ring = RK_RGA2_CMD_CTRL_CMD_LINE_ST,
 		}, {
 			.match = { .type = RK_RGA_HW_RGA3 },
 			.start = rk_rga3_execution_publish_and_start,
+			.sys_ctrl = RK_RGA3_SYS_CTRL_CMD_MODE |
+				    RK_RGA3_SYS_CTRL_RGA_LGC_CLK_ON,
 			.doorbell = RK_RGA3_CMD_CTRL,
 			.ring = RK_RGA3_CMD_CTRL_LINE_START,
 		},
@@ -104,6 +85,8 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, engines[i].start(hw, exec), 0);
 		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4],
 				engines[i].ring);
+		KUNIT_EXPECT_EQ(test, regs[RK_RGA2_SYS_CTRL / 4],
+				engines[i].sys_ctrl);
 		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
 		KUNIT_EXPECT_NE(test, exec->hw_start_ns, 0ULL);
 		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->started_job_count),
@@ -485,7 +468,6 @@ static void rk_rga_timeout_target_replacement_kunit(struct kunit *test)
 }
 
 static struct kunit_case rk_rga_run_test_cases[] = {
-	KUNIT_CASE(rk_rga_start_quirks_kunit),
 	KUNIT_CASE(rk_rga_start_order_kunit),
 	KUNIT_CASE(rk_rga_irq_completion_result_kunit),
 	KUNIT_CASE(rk_rga_iommu_fault_generation_kunit),

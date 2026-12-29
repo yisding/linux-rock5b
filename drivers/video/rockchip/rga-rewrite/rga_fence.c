@@ -200,7 +200,7 @@ static void rk_rga_job_set_waiting_acquire(struct rk_rga_job *job,
 	}
 
 	spin_lock_irqsave(&session->job_lock, flags);
-	if (job->session == session && job->session_linked)
+	if (job->session == session)
 		job->acquires.waiting = waiting;
 	spin_unlock_irqrestore(&session->job_lock, flags);
 }
@@ -220,8 +220,7 @@ static void rk_rga_job_abort_acquire_state(struct rk_rga_job *job,
 	}
 
 	spin_lock_irqsave(&session->job_lock, flags);
-	if (job->session == session && job->session_linked &&
-	    job->acquires.waiting) {
+	if (job->session == session && job->acquires.waiting) {
 		rk_rga_job_set_acquire_result(job, result);
 		job->acquires.waiting = false;
 	}
@@ -236,8 +235,7 @@ rk_rga_session_begin_acquire_dispatch(struct rk_rga_session *session,
 	bool dispatch = false;
 
 	spin_lock_irqsave(&session->job_lock, flags);
-	if (job->session == session && job->session_linked &&
-	    job->acquires.waiting) {
+	if (job->session == session && job->acquires.waiting) {
 		job->acquires.waiting = false;
 		if (!session->closing) {
 			session->dispatching_jobs++;

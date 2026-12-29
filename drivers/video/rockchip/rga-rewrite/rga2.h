@@ -9,7 +9,6 @@
 
 struct device;
 struct rk_rga_hw;
-struct rk_rga_hw_match;
 struct rk_rga_img_imports;
 struct rk_rga_img_layout;
 struct rk_rga_job;
@@ -154,7 +153,6 @@ int rk_rga2_mmu_fill_img(struct rk_rga_job *job,
 			 struct rk_rga_hw *hw, u32 *page_table,
 			 u32 capacity, u32 *page_count);
 u32 rk_rga2_line_irq_ack(u32 intr);
-u32 rk_rga2_start_sys_ctrl(const struct rk_rga_hw_match *match);
 bool rk_rga2_dither_flags_allowed(const struct rga_req *task);
 bool rk_rga2_task_uses_rop(const struct rga_req *task);
 bool rk_rga2_rop_bitblt_allowed(const struct rga_req *task);

@@ -731,13 +731,9 @@ int rk_rga_backend_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 
 	rk_rga_job_emit_cmd(job);
 	if (hw->type == RK_RGA_HW_RGA3)
-		ret = rk_rga3_execution_publish_and_start(hw, exec);
-	else
-		ret = rk_rga2_execution_publish_and_start(hw, exec);
-	if (ret)
-		return ret;
+		return rk_rga3_execution_publish_and_start(hw, exec);
 
-	return RK_RGA_BACKEND_QUEUED;
+	return rk_rga2_execution_publish_and_start(hw, exec);
 }
 
 irqreturn_t rk_rga_irq_handler(int irq, void *data)
@@ -797,27 +793,15 @@ irqreturn_t rk_rga_irq_handler(int irq, void *data)
  * tasks never ran as a success.
  */
 static void rk_rga_hw_finish_job_locked(struct rk_rga_hw *hw,
-					struct rk_rga_job *job, int result,
-					int reset_ret)
+					struct rk_rga_job *job, int result)
 {
 	struct rk_rga_session *dispatch_session = NULL;
-	bool pending_tasks = job->current_task + 1 < job->task_count;
 	bool requeued = false;
 	int advance_ret;
 
-	/*
-	 * A failed recovery reset quarantines the core, so the remaining tasks
-	 * cannot run on it and the request cannot be called successful. This
-	 * is unreachable from the IRQ thread, which only resets when the task
-	 * already failed, but the watchdog path resets on a salvaged
-	 * completion too.
-	 */
-	if (reset_ret && pending_tasks && !result)
-		result = -EIO;
-
-	if (!reset_ret && !result && pending_tasks)
+	if (!result && job->current_task + 1 < job->task_count)
 		rk_rga_job_release_hw(job);
-	advance_ret = reset_ret ? 0 : rk_rga_job_advance_task(job, result);
+	advance_ret = rk_rga_job_advance_task(job, result);
 	if (advance_ret < 0)
 		result = advance_ret;
 	if (advance_ret > 0) {
@@ -844,7 +828,7 @@ static void rk_rga_hw_finish_job_locked(struct rk_rga_hw *hw,
 	 * its MMU could not be put back into translation.  The dispatch above
 	 * then failed the queue; work blocked in acquire needs the same.
 	 */
-	if (reset_ret || READ_ONCE(hw->recovery_failed))
+	if (READ_ONCE(hw->recovery_failed))
 		rk_rga_abort_incompatible_pending_acquire_jobs(hw->rga, -EIO);
 }
 
@@ -898,8 +882,7 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 	}
 	WARN_ON_ONCE(!rk_rga_task_exec_retire_engine(
 			      hw, &claim, result, true, &retirement));
-	rk_rga_hw_finish_job_locked(hw, retirement.job, retirement.result,
-				    reset_ret);
+	rk_rga_hw_finish_job_locked(hw, retirement.job, retirement.result);
 
 	return IRQ_HANDLED;
 }
@@ -1080,8 +1063,7 @@ rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
 	 * it, and it must do that before dropping run_lock so the requeued job
 	 * cannot be dispatched underneath this function.
 	 */
-	rk_rga_hw_finish_job_locked(hw, retirement.job, retirement.result,
-				    reset_ret);
+	rk_rga_hw_finish_job_locked(hw, retirement.job, retirement.result);
 }
 
 void rk_rga_hw_timeout_work(struct work_struct *work)

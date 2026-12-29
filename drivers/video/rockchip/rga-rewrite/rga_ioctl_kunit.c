@@ -54,13 +54,6 @@ static void rk_rga_request_check_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga_request_check(&user), -EINVAL);
 }
 
-static void rk_rga_request_ioctl_ret_kunit(struct kunit *test)
-{
-	KUNIT_EXPECT_EQ(test, rk_rga_request_ioctl_ret(0), 0);
-	KUNIT_EXPECT_EQ(test, rk_rga_request_ioctl_ret(-EINVAL), -EFAULT);
-	KUNIT_EXPECT_EQ(test, rk_rga_request_ioctl_ret(-ENOMEM), -EFAULT);
-}
-
 static void rk_rga_request_create_cancel_ioctl_kunit(struct kunit *test)
 {
 	struct rk_rga_session session = {};
@@ -1093,7 +1086,6 @@ static void rk_rga_buffer_pool_zero_count_kunit(struct kunit *test)
 
 static struct kunit_case rk_rga_ioctl_test_cases[] = {
 	KUNIT_CASE(rk_rga_request_check_kunit),
-	KUNIT_CASE(rk_rga_request_ioctl_ret_kunit),
 	KUNIT_CASE(rk_rga_request_create_cancel_ioctl_kunit),
 	KUNIT_CASE(rk_rga_request_config_handles_kunit),
 	KUNIT_CASE(rk_rga_request_config_direct_phys_reject_kunit),
