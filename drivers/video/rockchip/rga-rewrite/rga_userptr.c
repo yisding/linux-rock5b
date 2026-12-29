@@ -14,49 +14,31 @@
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 
-int
+/* Find out in @layout which ends of a buffer share a cache line. */
+VISIBLE_IF_KUNIT int
 rk_rga_userptr_shadow_layout(unsigned int page_offset, size_t size,
 			     unsigned int page_count, size_t cache_align,
 			     size_t min_dma_align,
 			     struct rk_rga_userptr_shadow_layout *layout)
 {
-	size_t active_end;
 	size_t capacity;
-	size_t short_tail_limit;
-	size_t tail_length;
-	u32 tail_index;
+	size_t end;
 
-	memset(layout, 0, sizeof(*layout));
-	if (!size || !page_count || page_offset >= PAGE_SIZE || !cache_align ||
+	if (!size || !page_count || page_offset >= PAGE_SIZE ||
 	    !is_power_of_2(cache_align))
 		return -EINVAL;
 	if (check_mul_overflow((size_t)page_count, (size_t)PAGE_SIZE,
 			       &capacity) ||
-	    check_add_overflow((size_t)page_offset, size, &active_end) ||
-	    active_end > capacity)
-		return -EOVERFLOW;
-	if (check_mul_overflow(min_dma_align, (size_t)2,
-			       &short_tail_limit))
+	    check_add_overflow((size_t)page_offset, size, &end) ||
+	    end > capacity)
 		return -EOVERFLOW;
 
-	tail_index = (active_end - 1) >> PAGE_SHIFT;
-	tail_length = offset_in_page(active_end);
-	if (!tail_length)
-		tail_length = PAGE_SIZE;
-
+	layout->tail_page = (end - 1) >> PAGE_SHIFT;
+	layout->tail_length = offset_in_page(end) ?: PAGE_SIZE;
 	layout->head = !IS_ALIGNED(page_offset, cache_align);
-	layout->tail = !IS_ALIGNED(active_end, cache_align) ||
-		       tail_length < short_tail_limit;
-	layout->head_index = 0;
-	layout->tail_index = tail_index;
-	layout->head_offset = page_offset;
-	layout->head_length = min_t(size_t, PAGE_SIZE - page_offset, size);
-	layout->tail_offset = 0;
-	layout->tail_length = tail_length;
-	layout->collapsed = tail_index == 0 &&
-			    (layout->head || layout->tail);
-	if (layout->collapsed)
-		layout->head_length = size;
+	/* The DMA API may bounce a piece that short, and copy all of it back. */
+	layout->tail = !IS_ALIGNED(end, cache_align) ||
+		       layout->tail_length < 2 * min_dma_align;
 
 	return 0;
 }
@@ -73,17 +55,18 @@ static gfp_t rk_rga_userptr_shadow_gfp(struct device *dev)
 	return gfp;
 }
 
+/* Let @view show a new page in place of @page. */
 VISIBLE_IF_KUNIT int rk_rga_add_userptr_shadow(struct rk_rga_userptr_view *view,
-					       u32 page_index, size_t offset,
+					       u32 page, size_t offset,
 					       size_t length, gfp_t gfp)
 {
 	struct rk_rga_userptr_shadow_page *shadow;
 
-	if (view->shadow_count >= ARRAY_SIZE(view->shadows) ||
-	    page_index >= view->page_count || !length)
+	if (WARN_ON_ONCE(view->shadow_count == ARRAY_SIZE(view->shadows)))
 		return -EINVAL;
 
-	shadow = &view->shadows[view->shadow_count];
+	/* From here on the release of the view knows about it. */
+	shadow = &view->shadows[view->shadow_count++];
 	/*
 	 * Only [offset, offset + length) is ever filled from the user page, but
 	 * the mapping exposes the whole shadow page to the engine.  Zero it so
@@ -92,21 +75,15 @@ VISIBLE_IF_KUNIT int rk_rga_add_userptr_shadow(struct rk_rga_userptr_view *view,
 	shadow->shadow = alloc_page(gfp | __GFP_ZERO);
 	if (!shadow->shadow)
 		return -ENOMEM;
-
 	if (view->dma_dir != DMA_TO_DEVICE) {
 		shadow->before = alloc_page(GFP_KERNEL);
-		if (!shadow->before) {
-			__free_page(shadow->shadow);
+		if (!shadow->before)
 			return -ENOMEM;
-		}
 	}
-
-	shadow->original = view->pages[page_index];
-	shadow->page_index = page_index;
+	shadow->original = view->pages[page];
 	shadow->offset = offset;
 	shadow->length = length;
-	view->pages[page_index] = shadow->shadow;
-	view->shadow_count++;
+	view->pages[page] = shadow->shadow;
 
 	return 0;
 }
@@ -117,7 +94,8 @@ static void rk_rga_userptr_view_release(struct rk_rga_userptr_view *view)
 		return;
 
 	for (u32 i = 0; i < view->shadow_count; i++) {
-		__free_page(view->shadows[i].shadow);
+		if (view->shadows[i].shadow)
+			__free_page(view->shadows[i].shadow);
 		if (view->shadows[i].before)
 			__free_page(view->shadows[i].before);
 	}
@@ -167,30 +145,17 @@ static int rk_rga_userptr_view_create(struct rk_rga_import *import,
 		goto err_release;
 	}
 
-	if (layout.collapsed) {
-		ret = rk_rga_add_userptr_shadow(view, layout.head_index,
-						layout.head_offset,
-						layout.head_length, gfp);
-		if (ret)
-			goto err_release;
-	} else {
-		if (layout.head) {
-			ret = rk_rga_add_userptr_shadow(view,
-							layout.head_index,
-							layout.head_offset,
-							layout.head_length, gfp);
-			if (ret)
-				goto err_release;
-		}
-		if (layout.tail) {
-			ret = rk_rga_add_userptr_shadow(view,
-							layout.tail_index,
-							layout.tail_offset,
-							layout.tail_length, gfp);
-			if (ret)
-				goto err_release;
-		}
-	}
+	/* One shadow is enough for both ends in one page. */
+	if (layout.head || (layout.tail && !layout.tail_page))
+		ret = rk_rga_add_userptr_shadow(view, 0, import->page_offset,
+						min(import->size,
+						    PAGE_SIZE - import->page_offset),
+						gfp);
+	if (!ret && layout.tail && layout.tail_page)
+		ret = rk_rga_add_userptr_shadow(view, layout.tail_page, 0,
+						layout.tail_length, gfp);
+	if (ret)
+		goto err_release;
 
 	view->shadow_head = layout.head;
 	view->shadow_tail = layout.tail;

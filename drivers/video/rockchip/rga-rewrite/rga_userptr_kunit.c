@@ -1,47 +1,54 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
 
+/* Which ends of a buffer get a shadow page, with cache lines of 64 bytes. */
 static void rk_rga_userptr_shadow_layout_kunit(struct kunit *test)
 {
+	static const struct {
+		u32 offset;
+		size_t size;
+		u32 page_count;
+		struct rk_rga_userptr_shadow_layout want;
+	} good[] = {
+		{ 0, PAGE_SIZE, 1, { .tail_length = PAGE_SIZE } },
+		{ 1, PAGE_SIZE - 1, 1,
+		  { .head = true, .tail_length = PAGE_SIZE } },
+		{ 0, 65, 1, { .tail = true, .tail_length = 65 } },
+		{ 1, PAGE_SIZE, 2,
+		  { .head = true, .tail = true, .tail_page = 1,
+		    .tail_length = 1 } },
+		/* The end is aligned, but the piece in its page is short. */
+		{ 0, PAGE_SIZE + 64, 2,
+		  { .tail = true, .tail_page = 1, .tail_length = 64 } },
+		{ 0, PAGE_SIZE + 128, 2,
+		  { .tail_page = 1, .tail_length = 128 } },
+	};
 	struct rk_rga_userptr_shadow_layout layout;
 
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_userptr_shadow_layout(0, PAGE_SIZE, 1, 64, 64,
-						     &layout), 0);
-	KUNIT_EXPECT_FALSE(test, layout.head);
-	KUNIT_EXPECT_FALSE(test, layout.tail);
-	KUNIT_EXPECT_FALSE(test, layout.collapsed);
-
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_userptr_shadow_layout(1, PAGE_SIZE - 1, 1, 64,
-						     64, &layout), 0);
-	KUNIT_EXPECT_TRUE(test, layout.head);
-	KUNIT_EXPECT_FALSE(test, layout.tail);
-	KUNIT_EXPECT_TRUE(test, layout.collapsed);
-	KUNIT_EXPECT_EQ(test, layout.head_offset, (size_t)1);
-	KUNIT_EXPECT_EQ(test, layout.head_length, (size_t)PAGE_SIZE - 1);
-
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_userptr_shadow_layout(0, 65, 1, 64, 64,
-						     &layout), 0);
-	KUNIT_EXPECT_FALSE(test, layout.head);
-	KUNIT_EXPECT_TRUE(test, layout.tail);
-	KUNIT_EXPECT_TRUE(test, layout.collapsed);
-
-	KUNIT_ASSERT_EQ(test,
-			rk_rga_userptr_shadow_layout(1, PAGE_SIZE, 2, 64, 64,
-						     &layout), 0);
-	KUNIT_EXPECT_TRUE(test, layout.head);
-	KUNIT_EXPECT_TRUE(test, layout.tail);
-	KUNIT_EXPECT_FALSE(test, layout.collapsed);
-	KUNIT_EXPECT_EQ(test, layout.head_index, 0U);
-	KUNIT_EXPECT_EQ(test, layout.tail_index, 1U);
-	KUNIT_EXPECT_EQ(test, layout.head_length, (size_t)PAGE_SIZE - 1);
-	KUNIT_EXPECT_EQ(test, layout.tail_length, (size_t)1);
+	for (u32 i = 0; i < ARRAY_SIZE(good); i++) {
+		KUNIT_ASSERT_EQ(test,
+				rk_rga_userptr_shadow_layout(good[i].offset,
+							     good[i].size,
+							     good[i].page_count,
+							     64, 64, &layout),
+				0);
+		KUNIT_EXPECT_EQ_MSG(test, layout.head, good[i].want.head,
+				    "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, layout.tail, good[i].want.tail,
+				    "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, layout.tail_page,
+				    good[i].want.tail_page, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, layout.tail_length,
+				    good[i].want.tail_length, "case %u", i);
+	}
 
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_userptr_shadow_layout(PAGE_SIZE - 1, SIZE_MAX,
 						     1, 64, 64, &layout),
+			-EOVERFLOW);
+	KUNIT_EXPECT_EQ(test,
+			rk_rga_userptr_shadow_layout(1, PAGE_SIZE, 1, 64, 64,
+						     &layout),
 			-EOVERFLOW);
 	KUNIT_EXPECT_EQ(test,
 			rk_rga_userptr_shadow_layout(0, 1, 1, 48, 64,

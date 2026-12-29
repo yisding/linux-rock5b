@@ -26,21 +26,16 @@ struct rk_rga_userptr_shadow_page {
 	struct page *shadow;
 	/* The shadow's content when the engine got it; writable views only. */
 	struct page *before;
-	u32 page_index;
 	size_t offset;
 	size_t length;
 };
 
+/* Which ends of a user buffer need a shadow page, see rga_userptr.c. */
 struct rk_rga_userptr_shadow_layout {
-	u32 head_index;
-	u32 tail_index;
-	size_t head_offset;
-	size_t head_length;
-	size_t tail_offset;
-	size_t tail_length;
 	bool head;
 	bool tail;
-	bool collapsed;
+	u32 tail_page;		/* the last one; 0: it is the first one, too */
+	size_t tail_length;	/* of the buffer in that page */
 };
 
 struct rk_rga_userptr_view {
@@ -107,11 +102,6 @@ void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run);
 int rk_rga_run_map(struct rk_rga_hw *hw, struct rk_rga_run *run);
 
 /* rga_userptr.c */
-int
-rk_rga_userptr_shadow_layout(unsigned int page_offset, size_t size,
-			     unsigned int page_count, size_t cache_align,
-			     size_t min_dma_align,
-			     struct rk_rga_userptr_shadow_layout *layout);
 void rk_rga_unmap_userptr_sgt(struct rk_rga_service *rga,
 			      struct device *dev, struct sg_table *sgt,
 			      struct rk_rga_userptr_view *view,
@@ -187,8 +177,13 @@ rk_rga_task_dma_dir(const struct rk_rga_task *task,
 void rk_rga_run_exclude_rga2(struct rk_rga_run *run);
 
 /* rga_userptr.c */
+int
+rk_rga_userptr_shadow_layout(unsigned int page_offset, size_t size,
+			     unsigned int page_count, size_t cache_align,
+			     size_t min_dma_align,
+			     struct rk_rga_userptr_shadow_layout *layout);
 int rk_rga_add_userptr_shadow(struct rk_rga_userptr_view *view,
-			      u32 page_index, size_t offset,
+			      u32 page, size_t offset,
 			      size_t length, gfp_t gfp);
 void rk_rga_userptr_shadow_fill(struct rk_rga_userptr_view *view);
 void rk_rga_userptr_shadow_drain(struct rk_rga_userptr_view *view);
