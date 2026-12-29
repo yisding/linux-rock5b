@@ -6,6 +6,8 @@
  * Does not: change driver state, except clearing the event ring.
  */
 
+#include <kunit/visibility.h>
+
 #include "mpp.h"
 #include "mpp_debug.h"
 #include "mpp_debugfs.h"
@@ -143,7 +145,7 @@ static const struct file_operations rk_mpp_debug_events_fops = {
 	.release = single_release,
 };
 
-static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
+VISIBLE_IF_KUNIT int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 {
 	struct rk_mpp_service *srv = s->private;
 	struct rk_mpp_hw *hw;
