@@ -11,7 +11,6 @@
 #include "mpp_job.h"
 #include "mpp_reset.h"
 #include "mpp_rkvdec2.h"
-#include "mpp_rkvdec2_hard_ccu.h"
 #include "mpp_run.h"
 #include "mpp_session.h"
 #include "mpp_slot.h"
@@ -102,18 +101,6 @@ rk_mpp_kunit_alloc_hw(struct kunit *test, bool coordinator)
 	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, hw);
 	KUNIT_ASSERT_EQ(test, rk_mpp_kunit_hw_init(test, hw, coordinator), 0);
-
-	return hw;
-}
-
-struct rk_mpp_hw *
-rk_mpp_kunit_alloc_hard_hw(struct kunit *test, bool coordinator)
-{
-	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, coordinator);
-
-	hw->hard = kunit_kzalloc(test, sizeof(*hw->hard), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw->hard);
-	rk_mpp_hard_ccu_hw_init(hw->hard);
 
 	return hw;
 }

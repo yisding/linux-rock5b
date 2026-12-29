@@ -41,6 +41,7 @@ static void rk_mpp_rkvdec2_ccu_mode_kunit(struct kunit *test)
 	};
 	struct device_node *ccu_node;
 	struct property *property;
+	struct rk_mpp_hw *ccu;
 	struct rk_mpp_hw *hw;
 	__be32 value;
 	u32 i;
@@ -54,6 +55,12 @@ static void rk_mpp_rkvdec2_ccu_mode_kunit(struct kunit *test)
 	property->value = &value;
 	hw = rk_mpp_kunit_alloc_hw(test, false);
 	hw->dev = rk_mpp_kunit_device(test, "rk-mpp-ccu-mode");
+	ccu = rk_mpp_kunit_alloc_hw(test, true);
+	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvdec2_ccu);
+	ccu->dev = rk_mpp_kunit_device(test, "rk-mpp-ccu");
+	of_node_init(ccu_node);
+	ccu_node->full_name = "ccu";
+	ccu->dev->of_node = ccu_node;
 
 	/* Without a coordinator there is no mode. */
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_init(hw), 0);
@@ -76,11 +83,18 @@ static void rk_mpp_rkvdec2_ccu_mode_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_init(hw), 0);
 	KUNIT_EXPECT_STREQ(test, hw->ccu_mode, "soft");
 	KUNIT_EXPECT_NULL(test, hw->group_ops);
+	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_init(ccu), 0);
+	KUNIT_EXPECT_NULL(test, ccu->ccu_mode);
+	KUNIT_EXPECT_NULL(test, ccu->group_ops);
+	KUNIT_EXPECT_NULL(test, ccu->hard);
 
 	/* Hard CCU is not possible without the core's link registers. */
 	value = cpu_to_be32(RK_MPP_RKVDEC_CCU_MODE_HARD);
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_init(hw), -EOPNOTSUPP);
 	KUNIT_EXPECT_NULL(test, hw->group_ops);
+	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_init(ccu), 0);
+	KUNIT_EXPECT_NOT_NULL(test, ccu->group_ops);
+	KUNIT_EXPECT_NOT_NULL(test, ccu->hard);
 }
 
 static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)

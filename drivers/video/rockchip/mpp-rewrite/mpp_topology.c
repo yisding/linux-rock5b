@@ -21,7 +21,7 @@ bool rk_mpp_hw_is_coordinator(const struct rk_mpp_hw *hw)
 }
 
 /* The node of the coordinator that @hw belongs to or is. */
-static struct device_node *rk_mpp_hw_ccu_node(const struct rk_mpp_hw *hw)
+struct device_node *rk_mpp_hw_ccu_node(const struct rk_mpp_hw *hw)
 {
 	return rk_mpp_hw_is_coordinator(hw) ? hw->dev->of_node : hw->ccu_node;
 }

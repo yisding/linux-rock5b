@@ -9,26 +9,31 @@
 
 /**
  * struct rk_mpp_hard_ccu_hw - what hard CCU needs for a core or a coordinator
+ * @chain_lock: coordinator: held to start and to stop the chain.  Taken before the
+ *		run_lock of a core.
  * @lock: guards @jobs and @nodes_used.  A core's io.lock and slot lock may be
  *	  taken inside.
  * @jobs: coordinator: the chain of jobs, in the order the hardware runs them
  * @peer_result: coordinator: set while the chain is stopped to end one job; what
- *		 the other jobs get if they cannot go on.  Under the chain's
- *		 ccu_recovery_lock
+ *		 the other jobs get if they cannot go on.  Under @chain_lock
  * @nodes: core: memory for descriptors
  * @nodes_iova: where the hardware sees @nodes
  * @nodes_used: which of them belong to a job.  One always stays free: it ends
  *		the chain.
+ * @running_desc: core: the descriptor of its job from the moment that the hardware
+ *		  may work on it, else 0.  Interrupt handlers read it.
  * @node_size: size of one descriptor
  * @node_count: how many there are
  */
 struct rk_mpp_hard_ccu_hw {
+	struct mutex chain_lock;
 	spinlock_t lock; /* jobs, nodes_used */
 	struct list_head jobs;
 	int peer_result;
 	void *nodes;
 	dma_addr_t nodes_iova;
 	unsigned long *nodes_used;
+	u32 running_desc;
 	u32 node_size;
 	u32 node_count;
 };
@@ -68,12 +73,7 @@ struct rk_mpp_hard_ccu_job {
 	u32 cfg_done;
 };
 
-struct rk_mpp_hw *rk_mpp_hard_ccu_get(struct rk_mpp_hw *hw);
-int rk_mpp_hard_ccu_end_all(struct rk_mpp_hw *ccu, struct rk_mpp_hw *hw,
-			    const struct rk_mpp_end *end);
 int rk_mpp_rkvdec2_hard_ccu_init(struct rk_mpp_hw *hw);
-int rk_mpp_rkvdec2_hard_ccu_init_chain(struct rk_mpp_hw *ccu);
-int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 void rk_mpp_hard_ccu_hw_init(struct rk_mpp_hard_ccu_hw *hard);
@@ -82,17 +82,14 @@ extern const struct rk_mpp_backend_ops rk_mpp_rkvdec2_hard_ccu_ops;
 extern const struct rk_mpp_group_ops rk_mpp_rkvdec2_hard_ccu_group_ops;
 void rk_mpp_rkvdec2_hard_ccu_release(struct rk_mpp_job *job);
 void rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu);
-bool rk_mpp_hw_has_ccu_chain(struct rk_mpp_hw *ccu);
 bool rk_mpp_hard_ccu_usable(struct rk_mpp_hw *ccu);
 int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu);
-int rk_mpp_hw_abort_ccu_dependents(struct rk_mpp_hw *ccu,
-				   const struct rk_mpp_end *end);
-void rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
-					   struct rk_mpp_hw *skip, int result);
+int rk_mpp_hard_ccu_end_jobs(struct rk_mpp_hw *ccu, struct rk_mpp_hw *skip,
+			     const struct rk_mpp_end *end);
 void rk_mpp_rkvdec2_prepare_core_for_ccu(struct rk_mpp_hw *hw);
 u32
-rk_mpp_hard_ccu_collect_unfinished(struct rk_mpp_hw *ccu,
-				   struct rk_mpp_job *jobs[RK_MPP_RKVDEC_MAX_CCU_CORES]);
+rk_mpp_hard_ccu_get_jobs(struct rk_mpp_hw *ccu, bool unfinished_only,
+			 struct rk_mpp_job *jobs[RK_MPP_RKVDEC_MAX_CCU_CORES]);
 void rk_mpp_hard_ccu_add_job(struct rk_mpp_job *job);
 bool rk_mpp_hard_ccu_remove_job(struct rk_mpp_job *job);
 struct rk_mpp_job *rk_mpp_hard_ccu_first_done(struct rk_mpp_hw *ccu);

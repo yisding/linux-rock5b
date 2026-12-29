@@ -184,7 +184,6 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 	INIT_LIST_HEAD(&queued->link);
 	INIT_LIST_HEAD(&queued->session_link);
 	INIT_LIST_HEAD(&queued->sched_link);
-	INIT_LIST_HEAD(&queued->rkvdec2.hard.node);
 	list_add_tail(&queued->session_link, &session.active_jobs);
 	list_add_tail(&queued->sched_link, &srv->queued_jobs);
 	atomic_set(&hw->admit.queued, 1);
@@ -201,7 +200,6 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 	INIT_LIST_HEAD(&active->link);
 	INIT_LIST_HEAD(&active->session_link);
 	INIT_LIST_HEAD(&active->sched_link);
-	INIT_LIST_HEAD(&active->rkvdec2.hard.node);
 	list_add_tail(&active->session_link, &session.active_jobs);
 
 	KUNIT_EXPECT_EQ(test,
@@ -294,7 +292,6 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 	INIT_LIST_HEAD(&active->link);
 	INIT_LIST_HEAD(&active->session_link);
 	INIT_LIST_HEAD(&active->sched_link);
-	INIT_LIST_HEAD(&active->rkvdec2.hard.node);
 	list_add_tail(&active->session_link, &session->active_jobs);
 	rk_mpp_kunit_run_job(test, hw, active);
 

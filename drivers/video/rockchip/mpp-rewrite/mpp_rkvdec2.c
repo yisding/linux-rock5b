@@ -24,6 +24,7 @@
 #include "mpp_topology.h"
 
 static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_backend_ops;
+static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_ccu_ops;
 
 /*
  * The registers that hold a buffer address.  They match the vendor driver's
@@ -79,10 +80,6 @@ const struct rk_mpp_hw_match rk_mpp_rkvdec2_core = {
 	.codec = &rk_mpp_rkvdec2_codec,
 	.expected_hw_id = RK_MPP_RKVDEC2_HW_ID,
 	.ops = &rk_mpp_rkvdec2_backend_ops,
-};
-
-static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_ccu_ops = {
-	.init = rk_mpp_rkvdec2_hard_ccu_init_chain,
 };
 
 const struct rk_mpp_hw_match rk_mpp_rkvdec2_ccu = {
@@ -702,7 +699,8 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_read_ccu_mode(struct rk_mpp_hw *hw)
 {
 	u32 mode;
 
-	if (of_property_read_u32(hw->ccu_node, "rockchip,ccu-mode", &mode))
+	if (of_property_read_u32(rk_mpp_hw_ccu_node(hw), "rockchip,ccu-mode",
+				 &mode))
 		return RK_MPP_RKVDEC_CCU_MODE_DEFAULT;
 	if (mode != RK_MPP_RKVDEC_CCU_MODE_SOFT &&
 	    mode != RK_MPP_RKVDEC_CCU_MODE_HARD) {
@@ -714,14 +712,16 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_read_ccu_mode(struct rk_mpp_hw *hw)
 	return mode;
 }
 
+/* For a core and for a coordinator. */
 VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_init(struct rk_mpp_hw *hw)
 {
-	if (!hw->ccu_node)
+	if (!rk_mpp_hw_ccu_node(hw))
 		return 0;
 	if (rk_mpp_rkvdec2_read_ccu_mode(hw) == RK_MPP_RKVDEC_CCU_MODE_HARD)
 		return rk_mpp_rkvdec2_hard_ccu_init(hw);
 
-	hw->ccu_mode = "soft";
+	if (!rk_mpp_hw_is_coordinator(hw))
+		hw->ccu_mode = "soft";
 
 	return 0;
 }
@@ -735,4 +735,8 @@ static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_backend_ops = {
 	.release = rk_mpp_rkvdec2_release,
 	.irq = rk_mpp_rkvdec2_irq,
 	.collect = rk_mpp_rkvdec2_collect,
+};
+
+static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_ccu_ops = {
+	.init = rk_mpp_rkvdec2_init,
 };

@@ -121,9 +121,6 @@ void rk_mpp_hw_get_activity(struct rk_mpp_hw *hw,
 	activity->job_id = job->id;
 	activity->client_type = job->client_type;
 	activity->start_ns = job->hw_start_ns;
-	if (READ_ONCE(job->rkvdec2.hard.started))
-		activity->descriptor =
-			lower_32_bits(job->rkvdec2.hard.desc_iova);
 }
 
 /*

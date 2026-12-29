@@ -222,9 +222,13 @@ struct rk_mpp_backend_ops {
  *	  job's core is held as well.
  * @ended: @ret says how ending the job of @hw went.  If @stop was called for it,
  *	   get the engine going again, or end what else it was working on.
+ * @leave: @hw takes no jobs any more and is about to go.  If the engine may be
+ *	   using it, also for the job of another core, end all that the engine is
+ *	   working on.  Returns 0 or why that did not stop.
  *
  * Only a decoder whose coordinator schedules the frames by itself (hard CCU)
- * has these; rk_mpp_hw.group_ops is NULL for every other core.
+ * has these, on its cores and on the coordinator; rk_mpp_hw.group_ops is NULL
+ * for everybody else.
  */
 struct rk_mpp_group_ops {
 	bool (*can_serve)(struct rk_mpp_hw *hw);
@@ -238,6 +242,7 @@ struct rk_mpp_group_ops {
 		    struct rk_mpp_end *end);
 	void (*ended)(struct rk_mpp_hw *group, struct rk_mpp_hw *hw,
 		      const struct rk_mpp_end *end, int ret);
+	int (*leave)(struct rk_mpp_hw *hw, const struct rk_mpp_end *end);
 };
 
 /**
@@ -269,11 +274,7 @@ struct rk_mpp_group_ops {
  * @rcb: row buffers
  * @sleep: what suspend has to give back
  * @av1: only on an AV1 core, see mpp_av1_afbc.h
- * @hard: only on a decoder core under hard CCU and on a decoder's coordinator,
- *	  see mpp_rkvdec2_hard_ccu.h
- * @ccu_recovery_lock: of a decoder's coordinator; taken before a core's
- *		       run_lock.  Under hard CCU it is held to start and to stop
- *		       the chain.  Under soft CCU nothing may rely on it.
+ * @hard: only under hard CCU, see mpp_rkvdec2_hard_ccu.h
  */
 struct rk_mpp_hw {
 	struct device *dev;
@@ -302,8 +303,6 @@ struct rk_mpp_hw {
 	struct rk_mpp_hw_sleep sleep;
 	struct rk_mpp_av1_hw *av1;
 	struct rk_mpp_hard_ccu_hw *hard;
-
-	struct mutex ccu_recovery_lock; /* all cores of this coordinator */
 };
 
 /**

@@ -90,12 +90,11 @@ void rk_mpp_job_get(struct rk_mpp_job *job)
 	refcount_inc(&job->refs);
 }
 
-/* Does a chain, a descriptor pool or the channel table still point to @job? */
+/* Does @job still hold what the release hook of its core gives back? */
 static bool rk_mpp_job_is_referenced(const struct rk_mpp_job *job)
 {
 	return job->rkvenc2.dchs_active ||
-	       job->rkvdec2.ccu || job->rkvdec2.hold.count ||
-	       job->rkvdec2.hard.listed || job->rkvdec2.hard.has_desc;
+	       job->rkvdec2.ccu || job->rkvdec2.hold.count;
 }
 
 static void rk_mpp_job_release(struct rk_mpp_job *job)
@@ -140,7 +139,6 @@ void rk_mpp_job_init(struct rk_mpp_job *job,
 	INIT_LIST_HEAD(&job->session_link);
 	INIT_LIST_HEAD(&job->sched_link);
 	INIT_LIST_HEAD(&job->abort_link);
-	INIT_LIST_HEAD(&job->rkvdec2.hard.node);
 }
 
 /* The core that @job was given to, or NULL.  The caller puts it. */

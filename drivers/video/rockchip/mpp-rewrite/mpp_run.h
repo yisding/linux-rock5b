@@ -11,15 +11,12 @@
  * @job_id: its number in the session
  * @client_type: its kind, RK_MPP_DEVICE_BUTT without a job
  * @start_ns: when it started
- * @descriptor: under hard CCU, the address of its descriptor if the hardware got
- *		it, else 0
  */
 struct rk_mpp_hw_activity {
 	u32 session_id;
 	u32 job_id;
 	u32 client_type;
 	u64 start_ns;
-	u32 descriptor;
 };
 
 /**

@@ -55,9 +55,6 @@ void rk_mpp_kunit_set_match(struct rk_mpp_hw *hw,
 			    const struct rk_mpp_hw_match *match);
 struct rk_mpp_hw *
 rk_mpp_kunit_alloc_hw(struct kunit *test, bool coordinator);
-/* The same with an empty chain and no descriptors, for hard CCU. */
-struct rk_mpp_hw *
-rk_mpp_kunit_alloc_hard_hw(struct kunit *test, bool coordinator);
 struct rk_mpp_session *
 rk_mpp_kunit_alloc_session(struct kunit *test, struct rk_mpp_service *srv);
 struct rk_mpp_job *

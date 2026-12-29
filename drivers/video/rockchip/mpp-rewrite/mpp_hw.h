@@ -36,11 +36,14 @@ struct rk_mpp_hw_sleep {
 	bool irq_disabled;
 };
 
+struct rk_mpp_end;
+
 extern const struct of_device_id rk_mpp_hw_of_match[];
 extern struct platform_driver rk_mpp_hw_driver;
 
 #if IS_ENABLED(CONFIG_KUNIT)
 void rk_mpp_hw_state_init(struct rk_mpp_hw *hw, bool coordinator);
+int rk_mpp_hw_end_members(struct rk_mpp_hw *ccu, const struct rk_mpp_end *end);
 int rk_mpp_validate_clock_count(bool required, int count);
 int rk_mpp_validate_mmio_size(resource_size_t minimum, int count,
 			      resource_size_t size);

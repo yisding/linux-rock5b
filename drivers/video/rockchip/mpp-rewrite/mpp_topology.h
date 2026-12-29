@@ -31,6 +31,7 @@ struct rk_mpp_hw_admit {
 };
 
 bool rk_mpp_hw_is_coordinator(const struct rk_mpp_hw *hw);
+struct device_node *rk_mpp_hw_ccu_node(const struct rk_mpp_hw *hw);
 bool rk_mpp_hw_same_ccu(const struct rk_mpp_hw *a, const struct rk_mpp_hw *b);
 bool rk_mpp_hw_group_ready_locked(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_serving_locked(struct rk_mpp_service *srv,

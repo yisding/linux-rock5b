@@ -18,7 +18,6 @@
 #include "mpp_power.h"
 #include "mpp_reset.h"
 #include "mpp_rkvdec2.h"
-#include "mpp_rkvdec2_hard_ccu.h"
 #include "mpp_rkvdec2_regs.h"
 #include "mpp_rkvenc2.h"
 #include "mpp_run.h"
@@ -47,7 +46,6 @@ VISIBLE_IF_KUNIT void rk_mpp_hw_state_init(struct rk_mpp_hw *hw, bool coordinato
 	refcount_set(&hw->admit.refs, 1);
 	init_completion(&hw->admit.released);
 	mutex_init(&hw->run_lock);
-	mutex_init(&hw->ccu_recovery_lock);
 	raw_spin_lock_init(&hw->irq.aux_lock);
 	raw_spin_lock_init(&hw->io.lock);
 	if (coordinator)
@@ -480,6 +478,61 @@ err_unregister_fault_handler:
 			     "duplicate, invalid, or exhausted core identity\n");
 }
 
+/* End the jobs of the cores below the coordinator @ccu, the queued ones too. */
+VISIBLE_IF_KUNIT int rk_mpp_hw_end_members(struct rk_mpp_hw *ccu,
+					   const struct rk_mpp_end *end)
+{
+	struct rk_mpp_hw *members[RK_MPP_CORE_COUNTER_COUNT];
+	struct rk_mpp_service *srv = ccu->srv;
+	struct rk_mpp_hw *hw;
+	u32 count = 0;
+	int error = 0;
+	int ret;
+	u32 i;
+
+	rk_mpp_hw_abort_ccu_queued(ccu, end->result, end->reason);
+	/* Ending a job can take hw_lock, so note first whose jobs to end. */
+	mutex_lock(&srv->hw_lock);
+	list_for_each_entry(hw, &srv->hw_list, admit.link) {
+		if (!hw->admit.online || hw->ccu_node != ccu->dev->of_node)
+			continue;
+		if (WARN_ON_ONCE(count == ARRAY_SIZE(members)))
+			break;
+		rk_mpp_hw_get(hw);
+		members[count++] = hw;
+	}
+	mutex_unlock(&srv->hw_lock);
+
+	for (i = 0; i < count; i++) {
+		ret = rk_mpp_hw_abort_active(members[i], end->result, end->reason);
+		if (ret && !error)
+			error = ret;
+		rk_mpp_hw_put(members[i]);
+	}
+
+	return error;
+}
+
+/* One try to get @hw to stand still.  Return: 0, or what does not stop */
+static int rk_mpp_hw_end_running(struct rk_mpp_hw *hw,
+				 const struct rk_mpp_end *end)
+{
+	int ret = 0;
+
+	if (hw->group_ops)
+		ret = hw->group_ops->leave(hw, end);
+	if (!ret)
+		ret = rk_mpp_hw_abort_active(hw, end->result, end->reason);
+	/*
+	 * The watchdog may have come too late for the job and still be running,
+	 * and the slot goes away with the device.  Nothing arms it again: with
+	 * @online false no job starts.
+	 */
+	rk_mpp_hw_disarm_watchdog_sync(hw);
+
+	return ret;
+}
+
 static void rk_mpp_hw_remove(struct platform_device *pdev)
 {
 	struct rk_mpp_hw *hw = platform_get_drvdata(pdev);
@@ -488,8 +541,6 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 		.reason = RK_MPP_END_REMOVE,
 		.result = -ENODEV,
 	};
-	struct rk_mpp_hw *ccu = NULL;
-	bool ccu_was_online = false;
 	unsigned int stop_attempt = 0;
 	int stop_ret;
 
@@ -499,41 +550,11 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 	rk_mpp_refresh_hw_support_locked(srv);
 	mutex_unlock(&srv->hw_lock);
 
-	/* Only a hard-CCU chain can hold this core's work in another core's job. */
-	if (hw->group_ops)
-		ccu = rk_mpp_hard_ccu_get(hw);
-retry_stop:
-	stop_ret = 0;
-	if (ccu) {
-		mutex_lock(&srv->hw_lock);
-		if (ccu->admit.online && !list_empty(&ccu->admit.link)) {
-			WRITE_ONCE(ccu->admit.online, false);
-			ccu_was_online = true;
-			rk_mpp_refresh_hw_support_locked(srv);
-		}
-		mutex_unlock(&srv->hw_lock);
-	}
-
-	if (ccu) {
-		mutex_lock(&ccu->ccu_recovery_lock);
-		stop_ret = rk_mpp_hard_ccu_end_all(ccu, hw, &end);
-		if (stop_ret)
-			rk_mpp_hw_fail(hw, stop_ret);
-		mutex_unlock(&ccu->ccu_recovery_lock);
-	} else if (rk_mpp_hw_is_coordinator(hw)) {
-		mutex_lock(&hw->ccu_recovery_lock);
-		stop_ret = rk_mpp_hard_ccu_end_all(hw, NULL, &end);
-		mutex_unlock(&hw->ccu_recovery_lock);
-	}
 	rk_mpp_hw_abort_queued(hw, end.result, end.reason);
-	if (!stop_ret)
-		stop_ret = rk_mpp_hw_abort_active(hw, end.result, end.reason);
-	/*
-	 * The watchdog may have come too late for the job and still be running,
-	 * and the slot goes away with the device.  Nothing arms it again: with
-	 * @online false no job starts.
-	 */
-	rk_mpp_hw_disarm_watchdog_sync(hw);
+retry_stop:
+	stop_ret = rk_mpp_hw_end_running(hw, &end);
+	if (!stop_ret && rk_mpp_hw_is_coordinator(hw))
+		stop_ret = rk_mpp_hw_end_members(hw, &end);
 	if (stop_ret) {
 		if (!(stop_attempt++ % 10))
 			dev_crit(hw->dev,
@@ -551,16 +572,6 @@ retry_stop:
 			dev_crit(hw->dev,
 				 "unbind retrying until IOMMU callback ownership is released\n");
 		msleep(1000);
-	}
-	if (ccu) {
-		if (ccu_was_online) {
-			mutex_lock(&srv->hw_lock);
-			if (!list_empty(&ccu->admit.link))
-				WRITE_ONCE(ccu->admit.online, true);
-			rk_mpp_refresh_hw_support_locked(srv);
-			mutex_unlock(&srv->hw_lock);
-		}
-		rk_mpp_hw_put(ccu);
 	}
 	rk_mpp_hw_put(hw);
 	wait_for_completion(&hw->admit.released);
@@ -704,6 +715,10 @@ static int rk_mpp_hw_resume(struct device *dev)
 static void rk_mpp_hw_shutdown(struct platform_device *pdev)
 {
 	struct rk_mpp_hw *hw = platform_get_drvdata(pdev);
+	const struct rk_mpp_end end = {
+		.reason = RK_MPP_END_SHUTDOWN,
+		.result = -ESHUTDOWN,
+	};
 	unsigned int stop_attempt = 0;
 	int stop_ret;
 
@@ -711,17 +726,9 @@ static void rk_mpp_hw_shutdown(struct platform_device *pdev)
 		return;
 
 	rk_mpp_hw_set_suspend_online(hw, false);
-	rk_mpp_hw_abort_queued(hw, -ESHUTDOWN, RK_MPP_END_SHUTDOWN);
+	rk_mpp_hw_abort_queued(hw, end.result, end.reason);
 retry_stop:
-	/*
-	 * A failed coordinator stop leaves its jobs in their slots.  Do not let
-	 * the per-core abort retire one of them on a core-only proof.
-	 */
-	stop_ret = rk_mpp_hw_shutdown_hard_ccu(hw);
-	if (!stop_ret)
-		stop_ret = rk_mpp_hw_abort_active(hw, -ESHUTDOWN,
-						  RK_MPP_END_SHUTDOWN);
-	rk_mpp_hw_disarm_watchdog_sync(hw);
+	stop_ret = rk_mpp_hw_end_running(hw, &end);
 	if (stop_ret) {
 		if (!(stop_attempt++ % 10))
 			dev_crit(hw->dev,
