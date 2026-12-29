@@ -1,0 +1,162 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef __MPP_RKVDEC2_HARD_CCU_H__
+#define __MPP_RKVDEC2_HARD_CCU_H__
+
+#include "mpp.h"
+#include "mpp_rkvdec2_link.h"
+
+#define RK_MPP_CLUSTER_MAX_DMA_GROUPS	(RK_MPP_RKVDEC_MAX_CCU_CORES + 1)
+#define RK_MPP_RKVDEC_LINK_ADD_CFG_NUM	1
+
+struct rk_mpp_rkvdec2_stop_core {
+	struct rk_mpp_hw *hw;
+	int bus_ret;
+	int reset_assert_ret;
+	int reset_deassert_ret;
+	bool irq_disabled;
+	bool reset_attempted;
+	bool reset_asserted;
+	bool reset_pulse_active;
+};
+
+struct rk_mpp_cluster_reset_request {
+	struct rk_mpp_cluster *cluster;
+	struct rk_mpp_hw *ccu;
+	struct rk_mpp_rkvdec2_stop_core *cores;
+	u32 count;
+};
+
+struct rk_mpp_cluster_reset_result {
+	u64 epoch;
+	int ccu_assert_ret;
+	int ccu_deassert_ret;
+	bool ccu_reset_asserted;
+};
+
+struct rk_mpp_cluster_dma_set {
+	struct rk_mpp_dma_group *groups[RK_MPP_CLUSTER_MAX_DMA_GROUPS];
+	struct rk_mpp_hw *owners[RK_MPP_CLUSTER_MAX_DMA_GROUPS];
+	u32 count;
+};
+
+/* Stack-local owning reference carried from retry publication to closure. */
+struct rk_mpp_activation_retry_token {
+	struct rk_mpp_activation_ref ref;
+};
+
+bool
+rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(struct rk_mpp_service *srv,
+					 struct rk_mpp_hw *core);
+bool
+rk_mpp_rkvdec2_ccu_job_error(const struct rk_mpp_job *job,
+			     const struct rk_mpp_rkvdec2_link_info *info);
+bool
+rk_mpp_rkvdec2_ccu_job_done(const struct rk_mpp_job *job,
+			    const struct rk_mpp_rkvdec2_link_info *info);
+u32
+rk_mpp_cluster_prepare_resend_chain(struct rk_mpp_cluster *cluster,
+				    struct rk_mpp_hw *ccu);
+void rk_mpp_rkvdec2_release_link_table(struct rk_mpp_job *job);
+int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job);
+int rk_mpp_cluster_start_ccu_job(struct rk_mpp_job *job);
+int
+rk_mpp_rkvdec2_restart_ccu_unfinished_jobs(struct rk_mpp_hw *ccu,
+					   const struct rk_mpp_cluster_recovery_result *group);
+u32 rk_mpp_rkvdec2_drain_ccu_done_jobs(struct rk_mpp_hw *ccu);
+int
+rk_mpp_cluster_reset_valid_locked(struct rk_mpp_reset_domain *domain,
+				  const struct rk_mpp_cluster_reset_request *request);
+int
+rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
+			      struct rk_mpp_cluster_recovery_result *result);
+int
+rk_mpp_hw_abort_ccu_dependents(struct rk_mpp_hw *ccu,
+			       const struct rk_mpp_cluster_recovery_result *group,
+			       int result,
+			       enum rk_mpp_activation_transition_reason reason);
+void
+rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
+				      struct rk_mpp_hw *skip, int result,
+				      const struct rk_mpp_cluster_recovery_result *group);
+struct rk_mpp_hw *
+rk_mpp_hard_fault_owner(struct list_head *fault_hws,
+			struct rk_mpp_hw *source, u32 descriptor_iova,
+			bool descriptor_valid);
+bool rk_mpp_hard_fault_descriptor_iova(struct rk_mpp_hw *hw,
+				       u32 *descriptor_iova);
+irqreturn_t rk_mpp_rkvdec2_hard_ccu_thread(struct rk_mpp_hw *hw);
+int rk_mpp_hw_alloc_rkvdec_link(struct rk_mpp_hw *hw);
+bool rk_mpp_hw_has_ccu_chain(struct rk_mpp_hw *ccu);
+int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw);
+
+#if IS_ENABLED(CONFIG_KUNIT)
+struct rk_mpp_activation *
+rk_mpp_activation_alloc_successor(struct rk_mpp_job *job);
+void
+rk_mpp_activation_free_unpublished(struct rk_mpp_activation *activation);
+void rk_mpp_rkvdec2_prepare_core_for_ccu(struct rk_mpp_hw *hw);
+u32
+rk_mpp_cluster_relink_unfinished_locked(struct rk_mpp_cluster *cluster,
+					struct rk_mpp_hw *ccu);
+int
+rk_mpp_cluster_collect_unfinished_jobs(struct rk_mpp_cluster *cluster,
+				       struct rk_mpp_hw *ccu,
+				       struct rk_mpp_job ***jobs_out,
+				       u32 *count_out);
+int rk_mpp_cluster_add_ccu_job(struct rk_mpp_cluster *cluster,
+			       struct rk_mpp_job *job);
+bool
+rk_mpp_cluster_remove_ccu_job(struct rk_mpp_cluster *cluster,
+			      struct rk_mpp_job *job,
+			      struct rk_mpp_hw *ccu);
+void
+rk_mpp_cluster_transfer_power_lease(struct rk_mpp_cluster *cluster,
+				    struct rk_mpp_job *from,
+				    struct rk_mpp_hw *ccu);
+struct rk_mpp_job *
+rk_mpp_cluster_first_done_job(struct rk_mpp_cluster *cluster,
+			      struct rk_mpp_hw *ccu);
+u32 rk_mpp_rkvdec2_ccu_link_mode(struct rk_mpp_job *job, bool add_mode);
+int rk_mpp_rkvdec2_fill_ccu_descriptor(struct rk_mpp_job *job,
+				       u32 core_work);
+void
+rk_mpp_rkvdec2_write_ccu_doorbell(struct rk_mpp_job *job,
+				  void __iomem *regs);
+int rk_mpp_rkvdec2_prepare_ccu_descriptor(struct rk_mpp_job *job);
+bool rk_mpp_hw_active_retry_ready(struct rk_mpp_hw *hw,
+				  struct rk_mpp_job *job,
+				  struct rk_mpp_activation *old);
+bool
+rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
+			      struct rk_mpp_job *job,
+			      struct rk_mpp_activation *old,
+			      struct rk_mpp_activation *successor,
+			      const struct rk_mpp_cluster_recovery_result *group,
+			      struct rk_mpp_activation_retry_token *token);
+bool
+rk_mpp_activation_finish_retry_locked(struct rk_mpp_hw *hw,
+				      struct rk_mpp_activation_retry_token *token,
+				      int status,
+				      const struct rk_mpp_cluster_recovery_result *core);
+bool
+rk_mpp_activation_finish_retry(struct rk_mpp_hw *hw,
+			       struct rk_mpp_activation_retry_token *token,
+			       int status,
+			       const struct rk_mpp_cluster_recovery_result *core);
+int
+rk_mpp_cluster_collect_dma(const struct rk_mpp_cluster_reset_request *request,
+			   struct rk_mpp_cluster_dma_set *set);
+int
+rk_mpp_cluster_refresh_dma(const struct rk_mpp_cluster_reset_request *request,
+			   const struct rk_mpp_cluster_dma_set *set,
+			   struct rk_mpp_cluster_recovery_result *result,
+			   struct rk_mpp_hw **failed_hw);
+u32
+rk_mpp_cluster_isolated_dma_count(const struct rk_mpp_cluster_dma_set *set);
+u32 rk_mpp_rkvdec2_stop_command(u32 core_work);
+int
+rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
+			   struct rk_mpp_cluster_reset_result *result);
+#endif
+
+#endif /* __MPP_RKVDEC2_HARD_CCU_H__ */

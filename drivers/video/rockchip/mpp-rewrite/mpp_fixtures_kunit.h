@@ -1,0 +1,62 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Shared builders for the KUnit suites: service, core, session, job, dma-buf.
+ */
+#ifndef __MPP_FIXTURES_KUNIT_H__
+#define __MPP_FIXTURES_KUNIT_H__
+
+#include <linux/fdtable.h>
+
+#include <linux/mm.h>
+
+#include <linux/mman.h>
+
+#include <kunit/device.h>
+
+#include <kunit/test.h>
+
+struct rk_mpp_kunit_vp9_cleanup {
+	struct rk_mpp_job *job;
+	struct rk_mpp_import *import;
+};
+
+struct rk_mpp_kunit_reset_trace {
+	struct rk_mpp_hw *targets[2 * (RK_MPP_RKVDEC_MAX_CCU_CORES + 1)];
+	bool deassert[2 * (RK_MPP_RKVDEC_MAX_CCU_CORES + 1)];
+	u32 count;
+	u32 fail_at;
+	int fail_error;
+};
+#include "mpp.h"
+
+void rk_mpp_kunit_dma_buf_put(void *data);
+void rk_mpp_kunit_cancel_hw_work(void *data);
+int rk_mpp_kunit_hw_init(struct kunit *test, struct rk_mpp_hw *hw,
+			 bool coordinator);
+struct rk_mpp_hw *
+rk_mpp_kunit_alloc_hw(struct kunit *test, bool coordinator);
+struct rk_mpp_session *
+rk_mpp_kunit_alloc_session(struct kunit *test, struct rk_mpp_service *srv);
+struct rk_mpp_job *
+rk_mpp_kunit_alloc_job(struct kunit *test, struct rk_mpp_session *session,
+		       struct rk_mpp_hw *hw);
+struct device *rk_mpp_kunit_device(struct kunit *test, const char *name);
+void rk_mpp_kunit_cancel_service_work(void *data);
+struct rk_mpp_service *
+rk_mpp_kunit_alloc_service(struct kunit *test);
+void rk_mpp_kunit_vp9_cleanup(void *data);
+int rk_mpp_kunit_dmabuf_fd(struct kunit *test, size_t size,
+			   struct dma_buf **held_dmabuf);
+void __user *rk_mpp_kunit_user_payload(struct kunit *test,
+				       const void *src, size_t size);
+bool
+rk_mpp_kunit_finish_observed(struct rk_mpp_hw *hw, struct rk_mpp_hw *ccu,
+			     struct rk_mpp_activation_claim_token *token,
+			     enum rk_mpp_activation_terminal_observation observation,
+			     u32 hw_status, bool bus_idle_checked,
+			     int bus_idle_status);
+void
+rk_mpp_activation_retry_quarantine_subtest(struct kunit *test);
+extern const struct rk_mpp_reset_backend_ops rk_mpp_kunit_reset_ops;
+
+#endif /* __MPP_FIXTURES_KUNIT_H__ */

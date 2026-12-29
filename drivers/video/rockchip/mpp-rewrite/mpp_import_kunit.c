@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* KUnit tests for mpp_import.c. */
+
+#include "mpp.h"
+#include "mpp_fixtures_kunit.h"
+#include "mpp_import.h"
+#include "mpp_rkvenc2_regs.h"
+#include "mpp_session.h"
+
+static void rk_mpp_fd_array_count_kunit(struct kunit *test)
+{
+	struct mpp_request req = {};
+	u32 count = U32_MAX;
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_fd_array_count(&req, &count), -EINVAL);
+
+	req.size = sizeof(u32) - 1;
+	KUNIT_EXPECT_EQ(test, rk_mpp_fd_array_count(&req, &count), -EINVAL);
+	req.size = sizeof(u32) + 1;
+	KUNIT_EXPECT_EQ(test, rk_mpp_fd_array_count(&req, &count), -EINVAL);
+	req.size = RK_MPP_MAX_REG_TRANS_NUM * sizeof(u32) + sizeof(u32);
+	KUNIT_EXPECT_EQ(test, rk_mpp_fd_array_count(&req, &count), -EINVAL);
+
+	req.size = sizeof(u32);
+	KUNIT_EXPECT_EQ(test, rk_mpp_fd_array_count(&req, &count), 0);
+	KUNIT_EXPECT_EQ(test, count, 1U);
+	req.size = RK_MPP_MAX_REG_TRANS_NUM * sizeof(u32);
+	KUNIT_EXPECT_EQ(test, rk_mpp_fd_array_count(&req, &count), 0);
+	KUNIT_EXPECT_EQ(test, count, (u32)RK_MPP_MAX_REG_TRANS_NUM);
+}
+
+static void rk_mpp_dma_contiguous_span_kunit(struct kunit *test)
+{
+	struct scatterlist sgl[2];
+	struct sg_table sgt = {
+		.sgl = sgl,
+		.nents = ARRAY_SIZE(sgl),
+		.orig_nents = ARRAY_SIZE(sgl),
+	};
+	struct rk_mpp_import import = {};
+	struct dma_buf *dmabuf;
+	struct rk_mpp_job *job;
+	dma_addr_t base = DMA_MAPPING_ERROR;
+	dma_addr_t iova = DMA_MAPPING_ERROR;
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_dma_u32_span(0, 1), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_dma_u32_span(U32_MAX, 1), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_dma_u32_span(0, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_mpp_dma_u32_span(U32_MAX, 2), -EOVERFLOW);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_dma_u32_span((dma_addr_t)U32_MAX + 1, 1),
+			-EOVERFLOW);
+
+	sg_init_table(sgl, ARRAY_SIZE(sgl));
+	sg_dma_address(&sgl[0]) = 0x1000;
+	sg_dma_len(&sgl[0]) = 0x1000;
+	sg_dma_address(&sgl[1]) = 0x2000;
+	sg_dma_len(&sgl[1]) = 0x2000;
+
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_dma_contiguous_span(&sgt, 0x2800, &base), 0);
+	KUNIT_EXPECT_EQ(test, base, (dma_addr_t)0x1000);
+
+	sg_dma_address(&sgl[1]) = 0x3000;
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_dma_contiguous_span(&sgt, 0x2000, &base),
+			-ERANGE);
+
+	sg_dma_address(&sgl[1]) = 0x2000;
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_dma_contiguous_span(&sgt, 0x3001, &base),
+			-ERANGE);
+
+	sgt.nents = 1;
+	sg_dma_address(&sgl[0]) = 0xfffff000;
+	sg_dma_len(&sgl[0]) = 0x1000;
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_dma_contiguous_span(&sgt, 0x1000, &base), 0);
+	KUNIT_EXPECT_EQ(test, base, (dma_addr_t)0xfffff000);
+
+	sg_dma_len(&sgl[0]) = 0x1001;
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_dma_contiguous_span(&sgt, 0x1000, &base),
+			-EOVERFLOW);
+
+	sg_dma_address(&sgl[0]) = DMA_BIT_MASK(32) + 1;
+	sg_dma_len(&sgl[0]) = 1;
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_dma_contiguous_span(&sgt, 1, &base),
+			-EOVERFLOW);
+
+	sg_dma_address(&sgl[0]) = 0x1000;
+	sg_dma_len(&sgl[0]) = 0;
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_dma_contiguous_span(&sgt, 1, &base), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_dma_contiguous_span(&sgt, 0, &base), -EINVAL);
+
+	dmabuf = kunit_kzalloc(test, sizeof(*dmabuf), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dmabuf);
+	dmabuf->size = 0x2000;
+	import.dmabuf = dmabuf;
+	import.iova = 0x1000;
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_import_iova_at_offset(&import, 0x1fff, &iova), 0);
+	KUNIT_EXPECT_EQ(test, iova, (dma_addr_t)0x2fff);
+	/* The generic helper describes dereferenceable addresses, not limits. */
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_import_iova_at_offset(&import, 0x2000, &iova),
+			-ERANGE);
+
+	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	job->client_type = RK_MPP_DEVICE_RKVENC;
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_job_iova_at_offset(
+				job, RK_MPP_RKVENC_BS_TOP_WORD,
+				&import, 0x2000, &iova),
+			0);
+	KUNIT_EXPECT_EQ(test, iova, (dma_addr_t)0x3000);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_job_iova_at_offset(
+				job, RK_MPP_RKVENC_BS_TOP_WORD + 1,
+				&import, 0x2000, &iova),
+			-ERANGE);
+	job->client_type = RK_MPP_DEVICE_RKVDEC;
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_job_iova_at_offset(
+				job, RK_MPP_RKVENC_BS_TOP_WORD,
+				&import, 0x2000, &iova),
+			-ERANGE);
+
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_import_iova_at_offset(&import, 0x2001, &iova),
+			-ERANGE);
+
+	dmabuf->size = 2;
+	import.iova = U32_MAX;
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_import_iova_at_offset(&import, 1, &iova),
+			-EOVERFLOW);
+	KUNIT_EXPECT_EQ(test, rk_mpp_import_iova_at_offset(NULL, 0, &iova),
+			-EINVAL);
+}
+
+/*
+ * The core that writes a frame and the core that reads it as a reference must
+ * be given the same address, or the hardware cannot hold the reader back.
+ */
+static void rk_mpp_rkvdec2_reference_iova_kunit(struct kunit *test)
+{
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_hw *writer = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_hw *reader = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_import *written;
+	struct rk_mpp_import *read;
+	struct iommu_domain *domain;
+	struct dma_buf *dmabuf = NULL;
+	int fd;
+
+	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, domain);
+	writer->dev = rk_mpp_kunit_device(test, "kunit-writer");
+	writer->iommu_domain = domain;
+	reader->dev = rk_mpp_kunit_device(test, "kunit-reader");
+	reader->iommu_domain = domain;
+	fd = rk_mpp_kunit_dmabuf_fd(test, PAGE_SIZE, &dmabuf);
+	KUNIT_ASSERT_GT(test, fd, 0);
+	KUNIT_ASSERT_NOT_NULL(test, dmabuf);
+
+	written = kzalloc(sizeof(*written), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, written);
+	get_dma_buf(dmabuf);
+	written->fd = fd;
+	written->srv = srv;
+	written->dev = get_device(writer->dev);
+	written->iommu_domain = domain;
+	written->dmabuf = dmabuf;
+	written->iova = 0x80000000;
+	refcount_set(&written->refs, 1);
+	atomic_set(&srv->import_count, 1);
+	list_add_tail(&written->link, &session->imports);
+
+	/* The fixture's dma-buf cannot be mapped, so only reuse succeeds. */
+	read = rk_mpp_import_fd(session, fd, reader, session->state_seq);
+	KUNIT_EXPECT_PTR_EQ(test, read, written);
+	if (!IS_ERR(read))
+		rk_mpp_import_put(read);
+
+	/* A core in another domain cannot use that address. */
+	reader->iommu_domain = NULL;
+	read = rk_mpp_import_fd(session, fd, reader, session->state_seq);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(read));
+
+	rk_mpp_session_release_imports(session);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->import_count), 0);
+}
+
+static void rk_mpp_import_cache_identity_kunit(struct kunit *test)
+{
+	struct rk_mpp_import_cache_fixture {
+		struct rk_mpp_session session;
+		struct device dev0;
+		struct device dev1;
+		struct dma_buf dmabuf0;
+		struct dma_buf dmabuf1;
+		struct dma_buf dmabuf2;
+		struct rk_mpp_import import0;
+		struct rk_mpp_import import1;
+		struct rk_mpp_import import2;
+		struct rk_mpp_import import3;
+		struct rk_mpp_import import4;
+		struct iommu_domain domain;
+		struct iommu_domain other_domain;
+	} *fixture;
+	struct rk_mpp_import *found;
+	struct rk_mpp_hw *hw0;
+	struct rk_mpp_hw *hw1;
+	LIST_HEAD(stale_imports);
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	hw0 = rk_mpp_kunit_alloc_hw(test, false);
+	hw0->dev = &fixture->dev0;
+	hw1 = rk_mpp_kunit_alloc_hw(test, false);
+	hw1->dev = &fixture->dev1;
+	INIT_LIST_HEAD(&fixture->session.imports);
+
+	fixture->import0.fd = 7;
+	fixture->import0.dev = &fixture->dev0;
+	fixture->import0.dmabuf = &fixture->dmabuf0;
+	refcount_set(&fixture->import0.refs, 2);
+	fixture->import1.fd = 7;
+	fixture->import1.dev = &fixture->dev0;
+	fixture->import1.dmabuf = &fixture->dmabuf1;
+	fixture->import2.fd = 7;
+	fixture->import2.dev = &fixture->dev1;
+	fixture->import2.dmabuf = &fixture->dmabuf1;
+	fixture->import3.fd = 8;
+	fixture->import3.dev = &fixture->dev0;
+	fixture->import3.dmabuf = &fixture->dmabuf1;
+	fixture->import4.fd = 7;
+	fixture->import4.dev = &fixture->dev1;
+	fixture->import4.dmabuf = &fixture->dmabuf0;
+	refcount_set(&fixture->import4.refs, 2);
+	INIT_LIST_HEAD(&fixture->import0.link);
+	INIT_LIST_HEAD(&fixture->import1.link);
+	INIT_LIST_HEAD(&fixture->import2.link);
+	INIT_LIST_HEAD(&fixture->import3.link);
+	INIT_LIST_HEAD(&fixture->import4.link);
+	list_add_tail(&fixture->import0.link, &fixture->session.imports);
+	list_add_tail(&fixture->import1.link, &fixture->session.imports);
+	list_add_tail(&fixture->import2.link, &fixture->session.imports);
+	list_add_tail(&fixture->import3.link, &fixture->session.imports);
+	list_add_tail(&fixture->import4.link, &fixture->session.imports);
+
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw0,
+					  &fixture->dmabuf0);
+	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import0);
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw0,
+					  &fixture->dmabuf1);
+	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import1);
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw0,
+					  &fixture->dmabuf2);
+	KUNIT_EXPECT_PTR_EQ(test, found, NULL);
+
+	/* Cores in one IOMMU domain share a mapping; others have their own. */
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
+					  &fixture->dmabuf0);
+	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import4);
+	fixture->import0.iommu_domain = &fixture->domain;
+	hw1->iommu_domain = &fixture->domain;
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
+					  &fixture->dmabuf0);
+	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import0);
+	hw1->iommu_domain = &fixture->other_domain;
+	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
+					  &fixture->dmabuf0);
+	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import4);
+
+	rk_mpp_collect_stale_imports_locked(&fixture->session, 7,
+					    &fixture->dmabuf1,
+					    &stale_imports);
+	KUNIT_EXPECT_FALSE(test, list_is_singular(&stale_imports));
+	found = list_first_entry(&stale_imports, struct rk_mpp_import, link);
+	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import0);
+	found = list_next_entry(found, link);
+	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import4);
+	KUNIT_EXPECT_TRUE(test, list_is_last(&found->link, &stale_imports));
+	KUNIT_EXPECT_FALSE(test, list_empty(&fixture->import1.link));
+	KUNIT_EXPECT_FALSE(test, list_empty(&fixture->import2.link));
+	KUNIT_EXPECT_FALSE(test, list_empty(&fixture->import3.link));
+	rk_mpp_import_list_put(&stale_imports);
+	KUNIT_EXPECT_TRUE(test, list_empty(&stale_imports));
+	KUNIT_EXPECT_EQ(test, refcount_read(&fixture->import0.refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&fixture->import4.refs), 1);
+}
+
+static int rk_mpp_kunit_release_fd(struct rk_mpp_session *session, int fd)
+{
+	int ret;
+
+	mutex_lock(&session->explicit_map_lock);
+	ret = rk_mpp_release_fd_locked(session, fd);
+	mutex_unlock(&session->explicit_map_lock);
+
+	return ret;
+}
+
+static void rk_mpp_release_fd_all_devices_kunit(struct kunit *test)
+{
+	struct rk_mpp_session session = {};
+	struct device *dev0;
+	struct device *dev1;
+	struct rk_mpp_import *fd0_dev0;
+	struct rk_mpp_import *fd0_dev1;
+	struct rk_mpp_import *fd1_dev0;
+	struct rk_mpp_import *iter;
+	unsigned int remaining = 0;
+
+	rk_mpp_session_init(&session, NULL);
+
+	dev0 = rk_mpp_kunit_device(test, "kunit-dev0");
+	dev1 = rk_mpp_kunit_device(test, "kunit-dev1");
+	session.explicit_map_dev = get_device(dev0);
+
+	fd0_dev0 = kunit_kzalloc(test, sizeof(*fd0_dev0), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fd0_dev0);
+	fd0_dev0->fd = 7;
+	fd0_dev0->dev = dev0;
+	refcount_set(&fd0_dev0->refs, 2);
+	INIT_LIST_HEAD(&fd0_dev0->link);
+	list_add_tail(&fd0_dev0->link, &session.imports);
+
+	fd0_dev1 = kunit_kzalloc(test, sizeof(*fd0_dev1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fd0_dev1);
+	fd0_dev1->fd = 7;
+	fd0_dev1->dev = dev1;
+	refcount_set(&fd0_dev1->refs, 2);
+	INIT_LIST_HEAD(&fd0_dev1->link);
+	list_add_tail(&fd0_dev1->link, &session.imports);
+
+	fd1_dev0 = kunit_kzalloc(test, sizeof(*fd1_dev0), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fd1_dev0);
+	fd1_dev0->fd = 8;
+	fd1_dev0->dev = dev0;
+	refcount_set(&fd1_dev0->refs, 2);
+	INIT_LIST_HEAD(&fd1_dev0->link);
+	list_add_tail(&fd1_dev0->link, &session.imports);
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(&session, 7), 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&fd0_dev0->link));
+	KUNIT_EXPECT_TRUE(test, list_empty(&fd0_dev1->link));
+	KUNIT_EXPECT_FALSE(test, list_empty(&fd1_dev0->link));
+	KUNIT_EXPECT_EQ(test, refcount_read(&fd0_dev0->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&fd0_dev1->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&fd1_dev0->refs), 2);
+	KUNIT_EXPECT_PTR_EQ(test, session.explicit_map_dev, dev0);
+
+	list_for_each_entry(iter, &session.imports, link) {
+		remaining++;
+		KUNIT_EXPECT_EQ(test, iter->fd, 8);
+		KUNIT_EXPECT_PTR_EQ(test, iter->dev, dev0);
+	}
+	KUNIT_EXPECT_EQ(test, remaining, 1U);
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(&session, 7), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(&session, 99), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, list_empty(&fd1_dev0->link));
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(&session, 8), 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&fd1_dev0->link));
+	KUNIT_EXPECT_EQ(test, refcount_read(&fd1_dev0->refs), 1);
+	KUNIT_EXPECT_PTR_EQ(test, session.explicit_map_dev, NULL);
+
+}
+
+static struct kunit_case rk_mpp_import_test_cases[] = {
+	KUNIT_CASE(rk_mpp_fd_array_count_kunit),
+	KUNIT_CASE(rk_mpp_dma_contiguous_span_kunit),
+	KUNIT_CASE(rk_mpp_rkvdec2_reference_iova_kunit),
+	KUNIT_CASE(rk_mpp_import_cache_identity_kunit),
+	KUNIT_CASE(rk_mpp_release_fd_all_devices_kunit),
+	{}
+};
+
+static struct kunit_suite rk_mpp_import_test_suite = {
+	.name = "rk_mpp_rewrite_import",
+	.test_cases = rk_mpp_import_test_cases,
+};
+
+kunit_test_suite(rk_mpp_import_test_suite);

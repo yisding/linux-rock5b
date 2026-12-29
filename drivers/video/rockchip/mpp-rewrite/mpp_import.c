@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * dma-buf imports: file descriptor to device address, cached per session.
+ *
+ * Locking: session->lock protects the cache; explicit_map_lock the explicit mappings.
+ * Does not: know which registers carry addresses.
+ */
+
+#include <kunit/visibility.h>
+
+#include "mpp.h"
+#include "mpp_import.h"
+#include "mpp_rkvenc2_regs.h"
+#include "mpp_topology.h"
+
+struct device *
+rk_mpp_session_get_explicit_map_dev(struct rk_mpp_session *session)
+{
+	struct device *dev;
+
+	mutex_lock(&session->lock);
+	dev = get_device(session->explicit_map_dev);
+	mutex_unlock(&session->lock);
+
+	return dev;
+}
+
+static void rk_mpp_import_release(struct rk_mpp_import *import)
+{
+	if (import->sgt)
+		dma_buf_unmap_attachment_unlocked(import->attach, import->sgt,
+						  DMA_BIDIRECTIONAL);
+	if (import->attach)
+		dma_buf_detach(import->dmabuf, import->attach);
+	if (import->dmabuf)
+		dma_buf_put(import->dmabuf);
+	if (import->dev)
+		put_device(import->dev);
+	if (import->srv)
+		atomic_dec(&import->srv->import_count);
+	kfree(import);
+}
+
+void rk_mpp_import_put(struct rk_mpp_import *import)
+{
+	if (import && refcount_dec_and_test(&import->refs))
+		rk_mpp_import_release(import);
+}
+
+VISIBLE_IF_KUNIT void rk_mpp_import_list_put(struct list_head *imports)
+{
+	struct rk_mpp_import *import, *tmp;
+
+	list_for_each_entry_safe(import, tmp, imports, link) {
+		list_del_init(&import->link);
+		rk_mpp_import_put(import);
+	}
+}
+
+void rk_mpp_session_release_imports(struct rk_mpp_session *session)
+{
+	struct device *map_dev;
+	LIST_HEAD(release_list);
+
+	mutex_lock(&session->explicit_map_lock);
+	mutex_lock(&session->lock);
+	list_splice_init(&session->imports, &release_list);
+	map_dev = session->explicit_map_dev;
+	session->explicit_map_dev = NULL;
+	mutex_unlock(&session->lock);
+
+	rk_mpp_import_list_put(&release_list);
+	put_device(map_dev);
+	mutex_unlock(&session->explicit_map_lock);
+}
+
+/*
+ * Does @import's IOVA name the same memory on @hw?
+ *
+ * Cores that share an IOMMU domain must share the mapping too, not only be able
+ * to.  Two decoder cores working on consecutive frames of one stream keep the
+ * second from reading reference rows the first has not written yet, and the
+ * hardware pairs the two by the reference's address.  Mapped once per core, the
+ * frame would be written at one IOVA and read at another, the pair would never
+ * match, and the reader would run ahead of the writer.
+ */
+static bool rk_mpp_import_visible_to(const struct rk_mpp_import *import,
+				     const struct rk_mpp_hw *hw)
+{
+	if (import->dev == hw->dev)
+		return true;
+
+	return hw->iommu_domain && import->iommu_domain == hw->iommu_domain;
+}
+
+VISIBLE_IF_KUNIT struct rk_mpp_import *
+rk_mpp_find_import_locked(struct rk_mpp_session *session, int fd,
+			  const struct rk_mpp_hw *hw, struct dma_buf *dmabuf)
+{
+	struct rk_mpp_import *import;
+
+	list_for_each_entry(import, &session->imports, link) {
+		if (import->fd == fd && import->dmabuf == dmabuf &&
+		    rk_mpp_import_visible_to(import, hw))
+			return import;
+	}
+
+	return NULL;
+}
+
+VISIBLE_IF_KUNIT void
+rk_mpp_collect_stale_imports_locked(struct rk_mpp_session *session, int fd,
+				    struct dma_buf *dmabuf,
+				    struct list_head *stale_imports)
+{
+	struct rk_mpp_import *import, *tmp;
+
+	list_for_each_entry_safe(import, tmp, &session->imports, link) {
+		if (import->fd == fd && import->dmabuf != dmabuf)
+			list_move_tail(&import->link, stale_imports);
+	}
+}
+
+int rk_mpp_dma_u32_span(dma_addr_t addr, size_t size)
+{
+	if (!size)
+		return -EINVAL;
+	if (addr > U32_MAX || size - 1 > U32_MAX - addr)
+		return -EOVERFLOW;
+
+	return 0;
+}
+
+VISIBLE_IF_KUNIT int rk_mpp_dma_contiguous_span(struct sg_table *sgt,
+						size_t required_size,
+						dma_addr_t *base)
+{
+	struct scatterlist *sg;
+	dma_addr_t first = 0;
+	dma_addr_t next = 0;
+	size_t mapped = 0;
+	unsigned int i;
+	bool seen = false;
+
+	if (!sgt || !sgt->sgl || !sgt->nents || !required_size || !base)
+		return -EINVAL;
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		dma_addr_t addr = sg_dma_address(sg);
+		size_t len = sg_dma_len(sg);
+		int ret;
+
+		ret = rk_mpp_dma_u32_span(addr, len);
+		if (ret)
+			return ret;
+		if (!seen) {
+			first = addr;
+			next = addr;
+			seen = true;
+		}
+		if (addr != next)
+			return -ERANGE;
+		if (check_add_overflow(mapped, len, &mapped))
+			return -EOVERFLOW;
+		next = addr + len;
+	}
+
+	if (!seen || mapped < required_size)
+		return -ERANGE;
+
+	*base = first;
+	return 0;
+}
+
+int rk_mpp_import_iova_at_offset(const struct rk_mpp_import *import,
+				 u32 offset, dma_addr_t *iova)
+{
+	if (!import || !import->dmabuf || !iova)
+		return -EINVAL;
+	if (offset >= import->dmabuf->size)
+		return -ERANGE;
+	if (check_add_overflow(import->iova, (dma_addr_t)offset, iova) ||
+	    upper_32_bits(*iova))
+		return -EOVERFLOW;
+
+	return 0;
+}
+
+int rk_mpp_job_iova_at_offset(const struct rk_mpp_job *job, u32 index,
+			      const struct rk_mpp_import *import,
+			      u32 offset, dma_addr_t *iova)
+{
+	/*
+	 * Only VEPU580's bitstream-top register is an end-exclusive limit.
+	 * libmpp through 1.0.11 programmed base + size there; broadening this
+	 * compatibility exception to ordinary address registers admitted a
+	 * one-past pointer that those engines can dereference directly.
+	 */
+	if (job && job->client_type == RK_MPP_DEVICE_RKVENC &&
+	    index == RK_MPP_RKVENC_BS_TOP_WORD && import && import->dmabuf &&
+	    offset == import->dmabuf->size) {
+		if (!iova)
+			return -EINVAL;
+		if (check_add_overflow(import->iova, (dma_addr_t)offset, iova) ||
+		    upper_32_bits(*iova))
+			return -EOVERFLOW;
+		return 0;
+	}
+
+	return rk_mpp_import_iova_at_offset(import, offset, iova);
+}
+
+struct rk_mpp_import *
+rk_mpp_find_iova_import_locked(struct rk_mpp_session *session,
+			       const struct rk_mpp_hw *hw, u32 iova)
+{
+	struct rk_mpp_import *import;
+
+	list_for_each_entry(import, &session->imports, link) {
+		dma_addr_t offset;
+
+		if (!rk_mpp_import_visible_to(import, hw) || !import->dmabuf ||
+		    (dma_addr_t)iova < import->iova)
+			continue;
+
+		offset = (dma_addr_t)iova - import->iova;
+		if (offset < import->dmabuf->size)
+			return import;
+	}
+
+	return NULL;
+}
+
+/* Map @fd for @map_hw, or reuse a mapping made for a core sharing its domain. */
+struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
+				       int fd, struct rk_mpp_hw *map_hw,
+				       u64 state_seq)
+{
+	struct rk_mpp_import *import;
+	struct rk_mpp_import *existing = NULL;
+	struct dma_buf *dmabuf;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	struct device *dev;
+	dma_addr_t iova;
+	bool stale_state;
+	int ret;
+	LIST_HEAD(stale_imports);
+
+	dev = get_device(map_hw->dev);
+	if (!dev)
+		return ERR_PTR(-ENODEV);
+
+	dmabuf = dma_buf_get(fd);
+	if (IS_ERR(dmabuf)) {
+		put_device(dev);
+		return ERR_CAST(dmabuf);
+	}
+
+	mutex_lock(&session->lock);
+	if (session->state_seq != state_seq) {
+		mutex_unlock(&session->lock);
+		dma_buf_put(dmabuf);
+		put_device(dev);
+		return ERR_PTR(-ECANCELED);
+	}
+	existing = rk_mpp_find_import_locked(session, fd, map_hw, dmabuf);
+	if (existing)
+		refcount_inc(&existing->refs);
+	rk_mpp_collect_stale_imports_locked(session, fd, dmabuf,
+					    &stale_imports);
+	mutex_unlock(&session->lock);
+	rk_mpp_import_list_put(&stale_imports);
+	if (existing) {
+		dma_buf_put(dmabuf);
+		put_device(dev);
+		return existing;
+	}
+
+	attach = dma_buf_attach(dmabuf, dev);
+	if (IS_ERR(attach)) {
+		dma_buf_put(dmabuf);
+		put_device(dev);
+		return ERR_CAST(attach);
+	}
+
+	sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR(sgt)) {
+		dma_buf_detach(dmabuf, attach);
+		dma_buf_put(dmabuf);
+		put_device(dev);
+		return ERR_CAST(sgt);
+	}
+	ret = rk_mpp_dma_contiguous_span(sgt, dmabuf->size, &iova);
+	if (ret) {
+		dev_err_ratelimited(dev,
+				    "reject dma-buf fd %d DMA span: %d (nents %u size %zu)\n",
+				    fd, ret, sgt->nents, dmabuf->size);
+		dma_buf_unmap_attachment_unlocked(attach, sgt,
+						  DMA_BIDIRECTIONAL);
+		dma_buf_detach(dmabuf, attach);
+		dma_buf_put(dmabuf);
+		put_device(dev);
+		return ERR_PTR(ret);
+	}
+
+	import = kzalloc(sizeof(*import), GFP_KERNEL);
+	if (!import) {
+		dma_buf_unmap_attachment_unlocked(attach, sgt,
+						  DMA_BIDIRECTIONAL);
+		dma_buf_detach(dmabuf, attach);
+		dma_buf_put(dmabuf);
+		put_device(dev);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	import->fd = fd;
+	import->dev = dev;
+	import->iommu_domain = map_hw->iommu_domain;
+	import->dmabuf = dmabuf;
+	import->attach = attach;
+	import->sgt = sgt;
+	import->iova = iova;
+	refcount_set(&import->refs, 2);
+	INIT_LIST_HEAD(&import->link);
+
+	mutex_lock(&session->lock);
+	stale_state = session->state_seq != state_seq;
+	if (!stale_state) {
+		existing = rk_mpp_find_import_locked(session, fd, map_hw, dmabuf);
+		if (existing)
+			refcount_inc(&existing->refs);
+		rk_mpp_collect_stale_imports_locked(session, fd, dmabuf,
+						    &stale_imports);
+		if (!existing) {
+			import->srv = session->srv;
+			atomic_inc(&session->srv->import_count);
+			list_add_tail(&import->link, &session->imports);
+		}
+	}
+	mutex_unlock(&session->lock);
+	rk_mpp_import_list_put(&stale_imports);
+	if (stale_state) {
+		rk_mpp_import_release(import);
+		return ERR_PTR(-ECANCELED);
+	}
+	if (existing) {
+		rk_mpp_import_release(import);
+		return existing;
+	}
+	return import;
+}
+
+VISIBLE_IF_KUNIT int rk_mpp_release_fd_locked(struct rk_mpp_session *session, int fd)
+{
+	struct rk_mpp_import *import, *tmp;
+	struct device *map_dev = NULL;
+	LIST_HEAD(release_list);
+	bool found = false;
+
+	mutex_lock(&session->lock);
+	list_for_each_entry_safe(import, tmp, &session->imports, link) {
+		if (import->fd != fd)
+			continue;
+		list_move_tail(&import->link, &release_list);
+		found = true;
+	}
+	if (found && list_empty(&session->imports)) {
+		map_dev = session->explicit_map_dev;
+		session->explicit_map_dev = NULL;
+	}
+	mutex_unlock(&session->lock);
+
+	if (!found)
+		return -EINVAL;
+
+	rk_mpp_import_list_put(&release_list);
+	put_device(map_dev);
+
+	return 0;
+}
+
+VISIBLE_IF_KUNIT int rk_mpp_fd_array_count(const struct mpp_request *req, u32 *count)
+{
+	if (!req->size || req->size >
+			RK_MPP_MAX_REG_TRANS_NUM * sizeof(u32) ||
+	    req->size % sizeof(u32))
+		return -EINVAL;
+
+	*count = req->size / sizeof(u32);
+
+	return 0;
+}
+
+int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
+			    struct mpp_request *req)
+{
+	struct rk_mpp_service *srv = session->srv;
+	struct rk_mpp_hw *map_hw = NULL;
+	struct device *map_dev;
+	u32 data[RK_MPP_MAX_REG_TRANS_NUM];
+	u64 state_seq;
+	u32 count;
+	u32 i;
+	int ret;
+
+	mutex_lock(&session->explicit_map_lock);
+	mutex_lock(&session->lock);
+	if (!session->initialized) {
+		ret = -EINVAL;
+		goto unlock_session;
+	}
+	state_seq = session->state_seq;
+	mutex_unlock(&session->lock);
+	ret = rk_mpp_fd_array_count(req, &count);
+	if (ret)
+		goto unlock_explicit_map;
+
+	memset(data, 0, sizeof(data));
+	if (copy_from_user(data, req->data, req->size)) {
+		ret = -EINVAL;
+		goto unlock_explicit_map;
+	}
+
+	map_dev = rk_mpp_session_get_explicit_map_dev(session);
+	map_hw = rk_mpp_hw_get_first(srv, session->client_type, map_dev);
+	put_device(map_dev);
+	if (!map_hw) {
+		ret = -ENODEV;
+		goto unlock_explicit_map;
+	}
+
+	for (i = 0; i < count; i++) {
+		struct rk_mpp_import *import;
+
+		import = rk_mpp_import_fd(session, data[i], map_hw, state_seq);
+		if (IS_ERR(import)) {
+			ret = PTR_ERR(import);
+			ret = ret == -ECANCELED ? ret : -EINVAL;
+			goto put_map_hw;
+		}
+		data[i] = lower_32_bits(import->iova);
+		rk_mpp_import_put(import);
+	}
+
+	/* Usability of the CCU/DMA state must be sampled under hw_lock. */
+	mutex_lock(&srv->hw_lock);
+	if (map_hw->match->type != session->client_type ||
+	    !rk_mpp_hw_serving_locked(srv, map_hw)) {
+		mutex_unlock(&srv->hw_lock);
+		ret = -ENODEV;
+		goto put_map_hw;
+	}
+	mutex_unlock(&srv->hw_lock);
+
+	/*
+	 * Publish the translated IOVAs with no driver-global lock held.  A
+	 * user page fault here is unbounded (uffd-wp, a FUSE-backed mapping, a
+	 * swap-in), and srv->hw_lock gates job admission and hardware
+	 * completion for every session on the device.  session->
+	 * explicit_map_lock is still held, so a racing RELEASE_FD cannot
+	 * unmap an IOVA before it is returned.
+	 */
+	if (copy_to_user(req->data, data, req->size)) {
+		ret = -EINVAL;
+		goto put_map_hw;
+	}
+
+	mutex_lock(&session->lock);
+	if (session->state_seq != state_seq) {
+		ret = -ECANCELED;
+	} else if (session->explicit_map_dev &&
+		   session->explicit_map_dev != map_hw->dev) {
+		ret = -ENODEV;
+	} else {
+		if (!session->explicit_map_dev)
+			session->explicit_map_dev = get_device(map_hw->dev);
+		ret = 0;
+	}
+	mutex_unlock(&session->lock);
+
+put_map_hw:
+	rk_mpp_hw_put(map_hw);
+unlock_explicit_map:
+	mutex_unlock(&session->explicit_map_lock);
+
+	return ret;
+
+unlock_session:
+	mutex_unlock(&session->lock);
+	goto unlock_explicit_map;
+}
+
+int rk_mpp_release_fds(struct rk_mpp_session *session,
+		       struct mpp_request *req)
+{
+	u32 data[RK_MPP_MAX_REG_TRANS_NUM];
+	u32 count;
+	u32 i;
+	int ret;
+
+	ret = rk_mpp_fd_array_count(req, &count);
+	if (ret)
+		return ret;
+
+	memset(data, 0, sizeof(data));
+	if (copy_from_user(data, req->data, req->size))
+		return -EINVAL;
+
+	mutex_lock(&session->explicit_map_lock);
+	for (i = 0; i < count; i++) {
+		ret = rk_mpp_release_fd_locked(session, data[i]);
+		if (ret)
+			break;
+	}
+	mutex_unlock(&session->explicit_map_lock);
+
+	return ret;
+}
