@@ -799,6 +799,7 @@ struct rk_rga_import *rk_rga_kunit_import(struct kunit *test)
 	return import;
 }
 
+/* It spins, but lets the workers go first that a round wakes up on its CPU. */
 static int rk_rga_kunit_racer_thread(void *data)
 {
 	struct rk_rga_kunit_racer *racer = data;
@@ -806,7 +807,7 @@ static int rk_rga_kunit_racer_thread(void *data)
 
 	while (!kthread_should_stop()) {
 		if (atomic_read_acquire(&racer->round) == round) {
-			cond_resched();
+			schedule();
 			continue;
 		}
 		racer->run(racer->data);
@@ -850,5 +851,5 @@ void rk_rga_kunit_go(struct rk_rga_kunit_racer *racer)
 void rk_rga_kunit_join(struct rk_rga_kunit_racer *racer)
 {
 	while (atomic_read_acquire(&racer->ended) != atomic_read(&racer->round))
-		cond_resched();
+		schedule();
 }

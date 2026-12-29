@@ -430,6 +430,8 @@ static void rk_rga_kunit_signal_fences(void *data)
 	for (u32 i = 0; i < RK_RGA_KUNIT_FENCES; i++) {
 		rk_rga_fence_signal(fences[i], 0);
 		dma_fence_put(fences[i]);
+		/* The job goes on to wait for the next one. */
+		schedule();
 	}
 }
 
@@ -443,7 +445,7 @@ static void rk_rga_cancel_races_signal_kunit(struct kunit *test)
 	struct rk_rga_session *session = rk_rga_kunit_session(hw);
 	struct rk_rga_kunit_racer *signals;
 	struct dma_fence **fences;
-	u32 cancelled = 0;
+	u32 cancelled[RK_RGA_KUNIT_FENCES + 1] = {};
 
 	rk_rga_kunit_add_device(test, hw);
 	hw->core_mask = BIT(0);
@@ -472,16 +474,18 @@ static void rk_rga_cancel_races_signal_kunit(struct kunit *test)
 		rk_rga_kunit_go(signals);
 		rk_rga_acquire_start(job);
 		/* Come at another moment each time, sometimes too late. */
-		ndelay(round % 256 * 20);
+		ndelay(round % 256 * 70);
 		rk_rga_session_cancel_waits(session, 0, -ECANCELED);
 		rk_rga_kunit_join(signals);
 		flush_work(&aq->work);
 
 		KUNIT_ASSERT_FALSE(test, aq->waiting);
-		if (job->done) {
+		cancelled[aq->next]++;
+		if (aq->next < aq->count) {
+			KUNIT_ASSERT_TRUE(test, job->done);
 			KUNIT_ASSERT_EQ(test, job->result, -ECANCELED);
-			cancelled++;
 		} else {
+			KUNIT_ASSERT_FALSE(test, job->done);
 			KUNIT_ASSERT_EQ(test, hw->queued_jobs, 1U);
 			rk_rga_sched_abort(hw, session, -EIO);
 			KUNIT_ASSERT_EQ(test, job->result, -EIO);
@@ -493,8 +497,8 @@ static void rk_rga_cancel_races_signal_kunit(struct kunit *test)
 				round);
 		rk_rga_job_put(job);
 	}
-	kunit_info(test, "cancelled %u times of %u\n", cancelled,
-		   RK_RGA_KUNIT_CANCELS);
+	kunit_info(test, "cancelled at fence 1: %u, 2: %u, 3: %u; too late: %u\n",
+		   cancelled[0], cancelled[1], cancelled[2], cancelled[3]);
 }
 
 static void rk_rga_release_fence_fd_state_kunit(struct kunit *test)
