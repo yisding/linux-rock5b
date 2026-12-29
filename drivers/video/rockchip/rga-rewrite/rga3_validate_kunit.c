@@ -386,7 +386,234 @@ static void rk_rga3_pattern_rotate_reject_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&task, &profile), 0);
 }
 
+/* The rows of the format table whose two directions differ. */
+static void rk_rga3_format_table_kunit(struct kunit *test)
+{
+	static const struct {
+		u32 format;
+		int read;	/* the code, or -1 if RGA3 cannot */
+		int write;
+		bool write_swap;
+	} cases[] = {
+		{ RK_RGA_FORMAT_RGBA_8888, 0x8, 0x6, true },
+		{ RK_RGA_FORMAT_RGBX_8888, 0x8, 0x6, true },
+		{ RK_RGA_FORMAT_BGRA_8888, 0x6, 0x6, false },
+		{ RK_RGA_FORMAT_ARGB_8888, 0x9, -1, false },
+		{ RK_RGA_FORMAT_XBGR_8888, 0x7, -1, false },
+		{ RK_RGA_FORMAT_YCBCR_444_SP, -1, -1, false },
+		{ RK_RGA_FORMAT_YCBCR_420_P, -1, -1, false },
+		{ U32_MAX, -1, -1, false },
+	};
+
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct rk_rga3_format fmt;
+		int ret;
+
+		ret = rk_rga3_find_format(cases[i].format, false, &fmt);
+		KUNIT_EXPECT_EQ_MSG(test, ret ? -1 : fmt.code, cases[i].read,
+				    "read %u", i);
+		if (!ret)
+			KUNIT_EXPECT_FALSE_MSG(test, fmt.pix_swap, "read %u", i);
+		ret = rk_rga3_find_format(cases[i].format, true, &fmt);
+		KUNIT_EXPECT_EQ_MSG(test, ret ? -1 : fmt.code, cases[i].write,
+				    "write %u", i);
+		if (!ret)
+			KUNIT_EXPECT_EQ_MSG(test, fmt.pix_swap,
+					    cases[i].write_swap, "write %u", i);
+	}
+}
+
+struct rk_rga3_old_format_info {
+	u8 pic_format;
+	u8 bus_format;
+	u8 pixel_width;
+	u8 pix_swap;
+	u8 yc_swap;
+	bool rgb;
+	bool yuv;
+	bool alpha;
+	bool yuv_sp;
+	bool yuv420_sp;
+	bool yuv10;
+};
+
+static int rk_rga3_old_format_info(u32 format, bool write,
+				   struct rk_rga3_old_format_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	info->bus_format = 1;
+	info->pixel_width = 1;
+	info->yuv = rk_rga_format_has(format, RK_RGA_FMT_YUV);
+	info->rgb = !info->yuv;
+	info->alpha = rk_rga_format_has(format, RK_RGA_FMT_ALPHA);
+	info->yuv10 = rk_rga_format_has(format, RK_RGA_FMT_YUV10);
+
+	switch (format) {
+	case RK_RGA_FORMAT_RGBA_8888:
+	case RK_RGA_FORMAT_RGBX_8888:
+		info->pic_format = write ? 0x6 : 0x8;
+		info->pixel_width = 4;
+		info->bus_format = 2;
+		info->pix_swap = write ? 1 : 0;
+		break;
+	case RK_RGA_FORMAT_BGRA_8888:
+	case RK_RGA_FORMAT_BGRX_8888:
+		info->pic_format = 0x6;
+		info->pixel_width = 4;
+		info->bus_format = 2;
+		break;
+	case RK_RGA_FORMAT_ARGB_8888:
+	case RK_RGA_FORMAT_XRGB_8888:
+		if (write)
+			return -EOPNOTSUPP;
+		info->pic_format = 0x9;
+		info->pixel_width = 4;
+		info->bus_format = 2;
+		break;
+	case RK_RGA_FORMAT_ABGR_8888:
+	case RK_RGA_FORMAT_XBGR_8888:
+		if (write)
+			return -EOPNOTSUPP;
+		info->pic_format = 0x7;
+		info->pixel_width = 4;
+		info->bus_format = 2;
+		break;
+	case RK_RGA_FORMAT_RGB_888:
+		info->pic_format = 0x5;
+		info->pixel_width = 3;
+		info->bus_format = 2;
+		info->pix_swap = 1;
+		break;
+	case RK_RGA_FORMAT_BGR_888:
+		info->pic_format = 0x5;
+		info->pixel_width = 3;
+		info->bus_format = 2;
+		break;
+	case RK_RGA_FORMAT_RGB_565:
+		info->pic_format = 0x4;
+		info->pixel_width = 2;
+		info->bus_format = 2;
+		info->pix_swap = 1;
+		break;
+	case RK_RGA_FORMAT_BGR_565:
+		info->pic_format = 0x4;
+		info->pixel_width = 2;
+		info->bus_format = 2;
+		break;
+	case RK_RGA_FORMAT_YVYU_422:
+		info->pic_format = 0x1;
+		info->pixel_width = 2;
+		info->bus_format = 2;
+		info->pix_swap = 1;
+		info->yc_swap = 1;
+		break;
+	case RK_RGA_FORMAT_VYUY_422:
+		info->pic_format = 0x1;
+		info->pixel_width = 2;
+		info->bus_format = 2;
+		info->pix_swap = 1;
+		break;
+	case RK_RGA_FORMAT_YUYV_422:
+		info->pic_format = 0x1;
+		info->pixel_width = 2;
+		info->bus_format = 2;
+		info->yc_swap = 1;
+		break;
+	case RK_RGA_FORMAT_UYVY_422:
+		info->pic_format = 0x1;
+		info->pixel_width = 2;
+		info->bus_format = 2;
+		break;
+	case RK_RGA_FORMAT_YCBCR_422_SP:
+		info->pic_format = 0x1;
+		info->yuv_sp = true;
+		break;
+	case RK_RGA_FORMAT_YCBCR_420_SP:
+		info->pic_format = 0x0;
+		info->yuv_sp = true;
+		info->yuv420_sp = true;
+		break;
+	case RK_RGA_FORMAT_YCRCB_422_SP:
+		info->pic_format = 0x1;
+		info->pix_swap = 1;
+		info->yuv_sp = true;
+		break;
+	case RK_RGA_FORMAT_YCRCB_420_SP:
+		info->pic_format = 0x0;
+		info->pix_swap = 1;
+		info->yuv_sp = true;
+		info->yuv420_sp = true;
+		break;
+	case RK_RGA_FORMAT_YCBCR_420_SP_10B:
+		info->pic_format = 0x2;
+		info->yuv_sp = true;
+		info->yuv420_sp = true;
+		break;
+	case RK_RGA_FORMAT_YCRCB_420_SP_10B:
+		info->pic_format = 0x2;
+		info->pix_swap = 1;
+		info->yuv_sp = true;
+		info->yuv420_sp = true;
+		break;
+	case RK_RGA_FORMAT_YCBCR_422_SP_10B:
+		info->pic_format = 0x3;
+		info->yuv_sp = true;
+		break;
+	case RK_RGA_FORMAT_YCRCB_422_SP_10B:
+		info->pic_format = 0x3;
+		info->pix_swap = 1;
+		info->yuv_sp = true;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	return 0;
+}
+
+/* Temporary: the switch that the table of formats replaces. */
+static void rk_rga3_old_format_kunit(struct kunit *test)
+{
+	u32 supported = 0;
+
+	for (u32 i = 0; i < 1024; i++) {
+		struct rk_rga3_old_format_info old;
+		struct rk_rga3_format new;
+		u32 format = i / 2;
+		bool write = i & 1;
+		int ret = rk_rga3_old_format_info(format, write, &old);
+		u16 flags;
+
+		KUNIT_ASSERT_EQ_MSG(test,
+				    rk_rga3_find_format(format, write, &new),
+				    ret, "format %#x write %d", format, write);
+		if (ret)
+			continue;
+		supported++;
+		flags = new.info->flags;
+		KUNIT_EXPECT_TRUE_MSG(test,
+				      new.code == old.pic_format &&
+				      new.pix_swap == old.pix_swap &&
+				      new.yc_swap == old.yc_swap &&
+				      (new.info->chroma ? 1 : 2) == old.bus_format &&
+				      new.info->bits / 8 == old.pixel_width &&
+				      !!(flags & RK_RGA_FMT_YUV) == old.yuv &&
+				      old.rgb == !old.yuv &&
+				      !!(flags & RK_RGA_FMT_ALPHA) == old.alpha &&
+				      !!(flags & RK_RGA_FMT_YUV10) == old.yuv10 &&
+				      !!new.info->chroma == old.yuv_sp &&
+				      (new.info->vsub == 2) == old.yuv420_sp &&
+				      !new.info->fbc_bits ==
+				      (old.yuv && !old.yuv_sp),
+				      "format %#x write %d", format, write);
+	}
+	kunit_info(test, "%u of 1024 formats and directions supported\n",
+		   supported);
+}
+
 static struct kunit_case rk_rga_rga3_validate_test_cases[] = {
+	KUNIT_CASE(rk_rga3_old_format_kunit),
+	KUNIT_CASE(rk_rga3_format_table_kunit),
 	KUNIT_CASE(rk_rga3_yuv422_rotate_policy_kunit),
 	KUNIT_CASE(rk_rga3_tile8x8_profile_kunit),
 	KUNIT_CASE(rk_rga3_tile8x8_alignment_kunit),

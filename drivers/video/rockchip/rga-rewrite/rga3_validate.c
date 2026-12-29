@@ -139,14 +139,13 @@ VISIBLE_IF_KUNIT int rk_rga3_validate_tile_image(const struct rga_img_info_t *im
 	return 0;
 }
 
-static int
-rk_rga3_validate_yuv_geometry(const struct rga_img_info_t *img,
-				     const struct rk_rga3_format_info *fmt)
+static int rk_rga3_validate_yuv_geometry(const struct rga_img_info_t *img,
+					 const struct rk_rga_format_info *info)
 {
 	u32 height_alignment;
 	u32 width_alignment;
 
-	if (!fmt->yuv)
+	if (!(info->flags & RK_RGA_FMT_YUV))
 		return 0;
 
 	/*
@@ -155,33 +154,36 @@ rk_rga3_validate_yuv_geometry(const struct rga_img_info_t *img,
 	 * librga crop rule and even heights, while 4:2:2 permits any scanline.
 	 * This matters for P210 fields and slices whose y offset is odd.
 	 */
-	width_alignment = fmt->yuv10 ? 4 : 2;
-	height_alignment = fmt->yuv420_sp ? width_alignment : 1;
+	width_alignment = info->flags & RK_RGA_FMT_YUV10 ? 4 : 2;
+	height_alignment = info->vsub == 2 ? width_alignment : 1;
 	if ((img->x_offset % width_alignment) ||
 	    (img->y_offset % height_alignment) ||
 	    (img->act_w % width_alignment) ||
 	    (img->vir_w % width_alignment) ||
-	    (fmt->yuv420_sp && ((img->act_h & 1) || (img->vir_h & 1))))
+	    (info->vsub == 2 && ((img->act_h & 1) || (img->vir_h & 1))))
 		return -EINVAL;
 
 	return 0;
 }
 
-/* FBC has no packed YUV layout, and TILE8x8 only the semiplanar ones. */
 static int rk_rga3_decode_format(const struct rga_img_info_t *img, bool write,
-				 u32 mode, struct rk_rga3_format_info *fmt)
+				 u32 mode, struct rk_rga3_format *fmt)
 {
 	int ret;
 
-	ret = rk_rga3_format_info(img->format, write, fmt);
+	ret = rk_rga3_find_format(img->format, write, fmt);
 	if (ret)
 		return ret;
-	ret = rk_rga3_validate_yuv_geometry(img, fmt);
+	ret = rk_rga3_validate_yuv_geometry(img, fmt->info);
 	if (ret)
 		return ret;
-	if ((mode == 1 && fmt->yuv && !fmt->yuv_sp) ||
-	    (mode == 2 && !fmt->yuv_sp))
+	/* FBC has no packed YUV layout, and TILE8x8 only the semiplanar ones. */
+	if ((mode == 1 && !fmt->info->fbc_bits) ||
+	    (mode == 2 && !fmt->info->chroma))
 		return -EOPNOTSUPP;
+	/* Written with FBC, the order of 32-bit pixels is the other one. */
+	if (write && mode == 1 && fmt->info->bits == 32)
+		fmt->pix_swap = !fmt->pix_swap;
 
 	return 0;
 }
@@ -419,7 +421,8 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 		return ret;
 	/* The engine cannot turn a 4:2:2 source by 90 or 270 degrees. */
 	if (profile->transform.rot_90 &&
-	    profile->src_fmt.yuv && !profile->src_fmt.yuv420_sp)
+	    rk_rga3_is_yuv(&profile->src_fmt) &&
+	    profile->src_fmt.info->vsub != 2)
 		return -EOPNOTSUPP;
 	ret = rk_rga3_decode_format(&dst, true, profile->dst_mode,
 				    &profile->dst_fmt);
@@ -429,11 +432,11 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 	if (task->full_csc.flag &&
 	    (task->full_csc.flag != RK_RGA_FULL_CSC_ENABLE ||
 	     task->yuv2rgb_mode != (3 << 2) ||
-	     !profile->src_fmt.rgb || !profile->dst_fmt.yuv))
+	     rk_rga3_is_yuv(&profile->src_fmt) || !rk_rga3_is_yuv(&profile->dst_fmt)))
 		return -EOPNOTSUPP;
 	if (profile->color_key &&
 	    (profile->src_mode || profile->dst_mode ||
-	     !profile->src_fmt.rgb || !profile->dst_fmt.rgb))
+	     rk_rga3_is_yuv(&profile->src_fmt) || rk_rga3_is_yuv(&profile->dst_fmt)))
 		return -EOPNOTSUPP;
 	profile->overlap_copy = !profile->alpha_blend &&
 				(task->src.yrgb_addr == task->dst.yrgb_addr ||
@@ -449,26 +452,14 @@ rk_rga3_validate_bitblt(const struct rga_req *task,
 		return 0;
 
 	/*
-	 * Keep the alpha subset to the formats emitted by librga/ffmpeg:
-	 * RGB/RGBA pattern over an RGB destination, the default RKMPP overlay
-	 * path where RGB/RGBA pattern data converts into a YUV write domain,
-	 * and librga no-pattern A+B->B updates where foreground/background/
-	 * writeback are semiplanar YUV formats.
+	 * What librga and ffmpeg blend: a pattern that is RGB with anything;
+	 * without one, semiplanar YUV onto the same, or anything onto RGB.
 	 */
-	if (profile->pattern_blend) {
-		if (!profile->bg_fmt.rgb)
-			return -EOPNOTSUPP;
-		if (!profile->dst_fmt.rgb &&
-		    !(profile->dst_fmt.yuv &&
-		      (profile->src_fmt.yuv || profile->src_fmt.rgb)))
-			return -EOPNOTSUPP;
-	} else if (profile->dst_fmt.yuv) {
-		if (!profile->src_fmt.yuv || !profile->src_fmt.yuv_sp ||
-		    !profile->dst_fmt.yuv_sp)
-			return -EOPNOTSUPP;
-	} else if (!profile->bg_fmt.rgb) {
+	if (profile->pattern_blend)
+		return rk_rga3_is_yuv(&profile->bg_fmt) ? -EOPNOTSUPP : 0;
+	if (rk_rga3_is_yuv(&profile->dst_fmt) &&
+	    (!profile->src_fmt.info->chroma || !profile->dst_fmt.info->chroma))
 		return -EOPNOTSUPP;
-	}
 
 	return 0;
 }

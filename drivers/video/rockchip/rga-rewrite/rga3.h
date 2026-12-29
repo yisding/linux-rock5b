@@ -24,24 +24,24 @@ extern const struct rk_rga_engine rk_rga3_engine;
  */
 #define RK_RGA3_BASE_ALIGN	16
 
-struct rk_rga3_format_info {
-	u8 pic_format;
-	u8 bus_format;
-	u8 pixel_width;
-	u8 pix_swap;
-	u8 yc_swap;
-	bool rgb;
-	bool yuv;
-	bool alpha;
-	bool yuv_sp;
-	bool yuv420_sp;
-	bool yuv10;
+/**
+ * struct rk_rga3_format - a pixel format as RGA3 reads or writes it
+ * @info: what does not depend on the engine
+ * @code: in the format field of a control word
+ * @pix_swap: the swap bits of the same word
+ * @yc_swap: see @pix_swap
+ */
+struct rk_rga3_format {
+	const struct rk_rga_format_info *info;
+	u8 code;
+	bool pix_swap;
+	bool yc_swap;
 };
 
 struct rk_rga3_bitblt_profile {
-	struct rk_rga3_format_info src_fmt;
-	struct rk_rga3_format_info bg_fmt;
-	struct rk_rga3_format_info dst_fmt;
+	struct rk_rga3_format src_fmt;
+	struct rk_rga3_format bg_fmt;
+	struct rk_rga3_format dst_fmt;
 	u32 src_mode;
 	u32 bg_mode;
 	u32 dst_mode;
@@ -58,8 +58,13 @@ struct rk_rga3_alpha_factor {
 	u8 bottom;
 };
 
-int rk_rga3_format_info(u32 format, bool write,
-			struct rk_rga3_format_info *info);
+int rk_rga3_find_format(u32 format, bool write, struct rk_rga3_format *fmt);
+
+static inline bool rk_rga3_is_yuv(const struct rk_rga3_format *fmt)
+{
+	return fmt->info->flags & RK_RGA_FMT_YUV;
+}
+
 extern const struct rk_rga3_alpha_factor
 rk_rga3_alpha_factors[RK_RGA_ALPHA_BLEND_CLEAR + 1];
 int rk_rga3_validate(const struct rga_req *task, union rk_rga_profile *profile);

@@ -19,10 +19,10 @@ static u32 rk_rga3_pack_pair(u32 low, u32 high)
  * bytes; only the FBC header row is rounded here.
  */
 static void rk_rga3_strides(const struct rga_img_info_t *img,
-			    const struct rk_rga3_format_info *fmt, u32 mode,
+			    const struct rk_rga3_format *fmt, u32 mode,
 			    u32 *stride, u32 *uv_stride)
 {
-	u32 row = (u32)img->vir_w * fmt->pixel_width;
+	u32 row = img->vir_w * fmt->info->bits / 8;
 
 	if (mode == 1)
 		row = ALIGN((u32)img->vir_w, 16);
@@ -31,7 +31,13 @@ static void rk_rga3_strides(const struct rga_img_info_t *img,
 
 	*stride = row >> 2;
 	/* A 4:2:0 chroma block row covers half the lines. */
-	*uv_stride = mode == 2 && fmt->yuv420_sp ? *stride / 2 : *stride;
+	*uv_stride = mode == 2 && fmt->info->vsub == 2 ? *stride / 2 : *stride;
+}
+
+/* The formats of RGA3 are packed or semiplanar. */
+static u32 rk_rga3_bus_format(const struct rk_rga3_format *fmt)
+{
+	return fmt->info->chroma ? 1 : 2;
 }
 
 static void rk_rga3_scale_axis(u32 src, u32 dst, u32 *factor, bool *up,
@@ -97,8 +103,8 @@ static u32 rk_rga3_r2y_mode(u8 yuv2rgb_mode)
 static void rk_rga3_emit_read_window(u32 *cmd,
 				     const struct rga_req *task, u32 base,
 				     const struct rga_img_info_t *img,
-				     const struct rk_rga3_format_info *rd_fmt,
-				     const struct rk_rga3_format_info *dst_fmt,
+				     const struct rk_rga3_format *rd_fmt,
+				     const struct rk_rga3_format *dst_fmt,
 				     u32 rd_mode,
 				     const struct rk_rga_transform *transform)
 {
@@ -146,8 +152,8 @@ static void rk_rga3_emit_read_window(u32 *cmd,
 
 	reg = RK_RGA3_WIN0_ENABLE |
 	      FIELD_PREP(RK_RGA3_WIN0_RD_MODE, rd_mode) |
-	      FIELD_PREP(RK_RGA3_WIN0_PIC_FORMAT, rd_fmt->pic_format) |
-	      FIELD_PREP(RK_RGA3_WIN0_RD_FORMAT, rd_fmt->bus_format) |
+	      FIELD_PREP(RK_RGA3_WIN0_PIC_FORMAT, rd_fmt->code) |
+	      FIELD_PREP(RK_RGA3_WIN0_RD_FORMAT, rk_rga3_bus_format(rd_fmt)) |
 	      FIELD_PREP(RK_RGA3_WIN0_PIX_SWAP, rd_fmt->pix_swap) |
 	      FIELD_PREP(RK_RGA3_WIN0_YC_SWAP, rd_fmt->yc_swap) |
 	      FIELD_PREP(RK_RGA3_WIN0_ROT, transform->rot_90) |
@@ -158,18 +164,18 @@ static void rk_rga3_emit_read_window(u32 *cmd,
 	      FIELD_PREP(RK_RGA3_WIN0_VER_BY, y_bypass) |
 	      FIELD_PREP(RK_RGA3_WIN0_VER_UP, y_up);
 
-	if (rd_fmt->yuv10) {
+	if (rd_fmt->info->flags & RK_RGA_FMT_YUV10) {
 		if (rd_mode == 1 || rk_rga_img_yuv10_compact(img))
 			reg |= RK_RGA3_WIN0_YUV10_COMPACT;
 		if (rd_mode == 0 && img->is_10b_endian)
 			reg |= RK_RGA3_WIN0_ENDIAN_MODE;
 	}
 
-	if (rd_fmt->rgb && dst_fmt->yuv)
+	if (!rk_rga3_is_yuv(rd_fmt) && rk_rga3_is_yuv(dst_fmt))
 		reg |= RK_RGA3_WIN0_R2Y_EN |
 		       FIELD_PREP(RK_RGA3_WIN0_CSC_MODE,
 				  rk_rga3_r2y_mode(task->yuv2rgb_mode));
-	else if (rd_fmt->yuv && dst_fmt->rgb)
+	else if (rk_rga3_is_yuv(rd_fmt) && !rk_rga3_is_yuv(dst_fmt))
 		reg |= RK_RGA3_WIN0_Y2R_EN |
 		       FIELD_PREP(RK_RGA3_WIN0_CSC_MODE,
 				  rk_rga3_y2r_mode(task->yuv2rgb_mode));
@@ -203,7 +209,7 @@ static void rk_rga3_emit_read_window(u32 *cmd,
  * unit instead (see overlap_copy).
  */
 static void rk_rga3_emit_wr(u32 *cmd, const struct rga_req *task,
-			    const struct rk_rga3_format_info *dst_fmt,
+			    const struct rk_rga3_format *dst_fmt,
 			    u32 wr_mode)
 {
 	__u64 y_addr = task->dst.yrgb_addr;
@@ -212,25 +218,11 @@ static void rk_rga3_emit_wr(u32 *cmd, const struct rga_req *task,
 	u32 stride = 0;
 	u32 uv_stride = 0;
 	u32 reg;
-	u8 pix_swap = dst_fmt->pix_swap;
 
 	if (wr_mode == 1) {
 		/* Validation has refused every format this could fail for. */
 		rk_rga_fbc_strides(&task->dst, &stride, &uv_stride);
 		u_addr += stride * ALIGN((u32)task->dst.vir_h, 16) >> 2;
-
-		switch (task->dst.format) {
-		case RK_RGA_FORMAT_RGBA_8888:
-		case RK_RGA_FORMAT_RGBX_8888:
-			pix_swap = 0;
-			break;
-		case RK_RGA_FORMAT_BGRA_8888:
-		case RK_RGA_FORMAT_BGRX_8888:
-			pix_swap = 1;
-			break;
-		default:
-			break;
-		}
 	} else {
 		rk_rga3_strides(&task->dst, dst_fmt, wr_mode, &stride,
 				&uv_stride);
@@ -238,13 +230,13 @@ static void rk_rga3_emit_wr(u32 *cmd, const struct rga_req *task,
 
 	reg = FIELD_PREP(RK_RGA3_WR_MODE, wr_mode) |
 	      RK_RGA3_WR_FBCE_SPARSE_EN |
-	      FIELD_PREP(RK_RGA3_WR_PIC_FORMAT, dst_fmt->pic_format) |
-	      FIELD_PREP(RK_RGA3_WR_FORMAT, dst_fmt->bus_format) |
-	      FIELD_PREP(RK_RGA3_WR_PIX_SWAP, pix_swap) |
+	      FIELD_PREP(RK_RGA3_WR_PIC_FORMAT, dst_fmt->code) |
+	      FIELD_PREP(RK_RGA3_WR_FORMAT, rk_rga3_bus_format(dst_fmt)) |
+	      FIELD_PREP(RK_RGA3_WR_PIX_SWAP, dst_fmt->pix_swap) |
 	      FIELD_PREP(RK_RGA3_WR_OUTSTANDING_MAX, 0xf) |
 	      FIELD_PREP(RK_RGA3_WR_YC_SWAP, dst_fmt->yc_swap);
 
-	if (dst_fmt->yuv10) {
+	if (dst_fmt->info->flags & RK_RGA_FMT_YUV10) {
 		if (wr_mode == 1 || rk_rga_img_yuv10_compact(&task->dst))
 			reg |= RK_RGA3_WR_YUV10_COMPACT;
 		if (wr_mode == 0 && task->dst.is_10b_endian)
@@ -326,6 +318,8 @@ static void rk_rga3_emit_alpha_overlap(u32 *cmd, const struct rga_req *task,
 	bool fg_global_en = false;
 	bool bg_global_en = false;
 	bool pre_multiplied = !(task->alpha_rop_flag & BIT(9));
+	bool src_alpha = profile->src_fmt.info->flags & RK_RGA_FMT_ALPHA;
+	bool bg_alpha = profile->bg_fmt.info->flags & RK_RGA_FMT_ALPHA;
 	u8 fg_global = 0xff;
 	u8 bg_global = 0xff;
 	u32 top_factor = rk_rga3_alpha_factors[task->PD_mode].top;
@@ -341,28 +335,28 @@ static void rk_rga3_emit_alpha_overlap(u32 *cmd, const struct rga_req *task,
 		if (task->fg_global_alpha < 0xff) {
 			fg_global_en = true;
 			fg_global = task->fg_global_alpha;
-		} else if (!profile->src_fmt.alpha) {
+		} else if (!src_alpha) {
 			fg_global_en = true;
 		}
 
 		if (task->bg_global_alpha < 0xff) {
 			bg_global_en = true;
 			bg_global = task->bg_global_alpha;
-		} else if (!profile->bg_fmt.alpha) {
+		} else if (!bg_alpha) {
 			bg_global_en = true;
 		}
 	}
 
-	top_ctrl = rk_rga3_alpha_color_ctrl(profile->src_fmt.alpha,
+	top_ctrl = rk_rga3_alpha_color_ctrl(src_alpha,
 					    fg_global_en, fg_global,
 					    pre_multiplied, top_factor);
-	bottom_ctrl = rk_rga3_alpha_color_ctrl(profile->bg_fmt.alpha,
+	bottom_ctrl = rk_rga3_alpha_color_ctrl(bg_alpha,
 					       bg_global_en, bg_global,
 					       pre_multiplied,
 					       bottom_factor);
-	top_alpha = rk_rga3_alpha_factor_ctrl(profile->src_fmt.alpha,
+	top_alpha = rk_rga3_alpha_factor_ctrl(src_alpha,
 					      fg_global_en, top_factor);
-	bottom_alpha = rk_rga3_alpha_factor_ctrl(profile->bg_fmt.alpha,
+	bottom_alpha = rk_rga3_alpha_factor_ctrl(bg_alpha,
 						 bg_global_en,
 						 bottom_factor);
 
@@ -370,7 +364,7 @@ static void rk_rga3_emit_alpha_overlap(u32 *cmd, const struct rga_req *task,
 
 	reg = FIELD_PREP(RK_RGA3_OVLP_MODE, !profile->pattern_blend) |
 	      RK_RGA3_OVLP_TOP_ALPHA_EN;
-	if (profile->dst_fmt.yuv)
+	if (rk_rga3_is_yuv(&profile->dst_fmt))
 		reg |= RK_RGA3_OVLP_FIELD;
 	if (profile->color_key)
 		reg |= FIELD_PREP(RK_RGA3_OVLP_TOP_KEY_EN, 1);
@@ -397,14 +391,15 @@ static void rk_rga3_emit_alpha_overlap(u32 *cmd, const struct rga_req *task,
 static void rk_rga3_emit_copy_overlap(u32 *cmd, const struct rga_req *task,
 				      const struct rk_rga3_bitblt_profile *profile)
 {
-	bool keep_alpha = profile->src_fmt.alpha && profile->dst_fmt.alpha;
+	bool keep_alpha = profile->src_fmt.info->flags &
+			  profile->dst_fmt.info->flags & RK_RGA_FMT_ALPHA;
 	u32 ctrl = keep_alpha ? 0 : rk_rga3_alpha_global_ctrl();
 	u32 alpha = keep_alpha ? rk_rga3_alpha_pass_ctrl() : 0;
 	bool on_top = profile->overlap_copy;
 
 	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_CTRL_OFFSET,
 			 FIELD_PREP(RK_RGA3_OVLP_MODE, on_top) |
-			 (profile->dst_fmt.yuv ? RK_RGA3_OVLP_FIELD : 0));
+			 (rk_rga3_is_yuv(&profile->dst_fmt) ? RK_RGA3_OVLP_FIELD : 0));
 	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_OFF_OFFSET,
 			 task->dst.x_offset | ((u32)task->dst.y_offset << 16));
 	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_TOP_CTRL_OFFSET, on_top ? ctrl : 0);
