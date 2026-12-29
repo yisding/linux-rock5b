@@ -66,12 +66,6 @@ VISIBLE_IF_KUNIT void rk_rga_import_init(struct rk_rga_import *import,
 	import->rga = rga;
 	import->type = type;
 	atomic_inc(&rga->stats.import_count);
-	/*
-	 * Every caller zeroes the import first, but this field gates the
-	 * mixed-provenance alias check, so make the conservative default
-	 * structural rather than conventional.
-	 */
-	import->userptr_anon_backed = false;
 }
 
 static void rk_rga_import_destroy(struct rk_rga_import *import)
@@ -98,6 +92,21 @@ void rk_rga_import_put(struct rk_rga_import *import)
 {
 	if (refcount_dec_and_test(&import->refs))
 		rk_rga_import_destroy(import);
+}
+
+DEFINE_FREE(rk_rga_import, struct rk_rga_import *,
+	    if (_T) rk_rga_import_put(_T))
+
+/* A new import, for the caller to give memory to.  Put frees what it has. */
+static struct rk_rga_import *rk_rga_import_alloc(struct rk_rga_service *rga,
+						 enum rk_rga_import_type type)
+{
+	struct rk_rga_import *import = kzalloc_obj(*import, GFP_KERNEL);
+
+	if (import)
+		rk_rga_import_init(import, rga, type);
+
+	return import;
 }
 
 static void rk_rga_extent_append(struct rk_rga_extent *extents, u32 *count,
@@ -222,13 +231,7 @@ VISIBLE_IF_KUNIT int rk_rga_userptr_build_extents(struct rk_rga_import *import)
 	size_t remaining = import->size;
 	u32 count = 0;
 
-	/*
-	 * One extent per pinned page, from a page count the caller's u32
-	 * buffer size chose. At 16 bytes per extent this passes MAX_PAGE_ORDER
-	 * sooner than the pages[] array in rk_rga_import_userptr() does, and
-	 * that one already documents why a contiguous allocation here would
-	 * WARN rather than fail cleanly. Same reasoning, same fallback.
-	 */
+	/* One per page at most, and with vmalloc() as in rk_rga_import_pin(). */
 	import->userptr_extents = kvcalloc(import->page_count,
 					   sizeof(*import->userptr_extents),
 					   GFP_KERNEL);
@@ -357,6 +360,11 @@ VISIBLE_IF_KUNIT int rk_rga_import_buffer_size(const struct rga_external_buffer 
 	return 0;
 }
 
+/*
+ * An import holds only the DMA-BUF itself.  Each run attaches it for the core
+ * and the direction it needs: an attachment that stayed could copy a stale
+ * bounce buffer over output that another one has written.
+ */
 int rk_rga_import_dmabuf(struct rk_rga_service *rga,
 			 struct rga_external_buffer *buffer,
 			 struct rk_rga_import **import_out)
@@ -370,21 +378,13 @@ int rk_rga_import_dmabuf(struct rk_rga_service *rga,
 	if (IS_ERR(dmabuf))
 		return PTR_ERR(dmabuf);
 
-	import = kzalloc(sizeof(*import), GFP_KERNEL);
+	import = rk_rga_import_alloc(rga, RK_RGA_IMPORT_DMABUF);
 	if (!import) {
 		dma_buf_put(dmabuf);
 		return -ENOMEM;
 	}
-	rk_rga_import_init(import, rga, RK_RGA_IMPORT_DMABUF);
 	import->dmabuf = dmabuf;
 	import->size = dmabuf->size;
-	/*
-	 * A persistent DMA_TO_DEVICE attachment disagrees with later destination
-	 * CPU access, while a persistent bidirectional SWIOTLB mapping could copy
-	 * an unused stale snapshot over output written through the selected job's
-	 * attachment. So the import holds only the object until the job path knows
-	 * the selected core and data direction.
-	 */
 	*import_out = import;
 
 	return 0;
@@ -408,60 +408,24 @@ int rk_rga_import_dmabuf(struct rk_rga_service *rga,
  * corrupted blit into the caller's own memory, not a kernel-safety problem,
  * and the vendor driver performs no aliasing check at all.
  */
-static bool rk_rga_userptr_pages_are_anon(struct page **pages,
-					  unsigned int page_count)
+static bool rk_rga_userptr_pages_are_anon(const struct rk_rga_import *import)
 {
-	unsigned int i;
-
-	if (!pages || !page_count)
-		return false;
-
-	for (i = 0; i < page_count; i++) {
-		if (!pages[i] || !PageAnon(pages[i]))
+	for (u32 i = 0; i < import->page_count; i++)
+		if (!PageAnon(import->pages[i]))
 			return false;
-	}
 
 	return true;
 }
 
-int rk_rga_import_userptr(struct rk_rga_service *rga,
-			  struct rga_external_buffer *buffer,
-			  struct rk_rga_import **import_out)
+/* Pin @page_count pages from @start on: @import gets all of them or none. */
+static int rk_rga_import_pin(struct rk_rga_import *import, unsigned long start,
+			     unsigned int page_count)
 {
-	struct rk_rga_import *import;
 	struct page **pages;
-	unsigned long start;
-	unsigned long addr;
-	unsigned int page_count;
-	unsigned int page_offset;
-	size_t nr_pages;
-	size_t span;
-	size_t size;
 	int pinned;
-	bool anon_backed;
 	int ret;
 
-	if ((u64)(unsigned long)buffer->memory != buffer->memory)
-		return -EINVAL;
-
-	ret = rk_rga_import_buffer_size(buffer, &size);
-	if (ret)
-		return ret;
-	if (!size)
-		return -EINVAL;
-	if (!access_ok(u64_to_user_ptr(buffer->memory), size))
-		return -EFAULT;
-
-	addr = (unsigned long)buffer->memory;
-	start = addr & PAGE_MASK;
-	page_offset = offset_in_page(addr);
-	if (check_add_overflow(size, (size_t)page_offset, &span))
-		return -EOVERFLOW;
-	nr_pages = DIV_ROUND_UP(span, (size_t)PAGE_SIZE);
-	if (!nr_pages || nr_pages > INT_MAX)
-		return -EOVERFLOW;
-	page_count = nr_pages;
-	if (!rk_rga_charge_userptr_pages(rga, page_count))
+	if (!rk_rga_charge_userptr_pages(import->rga, page_count))
 		return -ENOMEM;
 
 	/*
@@ -473,50 +437,70 @@ int rk_rga_import_userptr(struct rk_rga_service *rga,
 	 */
 	pages = kvcalloc(page_count, sizeof(*pages), GFP_KERNEL);
 	if (!pages) {
-		rk_rga_uncharge_userptr_pages(rga, page_count);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto uncharge;
 	}
-
 	pinned = pin_user_pages_fast(start, page_count,
 				     FOLL_WRITE | FOLL_LONGTERM, pages);
-	if (pinned != page_count) {
-		if (pinned > 0)
-			unpin_user_pages(pages, pinned);
-		kvfree(pages);
-		rk_rga_uncharge_userptr_pages(rga, page_count);
-		return pinned < 0 ? pinned : -EFAULT;
-	}
-	anon_backed = rk_rga_userptr_pages_are_anon(pages, page_count);
-
-	import = kzalloc(sizeof(*import), GFP_KERNEL);
-	if (!import) {
-		unpin_user_pages(pages, page_count);
-		kvfree(pages);
-		rk_rga_uncharge_userptr_pages(rga, page_count);
-		return -ENOMEM;
+	if (pinned == page_count) {
+		import->pages = pages;
+		import->page_count = page_count;
+		return 0;
 	}
 
-	rk_rga_import_init(import, rga, RK_RGA_IMPORT_USERPTR);
-	import->pages = pages;
-	import->size = size;
-	import->page_count = page_count;
-	import->page_offset = page_offset;
-	import->userptr_anon_backed = anon_backed;
+	ret = pinned < 0 ? pinned : -EFAULT;
+	if (pinned > 0)
+		unpin_user_pages(pages, pinned);
+	kvfree(pages);
+uncharge:
+	rk_rga_uncharge_userptr_pages(import->rga, page_count);
+	return ret;
+}
 
-	ret = rk_rga_userptr_build_extents(import);
-	if (ret) {
-		rk_rga_import_put(import);
+/*
+ * No core is chosen yet and none has power, so the pages are only pinned here;
+ * a run maps them.
+ */
+int rk_rga_import_userptr(struct rk_rga_service *rga,
+			  struct rga_external_buffer *buffer,
+			  struct rk_rga_import **import_out)
+{
+	unsigned long addr = buffer->memory;
+	size_t page_count;
+	size_t size;
+	size_t span;
+	int ret;
+
+	if (addr != buffer->memory)
+		return -EINVAL;
+	ret = rk_rga_import_buffer_size(buffer, &size);
+	if (ret)
 		return ret;
-	}
+	if (!size)
+		return -EINVAL;
+	if (!access_ok(u64_to_user_ptr(buffer->memory), size))
+		return -EFAULT;
+	if (check_add_overflow(size, (size_t)offset_in_page(addr), &span))
+		return -EOVERFLOW;
+	page_count = DIV_ROUND_UP(span, PAGE_SIZE);
+	if (page_count > INT_MAX)
+		return -EOVERFLOW;
 
-	/*
-	 * Do not map against an arbitrary core here. Legacy requests synthesize
-	 * these imports before scheduling, while Rockchip IOMMU invalidation is
-	 * effective only with the selected core's power domain enabled. The job
-	 * path maps the pinned pages after rk_rga_hw_power_on() and releases that
-	 * mapping before the matching power-off.
-	 */
-	*import_out = import;
+	struct rk_rga_import *import __free(rk_rga_import) =
+		rk_rga_import_alloc(rga, RK_RGA_IMPORT_USERPTR);
+	if (!import)
+		return -ENOMEM;
+	import->size = size;
+	import->page_offset = offset_in_page(addr);
+	ret = rk_rga_import_pin(import, addr & PAGE_MASK, page_count);
+	if (ret)
+		return ret;
+	import->userptr_anon_backed = rk_rga_userptr_pages_are_anon(import);
+	ret = rk_rga_userptr_build_extents(import);
+	if (ret)
+		return ret;
+
+	*import_out = no_free_ptr(import);
 
 	return 0;
 }
