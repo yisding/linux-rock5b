@@ -275,16 +275,15 @@ void rk_rga_job_record_hw_stats(struct rk_rga_job *job)
 
 static void rk_rga_run_free_cmd(struct rk_rga_run *run)
 {
-	if (!run->cmd_vaddr)
+	if (!run->cmd)
 		return;
 
-	dma_free_coherent(run->cmd_dev, run->cmd_size, run->cmd_vaddr,
-			  run->cmd_dma);
+	dma_free_coherent(run->cmd_dev, run->cmd_size, run->cmd, run->cmd_dma);
 	put_device(run->cmd_dev);
 	rk_rga_hw_put(run->cmd_hw);
 	run->cmd_hw = NULL;
 	run->cmd_dev = NULL;
-	run->cmd_vaddr = NULL;
+	run->cmd = NULL;
 	run->cmd_dma = 0;
 	run->cmd_size = 0;
 }
@@ -345,21 +344,16 @@ bool rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_run_ref *claim,
 	return true;
 }
 
-static int rk_rga_run_alloc_cmd(struct rk_rga_run *run, struct rk_rga_hw *hw)
+/* Memory for the command words, zeroed.  A run starts once, so it has none. */
+static int rk_rga_run_alloc_cmd(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
 	struct rk_rga_job *job = run->job;
-	size_t size = hw->engine->cmd_size;
 
-	if (run->cmd_vaddr && run->cmd_hw == hw && run->cmd_size >= size)
-		return 0;
-
-	rk_rga_run_free_cmd(run);
-
-	run->cmd_size = size;
+	run->cmd_size = hw->engine->cmd_size;
 	run->cmd_dev = get_device(hw->dev);
-	run->cmd_vaddr = dma_alloc_coherent(hw->dev, run->cmd_size,
-					    &run->cmd_dma, GFP_KERNEL);
-	if (!run->cmd_vaddr) {
+	run->cmd = dma_alloc_coherent(hw->dev, run->cmd_size, &run->cmd_dma,
+				      GFP_KERNEL);
+	if (!run->cmd) {
 		put_device(run->cmd_dev);
 		run->cmd_dev = NULL;
 		run->cmd_size = 0;
@@ -515,15 +509,17 @@ VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw,
 	return IRQ_WAKE_THREAD;
 }
 
-/* Start the plan with the request.  Mapping replaces the addresses in it. */
+/* Start the plan with the task.  Mapping replaces the addresses in it. */
 VISIBLE_IF_KUNIT void rk_rga_run_init_plan(struct rk_rga_run *run)
 {
-	const struct rga_req *req = rk_rga_run_task(run)->req;
+	const struct rk_rga_task *task = rk_rga_run_task(run);
+	struct rk_rga_plan *plan = &run->plan;
 
-	memset(&run->plan, 0, sizeof(run->plan));
-	run->plan.req = *req;
+	memset(plan, 0, sizeof(*plan));
+	plan->req = *task->req;
 	/* Emitters see the destination as it lies in memory. */
-	run->plan.req.dst = rk_rga_canvas_dst(req);
+	plan->req.dst = rk_rga_canvas_dst(task->req);
+	plan->gauss = task->gauss;
 }
 
 /* Add what @engine makes of the task to the plan, which has its addresses. */
@@ -537,14 +533,6 @@ VISIBLE_IF_KUNIT int rk_rga_run_finish_plan(struct rk_rga_run *run,
 		engine->finish_plan(&run->plan);
 
 	return ret;
-}
-
-/* Write the commands of the planned task.  Planning is what can fail. */
-VISIBLE_IF_KUNIT void rk_rga_run_emit(struct rk_rga_run *run,
-				      const struct rk_rga_engine *engine)
-{
-	memset(run->cmd_vaddr, 0, run->cmd_size);
-	engine->emit(run->job, &run->plan);
 }
 
 /* Start the engine on a run whose command words are written. */
@@ -617,11 +605,11 @@ int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 
 	rk_rga_run_to_device(hw, run);
 
-	ret = rk_rga_run_alloc_cmd(run, hw);
+	ret = rk_rga_run_alloc_cmd(hw, run);
 	if (ret)
 		return ret;
 
-	rk_rga_run_emit(run, hw->engine);
+	hw->engine->emit(&run->plan, run->cmd);
 
 	return rk_rga_run_go(hw, run);
 }

@@ -2,8 +2,8 @@
 /*
  * The command words of RGA3.
  *
- * Writes only to the run's command buffer.  Cannot fail: rga3_validate.c has
- * refused what has no encoding here.
+ * Pure functions from a plan to words.  Cannot fail: rga3_validate.c has refused
+ * what has no encoding here.
  */
 
 #include "rga_drv.h"
@@ -94,7 +94,7 @@ static u32 rk_rga3_r2y_mode(u8 yuv2rgb_mode)
  * WIN0 reads the only or the bottom layer, WIN1 the top one.  A window without
  * a @transform is a bottom layer and is never scaled.
  */
-static void rk_rga3_emit_read_window(struct rk_rga_job *job,
+static void rk_rga3_emit_read_window(u32 *cmd,
 				     const struct rga_req *task, u32 base,
 				     const struct rga_img_info_t *img,
 				     const struct rk_rga3_format_info *rd_fmt,
@@ -174,26 +174,26 @@ static void rk_rga3_emit_read_window(struct rk_rga_job *job,
 		       FIELD_PREP(RK_RGA3_WIN0_CSC_MODE,
 				  rk_rga3_y2r_mode(task->yuv2rgb_mode));
 
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_RD_CTRL_OFFSET, reg);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_Y_BASE_OFFSET,
+	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_RD_CTRL_OFFSET, reg);
+	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_Y_BASE_OFFSET,
 			 lower_32_bits(img->yrgb_addr));
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_U_BASE_OFFSET,
+	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_U_BASE_OFFSET,
 			 lower_32_bits(img->uv_addr));
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_V_BASE_OFFSET,
+	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_V_BASE_OFFSET,
 			 lower_32_bits(img->v_addr));
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_VIR_STRIDE_OFFSET,
+	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_VIR_STRIDE_OFFSET,
 			 stride);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_SRC_SIZE_OFFSET,
+	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_SRC_SIZE_OFFSET,
 			 src_size);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_ACT_OFF_OFFSET,
+	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_ACT_OFF_OFFSET,
 			 act_off);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_ACT_SIZE_OFFSET,
+	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_ACT_SIZE_OFFSET,
 			 act_size);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_DST_SIZE_OFFSET,
+	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_DST_SIZE_OFFSET,
 			 dst_size);
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_SCL_FAC_OFFSET,
+	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_SCL_FAC_OFFSET,
 			 x_factor | (y_factor << 16));
-	rk_rga_cmd_write(job, base + RK_RGA3_WIN0_UV_VIR_STRIDE_OFFSET,
+	rk_rga_cmd_write(cmd, base + RK_RGA3_WIN0_UV_VIR_STRIDE_OFFSET,
 			 uv_stride);
 }
 
@@ -202,8 +202,7 @@ static void rk_rga3_emit_read_window(struct rk_rga_job *job,
  * destination window that does not start at the origin is placed by the overlay
  * unit instead (see overlap_copy).
  */
-static void rk_rga3_emit_wr(struct rk_rga_job *job,
-			    const struct rga_req *task,
+static void rk_rga3_emit_wr(u32 *cmd, const struct rga_req *task,
 			    const struct rk_rga3_format_info *dst_fmt,
 			    u32 wr_mode)
 {
@@ -252,15 +251,15 @@ static void rk_rga3_emit_wr(struct rk_rga_job *job,
 			reg |= RK_RGA3_WR_ENDIAN_MODE;
 	}
 
-	rk_rga_cmd_write(job, RK_RGA3_WR_CTRL_OFFSET, reg);
-	rk_rga_cmd_write(job, RK_RGA3_WR_FBCE_CTRL_OFFSET, 0);
-	rk_rga_cmd_write(job, RK_RGA3_WR_VIR_STRIDE_OFFSET, stride);
-	rk_rga_cmd_write(job, RK_RGA3_WR_PL_VIR_STRIDE_OFFSET, uv_stride);
-	rk_rga_cmd_write(job, RK_RGA3_WR_Y_BASE_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA3_WR_CTRL_OFFSET, reg);
+	rk_rga_cmd_write(cmd, RK_RGA3_WR_FBCE_CTRL_OFFSET, 0);
+	rk_rga_cmd_write(cmd, RK_RGA3_WR_VIR_STRIDE_OFFSET, stride);
+	rk_rga_cmd_write(cmd, RK_RGA3_WR_PL_VIR_STRIDE_OFFSET, uv_stride);
+	rk_rga_cmd_write(cmd, RK_RGA3_WR_Y_BASE_OFFSET,
 			 lower_32_bits(y_addr));
-	rk_rga_cmd_write(job, RK_RGA3_WR_U_BASE_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA3_WR_U_BASE_OFFSET,
 			 lower_32_bits(u_addr));
-	rk_rga_cmd_write(job, RK_RGA3_WR_V_BASE_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA3_WR_V_BASE_OFFSET,
 			 lower_32_bits(v_addr));
 }
 
@@ -321,8 +320,7 @@ static u32 rk_rga3_color_key_8_to_10(u32 color)
 	       (((color >> 16) & 0xff) << 12);
 }
 
-static void rk_rga3_emit_alpha_overlap(struct rk_rga_job *job,
-				       const struct rga_req *task,
+static void rk_rga3_emit_alpha_overlap(u32 *cmd, const struct rga_req *task,
 				       const struct rk_rga3_bitblt_profile *profile)
 {
 	bool fg_global_en = false;
@@ -377,18 +375,18 @@ static void rk_rga3_emit_alpha_overlap(struct rk_rga_job *job,
 	if (profile->color_key)
 		reg |= FIELD_PREP(RK_RGA3_OVLP_TOP_KEY_EN, 1);
 
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_CTRL_OFFSET, reg);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_OFF_OFFSET, ovlp_off);
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_CTRL_OFFSET, reg);
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_OFF_OFFSET, ovlp_off);
 	if (profile->color_key) {
-		rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_KEY_MIN_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA3_OVLP_TOP_KEY_MIN_OFFSET,
 				 rk_rga3_color_key_8_to_10(task->color_key_min));
-		rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_KEY_MAX_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA3_OVLP_TOP_KEY_MAX_OFFSET,
 				 rk_rga3_color_key_8_to_10(task->color_key_max));
 	}
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_CTRL_OFFSET, top_ctrl);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_CTRL_OFFSET, bottom_ctrl);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_ALPHA_OFFSET, top_alpha);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_ALPHA_OFFSET, bottom_alpha);
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_TOP_CTRL_OFFSET, top_ctrl);
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_BOT_CTRL_OFFSET, bottom_ctrl);
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_TOP_ALPHA_OFFSET, top_alpha);
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_BOT_ALPHA_OFFSET, bottom_alpha);
 }
 
 /*
@@ -396,8 +394,7 @@ static void rk_rga3_emit_alpha_overlap(struct rk_rga_job *job,
  * otherwise.  The source is the bottom layer, or the top one when the overlay
  * unit places it (see overlap_copy).
  */
-static void rk_rga3_emit_copy_overlap(struct rk_rga_job *job,
-				      const struct rga_req *task,
+static void rk_rga3_emit_copy_overlap(u32 *cmd, const struct rga_req *task,
 				      const struct rk_rga3_bitblt_profile *profile)
 {
 	bool keep_alpha = profile->src_fmt.alpha && profile->dst_fmt.alpha;
@@ -405,20 +402,19 @@ static void rk_rga3_emit_copy_overlap(struct rk_rga_job *job,
 	u32 alpha = keep_alpha ? rk_rga3_alpha_pass_ctrl() : 0;
 	bool on_top = profile->overlap_copy;
 
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_CTRL_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_CTRL_OFFSET,
 			 FIELD_PREP(RK_RGA3_OVLP_MODE, on_top) |
 			 (profile->dst_fmt.yuv ? RK_RGA3_OVLP_FIELD : 0));
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_OFF_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_OFF_OFFSET,
 			 task->dst.x_offset | ((u32)task->dst.y_offset << 16));
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_CTRL_OFFSET, on_top ? ctrl : 0);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_CTRL_OFFSET, on_top ? 0 : ctrl);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_TOP_ALPHA_OFFSET, on_top ? alpha : 0);
-	rk_rga_cmd_write(job, RK_RGA3_OVLP_BOT_ALPHA_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_TOP_CTRL_OFFSET, on_top ? ctrl : 0);
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_BOT_CTRL_OFFSET, on_top ? 0 : ctrl);
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_TOP_ALPHA_OFFSET, on_top ? alpha : 0);
+	rk_rga_cmd_write(cmd, RK_RGA3_OVLP_BOT_ALPHA_OFFSET,
 			 on_top ? rk_rga3_alpha_pass_ctrl() : alpha);
 }
 
-static void rk_rga3_emit_two_layers(struct rk_rga_job *job,
-				    const struct rga_req *task,
+static void rk_rga3_emit_two_layers(u32 *cmd, const struct rga_req *task,
 				    const struct rk_rga3_bitblt_profile *profile)
 {
 	struct rga_img_info_t bg = profile->pattern_blend ? task->pat :
@@ -432,34 +428,34 @@ static void rk_rga3_emit_two_layers(struct rk_rga_job *job,
 		bg.act_h += task->dst.y_offset;
 	}
 
-	rk_rga3_emit_read_window(job, task, RK_RGA3_WIN0_RD_CTRL_OFFSET, &bg,
+	rk_rga3_emit_read_window(cmd, task, RK_RGA3_WIN0_RD_CTRL_OFFSET, &bg,
 				 &profile->bg_fmt, &profile->dst_fmt,
 				 profile->bg_mode, NULL);
 
-	rk_rga3_emit_read_window(job, task, RK_RGA3_WIN1_RD_CTRL_OFFSET,
+	rk_rga3_emit_read_window(cmd, task, RK_RGA3_WIN1_RD_CTRL_OFFSET,
 				 &task->src, &profile->src_fmt,
 				 &profile->dst_fmt, profile->src_mode,
 				 &profile->transform);
 }
 
-void rk_rga3_emit(struct rk_rga_job *job, const struct rk_rga_plan *plan)
+void rk_rga3_emit(const struct rk_rga_plan *plan, u32 *cmd)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga3_bitblt_profile *profile =
 		&plan->profile.rga3_bitblt;
 
 	if (profile->alpha_blend || profile->overlap_copy)
-		rk_rga3_emit_two_layers(job, task, profile);
+		rk_rga3_emit_two_layers(cmd, task, profile);
 	else
-		rk_rga3_emit_read_window(job, task, RK_RGA3_WIN0_RD_CTRL_OFFSET,
+		rk_rga3_emit_read_window(cmd, task, RK_RGA3_WIN0_RD_CTRL_OFFSET,
 					 &task->src, &profile->src_fmt,
 					 &profile->dst_fmt, profile->src_mode,
 					 &profile->transform);
 
 	if (profile->alpha_blend)
-		rk_rga3_emit_alpha_overlap(job, task, profile);
+		rk_rga3_emit_alpha_overlap(cmd, task, profile);
 	else
-		rk_rga3_emit_copy_overlap(job, task, profile);
+		rk_rga3_emit_copy_overlap(cmd, task, profile);
 
-	rk_rga3_emit_wr(job, task, &profile->dst_fmt, profile->dst_mode);
+	rk_rga3_emit_wr(cmd, task, &profile->dst_fmt, profile->dst_mode);
 }

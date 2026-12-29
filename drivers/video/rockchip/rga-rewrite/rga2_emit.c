@@ -2,8 +2,8 @@
 /*
  * The command words of RGA2.
  *
- * Writes only to the run's command buffer.  Cannot fail: rga2_validate.c has
- * refused what has no encoding here.
+ * Pure functions from a plan to words.  Cannot fail: rga2_validate.c has refused
+ * what has no encoding here.
  */
 
 #include "rga_drv.h"
@@ -163,8 +163,7 @@ static bool rk_rga2_plan_needs_force_tile(const struct rga_req *task,
 	       rk_rga2_format_needs_force_tile(&profile->dst_fmt);
 }
 
-static void rk_rga2_emit_src(struct rk_rga_job *job,
-			     const struct rga_req *task,
+static void rk_rga2_emit_src(u32 *cmd, const struct rga_req *task,
 			     const struct rk_rga2_bitblt_profile *profile)
 {
 	const struct rk_rga2_format_info *src_fmt = &profile->src_fmt;
@@ -263,28 +262,27 @@ static void rk_rga2_emit_src(struct rk_rga_job *job,
 		v_addr = u_addr;
 	}
 
-	rk_rga_cmd_write(job, RK_RGA2_SRC_INFO_OFFSET, src_info);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE0_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_INFO_OFFSET, src_info);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_BASE0_OFFSET,
 			 lower_32_bits(y_addr));
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE1_OFFSET, u_addr);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE2_OFFSET, v_addr);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE3_OFFSET, 0);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_VIR_INFO_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_BASE1_OFFSET, u_addr);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_BASE2_OFFSET, v_addr);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_BASE3_OFFSET, 0);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_VIR_INFO_OFFSET,
 			 layout->yrgb_stride >> 2);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_ACT_INFO_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_ACT_INFO_OFFSET,
 			 (active_w - 1) | ((active_h - 1) << 16));
-	rk_rga_cmd_write(job, RK_RGA2_SRC_X_FACTOR_OFFSET, x_factor);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_Y_FACTOR_OFFSET, y_factor);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BG_COLOR_OFFSET, 0);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET, 0);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_TR_COLOR0_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_X_FACTOR_OFFSET, x_factor);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_Y_FACTOR_OFFSET, y_factor);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_BG_COLOR_OFFSET, 0);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_FG_COLOR_OFFSET, 0);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_TR_COLOR0_OFFSET,
 			 color_key ? task->color_key_min : 0);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_TR_COLOR1_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_TR_COLOR1_OFFSET,
 			 color_key ? task->color_key_max : 0);
 }
 
-static void rk_rga2_emit_dst(struct rk_rga_job *job,
-			     const struct rga_req *task,
+static void rk_rga2_emit_dst(u32 *cmd, const struct rga_req *task,
 			     const struct rk_rga2_format_info *dst_fmt,
 			     const struct rk_rga_img_layout *layout,
 			     const struct rk_rga2_format_info *pat_fmt,
@@ -349,29 +347,29 @@ static void rk_rga2_emit_dst(struct rk_rga_job *job,
 			dst_info |= RK_RGA2_DST_SRC1_A1555_ALPHA_EN;
 	}
 
-	rk_rga_cmd_write(job, RK_RGA2_DST_INFO_OFFSET, dst_info);
-	rk_rga_cmd_write(job, RK_RGA2_DST_BASE0_OFFSET, lower_32_bits(y_addr));
+	rk_rga_cmd_write(cmd, RK_RGA2_DST_INFO_OFFSET, dst_info);
+	rk_rga_cmd_write(cmd, RK_RGA2_DST_BASE0_OFFSET, lower_32_bits(y_addr));
 	if (dst_fmt->planar_420 && !dst_fmt->uv_swap) {
-		rk_rga_cmd_write(job, RK_RGA2_DST_BASE1_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_DST_BASE1_OFFSET,
 				 lower_32_bits(v_addr));
-		rk_rga_cmd_write(job, RK_RGA2_DST_BASE2_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_DST_BASE2_OFFSET,
 				 lower_32_bits(u_addr));
 	} else {
-		rk_rga_cmd_write(job, RK_RGA2_DST_BASE1_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_DST_BASE1_OFFSET,
 				 lower_32_bits(u_addr));
-		rk_rga_cmd_write(job, RK_RGA2_DST_BASE2_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_DST_BASE2_OFFSET,
 				 lower_32_bits(v_addr));
 	}
-	rk_rga_cmd_write(job, RK_RGA2_DST_VIR_INFO_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_DST_VIR_INFO_OFFSET,
 			 (layout->yrgb_stride >> 2) | ((src1_stride >> 2) << 16));
-	rk_rga_cmd_write(job, RK_RGA2_DST_ACT_INFO_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_DST_ACT_INFO_OFFSET,
 			 ((u32)dst->act_w - 1) |
 			 (((u32)dst->act_h - 1) << 16));
 	if (dst_fmt->y4_lut) {
-		rk_rga_cmd_write(job, RK_RGA2_DST_Y4MAP_LUT0_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_DST_Y4MAP_LUT0_OFFSET,
 				 (u16)task->gr_color.gr_x_r |
 				 ((u32)(u16)task->gr_color.gr_x_g << 16));
-		rk_rga_cmd_write(job, RK_RGA2_DST_Y4MAP_LUT1_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_DST_Y4MAP_LUT1_OFFSET,
 				 (u16)task->gr_color.gr_y_r |
 				 ((u32)(u16)task->gr_color.gr_y_g << 16));
 	}
@@ -384,8 +382,7 @@ VISIBLE_IF_KUNIT u32 rk_rga2_pack_nn_quantize(__s16 r, __s16 g, __s16 b)
 	       (((u32)b & RK_RGA2_NN_QUANTIZE_MASK) << 20);
 }
 
-static void rk_rga2_emit_color_palette(struct rk_rga_job *job,
-				       const struct rk_rga_plan *plan)
+static void rk_rga2_emit_color_palette(const struct rk_rga_plan *plan, u32 *cmd)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga2_palette_profile *profile =
@@ -404,40 +401,39 @@ static void rk_rga2_emit_color_palette(struct rk_rga_job *job,
 		   FIELD_PREP(RK_RGA2_SRC_CP_ENDIAN,
 			      task->endian_mode & 0x1);
 
-	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_MODE_CTRL_OFFSET,
 			 FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
 				    RK_RGA_RENDER_COLOR_PALETTE) |
 			 RK_RGA2_MODE_INTR_CF_E);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE0_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_BASE0_OFFSET,
 			 lower_32_bits(task->src.yrgb_addr + src_offset));
-	rk_rga_cmd_write(job, RK_RGA2_SRC_INFO_OFFSET, src_info);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_VIR_INFO_OFFSET, src_stride >> 2);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_ACT_INFO_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_INFO_OFFSET, src_info);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_VIR_INFO_OFFSET, src_stride >> 2);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_ACT_INFO_OFFSET,
 			 ((u32)task->src.act_w - 1) |
 			 (((u32)task->src.act_h - 1) << 16));
-	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET, task->fg_color);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BG_COLOR_OFFSET, task->bg_color);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_FG_COLOR_OFFSET, task->fg_color);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_BG_COLOR_OFFSET, task->bg_color);
 
-	rk_rga2_emit_dst(job, task, &profile->dst_fmt, &profile->dst_layout,
+	rk_rga2_emit_dst(cmd, task, &profile->dst_fmt, &profile->dst_layout,
 			 NULL, NULL, RK_RGA2_FEATURE_NONE, &no_transform);
 }
 
-static void rk_rga2_emit_update_palette(struct rk_rga_job *job,
-					const struct rk_rga_plan *plan)
+static void rk_rga2_emit_update_palette(const struct rk_rga_plan *plan, u32 *cmd)
 {
 	const struct rga_req *task = &plan->req;
 
-	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_MODE_CTRL_OFFSET,
 			 FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
 				    RK_RGA2_HW_RENDER_UPDATE_PALETTE) |
 			 RK_RGA2_MODE_INTR_CF_E);
 	/* Validation pins the table to 16x16 at the pattern origin. */
-	rk_rga_cmd_write(job, RK_RGA2_PAT_CON_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_PAT_CON_OFFSET,
 			 ((u32)task->pat.act_w - 1) |
 			 (((u32)task->pat.act_h - 1) << 8));
-	rk_rga_cmd_write(job, RK_RGA2_FADING_CTRL_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_FADING_CTRL_OFFSET,
 			 (u32)task->fading.g << 8);
-	rk_rga_cmd_write(job, RK_RGA2_MASK_BASE_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_MASK_BASE_OFFSET,
 			 lower_32_bits(task->pat.yrgb_addr));
 }
 
@@ -491,8 +487,7 @@ VISIBLE_IF_KUNIT u32 rk_rga2_osd_alpha_ctrl1(void)
 				   RK_RGA2_ALPHA_PER_PIXEL);
 }
 
-static void rk_rga2_emit_src1_base(struct rk_rga_job *job,
-				   const struct rga_img_info_t *img,
+static void rk_rga2_emit_src1_base(u32 *cmd, const struct rga_img_info_t *img,
 				   const struct rk_rga2_format_info *fmt,
 				   const struct rk_rga_img_layout *layout)
 {
@@ -500,17 +495,16 @@ static void rk_rga2_emit_src1_base(struct rk_rga_job *job,
 	u32 uv_offset;
 
 	rk_rga2_image_offsets(img, fmt, layout, &y_offset, &uv_offset);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BASE3_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_BASE3_OFFSET,
 			 lower_32_bits(img->yrgb_addr + y_offset));
 }
 
 static void
-rk_rga2_emit_color_key(struct rk_rga_job *job,
-		       const struct rga_req *task)
+rk_rga2_emit_color_key(u32 *cmd, const struct rga_req *task)
 {
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL0_OFFSET,
 			 rk_rga2_alpha_ctrl0(task));
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL1_OFFSET,
 			 rk_rga2_alpha_ctrl1(RK_RGA2_ALPHA_NO_PRE_MULTIPLIED,
 					     RK_RGA2_ALPHA_ZERO,
 					     RK_RGA2_ALPHA_ONE,
@@ -518,25 +512,23 @@ rk_rga2_emit_color_key(struct rk_rga_job *job,
 					     RK_RGA2_ALPHA_PER_PIXEL));
 }
 
-static void rk_rga2_emit_alpha_bitmap(struct rk_rga_job *job,
-				      const struct rga_req *task,
+static void rk_rga2_emit_alpha_bitmap(u32 *cmd, const struct rga_req *task,
 				      const struct rk_rga2_format_info *pat_fmt,
 				      const struct rk_rga_img_layout *pat_layout)
 {
-	rk_rga2_emit_src1_base(job, &task->pat, pat_fmt, pat_layout);
+	rk_rga2_emit_src1_base(cmd, &task->pat, pat_fmt, pat_layout);
 
-	rk_rga_cmd_write(job, RK_RGA2_SRC_BG_COLOR_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_BG_COLOR_OFFSET,
 			 (u32)task->rgba5551_alpha.alpha0 << 24);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_FG_COLOR_OFFSET,
 			 (u32)task->rgba5551_alpha.alpha1 << 24);
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL0_OFFSET,
 			 rk_rga2_alpha_ctrl0(task));
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL1_OFFSET,
 			 rk_rga2_alpha_bitmap_ctrl1());
 }
 
-static void rk_rga2_emit_osd(struct rk_rga_job *job,
-			     const struct rga_req *task,
+static void rk_rga2_emit_osd(u32 *cmd, const struct rga_req *task,
 			     const struct rk_rga2_format_info *pat_fmt,
 			     const struct rk_rga_img_layout *pat_layout)
 {
@@ -546,7 +538,7 @@ static void rk_rga2_emit_osd(struct rk_rga_job *job,
 	u32 ctrl0;
 	u32 ctrl1;
 
-	rk_rga2_emit_src1_base(job, &task->pat, pat_fmt, pat_layout);
+	rk_rga2_emit_src1_base(cmd, &task->pat, pat_fmt, pat_layout);
 
 	ctrl0 = FIELD_PREP(RK_RGA2_OSD_CTRL0_MODE, mode->mode) |
 		FIELD_PREP(RK_RGA2_OSD_CTRL0_DIRECTION,
@@ -577,42 +569,41 @@ static void rk_rga2_emit_osd(struct rk_rga_job *job,
 		FIELD_PREP(RK_RGA2_OSD_CTRL1_UNFIX_INDEX,
 			   mode->unfix_index);
 
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL0_OFFSET,
 			 rk_rga2_alpha_ctrl0(task));
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL1_OFFSET,
 			 rk_rga2_osd_alpha_ctrl1());
-	rk_rga_cmd_write(job, RK_RGA2_OSD_CTRL0_OFFSET, ctrl0);
-	rk_rga_cmd_write(job, RK_RGA2_OSD_CTRL1_OFFSET, ctrl1);
-	rk_rga_cmd_write(job, RK_RGA2_OSD_INVERSION_CAL0_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_OSD_CTRL0_OFFSET, ctrl0);
+	rk_rga_cmd_write(cmd, RK_RGA2_OSD_CTRL1_OFFSET, ctrl1);
+	rk_rga_cmd_write(cmd, RK_RGA2_OSD_INVERSION_CAL0_OFFSET,
 			 ((u32)cal->crb_max << 24) |
 			 ((u32)cal->crb_min << 16) |
 			 ((u32)cal->yg_max << 8) |
 			 cal->yg_min);
-	rk_rga_cmd_write(job, RK_RGA2_OSD_INVERSION_CAL1_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_OSD_INVERSION_CAL1_OFFSET,
 			 ((u32)cal->alpha_max << 8) | cal->alpha_min);
-	rk_rga_cmd_write(job, RK_RGA2_OSD_LAST_FLAGS0_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_OSD_LAST_FLAGS0_OFFSET,
 			 task->osd_info.last_flags0);
-	rk_rga_cmd_write(job, RK_RGA2_OSD_LAST_FLAGS1_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_OSD_LAST_FLAGS1_OFFSET,
 			 task->osd_info.last_flags1);
 
 	if (mode->color_mode) {
 		u32 color0 = task->osd_info.bpp2_info.color0.value & 0xffffff;
 		u32 color1 = task->osd_info.bpp2_info.color1.value & 0xffffff;
 
-		rk_rga_cmd_write(job, RK_RGA2_OSD_COLOR0_OFFSET, color0);
-		rk_rga_cmd_write(job, RK_RGA2_OSD_COLOR1_OFFSET, color1);
+		rk_rga_cmd_write(cmd, RK_RGA2_OSD_COLOR0_OFFSET, color0);
+		rk_rga_cmd_write(cmd, RK_RGA2_OSD_COLOR1_OFFSET, color1);
 	}
 }
 
-static void rk_rga2_emit_simple_bitblt(struct rk_rga_job *job,
-				       const struct rk_rga_plan *plan)
+static void rk_rga2_emit_simple_bitblt(const struct rk_rga_plan *plan, u32 *cmd)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga2_bitblt_profile *profile =
 		&plan->profile.rga2_bitblt;
 	bool uses_pat;
 
-	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_MODE_CTRL_OFFSET,
 			 FIELD_PREP(RK_RGA2_MODE_RENDER_MODE,
 				    RK_RGA_RENDER_BITBLT) |
 			 FIELD_PREP(RK_RGA2_MODE_BITBLT_MODE,
@@ -635,35 +626,35 @@ static void rk_rga2_emit_simple_bitblt(struct rk_rga_job *job,
 			 FIELD_PREP(RK_RGA2_MODE_SRC_GAUSS_EN, profile->feature ==
 				    RK_RGA2_FEATURE_GAUSS));
 
-	rk_rga2_emit_src(job, task, profile);
+	rk_rga2_emit_src(cmd, task, profile);
 	uses_pat = profile->feature == RK_RGA2_FEATURE_ALPHA_BITMAP ||
 		   profile->feature == RK_RGA2_FEATURE_OSD;
-	rk_rga2_emit_dst(job, task, &profile->dst_fmt, &profile->dst_layout,
+	rk_rga2_emit_dst(cmd, task, &profile->dst_fmt, &profile->dst_layout,
 			 uses_pat ? &profile->pat_fmt : NULL,
 			 &profile->pat_layout, profile->feature,
 			 &profile->transform);
 
 	switch (profile->feature) {
 	case RK_RGA2_FEATURE_ALPHA_BITMAP:
-		rk_rga2_emit_alpha_bitmap(job, task, &profile->pat_fmt,
+		rk_rga2_emit_alpha_bitmap(cmd, task, &profile->pat_fmt,
 					  &profile->pat_layout);
 		break;
 	case RK_RGA2_FEATURE_OSD:
-		rk_rga2_emit_osd(job, task, &profile->pat_fmt,
+		rk_rga2_emit_osd(cmd, task, &profile->pat_fmt,
 				 &profile->pat_layout);
 		break;
 	case RK_RGA2_FEATURE_COLOR_KEY:
-		rk_rga2_emit_color_key(job, task);
+		rk_rga2_emit_color_key(cmd, task);
 		break;
 	case RK_RGA2_FEATURE_ROP:
-		rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL0_OFFSET,
 				 rk_rga2_alpha_ctrl0(task) |
 				 FIELD_PREP(RK_RGA2_ALPHA_ROP_ENDIAN,
 					    (task->endian_mode >> 1) & 0x1));
-		rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);
-		rk_rga_cmd_write(job, RK_RGA2_ROP_CTRL0_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);
+		rk_rga_cmd_write(cmd, RK_RGA2_ROP_CTRL0_OFFSET,
 				 rk_rga2_rop_ctrl(task->rop_code));
-		rk_rga_cmd_write(job, RK_RGA2_ROP_CTRL1_OFFSET, 0);
+		rk_rga_cmd_write(cmd, RK_RGA2_ROP_CTRL1_OFFSET, 0);
 		break;
 	case RK_RGA2_FEATURE_GAUSS:
 		/*
@@ -671,25 +662,25 @@ static void rk_rga2_emit_simple_bitblt(struct rk_rga_job *job,
 		 * opaque when the caller does not enable a global alpha, so
 		 * an unset flag cannot zero the blurred output's alpha.
 		 */
-		rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL0_OFFSET,
 				 FIELD_PREP(RK_RGA2_ALPHA_SRC_GLOBAL,
 					    task->feature.global_alpha_en ?
 					    task->fg_global_alpha : 0xff));
-		rk_rga_cmd_write(job, RK_RGA2_GAUSS_COE_OFFSET,
-				 job->tasks[job->current_task].gauss);
+		rk_rga_cmd_write(cmd, RK_RGA2_GAUSS_COE_OFFSET,
+				 plan->gauss);
 		break;
 	case RK_RGA2_FEATURE_QUANTIZE:
-		rk_rga_cmd_write(job, RK_RGA2_DST_QUANTIZE_SCALE_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_DST_QUANTIZE_SCALE_OFFSET,
 			rk_rga2_pack_nn_quantize(task->gr_color.gr_x_r,
 						 task->gr_color.gr_x_g,
 						 task->gr_color.gr_x_b));
-		rk_rga_cmd_write(job, RK_RGA2_DST_QUANTIZE_OFFSET_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_DST_QUANTIZE_OFFSET_OFFSET,
 			rk_rga2_pack_nn_quantize(task->gr_color.gr_y_r,
 						 task->gr_color.gr_y_g,
 						 task->gr_color.gr_y_b));
 		break;
 	case RK_RGA2_FEATURE_MOSAIC:
-		rk_rga_cmd_write(job, RK_RGA2_MOSAIC_MODE_OFFSET,
+		rk_rga_cmd_write(cmd, RK_RGA2_MOSAIC_MODE_OFFSET,
 				 task->mosaic_info.mode & 0x7);
 		break;
 	case RK_RGA2_FEATURE_NONE:
@@ -702,8 +693,7 @@ static u32 rk_rga2_pack_gr(__s16 x, __s16 y)
 	return (u16)x | ((u32)(u16)y << 16);
 }
 
-static void rk_rga2_emit_color_fill(struct rk_rga_job *job,
-				    const struct rk_rga_plan *plan)
+static void rk_rga2_emit_color_fill(const struct rk_rga_plan *plan, u32 *cmd)
 {
 	const struct rga_req *task = &plan->req;
 	const struct rk_rga2_fill_profile *profile =
@@ -715,30 +705,29 @@ static void rk_rga2_emit_color_fill(struct rk_rga_job *job,
 			  RK_RGA_RENDER_COLOR_FILL) |
 	       RK_RGA2_MODE_INTR_CF_E;
 
-	rk_rga_cmd_write(job, RK_RGA2_MODE_CTRL_OFFSET, mode);
-	rk_rga_cmd_write(job, RK_RGA2_SRC_FG_COLOR_OFFSET, task->fg_color);
-	rk_rga_cmd_write(job, RK_RGA2_CF_GR_A_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_MODE_CTRL_OFFSET, mode);
+	rk_rga_cmd_write(cmd, RK_RGA2_SRC_FG_COLOR_OFFSET, task->fg_color);
+	rk_rga_cmd_write(cmd, RK_RGA2_CF_GR_A_OFFSET,
 			 rk_rga2_pack_gr(task->gr_color.gr_x_a,
 					 task->gr_color.gr_y_a));
-	rk_rga_cmd_write(job, RK_RGA2_CF_GR_B_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_CF_GR_B_OFFSET,
 			 rk_rga2_pack_gr(task->gr_color.gr_x_b,
 					 task->gr_color.gr_y_b));
-	rk_rga_cmd_write(job, RK_RGA2_CF_GR_G_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_CF_GR_G_OFFSET,
 			 rk_rga2_pack_gr(task->gr_color.gr_x_g,
 					 task->gr_color.gr_y_g));
-	rk_rga_cmd_write(job, RK_RGA2_CF_GR_R_OFFSET,
+	rk_rga_cmd_write(cmd, RK_RGA2_CF_GR_R_OFFSET,
 			 rk_rga2_pack_gr(task->gr_color.gr_x_r,
 					 task->gr_color.gr_y_r));
 
-	rk_rga2_emit_dst(job, task, &profile->dst_fmt, &profile->dst_layout,
+	rk_rga2_emit_dst(cmd, task, &profile->dst_fmt, &profile->dst_layout,
 			 NULL, NULL, RK_RGA2_FEATURE_NONE, &no_transform);
 
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL0_OFFSET, 0);
-	rk_rga_cmd_write(job, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);
+	rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL0_OFFSET, 0);
+	rk_rga_cmd_write(cmd, RK_RGA2_ALPHA_CTRL1_OFFSET, 0);
 }
 
-VISIBLE_IF_KUNIT void rk_rga2_emit_mmu(struct rk_rga_job *job,
-				       const struct rk_rga_plan *plan)
+VISIBLE_IF_KUNIT void rk_rga2_emit_mmu(const struct rk_rga_plan *plan, u32 *cmd)
 {
 	u32 src0 = plan->mmu_base[RK_RGA2_MMU_SRC0];
 	u32 src1 = plan->mmu_base[RK_RGA2_MMU_SRC1];
@@ -765,27 +754,27 @@ VISIBLE_IF_KUNIT void rk_rga2_emit_mmu(struct rk_rga_job *job,
 
 	/* Publish coherent page-table writes before the command can be queued. */
 	dma_wmb();
-	rk_rga_cmd_write(job, RK_RGA2_MMU_CTRL1_OFFSET, ctrl);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_SRC_BASE_OFFSET, src0 >> 4);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_SRC1_BASE_OFFSET, src1 >> 4);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_DST_BASE_OFFSET, dst >> 4);
-	rk_rga_cmd_write(job, RK_RGA2_MMU_ELS_BASE_OFFSET, els >> 4);
+	rk_rga_cmd_write(cmd, RK_RGA2_MMU_CTRL1_OFFSET, ctrl);
+	rk_rga_cmd_write(cmd, RK_RGA2_MMU_SRC_BASE_OFFSET, src0 >> 4);
+	rk_rga_cmd_write(cmd, RK_RGA2_MMU_SRC1_BASE_OFFSET, src1 >> 4);
+	rk_rga_cmd_write(cmd, RK_RGA2_MMU_DST_BASE_OFFSET, dst >> 4);
+	rk_rga_cmd_write(cmd, RK_RGA2_MMU_ELS_BASE_OFFSET, els >> 4);
 }
 
-void rk_rga2_emit(struct rk_rga_job *job, const struct rk_rga_plan *plan)
+void rk_rga2_emit(const struct rk_rga_plan *plan, u32 *cmd)
 {
 	switch (plan->req.render_mode) {
 	case RK_RGA_RENDER_BITBLT:
-		rk_rga2_emit_simple_bitblt(job, plan);
+		rk_rga2_emit_simple_bitblt(plan, cmd);
 		break;
 	case RK_RGA_RENDER_COLOR_FILL:
-		rk_rga2_emit_color_fill(job, plan);
+		rk_rga2_emit_color_fill(plan, cmd);
 		break;
 	case RK_RGA_RENDER_COLOR_PALETTE:
-		rk_rga2_emit_color_palette(job, plan);
+		rk_rga2_emit_color_palette(plan, cmd);
 		break;
 	default:
-		rk_rga2_emit_update_palette(job, plan);
+		rk_rga2_emit_update_palette(plan, cmd);
 	}
-	rk_rga2_emit_mmu(job, plan);
+	rk_rga2_emit_mmu(plan, cmd);
 }

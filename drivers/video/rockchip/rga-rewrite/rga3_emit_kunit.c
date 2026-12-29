@@ -92,7 +92,8 @@ static void rk_rga3_librga_resize_interp_emit_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, rk_rga_kunit_plan(job, &rk_rga3_engine), 0);
 	task.src.act_w = 640;
 	task.interp.horiz = RK_RGA2_INTERP_BICUBIC;
-	rk_rga_run_emit(job->run, &rk_rga3_engine);
+	memset(cmd, 0, job->run->cmd_size);
+	rk_rga3_emit(&job->run->plan, cmd);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_SIZE_OFFSET / 4],
 			1920U | (1080U << 16));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_DST_SIZE_OFFSET / 4],

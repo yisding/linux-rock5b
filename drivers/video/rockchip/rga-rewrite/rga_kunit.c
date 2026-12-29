@@ -55,7 +55,7 @@ int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result)
 		run->state = RK_RGA_RUN_RETIRED;
 	ret = rk_rga_job_advance_task(job, result);
 	if (ret > 0) {
-		job->run->cmd_vaddr = run->cmd_vaddr;
+		job->run->cmd = run->cmd;
 		job->run->cmd_size = run->cmd_size;
 	}
 
@@ -102,8 +102,8 @@ struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 	rk_rga_kunit_set_tasks(test, job, reqs, task_count);
 	job->import_count = import_count;
 	job->run->cmd_size = cmd_size;
-	job->run->cmd_vaddr = kunit_kzalloc(test, cmd_size, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job->run->cmd_vaddr);
+	job->run->cmd = kunit_kzalloc(test, cmd_size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job->run->cmd);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 							rk_rga_kunit_free_runs,
 							job), 0);
@@ -114,7 +114,7 @@ struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 /* The command words, zero until rk_rga_kunit_emit*(). */
 u32 *rk_rga_kunit_cmd(struct rk_rga_job *job)
 {
-	return rk_rga_job_run(job)->cmd_vaddr;
+	return rk_rga_job_run(job)->cmd;
 }
 
 /* Plan the synthetic request as it stands now.  Its addresses are final. */
@@ -131,12 +131,15 @@ int rk_rga_kunit_plan(struct rk_rga_job *job, const struct rk_rga_engine *engine
 int rk_rga_kunit_emit_on(struct rk_rga_job *job,
 			 const struct rk_rga_engine *engine)
 {
+	struct rk_rga_run *run = rk_rga_job_run(job);
 	int ret = rk_rga_kunit_plan(job, engine);
 
-	if (!ret)
-		rk_rga_run_emit(rk_rga_job_run(job), engine);
+	if (ret)
+		return ret;
+	memset(run->cmd, 0, run->cmd_size);
+	engine->emit(&run->plan, run->cmd);
 
-	return ret;
+	return 0;
 }
 
 /* The same on the engine the task goes to, which is the return value. */

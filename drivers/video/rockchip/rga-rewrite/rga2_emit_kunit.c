@@ -998,7 +998,7 @@ static void rk_rga2_mmu_emit_kunit(struct kunit *test)
 	plan->mmu_base[RK_RGA2_MMU_SRC0] = 0x10000;
 	plan->mmu_base[RK_RGA2_MMU_DST] = 0x20000;
 
-	rk_rga2_emit_mmu(job, plan);
+	rk_rga2_emit_mmu(plan, cmd);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_CTRL1_OFFSET / 4],
 			BIT(0) | BIT(4) | BIT(8));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_SRC_BASE_OFFSET / 4],
@@ -1012,7 +1012,7 @@ static void rk_rga2_mmu_emit_kunit(struct kunit *test)
 	/* Without blending nothing reads the destination. */
 	plan->req.alpha_rop_flag = 0;
 	plan->mmu_base[RK_RGA2_MMU_ELS] = 0x30000;
-	rk_rga2_emit_mmu(job, plan);
+	rk_rga2_emit_mmu(plan, cmd);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_CTRL1_OFFSET / 4],
 			BIT(0) | BIT(8) | BIT(12));
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_SRC1_BASE_OFFSET / 4], 0U);
@@ -1023,7 +1023,7 @@ static void rk_rga2_mmu_emit_kunit(struct kunit *test)
 	plan->req.alpha_rop_flag = BIT(0);
 	plan->req.bsfilter_flag = 1;
 	plan->mmu_base[RK_RGA2_MMU_SRC1] = 0x40000;
-	rk_rga2_emit_mmu(job, plan);
+	rk_rga2_emit_mmu(plan, cmd);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_MMU_SRC1_BASE_OFFSET / 4],
 			0x4000U);
 }

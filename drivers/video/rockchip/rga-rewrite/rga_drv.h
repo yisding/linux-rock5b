@@ -127,6 +127,7 @@ union rk_rga_profile {
 struct rk_rga_plan {
 	struct rga_req req;
 	union rk_rga_profile profile;
+	u32 gauss;	/* the weights of a blur, as RGA2 takes them */
 	/* RGA2: of the page table per channel, 0: the channel has none */
 	u32 mmu_base[RK_RGA2_MMU_CHANNEL_COUNT];
 };
@@ -140,7 +141,7 @@ struct rk_rga_run {
 	struct rk_rga_run_mem mem;
 	struct rk_rga_hw *cmd_hw;
 	struct device *cmd_dev;
-	void *cmd_vaddr;
+	u32 *cmd;
 	dma_addr_t cmd_dma;
 	size_t cmd_size;
 	refcount_t refs;
@@ -340,7 +341,7 @@ static inline void rk_rga_write(struct rk_rga_hw *hw, u32 value, u32 offset)
  * @validate: can the engine run this request?  Fills in its profile.
  * @check_bases: are the final plane addresses aligned for their format?
  * @finish_plan: last changes to a plan whose addresses are known
- * @emit: write the command words; they are zero before
+ * @emit: write the command words of a plan; they are zero before
  * @map_image: make an image whose @planes are mapped reachable, if that takes
  *	more than their DMA addresses, and correct its addresses in the plan
  * @unmap: undo every @map_image of a run, before its DMA mappings go
@@ -380,7 +381,7 @@ struct rk_rga_engine {
 			union rk_rga_profile *profile);
 	int (*check_bases)(const struct rga_img_info_t *img, bool write);
 	void (*finish_plan)(struct rk_rga_plan *plan);
-	void (*emit)(struct rk_rga_job *job, const struct rk_rga_plan *plan);
+	void (*emit)(const struct rk_rga_plan *plan, u32 *cmd);
 	int (*map_image)(struct rk_rga_hw *hw, struct rk_rga_run *run,
 			 enum rk_rga_image which,
 			 const struct rk_rga_img_layout *layout,
@@ -396,11 +397,9 @@ struct rk_rga_engine {
 	void (*ack_progress)(struct rk_rga_hw *hw);
 };
 
-static inline void rk_rga_cmd_write(struct rk_rga_job *job, u32 offset, u32 value)
+/* Set the command word that the engine loads into the register at @offset. */
+static inline void rk_rga_cmd_write(u32 *cmd, u32 offset, u32 value)
 {
-	struct rk_rga_run *run = rk_rga_job_run(job);
-	u32 *cmd = run->cmd_vaddr;
-
 	cmd[offset / sizeof(*cmd)] = value;
 }
 
@@ -591,8 +590,6 @@ irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw, struct rk_rga_run *run);
 void rk_rga_run_init_plan(struct rk_rga_run *run);
 int rk_rga_run_finish_plan(struct rk_rga_run *run,
 			   const struct rk_rga_engine *engine);
-void rk_rga_run_emit(struct rk_rga_run *run,
-		     const struct rk_rga_engine *engine);
 int rk_rga_run_go(struct rk_rga_hw *hw, struct rk_rga_run *run);
 bool
 rk_rga_hw_iommu_fault_matches_locked(struct rk_rga_hw *hw,

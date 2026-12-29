@@ -12,7 +12,6 @@ struct rk_rga_engine;
 struct rk_rga_hw;
 struct rk_rga_img_layout;
 struct rk_rga_mapping;
-struct rk_rga_job;
 struct rk_rga_run;
 struct rk_rga_plan;
 struct rk_rga_transform;
@@ -109,7 +108,7 @@ int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
 				 bool write);
 u32 rk_rga2_rop_ctrl(u16 rop_code);
 int rk_rga2_validate(const struct rga_req *task, union rk_rga_profile *profile);
-void rk_rga2_emit(struct rk_rga_job *job, const struct rk_rga_plan *plan);
+void rk_rga2_emit(const struct rk_rga_plan *plan, u32 *cmd);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 u32 rk_rga2_pre_intr_read_line(const struct rga_pre_intr_info *intr);
@@ -131,7 +130,7 @@ bool rk_rga2_rop_bitblt_allowed(const struct rga_req *task);
 int rk_rga2_validate_rop(const struct rga_req *task);
 int rk_rga2_validate_bitblt(const struct rga_req *task,
 			    struct rk_rga2_bitblt_profile *profile);
-void rk_rga2_emit_mmu(struct rk_rga_job *job, const struct rk_rga_plan *plan);
+void rk_rga2_emit_mmu(const struct rk_rga_plan *plan, u32 *cmd);
 int rk_rga2_validate_quantize(const struct rga_req *task);
 int rk_rga2_check_scale_axis(u32 src, u32 dst, u8 interp);
 int rk_rga2_check_scale(const struct rga_req *task);
