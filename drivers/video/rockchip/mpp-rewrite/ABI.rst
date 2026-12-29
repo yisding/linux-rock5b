@@ -155,6 +155,10 @@ terminal IRQ poll removes their result, or reset/close aborts them.  Contended
 submissions queue inside the driver; they do not wait for a core in the submit
 ioctl.
 
+The jobs of a session start in submission order and are polled in that order.
+On a multi-core engine a later job may run beside an earlier one, and may finish
+first.
+
 ``RESET_SESSION`` advances the session generation, discards older staged work,
 cancels queued/active work, and empties the import cache.  Work racing the reset
 is rejected with ``-ECANCELED``.  Closing the file performs the same cleanup.

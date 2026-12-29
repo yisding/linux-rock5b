@@ -1188,8 +1188,6 @@ struct rk_mpp_session {
 	u32 next_job_id;
 	u32 active_job_count;
 	u64 state_seq;
-	/* Protected by srv->sched_lock; see rk_mpp_scheduler_take_job(). */
-	struct rk_mpp_activation *rkvdec_dispatch_owner;
 	/*
 	 * Scheduler scan stamp, written and read only under srv->sched_lock.
 	 * Set to the current scan's sched_scan_stamp when a queued job of
@@ -1791,7 +1789,6 @@ static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_backend_ops;
 static const struct rk_mpp_backend_ops rk_mpp_av1_backend_ops;
 static irqreturn_t rk_mpp_av1_afbc_irq(struct rk_mpp_hw *hw);
 static void rk_mpp_job_get(struct rk_mpp_job *job);
-static bool rk_mpp_dispatch_lease_released(const struct rk_mpp_job *job);
 static void rk_mpp_hw_timeout_work(struct work_struct *work);
 static void rk_mpp_hw_iommu_fault_work(struct work_struct *work);
 static void rk_mpp_hw_cancel_timeout(struct rk_mpp_hw *hw);
@@ -6680,8 +6677,6 @@ static void rk_mpp_job_release(struct rk_mpp_job *job)
 {
 	u32 i;
 
-	if (WARN_ON_ONCE(!rk_mpp_dispatch_lease_released(job)))
-		return;
 	if (WARN_ON_ONCE(!rk_mpp_job_activation_storage_released(job)))
 		return;
 	if (WARN_ON_ONCE(!rk_mpp_job_activation_hardware_released(job)))
@@ -6900,102 +6895,6 @@ rk_mpp_activation_release_selected_hw(struct rk_mpp_activation *activation)
 	return released;
 }
 
-static bool rk_mpp_job_serializes_session(const struct rk_mpp_job *job)
-{
-	return job->client_type == RK_MPP_DEVICE_RKVDEC;
-}
-
-static bool rk_mpp_dispatch_lease_released(const struct rk_mpp_job *job)
-{
-	struct rk_mpp_session *session = job->session;
-	struct rk_mpp_activation *activation;
-	bool released;
-
-	mutex_lock(&session->srv->sched_lock);
-	released = true;
-	list_for_each_entry(activation, &job->activations, job_link) {
-		if (session->rkvdec_dispatch_owner != activation)
-			continue;
-		released = false;
-		break;
-	}
-	mutex_unlock(&session->srv->sched_lock);
-
-	return released;
-}
-
-/*
- * The RKVDEC dispatch lease serializes hardware retirement per session.
- * sched_lock remains the lease-state lock.  The session points directly to
- * the exact activation that owns the token, so there is no second job-side
- * boolean to drift.  The lease acquires no reference; existing job references
- * in the scheduler, active slot, and terminal paths retain the containing job
- * until release.
- */
-static bool
-rk_mpp_dispatch_lease_active_locked(const struct rk_mpp_session *session)
-{
-	lockdep_assert_held(&session->srv->sched_lock);
-
-	return !!session->rkvdec_dispatch_owner;
-}
-
-static bool
-rk_mpp_dispatch_lease_owned_locked(const struct rk_mpp_job *job)
-{
-	lockdep_assert_held(&job->session->srv->sched_lock);
-
-	return job->session->rkvdec_dispatch_owner == job->current_activation;
-}
-
-static void rk_mpp_dispatch_lease_acquire_locked(struct rk_mpp_job *job)
-{
-	struct rk_mpp_session *session = job->session;
-
-	lockdep_assert_held(&session->srv->sched_lock);
-	WARN_ON_ONCE(rk_mpp_dispatch_lease_active_locked(session));
-	WARN_ON_ONCE(rk_mpp_dispatch_lease_owned_locked(job));
-	session->rkvdec_dispatch_owner = job->current_activation;
-}
-
-static void rk_mpp_dispatch_lease_release_locked(struct rk_mpp_job *job)
-{
-	struct rk_mpp_session *session = job->session;
-
-	lockdep_assert_held(&session->srv->sched_lock);
-	if (!rk_mpp_dispatch_lease_owned_locked(job))
-		return;
-
-	WARN_ON_ONCE(!rk_mpp_dispatch_lease_active_locked(session));
-	session->rkvdec_dispatch_owner = NULL;
-}
-
-static bool
-rk_mpp_dispatch_lease_transfer_locked(struct rk_mpp_job *job,
-				      struct rk_mpp_activation *old,
-				      struct rk_mpp_activation *successor)
-{
-	struct rk_mpp_session *session = job->session;
-
-	lockdep_assert_held(&session->srv->sched_lock);
-	if (!old || !successor || old->job != job || successor->job != job ||
-	    session->rkvdec_dispatch_owner != old)
-		return false;
-	session->rkvdec_dispatch_owner = successor;
-
-	return true;
-}
-
-static void rk_mpp_scheduler_release_session(struct rk_mpp_job *job)
-{
-	struct rk_mpp_session *session = job->session;
-	struct rk_mpp_service *srv = session->srv;
-
-	mutex_lock(&srv->sched_lock);
-	rk_mpp_dispatch_lease_release_locked(job);
-	mutex_unlock(&srv->sched_lock);
-}
-
 static void rk_mpp_batch_release_jobs(struct rk_mpp_batch_state *batch)
 {
 	struct rk_mpp_job *job, *tmp;
@@ -7210,7 +7109,6 @@ static bool rk_mpp_job_complete(struct rk_mpp_job *job, int result)
 				hw_elapsed_ns);
 	if (WARN_ON_ONCE(!rk_mpp_activation_release_selected_hw(activation)))
 		return false;
-	rk_mpp_scheduler_release_session(job);
 	rk_mpp_job_publish_outcome(job, final_result);
 	atomic_inc(&session->srv->completed_job_count);
 	if (final_result)
@@ -7589,26 +7487,19 @@ rk_mpp_scheduler_take_job(struct rk_mpp_service *srv)
 
 		/*
 		 * Never start a job while an earlier job of the same session
-		 * is still queued. The original scheduler ran consecutive frames
-		 * on both decoder cores in parallel, but the hardware inter-core
-		 * reference handshake only paired a consumer with a producer that
-		 * had already started. Starting frame N+1 with frame N still queued
-		 * therefore let reference fetches free-run against unfinished
-		 * memory. The queue is FIFO per session, so this scan stamp holds
-		 * back everything behind a job that could not start. The active
-		 * dispatch token below additionally blocks even in-order overlap.
+		 * is still queued.  Two decoder cores may run consecutive
+		 * frames of one session at once, and the hardware holds the
+		 * later frame back wherever it needs rows the earlier one has
+		 * not produced.  It can only do so once the earlier frame has
+		 * started.  The queue is FIFO per session, so passing over one
+		 * job holds back every job behind it.
 		 */
 		if (session->sched_defer_stamp == scan_stamp)
-			continue;
-		if (rk_mpp_job_serializes_session(job) &&
-		    rk_mpp_dispatch_lease_active_locked(session))
 			continue;
 
 		if (!READ_ONCE(job->canceled) &&
 		    rk_mpp_hw_usable(job->current_activation->selected_hw) &&
 		    rk_mpp_hw_is_idle(job->current_activation->selected_hw)) {
-			if (rk_mpp_job_serializes_session(job))
-				rk_mpp_dispatch_lease_acquire_locked(job);
 			rk_mpp_job_unqueue_locked(job);
 			mutex_unlock(&srv->sched_lock);
 			return job;
@@ -9317,10 +9208,7 @@ rk_mpp_hw_active_retry_matches_locked(struct rk_mpp_hw *hw,
 				      struct rk_mpp_job *job,
 				      struct rk_mpp_activation *old)
 {
-	struct rk_mpp_session *session = job->session;
-
-	lockdep_assert_held(&session->lock);
-	lockdep_assert_held(&session->srv->sched_lock);
+	lockdep_assert_held(&job->session->lock);
 	lockdep_assert_held(&hw->lock);
 
 	return old && old == READ_ONCE(job->current_activation) &&
@@ -9329,8 +9217,7 @@ rk_mpp_hw_active_retry_matches_locked(struct rk_mpp_hw *hw,
 	       old->generation == hw->active_ref.generation &&
 	       old->job == job && old->selected_hw == hw && old->generation &&
 	       old->slot_state == RK_MPP_ACTIVATION_SLOTTED &&
-	       old->transition_reason == RK_MPP_TRANSITION_NONE &&
-	       session->rkvdec_dispatch_owner == old;
+	       old->transition_reason == RK_MPP_TRANSITION_NONE;
 }
 
 static bool rk_mpp_hw_active_retry_ready(struct rk_mpp_hw *hw,
@@ -9338,17 +9225,14 @@ static bool rk_mpp_hw_active_retry_ready(struct rk_mpp_hw *hw,
 					 struct rk_mpp_activation *old)
 {
 	struct rk_mpp_session *session = job->session;
-	struct rk_mpp_service *srv = session->srv;
 	unsigned long flags;
 	bool ready;
 
 	lockdep_assert_held(&hw->run_lock);
 	mutex_lock(&session->lock);
-	mutex_lock(&srv->sched_lock);
 	spin_lock_irqsave(&hw->lock, flags);
 	ready = rk_mpp_hw_active_retry_matches_locked(hw, job, old);
 	spin_unlock_irqrestore(&hw->lock, flags);
-	mutex_unlock(&srv->sched_lock);
 	mutex_unlock(&session->lock);
 
 	return ready;
@@ -9364,19 +9248,16 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 {
 	struct rk_mpp_activation_ref successor_ref = {};
 	struct rk_mpp_session *session = job->session;
-	struct rk_mpp_service *srv = session->srv;
 	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
 	unsigned long ccu_flags;
-	bool dispatch_moved = false;
 	bool committed = false;
 	bool put_hw = false;
 	u64 generation;
 
 	lockdep_assert_held(&hw->run_lock);
 	mutex_lock(&session->lock);
-	mutex_lock(&srv->sched_lock);
 	if (WARN_ON_ONCE(!ccu || ccu == hw))
-		goto unlock_mutexes;
+		goto unlock_session;
 	/*
 	 * Coordinator list walkers resolve the job's current activation while
 	 * holding ccu->lock.  Hold that lock across the resource/current handoff
@@ -9405,13 +9286,9 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 
 	rk_mpp_hw_get(hw);
 	successor->selected_hw = hw;
-	dispatch_moved =
-		rk_mpp_dispatch_lease_transfer_locked(job, old, successor);
-	if (!dispatch_moved)
-		goto rollback_hw;
 	generation = rk_mpp_activation_install_locked(hw, successor);
 	if (!generation)
-		goto rollback_dispatch;
+		goto rollback_hw;
 	if (!rk_mpp_activation_ref_get(&successor_ref, successor))
 		goto rollback_install;
 	if (!rk_mpp_activation_ref_move(&token->ref, &hw->active_ref))
@@ -9449,17 +9326,13 @@ rollback_install:
 	successor->generation = 0;
 	successor->watchdog_deadline = 0;
 	successor->watchdog_deadline_valid = false;
-rollback_dispatch:
-	WARN_ON_ONCE(!rk_mpp_dispatch_lease_transfer_locked(job, successor,
-							    old));
 rollback_hw:
 	successor->selected_hw = NULL;
 	put_hw = true;
 unlock:
 	spin_unlock(&hw->lock);
 	spin_unlock_irqrestore(&ccu->lock, ccu_flags);
-unlock_mutexes:
-	mutex_unlock(&srv->sched_lock);
+unlock_session:
 	mutex_unlock(&session->lock);
 	if (!rk_mpp_activation_ref_empty(&successor_ref))
 		WARN_ON_ONCE(!rk_mpp_activation_ref_put(&successor_ref));
@@ -19829,9 +19702,6 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	spin_unlock_irqrestore(&hw->lock, flags);
 	KUNIT_ASSERT_NE(test, generation, 0ULL);
 	quarantined_activation = quarantined_job->current_activation;
-	mutex_lock(&srv->sched_lock);
-	session->rkvdec_dispatch_owner = quarantined_activation;
-	mutex_unlock(&srv->sched_lock);
 	claimed_job = rk_mpp_hw_take_active_job(hw, RK_MPP_TRANSITION_SHUTDOWN,
 						&quarantine_claim);
 	KUNIT_ASSERT_PTR_EQ(test, claimed_job, quarantined_job);
@@ -19867,8 +19737,6 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	storage_released =
 		rk_mpp_activation_storage_released(quarantined_activation);
 	KUNIT_EXPECT_FALSE(test, storage_released);
-	KUNIT_EXPECT_PTR_EQ(test, session->rkvdec_dispatch_owner,
-			    quarantined_activation);
 	KUNIT_EXPECT_TRUE(test, hw->recovery_failed);
 	KUNIT_EXPECT_TRUE(test, ccu->recovery_failed);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
@@ -20430,9 +20298,6 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	generation = rk_mpp_hw_install_active_locked(hw, job);
 	spin_unlock_irqrestore(&hw->lock, flags);
 	KUNIT_ASSERT_NE(test, generation, 0ULL);
-	mutex_lock(&srv->sched_lock);
-	session->rkvdec_dispatch_owner = initial;
-	mutex_unlock(&srv->sched_lock);
 
 	mutex_lock(&ccu->ccu_recovery_lock);
 	mutex_lock(&hw->run_lock);
@@ -20494,8 +20359,6 @@ out_unlock:
 	KUNIT_EXPECT_PTR_EQ(test, successor->selected_hw, NULL);
 	KUNIT_EXPECT_PTR_EQ(test, initial->selected_hw, hw);
 
-	rk_mpp_scheduler_release_session(job);
-	KUNIT_EXPECT_PTR_EQ(test, session->rkvdec_dispatch_owner, NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 2);
 	rk_mpp_job_resources(job)->rkvdec_ccu = NULL;
 	rk_mpp_hw_put(ccu);
@@ -20611,7 +20474,6 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	initial->watchdog_deadline_valid = true;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&hw->active_ref, initial));
-	session.rkvdec_dispatch_owner = initial;
 	hw->irq_status = 0x1234;
 	hw->iommu_fault_pending = true;
 	hw->iommu_fault_generation = 7;
@@ -20651,7 +20513,6 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hw->irq_status, 0x1234U);
 	KUNIT_EXPECT_TRUE(test, hw->iommu_fault_pending);
 	KUNIT_EXPECT_EQ(test, hw->iommu_fault_generation, 7ULL);
-	KUNIT_EXPECT_PTR_EQ(test, session.rkvdec_dispatch_owner, initial);
 	KUNIT_EXPECT_PTR_EQ(test, job0->current_activation, initial);
 
 	committed = rk_mpp_hw_commit_active_retry(hw, job0, initial,
@@ -20660,7 +20521,6 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, committed);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.activation, initial);
 	KUNIT_EXPECT_PTR_EQ(test, job0->current_activation, initial);
-	KUNIT_EXPECT_PTR_EQ(test, session.rkvdec_dispatch_owner, initial);
 	KUNIT_EXPECT_EQ(test, hw->activation_generation_seq, 7ULL);
 	KUNIT_EXPECT_PTR_EQ(test, token.ref.activation, NULL);
 	KUNIT_EXPECT_EQ(test, token.ref.generation, 0ULL);
@@ -20681,7 +20541,6 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, committed);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.activation, successor);
 	KUNIT_EXPECT_PTR_EQ(test, job0->current_activation, successor);
-	KUNIT_EXPECT_PTR_EQ(test, session.rkvdec_dispatch_owner, successor);
 	KUNIT_EXPECT_EQ(test, initial->generation, 7ULL);
 	KUNIT_EXPECT_EQ(test, initial->watchdog_deadline, 123UL);
 	KUNIT_EXPECT_TRUE(test, initial->watchdog_deadline_valid);
@@ -20875,8 +20734,6 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	mutex_unlock(&hw->run_lock);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->iommu_refresh_count), 2);
 
-	rk_mpp_scheduler_release_session(job0);
-	KUNIT_EXPECT_PTR_EQ(test, session.rkvdec_dispatch_owner, NULL);
 	memset(&successor2->resources, 0, sizeof(successor2->resources));
 	successor2->resource_state = RK_MPP_ACTIVATION_RESOURCES_DRAINED;
 	KUNIT_ASSERT_TRUE(test,
@@ -21469,7 +21326,6 @@ static void rk_mpp_scheduler_skips_recovery_failed_kunit(struct kunit *test)
 static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 {
 	struct rk_mpp_activation_claim_token active_claim = {};
-	struct rk_mpp_activation_claim_token job1_claim = {};
 	struct rk_mpp_service *srv;
 	struct rk_mpp_session *session_a;
 	struct rk_mpp_session *session_b;
@@ -21519,18 +21375,12 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	 * job on the free core may run.
 	 */
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), other);
-	KUNIT_EXPECT_PTR_EQ(test, session_b->rkvdec_dispatch_owner,
-			    other->current_activation);
-	rk_mpp_scheduler_release_session(other);
-	KUNIT_EXPECT_PTR_EQ(test, session_b->rkvdec_dispatch_owner, NULL);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), NULL);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->queued_job_count), 2);
 
 	/*
-	 * Once the head job can start, no later decode job from that session
-	 * may overlap it. Runtime evidence showed that even in-order dual-core
-	 * overlap can corrupt references, so only another session may use the
-	 * second decoder core until job1 completes.
+	 * Once job1 has started, job2 may join it on the other core: the
+	 * hardware holds job2 back where it needs rows of job1.
 	 */
 	spin_lock_irqsave(&busy_hw->lock, flags);
 	claimed = rk_mpp_hw_claim_active_locked(busy_hw, active->current_activation,
@@ -21548,53 +21398,12 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&active_claim));
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), job1);
-	KUNIT_EXPECT_PTR_EQ(test, session_a->rkvdec_dispatch_owner,
-			    job1->current_activation);
-	KUNIT_EXPECT_FALSE(test, rk_mpp_dispatch_lease_released(job1));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_dispatch_lease_released(job2));
-	/* A queued sibling cannot release the active job's session lease. */
-	rk_mpp_scheduler_release_session(job2);
-	KUNIT_EXPECT_PTR_EQ(test, session_a->rkvdec_dispatch_owner,
-			    job1->current_activation);
 	job1->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	job1->current_activation->generation = 2;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&busy_hw->active_ref,
 						    job1->current_activation));
-	list_add_tail(&other->sched_link, &srv->queued_jobs);
-	atomic_inc(&idle_hw->queued_job_count);
-	atomic_inc(&srv->queued_job_count);
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), other);
-	KUNIT_EXPECT_PTR_EQ(test, session_b->rkvdec_dispatch_owner,
-			    other->current_activation);
-	rk_mpp_scheduler_release_session(other);
-	KUNIT_EXPECT_PTR_EQ(test, session_b->rkvdec_dispatch_owner, NULL);
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), NULL);
-
-	spin_lock_irqsave(&busy_hw->lock, flags);
-	claimed = rk_mpp_hw_claim_active_locked(busy_hw, job1->current_activation,
-						0, RK_MPP_TRANSITION_IRQ,
-						&job1_claim);
-	spin_unlock_irqrestore(&busy_hw->lock, flags);
-	KUNIT_ASSERT_PTR_EQ(test, claimed, job1->current_activation);
-	mutex_lock(&busy_hw->run_lock);
-	finished =
-		rk_mpp_kunit_finish_observed(busy_hw, NULL,
-					     &job1_claim,
-			RK_MPP_ACTIVATION_OBSERVATION_IRQ_ACCEPTED,
-			1, false, -EOPNOTSUPP);
-	KUNIT_ASSERT_TRUE(test, finished);
-	mutex_unlock(&busy_hw->run_lock);
-	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&job1_claim));
-	KUNIT_EXPECT_EQ(test, refcount_read(&job1->refs), 1);
-	rk_mpp_scheduler_release_session(job1);
-	KUNIT_EXPECT_PTR_EQ(test, session_a->rkvdec_dispatch_owner, NULL);
-	KUNIT_EXPECT_TRUE(test, rk_mpp_dispatch_lease_released(job1));
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), job2);
-	KUNIT_EXPECT_PTR_EQ(test, session_a->rkvdec_dispatch_owner,
-			    job2->current_activation);
-	rk_mpp_scheduler_release_session(job2);
-	KUNIT_EXPECT_PTR_EQ(test, session_a->rkvdec_dispatch_owner, NULL);
 	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->queued_job_count), 0);
 }
@@ -23638,16 +23447,15 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	atomic_set(&srv->queued_job_count, 1);
 
 	/*
-	 * The scheduler worker has unqueued this job and holds its dispatch
-	 * lease, but has not yet installed it on the core: it is neither
-	 * queued nor active, and the worker's reference keeps it alive.
+	 * The scheduler worker has unqueued this job but has not yet
+	 * installed it on the core: it is neither queued nor active, and the
+	 * worker's reference keeps it alive.
 	 */
 	active->client_type = RK_MPP_DEVICE_RKVDEC;
 	active->state = RK_MPP_JOB_ACTIVE;
 	active->result = -EINPROGRESS;
 	refcount_set(&active->refs, 2);
 	list_add_tail(&active->session_link, &session.active_jobs);
-	session.rkvdec_dispatch_owner = active->current_activation;
 
 	rk_mpp_session_abort_jobs(&session,
 				  RK_MPP_TRANSITION_SESSION_RESET);
@@ -23680,8 +23488,6 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 			(enum rk_mpp_job_state)RK_MPP_JOB_ACTIVE);
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
 	KUNIT_EXPECT_PTR_EQ(test, active->current_activation->selected_hw, hw);
-	KUNIT_EXPECT_PTR_EQ(test, session.rkvdec_dispatch_owner,
-			    active->current_activation);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
 	KUNIT_EXPECT_FALSE(test, completion_done(&hw->released));
 
@@ -23715,7 +23521,6 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
 	KUNIT_EXPECT_PTR_EQ(test, active->current_activation->selected_hw,
 			    NULL);
-	KUNIT_EXPECT_PTR_EQ(test, session.rkvdec_dispatch_owner, NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 0);
 	KUNIT_EXPECT_TRUE(test, completion_done(&hw->released));
 	KUNIT_EXPECT_EQ(test,
