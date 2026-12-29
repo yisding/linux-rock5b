@@ -501,117 +501,105 @@ static void rk_mpp_trans_fd_to_iova_kunit(struct kunit *test)
 			-EINVAL);
 }
 
+/*
+ * An import is found by its fd, its buffer and who can use its addresses.  One
+ * whose fd has become another buffer's is dropped on the way.
+ */
 static void rk_mpp_import_cache_identity_kunit(struct kunit *test)
 {
-	struct rk_mpp_import_cache_fixture {
-		struct rk_mpp_session session;
-		struct device dev0;
-		struct device dev1;
-		struct dma_buf dmabuf0;
-		struct dma_buf dmabuf1;
-		struct dma_buf dmabuf2;
-		struct rk_mpp_import import0;
-		struct rk_mpp_import import1;
-		struct rk_mpp_import import2;
-		struct rk_mpp_import import3;
-		struct rk_mpp_import import4;
-		struct rk_mpp_dma_group group;
-		struct rk_mpp_dma_group other_group;
-	} *fixture;
+	static const struct {
+		int fd;
+		u32 dev;
+		u32 dmabuf;
+	} cached[] = {
+		{ 7, 0, 1 },
+		{ 7, 0, 0 },
+		{ 7, 1, 1 },
+		{ 8, 0, 1 },
+		{ 7, 1, 0 },
+	};
+	static const struct {
+		int fd;
+		u32 hw;
+		u32 dmabuf;
+		u64 group_id;
+		int found;
+		u32 left;
+	} cases[] = {
+		{ .fd = 7, .hw = 1, .dmabuf = 0, .found = 4, .left = 0x1a },
+		/* Cores in one IOMMU group share a mapping. */
+		{ .fd = 7, .hw = 1, .dmabuf = 0, .group_id = 1, .found = 1,
+		  .left = 0x1a },
+		{ .fd = 7, .hw = 1, .dmabuf = 0, .group_id = 2, .found = 4,
+		  .left = 0x1a },
+		{ .fd = 7, .hw = 0, .dmabuf = 0, .found = 1, .left = 0x1a },
+		{ .fd = 8, .hw = 0, .dmabuf = 1, .found = 3, .left = 0x1a },
+		{ .fd = 7, .hw = 0, .dmabuf = 2, .found = -1, .left = 0x08 },
+	};
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, NULL);
+	struct rk_mpp_import *imports;
 	struct rk_mpp_import *found;
-	struct rk_mpp_hw *hw0;
-	struct rk_mpp_hw *hw1;
-	LIST_HEAD(stale_imports);
+	struct rk_mpp_dma_group group = {};
+	struct rk_mpp_hw *hws[2];
+	struct dma_buf *dmabufs;
+	struct device *devs;
+	u32 i, j;
 
-	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, fixture);
-	hw0 = rk_mpp_kunit_alloc_hw(test, false);
-	hw0->dev = &fixture->dev0;
-	hw1 = rk_mpp_kunit_alloc_hw(test, false);
-	hw1->dev = &fixture->dev1;
-	INIT_LIST_HEAD(&fixture->session.imports);
+	imports = kunit_kcalloc(test, ARRAY_SIZE(cached), sizeof(*imports),
+				GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, imports);
+	dmabufs = kunit_kcalloc(test, 3, sizeof(*dmabufs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dmabufs);
+	devs = kunit_kcalloc(test, ARRAY_SIZE(hws), sizeof(*devs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, devs);
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		hws[i] = rk_mpp_kunit_alloc_hw(test, false);
+		hws[i]->dev = &devs[i];
+	}
+	for (i = 0; i < ARRAY_SIZE(cached); i++) {
+		imports[i].fd = cached[i].fd;
+		imports[i].dev = &devs[cached[i].dev];
+		imports[i].dmabuf = &dmabufs[cached[i].dmabuf];
+		/* One for the session, and one that keeps it from being freed. */
+		refcount_set(&imports[i].refs, 2);
+		list_add_tail(&imports[i].link, &session->imports);
+	}
+	imports[1].dma_group_id = 1;
 
-	fixture->import0.fd = 7;
-	fixture->import0.dev = &fixture->dev0;
-	fixture->import0.dmabuf = &fixture->dmabuf0;
-	refcount_set(&fixture->import0.refs, 2);
-	fixture->import1.fd = 7;
-	fixture->import1.dev = &fixture->dev0;
-	fixture->import1.dmabuf = &fixture->dmabuf1;
-	fixture->import2.fd = 7;
-	fixture->import2.dev = &fixture->dev1;
-	fixture->import2.dmabuf = &fixture->dmabuf1;
-	fixture->import3.fd = 8;
-	fixture->import3.dev = &fixture->dev0;
-	fixture->import3.dmabuf = &fixture->dmabuf1;
-	fixture->import4.fd = 7;
-	fixture->import4.dev = &fixture->dev1;
-	fixture->import4.dmabuf = &fixture->dmabuf0;
-	refcount_set(&fixture->import4.refs, 2);
-	INIT_LIST_HEAD(&fixture->import0.link);
-	INIT_LIST_HEAD(&fixture->import1.link);
-	INIT_LIST_HEAD(&fixture->import2.link);
-	INIT_LIST_HEAD(&fixture->import3.link);
-	INIT_LIST_HEAD(&fixture->import4.link);
-	list_add_tail(&fixture->import0.link, &fixture->session.imports);
-	list_add_tail(&fixture->import1.link, &fixture->session.imports);
-	list_add_tail(&fixture->import2.link, &fixture->session.imports);
-	list_add_tail(&fixture->import3.link, &fixture->session.imports);
-	list_add_tail(&fixture->import4.link, &fixture->session.imports);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		group.id = cases[i].group_id;
+		hws[1]->iommu.group = group.id ? &group : NULL;
+		found = rk_mpp_session_get_import(session, cases[i].fd,
+						  hws[cases[i].hw],
+						  &dmabufs[cases[i].dmabuf],
+						  session->state_seq, NULL);
+		KUNIT_EXPECT_PTR_EQ_MSG(test, found, cases[i].found < 0 ? NULL :
+					&imports[cases[i].found], "case %u", i);
+		rk_mpp_import_put(found);
+		for (j = 0; j < ARRAY_SIZE(cached); j++) {
+			bool left = cases[i].left & BIT(j);
 
-	found = rk_mpp_find_import_locked(&fixture->session, 7, hw0,
-					  &fixture->dmabuf0);
-	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import0);
-	found = rk_mpp_find_import_locked(&fixture->session, 7, hw0,
-					  &fixture->dmabuf1);
-	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import1);
-	found = rk_mpp_find_import_locked(&fixture->session, 7, hw0,
-					  &fixture->dmabuf2);
-	KUNIT_EXPECT_PTR_EQ(test, found, NULL);
-
-	/* Cores in one IOMMU group share a mapping; others have their own. */
-	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
-					  &fixture->dmabuf0);
-	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import4);
-	fixture->group.id = 1;
-	fixture->other_group.id = 2;
-	fixture->import0.dma_group_id = 1;
-	hw1->iommu.group = &fixture->group;
-	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
-					  &fixture->dmabuf0);
-	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import0);
-	hw1->iommu.group = &fixture->other_group;
-	found = rk_mpp_find_import_locked(&fixture->session, 7, hw1,
-					  &fixture->dmabuf0);
-	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import4);
-
-	rk_mpp_collect_stale_imports_locked(&fixture->session, 7,
-					    &fixture->dmabuf1,
-					    &stale_imports);
-	KUNIT_EXPECT_FALSE(test, list_is_singular(&stale_imports));
-	found = list_first_entry(&stale_imports, struct rk_mpp_import, link);
-	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import0);
-	found = list_next_entry(found, link);
-	KUNIT_EXPECT_PTR_EQ(test, found, &fixture->import4);
-	KUNIT_EXPECT_TRUE(test, list_is_last(&found->link, &stale_imports));
-	KUNIT_EXPECT_FALSE(test, list_empty(&fixture->import1.link));
-	KUNIT_EXPECT_FALSE(test, list_empty(&fixture->import2.link));
-	KUNIT_EXPECT_FALSE(test, list_empty(&fixture->import3.link));
-	rk_mpp_import_list_put(&stale_imports);
-	KUNIT_EXPECT_TRUE(test, list_empty(&stale_imports));
-	KUNIT_EXPECT_EQ(test, refcount_read(&fixture->import0.refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&fixture->import4.refs), 1);
+			KUNIT_EXPECT_EQ_MSG(test, !list_empty(&imports[j].link),
+					    left, "case %u import %u", i, j);
+			KUNIT_EXPECT_EQ(test, refcount_read(&imports[j].refs),
+					left ? 2 : 1);
+		}
+	}
+	list_del_init(&imports[3].link);
 }
 
-static int rk_mpp_kunit_release_fd(struct rk_mpp_session *session, int fd)
+static int rk_mpp_kunit_release_fd(struct kunit *test,
+				   struct rk_mpp_session *session, u32 fd)
 {
-	int ret;
+	struct rk_mpp_request req = {
+		.cmd = MPP_CMD_RELEASE_FD,
+		.size = sizeof(fd),
+		.data = rk_mpp_kunit_user_payload(test, &fd, sizeof(fd)),
+	};
 
-	mutex_lock(&session->explicit_map_lock);
-	ret = rk_mpp_release_fd_locked(session, fd);
-	mutex_unlock(&session->explicit_map_lock);
+	KUNIT_ASSERT_NOT_NULL(test, req.data);
 
-	return ret;
+	return rk_mpp_release_fds(session, &req);
 }
 
 static void rk_mpp_release_fd_all_devices_kunit(struct kunit *test)
@@ -655,7 +643,7 @@ static void rk_mpp_release_fd_all_devices_kunit(struct kunit *test)
 	INIT_LIST_HEAD(&fd1_dev0->link);
 	list_add_tail(&fd1_dev0->link, &session.imports);
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(&session, 7), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(test, &session, 7), 0);
 	KUNIT_EXPECT_TRUE(test, list_empty(&fd0_dev0->link));
 	KUNIT_EXPECT_TRUE(test, list_empty(&fd0_dev1->link));
 	KUNIT_EXPECT_FALSE(test, list_empty(&fd1_dev0->link));
@@ -671,11 +659,11 @@ static void rk_mpp_release_fd_all_devices_kunit(struct kunit *test)
 	}
 	KUNIT_EXPECT_EQ(test, remaining, 1U);
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(&session, 7), -EINVAL);
-	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(&session, 99), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(test, &session, 7), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(test, &session, 99), -EINVAL);
 	KUNIT_EXPECT_FALSE(test, list_empty(&fd1_dev0->link));
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(&session, 8), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_release_fd(test, &session, 8), 0);
 	KUNIT_EXPECT_TRUE(test, list_empty(&fd1_dev0->link));
 	KUNIT_EXPECT_EQ(test, refcount_read(&fd1_dev0->refs), 1);
 	KUNIT_EXPECT_PTR_EQ(test, session.explicit_map_dev, NULL);

@@ -4,10 +4,8 @@
  * a core's coordinator, and marking a core that must not get jobs any more.
  *
  * Locking: hw_lock protects the list, the online flag and the support mask.
- * Does not: touch the hardware, or end a job.
+ * Does not: touch registers, or end a job.
  */
-
-#include <kunit/visibility.h>
 
 #include "mpp.h"
 #include "mpp_irq.h"
@@ -25,19 +23,11 @@ struct device_node *rk_mpp_hw_ccu_node(const struct rk_mpp_hw *hw)
 	return rk_mpp_hw_is_coordinator(hw) ? hw->dev->of_node : hw->ccu_node;
 }
 
-/* Are the two cores of one coordinator, or is one of them that coordinator? */
-bool rk_mpp_hw_same_ccu(const struct rk_mpp_hw *a, const struct rk_mpp_hw *b)
-{
-	struct device_node *node = rk_mpp_hw_ccu_node(a);
-
-	return node && node == rk_mpp_hw_ccu_node(b);
-}
-
 /* Is @core of no use without @hw?  @hw is that core itself or its coordinator. */
 bool rk_mpp_hw_depends_on(const struct rk_mpp_hw *core, const struct rk_mpp_hw *hw)
 {
-	return core == hw || (rk_mpp_hw_is_coordinator(hw) &&
-			      rk_mpp_hw_same_ccu(core, hw));
+	return core == hw || (rk_mpp_hw_is_coordinator(hw) && core->ccu_node &&
+			      core->ccu_node == hw->dev->of_node);
 }
 
 /* The coordinator of @core, if it can be used now. */

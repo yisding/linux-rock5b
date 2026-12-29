@@ -55,7 +55,7 @@ void rk_mpp_import_put(struct rk_mpp_import *import)
 		rk_mpp_import_release(import);
 }
 
-VISIBLE_IF_KUNIT void rk_mpp_import_list_put(struct list_head *imports)
+static void rk_mpp_import_list_put(struct list_head *imports)
 {
 	struct rk_mpp_import *import, *tmp;
 
@@ -104,7 +104,7 @@ static bool rk_mpp_import_visible_to(const struct rk_mpp_import *import,
 	return hw->iommu.group && import->dma_group_id == hw->iommu.group->id;
 }
 
-VISIBLE_IF_KUNIT struct rk_mpp_import *
+static struct rk_mpp_import *
 rk_mpp_find_import_locked(struct rk_mpp_session *session, int fd,
 			  const struct rk_mpp_hw *hw, struct dma_buf *dmabuf)
 {
@@ -119,7 +119,7 @@ rk_mpp_find_import_locked(struct rk_mpp_session *session, int fd,
 	return NULL;
 }
 
-VISIBLE_IF_KUNIT void
+static void
 rk_mpp_collect_stale_imports_locked(struct rk_mpp_session *session, int fd,
 				    struct dma_buf *dmabuf,
 				    struct list_head *stale_imports)
@@ -290,7 +290,7 @@ static struct rk_mpp_import *rk_mpp_import_map(struct dma_buf *dmabuf, int fd,
  * or return NULL without one.  Userspace has closed @fd and used the number
  * again if another buffer goes by it, so that import is dropped.
  */
-static struct rk_mpp_import *
+VISIBLE_IF_KUNIT struct rk_mpp_import *
 rk_mpp_session_get_import(struct rk_mpp_session *session, int fd,
 			  const struct rk_mpp_hw *hw, struct dma_buf *dmabuf,
 			  u64 state_seq, struct rk_mpp_import *new)
@@ -355,7 +355,7 @@ struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 	return import;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_release_fd_locked(struct rk_mpp_session *session, int fd)
+static int rk_mpp_release_fd_locked(struct rk_mpp_session *session, int fd)
 {
 	struct rk_mpp_import *import, *tmp;
 	struct device *map_dev = NULL;

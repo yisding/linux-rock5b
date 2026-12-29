@@ -16,18 +16,6 @@
 #include "mpp_run.h"
 #include "mpp_session.h"
 
-VISIBLE_IF_KUNIT void rk_mpp_reg_result_release(struct rk_mpp_reg_result *result)
-{
-	u32 i;
-
-	for (i = 0; i < RK_MPP_MAX_REGIONS; i++) {
-		kfree(result->regions[i].regs);
-		memset(&result->regions[i], 0, sizeof(result->regions[i]));
-	}
-	memset(result->rkvdec_perf_sel, 0,
-	       sizeof(result->rkvdec_perf_sel));
-}
-
 /*
  * Give the results their own copy of the register words, because nobody writes to
  * the image of a job that is queued.
@@ -108,9 +96,10 @@ static void rk_mpp_job_release(struct rk_mpp_job *job)
 
 	for (i = 0; i < job->reg_image.binding_count; i++)
 		rk_mpp_import_put(job->reg_image.bindings[i].import);
-	for (i = 0; i < RK_MPP_MAX_REGIONS; i++)
+	for (i = 0; i < RK_MPP_MAX_REGIONS; i++) {
 		kfree(job->reg_image.regions[i].regs);
-	rk_mpp_reg_result_release(&job->reg_result);
+		kfree(job->reg_result.regions[i].regs);
+	}
 	kfree(job->reg_image.bindings);
 	rk_mpp_session_put(job->session);
 	kfree(job);

@@ -148,7 +148,7 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 			(u32)(hw->hard->nodes_iova +
 			      2 * hw->hard->node_size));
 
-	rk_mpp_rkvdec2_hard_ccu_release(job0);
+	rk_mpp_rkvdec2_hard_ccu_ops.release(job0);
 	KUNIT_EXPECT_FALSE(test, job0->rkvdec2.hard.has_desc);
 	KUNIT_EXPECT_FALSE(test, test_bit(0, used));
 	KUNIT_EXPECT_TRUE(test, test_bit(1, used));
@@ -181,8 +181,8 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_stage_link_table(job0), -ENOSPC);
 	KUNIT_EXPECT_FALSE(test, job0->rkvdec2.hard.has_desc);
 
-	rk_mpp_rkvdec2_hard_ccu_release(job1);
-	rk_mpp_rkvdec2_hard_ccu_release(job2);
+	rk_mpp_rkvdec2_hard_ccu_ops.release(job1);
+	rk_mpp_rkvdec2_hard_ccu_ops.release(job2);
 	KUNIT_EXPECT_FALSE(test, test_bit(0, used));
 	KUNIT_EXPECT_FALSE(test, test_bit(1, used));
 	KUNIT_EXPECT_FALSE(test, test_bit(2, used));
@@ -350,7 +350,7 @@ static void rk_mpp_core_hold_kunit(struct kunit *test)
 		rk_mpp_hard_ccu_add_job(jobs[i]);
 		jobs[i]->rkvdec2.hard.started = true;
 	}
-	rk_mpp_rkvdec2_hard_ccu_release(jobs[0]);
+	rk_mpp_rkvdec2_hard_ccu_ops.release(jobs[0]);
 	KUNIT_EXPECT_PTR_EQ(test, jobs[0]->rkvdec2.ccu, NULL);
 	KUNIT_EXPECT_FALSE(test, jobs[0]->rkvdec2.ccu_powered);
 	KUNIT_EXPECT_FALSE(test, jobs[0]->rkvdec2.hard.started);
@@ -374,7 +374,7 @@ static void rk_mpp_core_hold_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cores[0]->io.count, 2U);
 	rk_mpp_hard_ccu_add_job(jobs[0]);
 	jobs[0]->rkvdec2.hard.started = true;
-	rk_mpp_rkvdec2_hard_ccu_release(jobs[0]);
+	rk_mpp_rkvdec2_hard_ccu_ops.release(jobs[0]);
 	KUNIT_EXPECT_EQ(test, jobs[0]->rkvdec2.hold.count, 0U);
 	KUNIT_EXPECT_EQ(test, jobs[1]->rkvdec2.hold.count, 2U);
 	KUNIT_EXPECT_EQ(test, cores[0]->io.count, 1U);
@@ -386,7 +386,7 @@ static void rk_mpp_core_hold_kunit(struct kunit *test)
 	 * may touch a register when the clocks are off.
 	 */
 	for (i = 0; i < 2; i++)
-		rk_mpp_rkvdec2_hard_ccu_release(jobs[1]);
+		rk_mpp_rkvdec2_hard_ccu_ops.release(jobs[1]);
 	KUNIT_EXPECT_PTR_EQ(test, jobs[1]->rkvdec2.ccu, NULL);
 	KUNIT_EXPECT_EQ(test, jobs[1]->rkvdec2.hold.count, 0U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&ccu->hard->jobs));

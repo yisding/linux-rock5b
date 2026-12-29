@@ -150,7 +150,6 @@ void rk_mpp_job_complete(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
 			 int result);
 
 #if IS_ENABLED(CONFIG_KUNIT)
-void rk_mpp_reg_result_release(struct rk_mpp_reg_result *result);
 bool rk_mpp_job_fix_result(struct rk_mpp_job *job,
 			   enum rk_mpp_end_reason reason, int *result);
 #endif

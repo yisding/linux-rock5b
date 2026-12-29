@@ -32,12 +32,12 @@ static void rk_mpp_rkvdec2_ccu_mode_kunit(struct kunit *test)
 {
 	static const struct {
 		u32 property;
-		u32 mode;
+		int ret;
 	} cases[] = {
-		{ 0, RK_MPP_RKVDEC_CCU_MODE_SOFT },
-		{ 1, RK_MPP_RKVDEC_CCU_MODE_SOFT },
-		{ 2, RK_MPP_RKVDEC_CCU_MODE_HARD },
-		{ 3, RK_MPP_RKVDEC_CCU_MODE_SOFT },
+		{ 0, 0 },
+		{ 1, 0 },
+		{ 2, -EOPNOTSUPP },
+		{ 3, 0 },
 	};
 	struct device_node *ccu_node;
 	struct property *property;
@@ -54,6 +54,7 @@ static void rk_mpp_rkvdec2_ccu_mode_kunit(struct kunit *test)
 	property->length = sizeof(value);
 	property->value = &value;
 	hw = rk_mpp_kunit_alloc_hw(test, false);
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
 	hw->dev = rk_mpp_kunit_device(test, "rk-mpp-ccu-mode");
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
 	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvdec2_ccu);
@@ -63,36 +64,34 @@ static void rk_mpp_rkvdec2_ccu_mode_kunit(struct kunit *test)
 	ccu->dev->of_node = ccu_node;
 
 	/* Without a coordinator there is no mode. */
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_init(hw), 0);
+	KUNIT_EXPECT_EQ(test, hw->ops->init(hw), 0);
 	KUNIT_EXPECT_NULL(test, hw->ccu_mode);
 	KUNIT_EXPECT_NULL(test, hw->group_ops);
 
 	/* A device tree that does not say means soft. */
 	hw->ccu_node = ccu_node;
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_read_ccu_mode(hw),
-			(u32)RK_MPP_RKVDEC_CCU_MODE_SOFT);
+	KUNIT_EXPECT_EQ(test, hw->ops->init(hw), 0);
+	KUNIT_EXPECT_STREQ(test, hw->ccu_mode, "soft");
 	ccu_node->properties = property;
+	/* Hard CCU is not possible without the core's link registers. */
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
 		value = cpu_to_be32(cases[i].property);
-		KUNIT_EXPECT_EQ_MSG(test, rk_mpp_rkvdec2_read_ccu_mode(hw),
-				    cases[i].mode, "property %u",
-				    cases[i].property);
+		hw->ccu_mode = NULL;
+		KUNIT_EXPECT_EQ_MSG(test, hw->ops->init(hw), cases[i].ret,
+				    "property %u", cases[i].property);
+		if (!cases[i].ret)
+			KUNIT_EXPECT_STREQ(test, hw->ccu_mode, "soft");
+		KUNIT_EXPECT_NULL(test, hw->group_ops);
 	}
 
 	value = cpu_to_be32(RK_MPP_RKVDEC_CCU_MODE_SOFT);
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_init(hw), 0);
-	KUNIT_EXPECT_STREQ(test, hw->ccu_mode, "soft");
-	KUNIT_EXPECT_NULL(test, hw->group_ops);
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_init(ccu), 0);
+	KUNIT_EXPECT_EQ(test, ccu->ops->init(ccu), 0);
 	KUNIT_EXPECT_NULL(test, ccu->ccu_mode);
 	KUNIT_EXPECT_NULL(test, ccu->group_ops);
 	KUNIT_EXPECT_NULL(test, ccu->hard);
 
-	/* Hard CCU is not possible without the core's link registers. */
 	value = cpu_to_be32(RK_MPP_RKVDEC_CCU_MODE_HARD);
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_init(hw), -EOPNOTSUPP);
-	KUNIT_EXPECT_NULL(test, hw->group_ops);
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_init(ccu), 0);
+	KUNIT_EXPECT_EQ(test, ccu->ops->init(ccu), 0);
 	KUNIT_EXPECT_NOT_NULL(test, ccu->group_ops);
 	KUNIT_EXPECT_NOT_NULL(test, ccu->hard);
 }
@@ -111,6 +110,7 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	hw = rk_mpp_kunit_alloc_hw(test, false);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
 	job = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
 	hw->core_mask = 0x00030000;
 	job->rkvdec2.ccu = ccu;
 
@@ -179,7 +179,7 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	hw->power.terminally_stopped = true;
 	hw->admit.failed = true;
 	mutex_lock(&hw->run_lock);
-	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_stop(hw, job), 0);
+	KUNIT_EXPECT_EQ(test, hw->ops->stop(hw, job), 0);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_EXPECT_EQ(test,
 			ccu_regs[RK_MPP_RKVDEC_CCU_CORE_ERR_BASE / sizeof(*ccu_regs)],

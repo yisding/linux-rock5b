@@ -182,7 +182,7 @@ static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
 	rk_mpp_hw_put(selected);
 }
 
-static void rk_mpp_hw_same_ccu_kunit(struct kunit *test)
+static void rk_mpp_hw_depends_on_kunit(struct kunit *test)
 {
 	static struct device_node nodes[2];
 	struct rk_mpp_hw *core0;
@@ -203,24 +203,30 @@ static void rk_mpp_hw_same_ccu_kunit(struct kunit *test)
 	rk_mpp_kunit_set_match(core0, &rk_mpp_rkvenc2_core);
 	rk_mpp_kunit_set_match(core1, &rk_mpp_rkvenc2_core);
 
-	/* Two cores that stand alone have nothing in common. */
-	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_same_ccu(core0, core1));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_depends_on(core0, core0));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_depends_on(ccu, ccu));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_depends_on(core0, core1));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_depends_on(core0, ccu));
+
 	core0->ccu_node = &nodes[0];
-	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_same_ccu(core0, core1));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_depends_on(core0, ccu));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_depends_on(core1, ccu));
+
+	/* Neither on a sibling, nor the coordinator on one of its cores. */
 	core1->ccu_node = &nodes[0];
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_depends_on(core1, ccu));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_depends_on(core0, core1));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_depends_on(ccu, core0));
+
 	other->ccu_node = &nodes[1];
-	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_same_ccu(core0, core1));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_same_ccu(core0, ccu));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_same_ccu(ccu, core1));
-	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_same_ccu(core0, other));
-	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_same_ccu(other, ccu));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_depends_on(other, ccu));
 }
 
 static struct kunit_case rk_mpp_topology_test_cases[] = {
 	KUNIT_CASE(rk_mpp_core_identity_kunit),
 	KUNIT_CASE(rk_mpp_job_hw_available_kunit),
 	KUNIT_CASE(rk_mpp_hw_select_rotation_kunit),
-	KUNIT_CASE(rk_mpp_hw_same_ccu_kunit),
+	KUNIT_CASE(rk_mpp_hw_depends_on_kunit),
 	{}
 };
 

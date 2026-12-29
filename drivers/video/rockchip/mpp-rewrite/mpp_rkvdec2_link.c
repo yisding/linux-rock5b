@@ -6,8 +6,6 @@
  * Does not: own or schedule descriptors.
  */
 
-#include <kunit/visibility.h>
-
 #include "mpp.h"
 #include "mpp_image.h"
 #include "mpp_job.h"

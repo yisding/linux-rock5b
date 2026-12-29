@@ -245,6 +245,17 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 			8U << 20);
 }
 
+static void rk_mpp_kunit_free_regs(void *data)
+{
+	struct rk_mpp_job *job = data;
+	u32 i;
+
+	for (i = 0; i < RK_MPP_MAX_REGIONS; i++) {
+		kfree(job->reg_image.regions[i].regs);
+		kfree(job->reg_result.regions[i].regs);
+	}
+}
+
 /* Readback goes to a copy: a retry programs the core from the image again. */
 static void rk_mpp_job_alloc_result_kunit(struct kunit *test)
 {
@@ -263,12 +274,11 @@ static void rk_mpp_job_alloc_result_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, rk_mpp_job_alloc_result(job), 0);
 	KUNIT_ASSERT_NOT_NULL(test, job->reg_result.regions[0].regs);
 	KUNIT_EXPECT_EQ(test, job->reg_result.regions[0].regs[1], 0x5a5aa5a5U);
-	KUNIT_EXPECT_EQ(test, rk_mpp_job_store_result_word(job, 4, 0x1234), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_read_regs(job, 4, 0x1234), 0);
 	KUNIT_EXPECT_EQ(test, job->reg_result.regions[0].regs[1], 0x1234U);
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[1], 0x5a5aa5a5U);
 
-	rk_mpp_reg_result_release(&job->reg_result);
-	kfree(job->reg_image.regs);
+	rk_mpp_kunit_free_regs(job);
 }
 
 /* Let @job send @words zeros to, or ask for the @words from, @offset on. */
@@ -289,16 +299,6 @@ static void rk_mpp_kunit_add_span(struct kunit *test, struct rk_mpp_job *job,
 	KUNIT_ASSERT_NOT_NULL(test, req->data);
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_job_materialize_request(job, req, payload), 0);
-}
-
-static void rk_mpp_kunit_free_regs(void *data)
-{
-	struct rk_mpp_job *job = data;
-	u32 i;
-
-	rk_mpp_reg_result_release(&job->reg_result);
-	for (i = 0; i < RK_MPP_MAX_REGIONS; i++)
-		kfree(job->reg_image.regions[i].regs);
 }
 
 /* A job of @type on a core whose blocks are memory, as long as they must be. */

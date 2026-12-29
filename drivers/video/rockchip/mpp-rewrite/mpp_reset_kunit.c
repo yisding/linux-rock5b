@@ -47,7 +47,7 @@ static void rk_mpp_hw_stop_and_recover_kunit(struct kunit *test)
 	hw->core_mask = 0x00030000;
 	hw->admit.online = false;
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_rkvdec2_stop(hw, job);
+	ret = hw->ops->stop(hw, job);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));

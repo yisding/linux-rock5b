@@ -376,7 +376,7 @@ static void rk_mpp_rkvdec2_leave_chain(struct rk_mpp_job *job,
 		writel_relaxed(0, ccu->regs[0] + RK_MPP_RKVDEC_CCU_WORK_BASE);
 }
 
-VISIBLE_IF_KUNIT void rk_mpp_rkvdec2_hard_ccu_release(struct rk_mpp_job *job)
+static void rk_mpp_rkvdec2_hard_ccu_release(struct rk_mpp_job *job)
 {
 	struct rk_mpp_hard_ccu_job *hard = &job->rkvdec2.hard;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);

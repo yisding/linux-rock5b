@@ -7,8 +7,6 @@
  * Does not: change the image, or start the core.
  */
 
-#include <kunit/visibility.h>
-
 #include "mpp.h"
 #include "mpp_av1_regs.h"
 #include "mpp_image.h"
@@ -119,8 +117,8 @@ int rk_mpp_job_copy_readback(struct rk_mpp_job *job)
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_job_store_result_word(struct rk_mpp_job *job,
-						  u32 offset, u32 value)
+static int rk_mpp_job_store_result_word(struct rk_mpp_job *job, u32 offset,
+					u32 value)
 {
 	u32 region;
 	u32 region_offset;

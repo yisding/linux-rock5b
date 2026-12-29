@@ -221,8 +221,8 @@ rk_mpp_rkvdec2_link_regs_ready(struct rk_mpp_hw *hw,
 }
 
 /* Like rk_mpp_job_may_start(), for a job that has a coordinator. */
-int rk_mpp_rkvdec2_may_start(const struct rk_mpp_hw *hw,
-			     const struct rk_mpp_job *job)
+static int rk_mpp_rkvdec2_may_start(const struct rk_mpp_hw *hw,
+				    const struct rk_mpp_job *job)
 {
 	int ret = rk_mpp_job_may_start(hw, job);
 
@@ -391,8 +391,7 @@ int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_hw *core, u32 *mask)
  * vendor applies to every soft-CCU core reset.  The job must still own its
  * coordinator power reference.
  */
-VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw,
-					 struct rk_mpp_job *job)
+static int rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
 	u32 core_mask;
@@ -657,7 +656,7 @@ static int rk_mpp_rkvdec2_collect(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 }
 
 /* How the device tree wants the cores of this coordinator to be scheduled. */
-VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_read_ccu_mode(struct rk_mpp_hw *hw)
+static u32 rk_mpp_rkvdec2_read_ccu_mode(struct rk_mpp_hw *hw)
 {
 	u32 mode;
 
@@ -675,7 +674,7 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_read_ccu_mode(struct rk_mpp_hw *hw)
 }
 
 /* For a core and for a coordinator. */
-VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_init(struct rk_mpp_hw *hw)
+static int rk_mpp_rkvdec2_init(struct rk_mpp_hw *hw)
 {
 	if (!rk_mpp_hw_ccu_node(hw))
 		return 0;

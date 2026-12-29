@@ -68,7 +68,6 @@ void rk_mpp_hard_ccu_hw_init(struct rk_mpp_hard_ccu_hw *hard);
 u32 rk_mpp_hard_ccu_frame_status(const struct rk_mpp_job *job);
 extern const struct rk_mpp_backend_ops rk_mpp_rkvdec2_hard_ccu_ops;
 extern const struct rk_mpp_group_ops rk_mpp_rkvdec2_hard_ccu_group_ops;
-void rk_mpp_rkvdec2_hard_ccu_release(struct rk_mpp_job *job);
 void rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu);
 bool rk_mpp_hard_ccu_usable(struct rk_mpp_hw *ccu);
 int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu);

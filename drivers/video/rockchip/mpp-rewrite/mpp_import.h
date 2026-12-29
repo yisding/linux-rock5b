@@ -53,18 +53,13 @@ int rk_mpp_release_fds(struct rk_mpp_session *session,
 		       const struct rk_mpp_request *req);
 
 #if IS_ENABLED(CONFIG_KUNIT)
-void rk_mpp_import_list_put(struct list_head *imports);
 struct rk_mpp_import *
-rk_mpp_find_import_locked(struct rk_mpp_session *session, int fd,
-			  const struct rk_mpp_hw *hw, struct dma_buf *dmabuf);
-void
-rk_mpp_collect_stale_imports_locked(struct rk_mpp_session *session, int fd,
-				    struct dma_buf *dmabuf,
-				    struct list_head *stale_imports);
+rk_mpp_session_get_import(struct rk_mpp_session *session, int fd,
+			  const struct rk_mpp_hw *hw, struct dma_buf *dmabuf,
+			  u64 state_seq, struct rk_mpp_import *new);
 int rk_mpp_dma_contiguous_span(struct sg_table *sgt,
 			       size_t required_size,
 			       dma_addr_t *base);
-int rk_mpp_release_fd_locked(struct rk_mpp_session *session, int fd);
 int rk_mpp_fd_array_count(const struct rk_mpp_request *req, u32 *count);
 #endif
 

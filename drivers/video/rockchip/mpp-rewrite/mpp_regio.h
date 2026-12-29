@@ -12,8 +12,4 @@ int rk_mpp_job_write_regs(struct rk_mpp_job *job, u32 start_offset,
 			  u32 *start_value);
 int rk_mpp_job_read_regs(struct rk_mpp_job *job, u32 status_offset, u32 status);
 
-#if IS_ENABLED(CONFIG_KUNIT)
-int rk_mpp_job_store_result_word(struct rk_mpp_job *job, u32 offset, u32 value);
-#endif
-
 #endif /* __MPP_REGIO_H__ */
