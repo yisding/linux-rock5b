@@ -43,6 +43,17 @@ int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
 	return 0;
 }
 
+static bool rk_rga2_is_raster(const struct rga_img_info_t *img)
+{
+	return !img->rd_mode || img->rd_mode == RK_RGA_RASTER_MODE;
+}
+
+static bool rk_rga2_global_alpha_is_opaque(const struct rga_req *task)
+{
+	return !task->feature.global_alpha_en ||
+	       (task->fg_global_alpha == 0xff && task->bg_global_alpha == 0xff);
+}
+
 static int rk_rga2_validate_full_csc(const struct rga_req *task)
 {
 	if (!task->full_csc.flag)
@@ -174,6 +185,12 @@ static int rk_rga2_decode_feature(const struct rga_req *task,
 	return 0;
 }
 
+static bool rk_rga2_feature_uses_pattern(enum rk_rga2_feature feature)
+{
+	return feature == RK_RGA2_FEATURE_ALPHA_BITMAP ||
+	       feature == RK_RGA2_FEATURE_OSD;
+}
+
 static bool rk_rga2_same_format_and_size(const struct rga_req *task)
 {
 	return task->src.format == task->dst.format &&
@@ -225,12 +242,8 @@ VISIBLE_IF_KUNIT int rk_rga2_validate_rop(const struct rga_req *task,
 
 static int rk_rga2_validate_color_key(const struct rga_req *task)
 {
-	u16 supported_flags = RK_RGA2_ALPHA_FLAG_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_CAL_MODE |
-			      RK_RGA2_ALPHA_FLAG_REAL_COLOR;
-
-	if (task->alpha_rop_flag != supported_flags)
+	if (task->alpha_rop_flag !=
+	    (RK_RGA2_ALPHA_FLAGS_BLEND | RK_RGA2_ALPHA_FLAG_REAL_COLOR))
 		return -EOPNOTSUPP;
 	if (task->alpha_rop_mode != 0x11)
 		return -EOPNOTSUPP;
@@ -238,8 +251,7 @@ static int rk_rga2_validate_color_key(const struct rga_req *task)
 		return -EOPNOTSUPP;
 	if (task->src_trans_mode != 0x1e && task->src_trans_mode != 0x1f)
 		return -EOPNOTSUPP;
-	if (task->feature.global_alpha_en &&
-	    (task->fg_global_alpha != 0xff || task->bg_global_alpha != 0xff))
+	if (!rk_rga2_global_alpha_is_opaque(task))
 		return -EOPNOTSUPP;
 	if (task->rop_code || task->rgba5551_alpha.flags)
 		return -EOPNOTSUPP;
@@ -247,18 +259,15 @@ static int rk_rga2_validate_color_key(const struct rga_req *task)
 	return 0;
 }
 
-static int rk_rga2_validate_quantize_value(__s16 value, bool scale)
+static bool rk_rga2_in_range(s16 r, s16 g, s16 b, s16 low, s16 high)
 {
-	if (scale && value < 0)
-		return -EINVAL;
-	if (value < -255 || value > 0x3ff)
-		return -EINVAL;
-
-	return 0;
+	return min3(r, g, b) >= low && max3(r, g, b) <= high;
 }
 
 VISIBLE_IF_KUNIT int rk_rga2_validate_quantize(const struct rga_req *task)
 {
+	const struct rga_color_fill_t *color = &task->gr_color;
+
 	if (rk_rga_feature_flags(task) != BIT(8))
 		return -EOPNOTSUPP;
 	if (task->PD_mode || task->feature.global_alpha_en ||
@@ -266,47 +275,43 @@ VISIBLE_IF_KUNIT int rk_rga2_validate_quantize(const struct rga_req *task)
 		return -EOPNOTSUPP;
 	if (!rk_rga2_is_plain_copy(task))
 		return -EOPNOTSUPP;
-	if (rk_rga2_validate_quantize_value(task->gr_color.gr_x_r, true) ||
-	    rk_rga2_validate_quantize_value(task->gr_color.gr_x_g, true) ||
-	    rk_rga2_validate_quantize_value(task->gr_color.gr_x_b, true) ||
-	    rk_rga2_validate_quantize_value(task->gr_color.gr_y_r, false) ||
-	    rk_rga2_validate_quantize_value(task->gr_color.gr_y_g, false) ||
-	    rk_rga2_validate_quantize_value(task->gr_color.gr_y_b, false))
+	if (!rk_rga2_in_range(color->gr_x_r, color->gr_x_g, color->gr_x_b,
+			      0, 0x3ff) ||
+	    !rk_rga2_in_range(color->gr_y_r, color->gr_y_g, color->gr_y_b,
+			      -255, 0x3ff))
 		return -EINVAL;
 
 	return 0;
 }
 
+/* The pattern lies on the whole destination window. */
+static bool rk_rga2_pattern_covers_dst(const struct rga_req *task)
+{
+	return !task->pat.rotate_mode && rk_rga2_is_raster(&task->pat) &&
+	       task->pat.act_w == task->dst.act_w &&
+	       task->pat.act_h == task->dst.act_h;
+}
+
 static int rk_rga2_validate_alpha_bitmap(const struct rga_req *task)
 {
-	u16 supported_flags = RK_RGA2_ALPHA_FLAG_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_CAL_MODE |
-			      RK_RGA2_ALPHA_FLAG_REAL_COLOR;
-
 	if (task->rgba5551_alpha.flags != 1)
 		return -EOPNOTSUPP;
 	if (!rk_rga_img_has_addr(&task->pat))
 		return -EINVAL;
 	if (task->bsfilter_flag != 1)
 		return -EOPNOTSUPP;
-	if (rk_rga_feature_flags(task) != supported_flags)
+	if (rk_rga_feature_flags(task) !=
+	    (RK_RGA2_ALPHA_FLAGS_BLEND | RK_RGA2_ALPHA_FLAG_REAL_COLOR))
 		return -EOPNOTSUPP;
 	if (task->alpha_rop_mode != 0x1 || task->rop_code)
 		return -EOPNOTSUPP;
 	if (task->PD_mode != RK_RGA_ALPHA_BLEND_DST_OVER)
 		return -EOPNOTSUPP;
-	if (task->feature.global_alpha_en &&
-	    (task->fg_global_alpha != 0xff || task->bg_global_alpha != 0xff))
+	if (!rk_rga2_global_alpha_is_opaque(task))
 		return -EOPNOTSUPP;
 	if (task->src.yrgb_addr == task->dst.yrgb_addr)
 		return -EOPNOTSUPP;
-	if (!rk_rga2_is_plain_copy(task))
-		return -EOPNOTSUPP;
-	if (task->pat.rotate_mode ||
-	    (task->pat.rd_mode && task->pat.rd_mode != RK_RGA_RASTER_MODE) ||
-	    task->pat.act_w != task->dst.act_w ||
-	    task->pat.act_h != task->dst.act_h)
+	if (!rk_rga2_is_plain_copy(task) || !rk_rga2_pattern_covers_dst(task))
 		return -EOPNOTSUPP;
 	/* The read side has only the alpha-first 5551 layouts. */
 	if (task->pat.format != RK_RGA_FORMAT_ARGB_5551 &&
@@ -345,9 +350,7 @@ static int rk_rga2_validate_osd(const struct rga_req *task)
 		return -EINVAL;
 	if (task->bsfilter_flag != 1)
 		return -EOPNOTSUPP;
-	if (rk_rga_feature_flags(task) != (RK_RGA2_ALPHA_FLAG_ENABLE |
-					    RK_RGA2_ALPHA_FLAG_PD_ENABLE |
-					    RK_RGA2_ALPHA_FLAG_CAL_MODE))
+	if (rk_rga_feature_flags(task) != RK_RGA2_ALPHA_FLAGS_BLEND)
 		return -EOPNOTSUPP;
 	if (task->alpha_rop_mode != 0x1 || task->rop_code ||
 	    task->rgba5551_alpha.flags)
@@ -355,16 +358,13 @@ static int rk_rga2_validate_osd(const struct rga_req *task)
 	if (task->PD_mode != RK_RGA_ALPHA_BLEND_DST_OVER)
 		return -EOPNOTSUPP;
 	if (!task->feature.global_alpha_en ||
-	    task->fg_global_alpha != 0xff || task->bg_global_alpha != 0xff)
+	    !rk_rga2_global_alpha_is_opaque(task))
 		return -EOPNOTSUPP;
 	if (!rk_rga_same_window(&task->src, &task->dst) ||
 	    !rk_rga2_is_plain_copy(task))
 		return -EOPNOTSUPP;
-	if (task->pat.rotate_mode ||
-	    (task->pat.rd_mode && task->pat.rd_mode != RK_RGA_RASTER_MODE) ||
-	    task->pat.x_offset || task->pat.y_offset ||
-	    task->pat.act_w != task->src.act_w ||
-	    task->pat.act_h != task->src.act_h)
+	if (!rk_rga2_pattern_covers_dst(task) ||
+	    task->pat.x_offset || task->pat.y_offset)
 		return -EOPNOTSUPP;
 
 	return rk_rga2_validate_osd_info(&task->osd_info);
@@ -414,210 +414,26 @@ static int rk_rga2_validate_feature(const struct rga_req *task,
 	       !task->feature.global_alpha_en ? 0 : -EOPNOTSUPP;
 }
 
-static int rk_rga2_validate_image(const struct rga_img_info_t *img, bool write,
-				  struct rk_rga2_image *image);
-
-static int
-rk_rga2_validate_fill_csc(const struct rga_req *task,
-			  const struct rk_rga2_format *fmt)
-{
-	u8 mode = task->yuv2rgb_mode;
-
-	if (!(fmt->info->flags & RK_RGA_FMT_YUV))
-		return mode || task->full_csc.flag ? -EOPNOTSUPP : 0;
-	if (!mode)
-		return task->full_csc.flag ? 0 : -EOPNOTSUPP;
-	if (mode & ~GENMASK(4, 2))
-		return -EOPNOTSUPP;
-	if (!((mode >> 2) & 0x3))
-		return -EOPNOTSUPP;
-
-	return 0;
-}
-
-static int rk_rga2_validate_color_fill(const struct rga_req *task,
-				       struct rk_rga2_fill_profile *profile)
-{
-	int ret;
-
-	if (task->render_mode != RK_RGA_RENDER_COLOR_FILL)
-		return -EOPNOTSUPP;
-	if (task->color_fill_mode)
-		return -EOPNOTSUPP;
-	if (task->src.yrgb_addr || task->src.uv_addr || task->src.v_addr)
-		return -EOPNOTSUPP;
-	if (task->pat.yrgb_addr || task->pat.uv_addr || task->pat.v_addr)
-		return -EOPNOTSUPP;
-	if (task->rop_mask_addr || task->LUT_addr || task->bsfilter_flag ||
-	    task->color_key_min || task->color_key_max)
-		return -EOPNOTSUPP;
-	if (task->alpha_rop_flag || task->PD_mode ||
-	    task->feature.global_alpha_en)
-		return -EOPNOTSUPP;
-	if (!rk_rga2_transform_is_identity(task))
-		return -EOPNOTSUPP;
-	if (task->mosaic_info.enable || task->osd_info.enable ||
-	    task->gauss_config.size)
-		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_full_csc(task);
-	if (ret)
-		return ret;
-	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
-		return -EOPNOTSUPP;
-
-	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst.fmt);
-	if (ret)
-		return ret;
-	if (rk_rga2_format_uses_lut(task->dst.format))
-		return -EOPNOTSUPP;
-	ret = rk_rga2_validate_fill_csc(task, &profile->dst.fmt);
-	if (ret)
-		return ret;
-
-	return rk_rga2_validate_image(&task->dst, true, &profile->dst);
-}
-
-static int rk_rga2_palette_source_mode(const struct rga_req *task)
-{
-	u8 expected;
-
-	switch (task->src.format) {
-	case RK_RGA_FORMAT_BPP1:
-		expected = 0;
-		break;
-	case RK_RGA_FORMAT_BPP2:
-		expected = 1;
-		break;
-	case RK_RGA_FORMAT_BPP4:
-		expected = 2;
-		break;
-	case RK_RGA_FORMAT_BPP8:
-	case RK_RGA_FORMAT_YCBCR_400:
-		expected = 3;
-		break;
-	default:
-		return -EOPNOTSUPP;
-	}
-
-	if (task->palette_mode != expected)
-		return -EOPNOTSUPP;
-
-	return 0;
-}
-
-static int rk_rga2_validate_color_palette(const struct rga_req *task,
-					  struct rk_rga2_palette_profile *profile)
-{
-	int ret;
-
-	if (task->render_mode != RK_RGA_RENDER_COLOR_PALETTE)
-		return -EOPNOTSUPP;
-	if (task->rop_mask_addr || task->LUT_addr || task->bsfilter_flag ||
-	    task->color_key_min || task->color_key_max)
-		return -EOPNOTSUPP;
-	if (task->alpha_rop_flag || task->PD_mode ||
-	    task->feature.global_alpha_en || task->rop_code ||
-	    task->alpha_rop_mode)
-		return -EOPNOTSUPP;
-	if (task->src.rd_mode && task->src.rd_mode != RK_RGA_RASTER_MODE)
-		return -EOPNOTSUPP;
-	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
-		return -EOPNOTSUPP;
-	if (!rk_rga2_transform_is_identity(task))
-		return -EOPNOTSUPP;
-	if (task->interp.horiz || task->interp.verti)
-		return -EOPNOTSUPP;
-	if (task->yuv2rgb_mode || task->full_csc.flag)
-		return -EOPNOTSUPP;
-	if (task->mosaic_info.enable || task->osd_info.enable ||
-	    task->gauss_config.size)
-		return -EOPNOTSUPP;
-	if (task->src.act_w != task->dst.act_w ||
-	    task->src.act_h != task->dst.act_h)
-		return -EOPNOTSUPP;
-	if (rk_rga2_palette_source_mode(task))
-		return -EOPNOTSUPP;
-	if (rk_rga_img_has_addr(&task->pat) &&
-	    (task->pat.format != RK_RGA_FORMAT_RGBA_8888 ||
-	     (task->pat.rd_mode && task->pat.rd_mode != RK_RGA_RASTER_MODE) ||
-	     task->pat.x_offset || task->pat.y_offset ||
-	     task->pat.act_w != 16 || task->pat.act_h != 16 ||
-	     task->pat.vir_w < 16 || task->pat.vir_h < 16))
-		return -EOPNOTSUPP;
-
-	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst.fmt);
-	if (ret)
-		return ret;
-	if (profile->dst.fmt.info->flags & (RK_RGA_FMT_YUV | RK_RGA_FMT_GREY))
-		return -EOPNOTSUPP;
-	profile->src.fmt.info = rk_rga_format_info(task->src.format);
-	ret = rk_rga2_validate_image(&task->src, false, &profile->src);
-	if (ret)
-		return ret;
-
-	return rk_rga2_validate_image(&task->dst, true, &profile->dst);
-}
-
-static int rk_rga2_validate_update_palette(const struct rga_req *task)
-{
-	if (task->render_mode != RK_RGA_RENDER_UPDATE_PALETTE)
-		return -EOPNOTSUPP;
-	if (task->palette_mode > 3)
-		return -EOPNOTSUPP;
-	if (task->fading.g != 0xff)
-		return -EOPNOTSUPP;
-	if (!rk_rga_img_has_addr(&task->pat))
-		return -EINVAL;
-	if (task->src.yrgb_addr || task->src.uv_addr || task->src.v_addr ||
-	    task->dst.yrgb_addr || task->dst.uv_addr || task->dst.v_addr)
-		return -EOPNOTSUPP;
-	if (task->rop_mask_addr || task->LUT_addr || task->bsfilter_flag ||
-	    task->color_key_min || task->color_key_max)
-		return -EOPNOTSUPP;
-	if (task->alpha_rop_flag || task->PD_mode ||
-	    task->feature.global_alpha_en || task->rop_code ||
-	    task->alpha_rop_mode)
-		return -EOPNOTSUPP;
-	if (task->pat.format != RK_RGA_FORMAT_RGBA_8888 ||
-	    (task->pat.rd_mode && task->pat.rd_mode != RK_RGA_RASTER_MODE))
-		return -EOPNOTSUPP;
-	if (task->pat.x_offset || task->pat.y_offset ||
-	    task->pat.act_w != 16 || task->pat.act_h != 16 ||
-	    task->pat.vir_w < 16 || task->pat.vir_h < 16)
-		return -EOPNOTSUPP;
-
-	return 0;
-}
-
 /* Fills in the layout.  The format has been found before. */
 static int rk_rga2_validate_image(const struct rga_img_info_t *img, bool write,
 				  struct rk_rga2_image *image)
 {
 	const struct rk_rga_format_info *info = image->fmt.info;
-	u32 width;
-	u32 height;
+	u32 width = img->x_offset + img->act_w;
+	u32 height = img->y_offset + img->act_h;
 	int ret;
 
 	if (!img->act_w || !img->act_h || !img->vir_w || !img->vir_h)
 		return -EINVAL;
-
-	if (check_add_overflow((u32)img->x_offset, (u32)img->act_w, &width) ||
-	    check_add_overflow((u32)img->y_offset, (u32)img->act_h, &height))
-		return -EOVERFLOW;
-
 	if (width > img->vir_w || height > img->vir_h)
 		return -EINVAL;
 	if (width > 8192 || height > 8192)
 		return -EINVAL;
 
 	/*
-	 * Mirror the BSP rga_check_channel() gate for rga2e_data: every active
-	 * window is at least 2x2 and the written window at most 4096x4096.
-	 * Like the BSP, only the active size is bounded; the offset is folded
-	 * into the base address and stays under the 8192 canvas bound above.
-	 * These are capability verdicts, so report them as unsupported rather
-	 * than invalid: a wide destination then stays eligible for RGA3, and
-	 * RGA3's own verdict wins when both backends refuse.
+	 * The vendor driver's limits for the window.  They are about what the
+	 * engine can do, so the errno leaves a wide destination to RGA3, and
+	 * lets RGA3's verdict win if both refuse.
 	 */
 	if (img->act_w < RK_RGA2_MIN_ACT_SIZE ||
 	    img->act_h < RK_RGA2_MIN_ACT_SIZE)
@@ -657,6 +473,148 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img, bool write,
 		return -EINVAL;
 
 	return rk_rga_raster_layout(img, 4, &image->layout);
+}
+
+static int
+rk_rga2_validate_fill_csc(const struct rga_req *task,
+			  const struct rk_rga2_format *fmt)
+{
+	u8 mode = task->yuv2rgb_mode;
+
+	if (!(fmt->info->flags & RK_RGA_FMT_YUV))
+		return mode || task->full_csc.flag ? -EOPNOTSUPP : 0;
+	if (!mode)
+		return task->full_csc.flag ? 0 : -EOPNOTSUPP;
+	if (mode & ~GENMASK(4, 2))
+		return -EOPNOTSUPP;
+	if (!((mode >> 2) & 0x3))
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+/* Nothing that only a bitblt has. */
+static bool rk_rga2_is_plain_render(const struct rga_req *task)
+{
+	return !task->rop_mask_addr && !task->LUT_addr &&
+	       !task->bsfilter_flag &&
+	       !task->color_key_min && !task->color_key_max &&
+	       !task->alpha_rop_flag && !task->PD_mode &&
+	       !task->feature.global_alpha_en;
+}
+
+/* A palette comes as an image, 16 pixels wide and high. */
+static bool rk_rga2_is_palette_table(const struct rga_img_info_t *img)
+{
+	return img->format == RK_RGA_FORMAT_RGBA_8888 &&
+	       rk_rga2_is_raster(img) && !img->x_offset && !img->y_offset &&
+	       img->act_w == 16 && img->act_h == 16 &&
+	       img->vir_w >= 16 && img->vir_h >= 16;
+}
+
+static int rk_rga2_validate_color_fill(const struct rga_req *task,
+				       struct rk_rga2_fill_profile *profile)
+{
+	int ret;
+
+	if (task->color_fill_mode || !rk_rga2_is_plain_render(task))
+		return -EOPNOTSUPP;
+	if (task->src.yrgb_addr || task->src.uv_addr || task->src.v_addr ||
+	    task->pat.yrgb_addr || task->pat.uv_addr || task->pat.v_addr)
+		return -EOPNOTSUPP;
+	if (!rk_rga2_transform_is_identity(task))
+		return -EOPNOTSUPP;
+	if (task->mosaic_info.enable || task->osd_info.enable ||
+	    task->gauss_config.size)
+		return -EOPNOTSUPP;
+	ret = rk_rga2_validate_full_csc(task);
+	if (ret)
+		return ret;
+	if (!rk_rga2_is_raster(&task->dst))
+		return -EOPNOTSUPP;
+
+	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst.fmt);
+	if (ret)
+		return ret;
+	if (rk_rga2_format_uses_lut(task->dst.format))
+		return -EOPNOTSUPP;
+	ret = rk_rga2_validate_fill_csc(task, &profile->dst.fmt);
+	if (ret)
+		return ret;
+
+	return rk_rga2_validate_image(&task->dst, true, &profile->dst);
+}
+
+/* librga gives the depth twice: by the format, and by its log2 here. */
+static bool rk_rga2_palette_mode_fits(const struct rga_req *task)
+{
+	const struct rk_rga_format_info *info =
+		rk_rga_format_info(task->src.format);
+
+	if (!rk_rga_format_has(task->src.format, RK_RGA_FMT_PALETTE) &&
+	    task->src.format != RK_RGA_FORMAT_YCBCR_400)
+		return false;
+
+	return task->palette_mode == ilog2(info->bits);
+}
+
+static int rk_rga2_validate_color_palette(const struct rga_req *task,
+					  struct rk_rga2_palette_profile *profile)
+{
+	int ret;
+
+	if (!rk_rga2_is_plain_render(task) || task->rop_code ||
+	    task->alpha_rop_mode)
+		return -EOPNOTSUPP;
+	if (!rk_rga2_is_raster(&task->src) || !rk_rga2_is_raster(&task->dst))
+		return -EOPNOTSUPP;
+	if (!rk_rga2_transform_is_identity(task))
+		return -EOPNOTSUPP;
+	if (task->interp.horiz || task->interp.verti)
+		return -EOPNOTSUPP;
+	if (task->yuv2rgb_mode || task->full_csc.flag)
+		return -EOPNOTSUPP;
+	if (task->mosaic_info.enable || task->osd_info.enable ||
+	    task->gauss_config.size)
+		return -EOPNOTSUPP;
+	if (task->src.act_w != task->dst.act_w ||
+	    task->src.act_h != task->dst.act_h)
+		return -EOPNOTSUPP;
+	if (!rk_rga2_palette_mode_fits(task))
+		return -EOPNOTSUPP;
+	if (rk_rga_img_has_addr(&task->pat) &&
+	    !rk_rga2_is_palette_table(&task->pat))
+		return -EOPNOTSUPP;
+
+	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst.fmt);
+	if (ret)
+		return ret;
+	if (profile->dst.fmt.info->flags & (RK_RGA_FMT_YUV | RK_RGA_FMT_GREY))
+		return -EOPNOTSUPP;
+	profile->src.fmt.info = rk_rga_format_info(task->src.format);
+	ret = rk_rga2_validate_image(&task->src, false, &profile->src);
+	if (ret)
+		return ret;
+
+	return rk_rga2_validate_image(&task->dst, true, &profile->dst);
+}
+
+static int rk_rga2_validate_update_palette(const struct rga_req *task)
+{
+	if (task->palette_mode > 3 || task->fading.g != 0xff)
+		return -EOPNOTSUPP;
+	if (!rk_rga_img_has_addr(&task->pat))
+		return -EINVAL;
+	if (task->src.yrgb_addr || task->src.uv_addr || task->src.v_addr ||
+	    task->dst.yrgb_addr || task->dst.uv_addr || task->dst.v_addr)
+		return -EOPNOTSUPP;
+	if (!rk_rga2_is_plain_render(task) || task->rop_code ||
+	    task->alpha_rop_mode)
+		return -EOPNOTSUPP;
+	if (!rk_rga2_is_palette_table(&task->pat))
+		return -EOPNOTSUPP;
+
+	return 0;
 }
 
 /* A bilinear step has 4.12 bits, so there is none for 16x and beyond. */
@@ -803,45 +761,44 @@ rk_rga2_check_feature_formats(const struct rga_req *task,
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int
-rk_rga2_validate_bitblt(const struct rga_req *task,
-			struct rk_rga2_bitblt_profile *profile)
+/* What the task asks for, before its images are looked at. */
+static int rk_rga2_validate_request(const struct rga_req *task,
+				    struct rk_rga2_bitblt_profile *profile)
 {
-	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
-	bool uses_pat;
 	int ret;
 
-	memset(profile, 0, sizeof(*profile));
-
-	if (task->render_mode != RK_RGA_RENDER_BITBLT)
-		return -EOPNOTSUPP;
 	if (task->rop_mask_addr || task->LUT_addr)
 		return -EOPNOTSUPP;
 	ret = rk_rga2_decode_feature(task, &profile->feature);
 	if (ret)
 		return ret;
-	uses_pat = profile->feature == RK_RGA2_FEATURE_ALPHA_BITMAP ||
-		   profile->feature == RK_RGA2_FEATURE_OSD;
-	if (!uses_pat &&
+	if (!rk_rga2_feature_uses_pattern(profile->feature) &&
 	    (task->bsfilter_flag || rk_rga_img_has_addr(&task->pat)))
 		return -EOPNOTSUPP;
 	ret = rk_rga2_validate_feature(task, profile);
 	if (ret)
 		return ret;
-	profile->dither = rk_rga2_dither(task);
-	ret = rk_rga_decode_transform(task, RK_RGA_MIRROR_ONCE, &profile->transform);
+	ret = rk_rga_decode_transform(task, RK_RGA_MIRROR_ONCE,
+				      &profile->transform);
 	if (ret)
 		return ret;
 	ret = rk_rga2_validate_full_csc(task);
 	if (ret)
 		return ret;
-	if (task->src.rd_mode && task->src.rd_mode != RK_RGA_RASTER_MODE)
-		return -EOPNOTSUPP;
-	if (task->dst.rd_mode && task->dst.rd_mode != RK_RGA_RASTER_MODE)
+	if (!rk_rga2_is_raster(&task->src) || !rk_rga2_is_raster(&task->dst))
 		return -EOPNOTSUPP;
 	if (task->interp.horiz > RK_RGA2_INTERP_AVERAGE ||
 	    task->interp.verti > RK_RGA2_INTERP_AVERAGE)
 		return -EOPNOTSUPP;
+	profile->dither = rk_rga2_dither(task);
+
+	return 0;
+}
+
+static int rk_rga2_find_formats(const struct rga_req *task,
+				struct rk_rga2_bitblt_profile *profile)
+{
+	int ret;
 
 	ret = rk_rga2_find_format(task->src.format, false, &profile->src.fmt);
 	if (ret)
@@ -849,7 +806,7 @@ rk_rga2_validate_bitblt(const struct rga_req *task,
 	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst.fmt);
 	if (ret)
 		return ret;
-	if (uses_pat) {
+	if (rk_rga2_feature_uses_pattern(profile->feature)) {
 		ret = rk_rga2_find_format(task->pat.format, false,
 					  &profile->pat.fmt);
 		if (ret)
@@ -858,6 +815,24 @@ rk_rga2_validate_bitblt(const struct rga_req *task,
 	if ((profile->src.fmt.info->flags & RK_RGA_FMT_YUV10) &&
 	    !rk_rga_img_yuv10_compact(&task->src))
 		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+VISIBLE_IF_KUNIT int
+rk_rga2_validate_bitblt(const struct rga_req *task,
+			struct rk_rga2_bitblt_profile *profile)
+{
+	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
+	int ret;
+
+	memset(profile, 0, sizeof(*profile));
+	ret = rk_rga2_validate_request(task, profile);
+	if (ret)
+		return ret;
+	ret = rk_rga2_find_formats(task, profile);
+	if (ret)
+		return ret;
 	ret = rk_rga2_validate_image(&task->src, false, &profile->src);
 	if (ret)
 		return ret;
@@ -867,7 +842,7 @@ rk_rga2_validate_bitblt(const struct rga_req *task,
 	ret = rk_rga2_plan_scaler(task, profile);
 	if (ret)
 		return ret;
-	if (uses_pat) {
+	if (profile->pat.fmt.info) {
 		ret = rk_rga2_validate_image(&task->pat, false, &profile->pat);
 		if (ret)
 			return ret;
