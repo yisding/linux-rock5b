@@ -25,7 +25,6 @@
 #include "mpp_rkvdec2_link.h"
 #include "mpp_rkvdec2_regs.h"
 #include "mpp_run.h"
-#include "mpp_sched.h"
 #include "mpp_session.h"
 #include "mpp_topology.h"
 
@@ -1005,11 +1004,10 @@ static int rk_mpp_ccu_stop_locked(struct rk_mpp_ccu_stop *stop)
 	ret = rk_mpp_ccu_stop_isolate(stop);
 	if (!ret && stop->incomplete && (stop->work_ret || stop->status_ret))
 		ret = -ENODEV;
-	dev_err_ratelimited(
-		ccu->dev,
-		"CCU recovery used terminal isolation (work %d status %d assert %d deassert %d isolate %d)\n",
-		stop->work_ret, stop->status_ret, ccu_line.assert_ret,
-		ccu_line.deassert_ret, ret);
+	dev_err_ratelimited(ccu->dev,
+			    "CCU recovery used terminal isolation (work %d status %d assert %d deassert %d isolate %d)\n",
+			    stop->work_ret, stop->status_ret, ccu_line.assert_ret,
+			    ccu_line.deassert_ret, ret);
 
 	/* Cores that were all reset have stopped, isolated or not. */
 	return stop->incomplete || reset_ret ? ret : 0;

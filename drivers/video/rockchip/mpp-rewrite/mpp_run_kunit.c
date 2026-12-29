@@ -214,7 +214,7 @@ static void rk_mpp_hw_handle_irq_kunit(struct kunit *test)
 		u32 progresses;
 		u32 collected;
 		u32 spurious;
-	} cases[] = {
+	} irqs[] = {
 		{ "nothing runs", .status = 0x1, .idle = true, .spurious = 1 },
 		{ "no status", .spurious = 1 },
 		{ "not done", .status = 0x4, .progresses = 1 },
@@ -236,40 +236,40 @@ static void rk_mpp_hw_handle_irq_kunit(struct kunit *test)
 	ops.progress = rk_mpp_kunit_progress;
 	ops.collect = rk_mpp_kunit_collect;
 	hw->ops = &ops;
-	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		kunit_info(test, "%s\n", cases[i].name);
+	for (i = 0; i < ARRAY_SIZE(irqs); i++) {
+		kunit_info(test, "%s\n", irqs[i].name);
 		atomic_set(&srv->counters.spurious_irq_count, 0);
 		rk_mpp_kunit_progresses = 0;
 		rk_mpp_kunit_collected = 0;
 		rk_mpp_kunit_stops = 0;
-		if (!cases[i].idle)
+		if (!irqs[i].idle)
 			job = rk_mpp_kunit_start_on(test, hw);
-		if (cases[i].fault)
+		if (irqs[i].fault)
 			KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
-		hw->io.irq_status = cases[i].status;
+		hw->io.irq_status = irqs[i].status;
 
 		rk_mpp_hw_handle_irq(hw);
 
 		KUNIT_EXPECT_EQ(test, hw->io.irq_status,
-				cases[i].fault ? cases[i].status : 0U);
-		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_progresses, cases[i].progresses);
-		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_collected, cases[i].collected);
+				irqs[i].fault ? irqs[i].status : 0U);
+		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_progresses, irqs[i].progresses);
+		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_collected, irqs[i].collected);
 		KUNIT_EXPECT_EQ(test,
 				atomic_read(&srv->counters.spurious_irq_count),
-				(int)cases[i].spurious);
+				(int)irqs[i].spurious);
 		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_stops,
-				cases[i].collected & BIT(1) ? 1U : 0U);
-		if (cases[i].idle)
+				irqs[i].collected & BIT(1) ? 1U : 0U);
+		if (irqs[i].idle)
 			continue;
 		KUNIT_EXPECT_EQ(test, rk_mpp_hw_runs_job(hw, job),
-				!cases[i].collected);
+				!irqs[i].collected);
 		KUNIT_EXPECT_EQ(test, delayed_work_pending(timer),
-				!cases[i].collected);
-		if (!cases[i].collected)
+				!irqs[i].collected);
+		if (!irqs[i].collected)
 			KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &remove), 0);
 		else
 			KUNIT_EXPECT_EQ(test, job->result,
-					cases[i].collected & BIT(1) ? -EIO : 0);
+					irqs[i].collected & BIT(1) ? -EIO : 0);
 		KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 		KUNIT_EXPECT_EQ(test, hw->io.count, 0U);
 		hw->slot->fault_pending = false;

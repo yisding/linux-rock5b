@@ -26,7 +26,7 @@
  * @node_count: how many there are
  */
 struct rk_mpp_hard_ccu_hw {
-	struct mutex chain_lock;
+	struct mutex chain_lock; /* starting and stopping the chain */
 	spinlock_t lock; /* jobs, nodes_used */
 	struct list_head jobs;
 	int peer_result;

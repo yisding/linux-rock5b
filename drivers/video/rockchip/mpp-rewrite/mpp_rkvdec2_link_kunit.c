@@ -4,7 +4,6 @@
 #include "mpp.h"
 #include "mpp_fixtures_kunit.h"
 #include "mpp_rkvdec2.h"
-#include "mpp_rkvdec2_hard_ccu.h"
 #include "mpp_rkvdec2_link.h"
 #include "mpp_rkvdec2_regs.h"
 
