@@ -90,25 +90,6 @@ static void rk_rga_task_dma_dir_kunit(struct kunit *test)
 			DMA_BIDIRECTIONAL);
 }
 
-static void rk_rga_dma_mapping_hw_lifetime_kunit(struct kunit *test)
-{
-	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
-	struct rk_rga_run *run = rk_rga_kunit_run(test, NULL);
-
-	hw->regs_live_count = 1;
-	run->mem.count = 1;
-	run->mem.maps[0].hw = hw;
-	run->mem.on_device = true;
-	refcount_inc(&hw->refs);
-	run->hw = hw;
-	mutex_lock(&hw->run_lock);
-	rk_rga_run_unmap(hw, run);
-	mutex_unlock(&hw->run_lock);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
-	KUNIT_EXPECT_EQ(test, run->mem.count, 0U);
-	KUNIT_EXPECT_FALSE(test, run->mem.on_device);
-}
-
 /* What the exporter of a two-page DMA-BUF answers, and what it has given out. */
 struct rk_rga_kunit_buf {
 	dma_addr_t page[2];	/* where the device finds them; 0: missing */
@@ -516,7 +497,6 @@ static void rk_rga_user_memory_kunit(struct kunit *test)
 static struct kunit_case rk_rga_map_test_cases[] = {
 	KUNIT_CASE(rk_rga_run_map_kunit),
 	KUNIT_CASE(rk_rga_task_dma_dir_kunit),
-	KUNIT_CASE(rk_rga_dma_mapping_hw_lifetime_kunit),
 	KUNIT_CASE(rk_rga_map_unwind_dmabuf_kunit),
 	KUNIT_CASE(rk_rga_map_unwind_user_kunit),
 	KUNIT_CASE(rk_rga_user_memory_kunit),

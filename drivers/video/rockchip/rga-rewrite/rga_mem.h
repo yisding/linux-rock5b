@@ -78,8 +78,6 @@ struct rk_rga_import {
 /* One import mapped for one core. */
 struct rk_rga_mapping {
 	struct rk_rga_import *import;
-	struct rk_rga_hw *hw;
-	struct device *dev;
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;
 	struct rk_rga_userptr_view *userptr_view;

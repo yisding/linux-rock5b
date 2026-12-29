@@ -14,7 +14,6 @@
 #include <kunit/visibility.h>
 
 struct rk_rga2_mmu_table {
-	struct device *dev;
 	void *vaddr;
 	dma_addr_t dma;
 	size_t size;
@@ -43,10 +42,10 @@ static dma_addr_t rk_rga2_mmu_sink_dma(const struct rk_rga_hw *hw, u32 channel,
 static void rk_rga2_mmu_check_sinks(struct rk_rga_run *run, u32 channel,
 				    const struct rk_rga2_mmu_table *table);
 
-static void rk_rga2_mmu_free_table(struct rk_rga2_mmu_table *table)
+static void rk_rga2_mmu_free_table(struct rk_rga_hw *hw,
+				   struct rk_rga2_mmu_table *table)
 {
-	dma_free_coherent(table->dev, table->size, table->vaddr, table->dma);
-	put_device(table->dev);
+	dma_free_coherent(hw->dev, table->size, table->vaddr, table->dma);
 	memset(table, 0, sizeof(*table));
 }
 
@@ -61,7 +60,7 @@ void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 		if (!mmu->tables[i].vaddr)
 			continue;
 		rk_rga2_mmu_check_sinks(run, i, &mmu->tables[i]);
-		rk_rga2_mmu_free_table(&mmu->tables[i]);
+		rk_rga2_mmu_free_table(hw, &mmu->tables[i]);
 	}
 	kfree(mmu);
 	run->mem.rga2_mmu = NULL;
@@ -272,14 +271,13 @@ static int rk_rga2_mmu_alloc_table(struct rk_rga_hw *hw, u32 channel,
 	if (!entries)
 		return -ENOMEM;
 	table->vaddr = entries;
-	table->dev = get_device(hw->dev);
 	table->size = size;
 	table->page_count = page_count;
 	table->guarded = guard != 0;
 	/* A base of 0 would say that the channel has no table. */
 	if (!table->dma || !IS_ALIGNED(table->dma, 16) ||
 	    rk_rga_check_iova_span(table->dma, size, "RGA2 MMU table", true)) {
-		rk_rga2_mmu_free_table(table);
+		rk_rga2_mmu_free_table(hw, table);
 		return -EOVERFLOW;
 	}
 
@@ -333,7 +331,7 @@ static int rk_rga2_mmu_make_table(struct rk_rga_hw *hw, struct rk_rga_run *run,
 	if (!ret && filled != guard + page_count)
 		ret = -EINVAL;
 	if (ret) {
-		rk_rga2_mmu_free_table(table);
+		rk_rga2_mmu_free_table(hw, table);
 		return ret;
 	}
 	/* The entries are there before anything can tell RGA2 about them. */

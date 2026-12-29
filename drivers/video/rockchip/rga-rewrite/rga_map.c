@@ -3,8 +3,8 @@
  * The buffers that a run has mapped, and their way to the engine and back.
  *
  * Mapping needs hw->run_lock and a powered core: the IOMMU is in the core's
- * power domain and forgets to flush its TLB when that is off.  A mapping holds
- * the core and the device; the import it maps is held by the job.
+ * power domain and forgets to flush its TLB when that is off.  The job holds
+ * the core and the imports for longer than their mappings last.
  */
 
 #include "rga_drv.h"
@@ -16,7 +16,7 @@ static void rk_rga_run_sync(struct rk_rga_hw *hw, struct rk_rga_run *run,
 	for (u32 i = 0; i < run->mem.count; i++) {
 		struct rk_rga_mapping *mapping = &run->mem.maps[i];
 
-		if (mapping->userptr && mapping->dev == hw->dev && mapping->sgt)
+		if (mapping->userptr && mapping->sgt)
 			rk_rga_sync_userptr_sgt(hw->dev, mapping->sgt,
 						mapping->userptr_view,
 						mapping->iommu_mapped,
@@ -66,7 +66,7 @@ void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 
 		if (mapping->sgt && mapping->userptr) {
 			rk_rga_unmap_userptr_sgt(mapping->import->rga,
-						 mapping->dev, mapping->sgt,
+						 hw->dev, mapping->sgt,
 						 mapping->userptr_view,
 						 mapping->domain,
 						 mapping->iova,
@@ -81,9 +81,6 @@ void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 		kvfree(mapping->dmabuf_extents);
 		if (mapping->attach)
 			dma_buf_detach(mapping->import->dmabuf, mapping->attach);
-		if (mapping->dev)
-			put_device(mapping->dev);
-		rk_rga_hw_put(mapping->hw);
 	}
 
 	run->mem.count = 0;
@@ -137,7 +134,6 @@ rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
 	if (WARN_ON_ONCE(run->mem.count == ARRAY_SIZE(run->mem.maps)))
 		return ERR_PTR(-EOVERFLOW);
 	mapping = &run->mem.maps[run->mem.count];
-	refcount_inc(&hw->refs);
 	dma_dir = rk_rga_task_dma_dir(rk_rga_run_task(run), import);
 
 	if (import->type == RK_RGA_IMPORT_USERPTR) {
@@ -160,7 +156,6 @@ rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
 					rk_rga_run_exclude_rga2(run);
 				atomic_inc(&stats->userptr_rga2_map_failure_count);
 			}
-			rk_rga_hw_put(hw);
 			return ERR_PTR(ret);
 		}
 		if (hw->engine->scattered && rga2_mmu)
@@ -168,8 +163,6 @@ rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
 
 		*mapping = (struct rk_rga_mapping) {
 			.import = import,
-			.hw = hw,
-			.dev = get_device(dev),
 			.sgt = sgt,
 			.userptr_view = view,
 			.domain = domain,
@@ -187,10 +180,8 @@ rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
 	}
 
 	attach = dma_buf_attach(import->dmabuf, dev);
-	if (IS_ERR(attach)) {
-		rk_rga_hw_put(hw);
+	if (IS_ERR(attach))
 		return ERR_CAST(attach);
-	}
 
 	sgt = dma_buf_map_attachment_unlocked(attach, dma_dir);
 	if (IS_ERR(sgt)) {
@@ -200,7 +191,6 @@ rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
 			atomic_inc(&stats->dmabuf_rga2_map_failure_count);
 		}
 		dma_buf_detach(import->dmabuf, attach);
-		rk_rga_hw_put(hw);
 		return ERR_PTR(ret);
 	}
 
@@ -231,7 +221,6 @@ rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
 		dma_buf_unmap_attachment_unlocked(attach, sgt,
 						  dma_dir);
 		dma_buf_detach(import->dmabuf, attach);
-		rk_rga_hw_put(hw);
 		return ERR_PTR(ret);
 	}
 
@@ -241,7 +230,6 @@ rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
 	if (ret) {
 		dma_buf_unmap_attachment_unlocked(attach, sgt, dma_dir);
 		dma_buf_detach(import->dmabuf, attach);
-		rk_rga_hw_put(hw);
 		return ERR_PTR(ret);
 	}
 
@@ -261,8 +249,6 @@ rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
 
 	*mapping = (struct rk_rga_mapping) {
 		.import = import,
-		.hw = hw,
-		.dev = get_device(dev),
 		.attach = attach,
 		.sgt = sgt,
 		.dmabuf_extents = dmabuf_extents,
@@ -279,7 +265,6 @@ err_unmap_dmabuf:
 	kvfree(dmabuf_extents);
 	dma_buf_unmap_attachment_unlocked(attach, sgt, dma_dir);
 	dma_buf_detach(import->dmabuf, attach);
-	rk_rga_hw_put(hw);
 	return ERR_PTR(ret);
 }
 
