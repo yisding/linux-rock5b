@@ -145,28 +145,24 @@ static const struct file_operations rk_mpp_debug_events_fops = {
 	.release = single_release,
 };
 
-VISIBLE_IF_KUNIT int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
+static void rk_mpp_debug_show_counters(struct seq_file *s,
+				       struct rk_mpp_service *srv)
 {
-	struct rk_mpp_service *srv = s->private;
-	struct rk_mpp_hw *hw;
-	struct rk_mpp_job *job;
 	unsigned long flags;
-	u64 next_event_seq;
-	u64 snapshot_ns = ktime_get_mono_fast_ns();
-	u32 recent_events;
+	u64 next_seq;
+	u32 count;
 	u32 i;
 
 	raw_spin_lock_irqsave(&srv->debug_lock, flags);
-	recent_events = srv->debug_event_count;
-	next_event_seq = srv->debug_event_next_seq;
+	count = srv->debug_event_count;
+	next_seq = srv->debug_event_next_seq;
 	raw_spin_unlock_irqrestore(&srv->debug_lock, flags);
 
 	seq_printf(s, "version=%s hw_support=%#x bound_hw=%u trace_mask=%#x\n",
 		   RK_MPP_REWRITE_VERSION, READ_ONCE(srv->hw_support),
 		   READ_ONCE(srv->bound_hw_count),
 		   READ_ONCE(srv->debug_trace_mask));
-	seq_printf(s, "recent_events=%u next_event_seq=%llu\n",
-		   recent_events, next_event_seq);
+	seq_printf(s, "recent_events=%u next_event_seq=%llu\n", count, next_seq);
 
 	seq_puts(s, "\n# counters\n");
 	for (i = 0; i < ARRAY_SIZE(rk_mpp_counter_files); i++)
@@ -174,19 +170,27 @@ VISIBLE_IF_KUNIT int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 			   atomic_read(rk_mpp_counter(srv, i)));
 	seq_printf(s, "av1_vcd_to_afbc_observed_max_ns=%lld\n",
 		   atomic64_read(&srv->counters.av1_vcd_to_afbc_observed_max_ns));
+}
+
+/* How long something has been going on.  @start_ns is 0 if it has not started. */
+static u64 rk_mpp_debug_elapsed_ms(u64 start_ns)
+{
+	u64 now = ktime_get_mono_fast_ns();
+
+	return start_ns && now > start_ns ? (now - start_ns) / NSEC_PER_MSEC : 0;
+}
+
+static int rk_mpp_debug_show_hardware(struct seq_file *s,
+				      struct rk_mpp_service *srv)
+{
+	struct rk_mpp_hw_activity activity;
+	struct rk_mpp_hw *hw;
 
 	seq_puts(s, "\n# hardware: device hw core online recovery_failed pm_active refs queued irq active_session active_job active_client active_ms ccu_mode\n");
 	if (!mutex_trylock(&srv->hw_lock))
 		return -EBUSY;
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
-		struct rk_mpp_hw_activity activity;
-		u64 active_ms = 0;
-
 		rk_mpp_hw_get_activity(hw, &activity);
-		if (activity.start_ns && snapshot_ns >= activity.start_ns)
-			active_ms = (snapshot_ns - activity.start_ns) /
-				    NSEC_PER_MSEC;
-
 		seq_printf(s, "%s %s %d %u %u %u %d %d %#x %u %u %u %llu %s\n",
 			   dev_name(hw->dev), hw->match->name, hw->core_id,
 			   READ_ONCE(hw->admit.online),
@@ -196,28 +200,41 @@ VISIBLE_IF_KUNIT int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 			   atomic_read(&hw->admit.queued),
 			   READ_ONCE(hw->io.irq_status),
 			   activity.session_id, activity.job_id,
-			   activity.client_type, active_ms,
+			   activity.client_type,
+			   rk_mpp_debug_elapsed_ms(activity.start_ns),
 			   hw->ccu_mode ?: "none");
 	}
-
 	mutex_unlock(&srv->hw_lock);
+
+	return 0;
+}
+
+static int rk_mpp_debug_show_queue(struct seq_file *s,
+				   struct rk_mpp_service *srv)
+{
+	struct rk_mpp_job *job;
 
 	seq_puts(s, "\n# queue: device core session job client requests registers flags canceled queued_ms\n");
 	if (!mutex_trylock(&srv->sched_lock))
 		return -EBUSY;
-	list_for_each_entry(job, &srv->queued_jobs, sched_link) {
-		u64 queued_ms = job->queued_ns && snapshot_ns >= job->queued_ns ?
-			(snapshot_ns - job->queued_ns) / NSEC_PER_MSEC : 0;
-
+	list_for_each_entry(job, &srv->queued_jobs, sched_link)
 		seq_printf(s, "%s %d %u %u %u %u %u %#x %u %llu\n",
 			   dev_name(rk_mpp_job_hw(job)->dev),
 			   rk_mpp_job_hw(job)->core_id,
 			   job->session->id, job->id,
 			   job->client_type, job->req_cnt,
 			   job->reg_image.reg_words, job->flags,
-			   READ_ONCE(job->canceled), queued_ms);
-	}
+			   READ_ONCE(job->canceled),
+			   rk_mpp_debug_elapsed_ms(job->queued_ns));
 	mutex_unlock(&srv->sched_lock);
+
+	return 0;
+}
+
+static int rk_mpp_debug_show_dchs(struct seq_file *s, struct rk_mpp_service *srv)
+{
+	struct rk_mpp_job *job;
+	u32 i;
 
 	seq_puts(s, "\n# dchs: core active session job value\n");
 	if (!mutex_trylock(&srv->rkvenc_dchs_lock))
@@ -234,6 +251,17 @@ VISIBLE_IF_KUNIT int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 	mutex_unlock(&srv->rkvenc_dchs_lock);
 
 	return 0;
+}
+
+VISIBLE_IF_KUNIT int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
+{
+	struct rk_mpp_service *srv = s->private;
+
+	rk_mpp_debug_show_counters(s, srv);
+
+	return rk_mpp_debug_show_hardware(s, srv) ?:
+	       rk_mpp_debug_show_queue(s, srv) ?:
+	       rk_mpp_debug_show_dchs(s, srv);
 }
 
 static int rk_mpp_debug_state_open(struct inode *inode, struct file *file)
