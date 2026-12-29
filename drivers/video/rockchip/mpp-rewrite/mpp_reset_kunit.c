@@ -69,6 +69,55 @@ static void rk_mpp_hw_stop_and_recover_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace->count, 4U);
 }
 
+static int rk_mpp_kunit_recover(struct rk_mpp_hw *hw)
+{
+	guard(mutex)(&hw->run_lock);
+	hw->admit.failed = false;
+	hw->power.terminally_drained = false;
+
+	return rk_mpp_hw_stop_and_recover(hw);
+}
+
+/* What stops a core, what makes it work again, and what of it can fail. */
+static void rk_mpp_hw_recovery_failure_kunit(struct kunit *test)
+{
+	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	const struct iommu_domain_ops domain_ops = {};
+	struct iommu_domain domain = { .ops = &domain_ops };
+	atomic_t *refreshes = &srv->counters.iommu_refresh_count;
+
+	hw->srv = srv;
+	hw->admit.online = true;
+	hw->iommu.domain = &domain;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
+	rk_mpp_kunit_add_reset(trace, hw);
+
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_recover(hw), 0);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 1);
+
+	/*
+	 * This provider cannot serve a core without a device.  The job may go,
+	 * because the core has stopped, but it is the last one.
+	 */
+	hw->iommu.provider = RK_MPP_IOMMU_ROCKCHIP;
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_recover(hw), 0);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_TRUE(test, hw->power.terminally_drained);
+	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 1);
+	hw->iommu.provider = RK_MPP_IOMMU_NONE;
+
+	/* It stays in reset, and here nothing else can prove that it stopped. */
+	rk_mpp_kunit_restart_trace(trace, 1);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_recover(hw), -EIO);
+	KUNIT_EXPECT_EQ(test, trace->count, 2U);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_TRUE(test, hw->power.terminally_drained);
+	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 1);
+}
+
 static void rk_mpp_reset_pulse_kunit(struct kunit *test)
 {
 	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
@@ -158,6 +207,7 @@ static void rk_mpp_hw_leave_reset_kunit(struct kunit *test)
 
 static struct kunit_case rk_mpp_reset_test_cases[] = {
 	KUNIT_CASE(rk_mpp_hw_stop_and_recover_kunit),
+	KUNIT_CASE(rk_mpp_hw_recovery_failure_kunit),
 	KUNIT_CASE(rk_mpp_reset_pulse_kunit),
 	KUNIT_CASE(rk_mpp_hw_leave_reset_kunit),
 	{}

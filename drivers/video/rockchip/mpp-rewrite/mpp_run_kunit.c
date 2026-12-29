@@ -97,6 +97,7 @@ static void rk_mpp_slot_claim_kunit(struct kunit *test)
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
 	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
 	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_hw *ccu = rk_mpp_kunit_alloc_hw(test, true);
 	struct rk_mpp_job *other = rk_mpp_kunit_alloc_job(test, session, hw);
 	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session, hw);
 	struct rk_mpp_slot *slot = hw->slot;
@@ -107,6 +108,7 @@ static void rk_mpp_slot_claim_kunit(struct kunit *test)
 
 	hw->srv = srv;
 	hw->admit.online = true;
+	job->rkvdec2.ccu = ccu;
 	/* Even here no run gets the number that stands for none. */
 	slot->generation = U64_MAX;
 	generation = rk_mpp_kunit_run_job(test, hw, job);
@@ -150,6 +152,9 @@ static void rk_mpp_slot_claim_kunit(struct kunit *test)
 				-ENOENT);
 		slot->fault_pending = false;
 		KUNIT_EXPECT_FALSE(test, rk_mpp_hw_mark_iommu_fault(hw));
+		/* Who locks its chain now has to wait for the outcome. */
+		KUNIT_EXPECT_PTR_EQ(test, rk_mpp_hw_get_active_ccu(hw), ccu);
+		rk_mpp_hw_put(ccu);
 		/* Nor does the core look idle, or take another job. */
 		KUNIT_EXPECT_FALSE(test, rk_mpp_hw_is_idle(hw));
 		KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, other, &generation),
@@ -217,6 +222,10 @@ static void rk_mpp_iommu_fault_generation_kunit(struct kunit *test)
 						   &fault_pending), NULL);
 	KUNIT_EXPECT_TRUE(test, fault_pending);
 	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0x1234U);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    rk_mpp_hw_peek_irq_job(hw, &irq_status, NULL,
+						   &fault_pending), NULL);
+	KUNIT_EXPECT_TRUE(test, fault_pending);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_slot_claim(hw, &fault), target);
 	KUNIT_EXPECT_FALSE(test, slot->fault_pending);
 
@@ -556,6 +565,118 @@ static void rk_mpp_hw_abort_defers_to_frame_kunit(struct kunit *test)
 							   RK_MPP_END_SESSION_CLOSE));
 }
 
+/* An abort is about one job, wherever that job is. */
+static void rk_mpp_hw_abort_job_kunit(struct kunit *test)
+{
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_core(test, srv, "mpp-abort");
+	struct rk_mpp_job *running = rk_mpp_kunit_start_on(test, hw);
+	struct rk_mpp_job *dequeued;
+	struct rk_mpp_job *starting;
+	unsigned long start;
+
+	/* However slow this machine is, only the test ends the frame. */
+	rk_mpp_hw_disarm_watchdog(hw);
+	dequeued = rk_mpp_kunit_alloc_job(test, running->session, hw);
+	rk_mpp_hw_get(hw);
+	starting = rk_mpp_kunit_alloc_job(test, running->session, hw);
+
+	/* It never reached the core, so there is no frame to wait for. */
+	start = jiffies;
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_abort_job(dequeued,
+						    RK_MPP_END_SESSION_CLOSE,
+						    -ECANCELED, true));
+	KUNIT_EXPECT_TRUE(test, time_before(jiffies, start + HZ / 2));
+	KUNIT_EXPECT_EQ(test, dequeued->state,
+			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
+	KUNIT_EXPECT_EQ(test, dequeued->result, -ECANCELED);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_releases, 1U);
+
+	/* The scheduler has this one, and completes it. */
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_abort_job(starting, RK_MPP_END_REMOVE,
+						    -ENODEV, false));
+	KUNIT_EXPECT_NE(test, starting->state,
+			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, running));
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_releases, 1U);
+
+	rk_mpp_kunit_stop_ret = -EIO;
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_abort_job(running, RK_MPP_END_REMOVE,
+						     -ENODEV, false));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, running));
+	rk_mpp_kunit_stop_ret = 0;
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_abort_job(running, RK_MPP_END_REMOVE,
+						    -ENODEV, false));
+	KUNIT_EXPECT_EQ(test, running->result, -ENODEV);
+
+	/* Remove tries until this is 0. */
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_abort_active(hw, -ENODEV,
+						     RK_MPP_END_REMOVE), 0);
+}
+
+static atomic_t rk_mpp_kunit_kicks;
+
+static void rk_mpp_kunit_count_kick(struct work_struct *work)
+{
+	atomic_inc(&rk_mpp_kunit_kicks);
+}
+
+/* The worker for a fault comes when the job is gone, or when it is too late. */
+static void rk_mpp_hw_fault_without_job_kunit(struct kunit *test)
+{
+	const struct rk_mpp_end fault = {
+		.reason = RK_MPP_END_IOMMU_FAULT,
+		.result = -EIO,
+	};
+	const struct iommu_domain_ops domain_ops = {};
+	struct iommu_domain domain = { .ops = &domain_ops };
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_core(test, srv, "mpp-fault");
+	atomic_t *refreshes = &srv->counters.iommu_refresh_count;
+	struct rk_mpp_job *job;
+	u64 generation;
+
+	atomic_set(&rk_mpp_kunit_kicks, 0);
+	INIT_WORK(&srv->sched_work, rk_mpp_kunit_count_kick);
+	/*
+	 * After a reset, this provider programs the device, which fails for the
+	 * one we have here.  Without a reset it must not do so.
+	 */
+	hw->iommu.provider = RK_MPP_IOMMU_ROCKCHIP;
+	hw->iommu.domain = &domain;
+
+	job = rk_mpp_kunit_start_on(test, hw);
+	KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
+	mutex_lock(&hw->run_lock);
+	rk_mpp_hw_power_off(hw);
+	rk_mpp_hw_forget_job(hw);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->slot->timeout_work));
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, job, &generation),
+			-EBUSY);
+	mutex_unlock(&hw->run_lock);
+
+	/* The core was not reset.  It takes jobs again, and somebody says so. */
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &fault), -ENOENT);
+	flush_work(&srv->sched_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rk_mpp_kunit_kicks), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 1);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_usable(hw));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+
+	/* Nobody refreshes the translations of a core that is at work. */
+	job = rk_mpp_kunit_start_on(test, hw);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &fault), -EALREADY);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
+	KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
+	rk_mpp_kunit_stop_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &fault), -EIO);
+	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 1);
+	rk_mpp_kunit_stop_ret = 0;
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &fault), 0);
+	KUNIT_EXPECT_EQ(test, job->result, -EIO);
+	hw->iommu.domain = NULL;
+}
+
 struct rk_mpp_kunit_start_watch {
 	struct rk_mpp_hw *hw;
 	u32 reg;
@@ -642,6 +763,8 @@ static struct kunit_case rk_mpp_run_test_cases[] = {
 	KUNIT_CASE(rk_mpp_hw_end_at_the_pulse_kunit),
 	KUNIT_CASE(rk_mpp_hw_failed_core_isolated_kunit),
 	KUNIT_CASE(rk_mpp_hw_abort_defers_to_frame_kunit),
+	KUNIT_CASE(rk_mpp_hw_abort_job_kunit),
+	KUNIT_CASE(rk_mpp_hw_fault_without_job_kunit),
 	KUNIT_CASE(rk_mpp_hw_start_order_kunit),
 	{}
 };
