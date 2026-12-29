@@ -76,11 +76,74 @@ static int rk_mpp_dma_group_validate_device(struct device *dev, void *data)
 	return 0;
 }
 
-int rk_mpp_dma_group_register(struct rk_mpp_hw *hw)
+/* The group for @group, with the empty domain that can isolate it. */
+static struct rk_mpp_dma_group *
+rk_mpp_dma_group_create_locked(struct rk_mpp_hw *hw, struct iommu_group *group,
+			       struct iommu_domain *dma_domain)
 {
 	struct rk_mpp_service *srv = hw->srv;
-	struct iommu_domain *attached_domain;
 	struct rk_mpp_dma_group *dma_group;
+	struct iommu_domain *isolate_domain;
+	int ret;
+
+	ret = iommu_group_for_each_dev(group, NULL,
+				       rk_mpp_dma_group_validate_device);
+	if (ret)
+		return ERR_PTR(ret);
+
+	dma_group = kzalloc(sizeof(*dma_group), GFP_KERNEL);
+	if (!dma_group)
+		return ERR_PTR(-ENOMEM);
+	isolate_domain = iommu_paging_domain_alloc(hw->dev);
+	if (IS_ERR(isolate_domain)) {
+		kfree(dma_group);
+		return ERR_CAST(isolate_domain);
+	}
+
+	INIT_LIST_HEAD(&dma_group->members);
+	dma_group->group = iommu_group_get(hw->dev);
+	dma_group->dma_domain = dma_domain;
+	dma_group->isolate_domain = isolate_domain;
+	dma_group->id = ++srv->dma_group_seq;
+	list_add_tail(&dma_group->link, &srv->dma_groups);
+
+	return dma_group;
+}
+
+static void rk_mpp_dma_group_free(struct rk_mpp_dma_group *dma_group)
+{
+	iommu_domain_free(dma_group->isolate_domain);
+	iommu_group_put(dma_group->group);
+	kfree(dma_group);
+}
+
+static int rk_mpp_dma_group_join_locked(struct rk_mpp_hw *hw,
+					struct iommu_group *group)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(hw->dev);
+	struct rk_mpp_dma_group *dma_group;
+
+	if (!domain || (!iommu_is_dma_domain(domain) &&
+			domain->type != IOMMU_DOMAIN_IDENTITY))
+		return -EIO;
+
+	dma_group = rk_mpp_dma_group_find_locked(hw->srv, group);
+	if (!dma_group)
+		dma_group = rk_mpp_dma_group_create_locked(hw, group, domain);
+	if (IS_ERR(dma_group))
+		return PTR_ERR(dma_group);
+	if (dma_group->isolated || dma_group->dma_domain != domain)
+		return -EIO;
+
+	hw->iommu.group = dma_group;
+	list_add_tail(&hw->iommu.group_link, &dma_group->members);
+	dma_group->member_count++;
+
+	return 0;
+}
+
+int rk_mpp_dma_group_register(struct rk_mpp_hw *hw)
+{
 	struct iommu_group *group;
 	int ret;
 
@@ -89,97 +152,31 @@ int rk_mpp_dma_group_register(struct rk_mpp_hw *hw)
 	if (!group)
 		return 0;
 
-	attached_domain = iommu_get_domain_for_dev(hw->dev);
-	if (!attached_domain ||
-	    (!iommu_is_dma_domain(attached_domain) &&
-	     attached_domain->type != IOMMU_DOMAIN_IDENTITY)) {
-		ret = -EIO;
-		goto err_put_group;
-	}
-
-	mutex_lock(&srv->dma_group_lock);
-	dma_group = rk_mpp_dma_group_find_locked(srv, group);
-	if (dma_group) {
-		if (dma_group->isolated ||
-		    attached_domain != dma_group->dma_domain ||
-		    iommu_get_domain_for_dev(hw->dev) !=
-			    dma_group->dma_domain) {
-			ret = -EIO;
-			goto err_unlock;
-		}
-
-		hw->iommu.group = dma_group;
-		list_add_tail(&hw->iommu.group_link, &dma_group->members);
-		dma_group->member_count++;
-		mutex_unlock(&srv->dma_group_lock);
-		iommu_group_put(group);
-		return 0;
-	}
-
-	ret = iommu_group_for_each_dev(group, NULL,
-				       rk_mpp_dma_group_validate_device);
+	scoped_guard(mutex, &hw->srv->dma_group_lock)
+		ret = rk_mpp_dma_group_join_locked(hw, group);
+	iommu_group_put(group);
 	if (ret)
-		goto err_unlock;
-
-	dma_group = kzalloc(sizeof(*dma_group), GFP_KERNEL);
-	if (!dma_group) {
-		ret = -ENOMEM;
-		goto err_unlock;
-	}
-	dma_group->isolate_domain = iommu_paging_domain_alloc(hw->dev);
-	if (IS_ERR(dma_group->isolate_domain)) {
-		ret = PTR_ERR(dma_group->isolate_domain);
-		kfree(dma_group);
-		goto err_unlock;
-	}
-
-	INIT_LIST_HEAD(&dma_group->members);
-	dma_group->group = group;
-	dma_group->dma_domain = attached_domain;
-	dma_group->id = ++srv->dma_group_seq;
-	dma_group->member_count = 1;
-	hw->iommu.group = dma_group;
-	list_add_tail(&hw->iommu.group_link, &dma_group->members);
-	list_add_tail(&dma_group->link, &srv->dma_groups);
-	mutex_unlock(&srv->dma_group_lock);
+		return dev_err_probe(hw->dev, ret,
+				     "DMA group cannot provide terminal isolation\n");
 
 	return 0;
-
-err_unlock:
-	mutex_unlock(&srv->dma_group_lock);
-err_put_group:
-	iommu_group_put(group);
-	return dev_err_probe(hw->dev, ret,
-			     "DMA group cannot provide terminal isolation\n");
 }
 
 void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_dma_group *dma_group = hw->iommu.group;
-	struct rk_mpp_service *srv = hw->srv;
-	bool release = false;
 
 	if (!dma_group)
 		return;
 
-	mutex_lock(&srv->dma_group_lock);
-	if (!list_empty(&hw->iommu.group_link)) {
-		list_del_init(&hw->iommu.group_link);
-		dma_group->member_count--;
-	}
+	guard(mutex)(&hw->srv->dma_group_lock);
+	list_del_init(&hw->iommu.group_link);
 	hw->iommu.group = NULL;
-	if (!dma_group->member_count && !dma_group->isolated) {
-		list_del_init(&dma_group->link);
-		release = true;
-	}
-	mutex_unlock(&srv->dma_group_lock);
-
-	if (!release)
+	if (--dma_group->member_count || dma_group->isolated)
 		return;
 
-	iommu_domain_free(dma_group->isolate_domain);
-	iommu_group_put(dma_group->group);
-	kfree(dma_group);
+	list_del(&dma_group->link);
+	rk_mpp_dma_group_free(dma_group);
 }
 
 /*
@@ -192,27 +189,22 @@ void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw)
 static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
 {
 	struct rk_mpp_dma_group *dma_group = hw->iommu.group;
-	struct rk_mpp_service *srv = hw->srv;
 	struct rk_mpp_hw *member;
 	int ret;
 
 	if (!dma_group)
 		return -ENODEV;
 
-	mutex_lock(&srv->dma_group_lock);
-	if (dma_group->isolated) {
-		mutex_unlock(&srv->dma_group_lock);
+	guard(mutex)(&hw->srv->dma_group_lock);
+	if (dma_group->isolated)
 		return 0;
-	}
 
 	ret = iommu_group_for_each_dev(dma_group->group, NULL,
 				       rk_mpp_dma_group_validate_device);
 	if (ret)
-		goto err_unlock;
-	if (iommu_get_domain_for_dev(hw->dev) != dma_group->dma_domain) {
-		ret = -EBUSY;
-		goto err_unlock;
-	}
+		return ret;
+	if (iommu_get_domain_for_dev(hw->dev) != dma_group->dma_domain)
+		return -EBUSY;
 
 	/*
 	 * Bar admission on every bound client before changing the group-wide
@@ -225,39 +217,27 @@ static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
 	ret = iommu_attach_group(dma_group->isolate_domain,
 				 dma_group->group);
 	if (ret)
-		goto err_unlock;
-	if (iommu_get_domain_for_dev(hw->dev) !=
-	    dma_group->isolate_domain) {
-		ret = -EIO;
-		goto err_unlock;
-	}
+		return ret;
+	if (iommu_get_domain_for_dev(hw->dev) != dma_group->isolate_domain)
+		return -EIO;
 
 	dma_group->isolated = true;
 	list_for_each_entry(member, &dma_group->members, iommu.group_link)
 		WRITE_ONCE(member->power.terminally_stopped, true);
-	mutex_unlock(&srv->dma_group_lock);
 
 	dev_crit(hw->dev,
 		 "DMA group permanently isolated after terminal recovery failure\n");
 	return 0;
-
-err_unlock:
-	mutex_unlock(&srv->dma_group_lock);
-	return ret;
 }
 
 void rk_mpp_dma_groups_destroy(struct rk_mpp_service *srv)
 {
 	struct rk_mpp_dma_group *dma_group;
 	struct rk_mpp_dma_group *tmp;
-	LIST_HEAD(orphaned);
 
-	mutex_lock(&srv->dma_group_lock);
-	list_splice_init(&srv->dma_groups, &orphaned);
-	mutex_unlock(&srv->dma_group_lock);
-
-	list_for_each_entry_safe(dma_group, tmp, &orphaned, link) {
-		list_del_init(&dma_group->link);
+	guard(mutex)(&srv->dma_group_lock);
+	list_for_each_entry_safe(dma_group, tmp, &srv->dma_groups, link) {
+		list_del(&dma_group->link);
 		WARN_ON_ONCE(dma_group->member_count);
 		if (dma_group->isolated) {
 			/*
@@ -267,11 +247,10 @@ void rk_mpp_dma_groups_destroy(struct rk_mpp_service *srv)
 			 * hardware stop.
 			 */
 			pr_crit("leaving terminally isolated DMA group wedged until reboot\n");
+			kfree(dma_group);
 		} else {
-			iommu_domain_free(dma_group->isolate_domain);
-			iommu_group_put(dma_group->group);
+			rk_mpp_dma_group_free(dma_group);
 		}
-		kfree(dma_group);
 	}
 }
 
