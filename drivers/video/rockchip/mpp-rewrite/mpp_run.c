@@ -146,14 +146,17 @@ struct rk_mpp_hw *rk_mpp_hw_get_active_ccu(struct rk_mpp_hw *hw)
  * Nobody waits for the answer: what cancels a job or takes a core away goes on to
  * end the job that runs.  Asking again after every long wait only saves work.
  *
- * Return: 0, or why the job must not start
+ * Return: 0, or why the job must not start: -ECANCELED; -EIO, the core has failed;
+ * -ENODEV, it is offline
  */
 int rk_mpp_job_may_start(const struct rk_mpp_hw *hw, const struct rk_mpp_job *job)
 {
 	if (READ_ONCE(job->canceled))
 		return -ECANCELED;
+	if (READ_ONCE(hw->admit.failed))
+		return -EIO;
 
-	return rk_mpp_hw_usable(hw) ? 0 : -ENODEV;
+	return READ_ONCE(hw->admit.online) ? 0 : -ENODEV;
 }
 
 /**
@@ -671,8 +674,8 @@ int rk_mpp_hw_end_job_nosync(struct rk_mpp_hw *hw, const struct rk_mpp_end *end)
  * to retire DMA the reset also ends in terminal isolation, which costs every
  * user that engine until reboot.  Such an abort therefore lets the frame retire
  * by itself first, on every core, so that only a frame which is already overdue
- * is ever reset.  A core that is already offline or quarantined has nothing left
- * to preserve.
+ * is ever reset.  A core that is already offline or has failed has nothing left to
+ * preserve.
  */
 VISIBLE_IF_KUNIT bool
 rk_mpp_hw_abort_defers_to_frame(const struct rk_mpp_hw *hw,

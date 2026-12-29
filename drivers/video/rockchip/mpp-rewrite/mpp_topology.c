@@ -12,7 +12,6 @@
 #include "mpp.h"
 #include "mpp_irq.h"
 #include "mpp_run.h"
-#include "mpp_sched.h"
 #include "mpp_topology.h"
 
 bool rk_mpp_hw_is_coordinator(const struct rk_mpp_hw *hw)
@@ -296,49 +295,43 @@ rk_mpp_validate_core_mask_locked(struct rk_mpp_service *srv,
 	return 0;
 }
 
+static void rk_mpp_hw_mark_failed_locked(struct rk_mpp_hw *hw)
+{
+	lockdep_assert_held(&hw->srv->hw_lock);
+	if (READ_ONCE(hw->admit.failed))
+		return;
+	WRITE_ONCE(hw->admit.failed, true);
+	rk_mpp_hw_disable_irq(hw);
+}
+
+/**
+ * rk_mpp_hw_fail - nothing may run on a core any more
+ * @hw: the core, or a coordinator: then the same goes for all of its cores
+ * @error: why, for the log
+ *
+ * The caller may hold a run_lock or dma_group_lock, so this only marks them.  The
+ * scheduler ends the jobs that wait for them.
+ */
 void rk_mpp_hw_fail(struct rk_mpp_hw *hw, int error)
 {
 	struct rk_mpp_service *srv = hw->srv;
-	struct rk_mpp_hw *dependent;
-	bool ccu_failure;
-	bool newly_failed = false;
+	struct rk_mpp_hw *core;
 
-	ccu_failure = rk_mpp_hw_is_coordinator(hw);
-	mutex_lock(&srv->hw_lock);
-	/*
-	 * Removal drops the object from hw_list before it attempts the final
-	 * stop. A failed stop still has to quarantine that exact object (and,
-	 * for a coordinator, every remaining dependent), so list membership
-	 * cannot gate the failed state.
-	 */
-	if (!READ_ONCE(hw->admit.failed)) {
-		WRITE_ONCE(hw->admit.failed, true);
-		rk_mpp_hw_quarantine_irq(hw);
-		newly_failed = true;
-
-		if (ccu_failure) {
-			list_for_each_entry(dependent, &srv->hw_list, admit.link) {
-				if (dependent->ccu_node != hw->dev->of_node ||
-				    READ_ONCE(dependent->admit.failed))
-					continue;
-
-				WRITE_ONCE(dependent->admit.failed, true);
-				rk_mpp_hw_quarantine_irq(dependent);
-			}
+	scoped_guard(mutex, &srv->hw_lock) {
+		if (READ_ONCE(hw->admit.failed))
+			return;
+		/* It need not be on the list: remove takes it off, then stops it. */
+		rk_mpp_hw_mark_failed_locked(hw);
+		list_for_each_entry(core, &srv->hw_list, admit.link) {
+			if (rk_mpp_hw_is_coordinator(hw) &&
+			    core->ccu_node == hw->dev->of_node)
+				rk_mpp_hw_mark_failed_locked(core);
 		}
 		rk_mpp_refresh_hw_support_locked(srv);
 	}
-	mutex_unlock(&srv->hw_lock);
-
-	if (!newly_failed)
-		return;
 
 	atomic_inc(&srv->counters.recovery_failure_count);
 	dev_err(hw->dev, "%s core %d quarantined after recovery failure: %d\n",
 		hw->match->name, hw->core_id, error);
-	if (ccu_failure)
-		rk_mpp_hw_abort_ccu_queued(hw, -EIO,
-					   RK_MPP_END_CCU_DEPENDENT_ABORT);
-	else
-		rk_mpp_hw_abort_queued(hw, -EIO, RK_MPP_END_START_FAILURE);
+	schedule_work(&srv->sched_work);
 }

@@ -6,32 +6,67 @@
 #include "mpp_rkvenc2.h"
 #include "mpp_run.h"
 #include "mpp_sched.h"
+#include "mpp_topology.h"
 
-static void rk_mpp_scheduler_skips_recovery_failed_kunit(struct kunit *test)
+/* Whoever waits for a core that has failed is told so.  Nobody else is. */
+static void rk_mpp_scheduler_failed_core_kunit(struct kunit *test)
 {
-	struct rk_mpp_service *srv;
-	struct rk_mpp_session *session;
-	struct rk_mpp_hw *hw;
-	struct rk_mpp_job *job;
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *offline = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_hw *failed = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_hw *busy = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_session *sessions[3];
+	struct rk_mpp_job *failed_jobs[3];
+	struct rk_mpp_job *other_jobs[2];
+	struct rk_mpp_job *running;
+	u32 i;
 
-	srv = rk_mpp_kunit_alloc_service(test);
-	session = rk_mpp_kunit_alloc_session(test, srv);
-	hw = rk_mpp_kunit_alloc_hw(test, false);
-	job = rk_mpp_kunit_alloc_job(test, session, hw);
+	for (i = 0; i < ARRAY_SIZE(sessions); i++)
+		sessions[i] = rk_mpp_kunit_alloc_session(test, srv);
+	busy->admit.online = true;
+	running = rk_mpp_kunit_alloc_job(test, sessions[0], busy);
+	rk_mpp_kunit_run_job(test, busy, running);
+	failed->srv = srv;
+	failed->match = &rk_mpp_rkvenc2_core;
+	failed->admit.online = true;
+	list_add_tail(&failed->admit.link, &srv->hw_list);
 
-	hw->admit.online = true;
-	hw->admit.failed = true;
-	list_add_tail(&job->sched_link, &srv->queued_jobs);
-	atomic_set(&hw->admit.queued, 1);
-	atomic_set(&srv->counters.queued_job_count, 1);
+	other_jobs[0] = rk_mpp_kunit_queue_job(test, sessions[0], busy);
+	other_jobs[1] = rk_mpp_kunit_queue_job(test, sessions[1], offline);
+	for (i = 0; i < ARRAY_SIZE(failed_jobs); i++)
+		failed_jobs[i] = rk_mpp_kunit_queue_job(test, sessions[i], failed);
 
+	/* It is the scheduler that tells them, and it needs run_lock for that. */
+	scoped_guard(mutex, &failed->run_lock) {
+		scoped_guard(mutex, &srv->dma_group_lock)
+			rk_mpp_hw_fail(failed, -EIO);
+		for (i = 0; i < ARRAY_SIZE(failed_jobs); i++)
+			KUNIT_EXPECT_EQ(test, READ_ONCE(failed_jobs[i]->state),
+					(enum rk_mpp_job_state)RK_MPP_JOB_ACTIVE);
+	}
+	flush_work(&srv->sched_work);
+
+	for (i = 0; i < ARRAY_SIZE(failed_jobs); i++) {
+		KUNIT_EXPECT_EQ(test, failed_jobs[i]->state,
+				(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
+		KUNIT_EXPECT_EQ(test, failed_jobs[i]->result, -EIO);
+		KUNIT_EXPECT_EQ(test, refcount_read(&failed_jobs[i]->refs), 1);
+	}
+	KUNIT_EXPECT_EQ(test, atomic_read(&failed->admit.queued), 0);
+	KUNIT_EXPECT_EQ(test, refcount_read(&failed->admit.refs), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.started_job_count), 0);
+
+	/* A core that sleeps has not failed, and a busy one gets idle again. */
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 2);
+	for (i = 0; i < ARRAY_SIZE(other_jobs); i++) {
+		KUNIT_EXPECT_EQ(test, other_jobs[i]->result, -EINPROGRESS);
+		KUNIT_EXPECT_FALSE(test, list_empty(&other_jobs[i]->sched_link));
+	}
+	offline->admit.online = true;
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), other_jobs[1]);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), NULL);
-	KUNIT_EXPECT_FALSE(test, list_empty(&srv->queued_jobs));
-
-	hw->admit.failed = false;
-	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), job);
-	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
-	KUNIT_EXPECT_EQ(test, atomic_read(&hw->admit.queued), 0);
+	rk_mpp_kunit_drop_job(test, busy, running);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), other_jobs[0]);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);
 }
 
@@ -201,7 +236,7 @@ static void rk_mpp_job_queue_current_kunit(struct kunit *test)
 }
 
 static struct kunit_case rk_mpp_sched_test_cases[] = {
-	KUNIT_CASE(rk_mpp_scheduler_skips_recovery_failed_kunit),
+	KUNIT_CASE(rk_mpp_scheduler_failed_core_kunit),
 	KUNIT_CASE(rk_mpp_scheduler_session_start_order_kunit),
 	KUNIT_CASE(rk_mpp_explicit_iova_affinity_kunit),
 	KUNIT_CASE(rk_mpp_job_queue_current_kunit),

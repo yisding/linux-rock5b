@@ -131,6 +131,25 @@ rk_mpp_kunit_alloc_job(struct kunit *test, struct rk_mpp_session *session,
 	return job;
 }
 
+struct rk_mpp_job *
+rk_mpp_kunit_queue_job(struct kunit *test, struct rk_mpp_session *session,
+		       struct rk_mpp_hw *hw)
+{
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, session, hw);
+	struct rk_mpp_service *srv = session->srv;
+
+	job->state = RK_MPP_JOB_ACTIVE;
+	job->result = -EINPROGRESS;
+	rk_mpp_hw_get(hw);
+	rk_mpp_job_get(job);
+	guard(mutex)(&srv->sched_lock);
+	list_add_tail(&job->sched_link, &srv->queued_jobs);
+	atomic_inc(&hw->admit.queued);
+	atomic_inc(&srv->counters.queued_job_count);
+
+	return job;
+}
+
 u64 rk_mpp_kunit_run_job(struct kunit *test, struct rk_mpp_hw *hw,
 			 struct rk_mpp_job *job)
 {

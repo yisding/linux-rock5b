@@ -247,14 +247,7 @@ static void rk_mpp_hw_end_members_kunit(struct kunit *test)
 		jobs[i] = rk_mpp_kunit_alloc_job(test, session, hws[i]);
 		rk_mpp_kunit_run_job(test, hws[i], jobs[i]);
 	}
-	queued = rk_mpp_kunit_alloc_job(test, session, hws[0]);
-	rk_mpp_hw_get(hws[0]);
-	rk_mpp_job_get(queued);
-	scoped_guard(mutex, &srv->sched_lock) {
-		list_add_tail(&queued->sched_link, &srv->queued_jobs);
-		atomic_inc(&hws[0]->admit.queued);
-		atomic_inc(&srv->counters.queued_job_count);
-	}
+	queued = rk_mpp_kunit_queue_job(test, session, hws[0]);
 
 	/* The jobs of cores that do not stop stay where they are. */
 	rk_mpp_kunit_stop_ret = -EIO;

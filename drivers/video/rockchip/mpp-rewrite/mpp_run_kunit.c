@@ -477,30 +477,11 @@ static const struct rk_mpp_backend_ops rk_mpp_kunit_start_ops = {
 	.release = rk_mpp_kunit_release,
 };
 
-/* Give the scheduler a new job for @hw.  The caller holds one reference. */
-static struct rk_mpp_job *
-rk_mpp_kunit_schedule_on(struct kunit *test, struct rk_mpp_hw *hw)
-{
-	struct rk_mpp_service *srv = hw->srv;
-	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test,
-				rk_mpp_kunit_alloc_session(test, srv), hw);
-
-	rk_mpp_hw_get(hw);
-	rk_mpp_job_get(job);
-	scoped_guard(mutex, &srv->sched_lock) {
-		list_add_tail(&job->sched_link, &srv->queued_jobs);
-		atomic_inc(&hw->admit.queued);
-	}
-	schedule_work(&srv->sched_work);
-	flush_work(&srv->sched_work);
-
-	return job;
-}
-
 /* Wherever a start fails, everything is given back once, but nothing of others. */
 static void rk_mpp_hw_start_undo_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
 	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_core(test, srv, "mpp-undo");
 	const struct rk_mpp_end remove = {
 		.reason = RK_MPP_END_REMOVE, .result = -ENODEV,
@@ -517,7 +498,9 @@ static void rk_mpp_hw_start_undo_kunit(struct kunit *test)
 		rk_mpp_kunit_bad_start = &rk_mpp_kunit_bad_starts[i];
 		kunit_info(test, "%s\n", rk_mpp_kunit_bad_start->name);
 		rk_mpp_kunit_stop_ret = rk_mpp_kunit_bad_start->stop_ret;
-		job = rk_mpp_kunit_schedule_on(test, hw);
+		job = rk_mpp_kunit_queue_job(test, session, hw);
+		schedule_work(&srv->sched_work);
+		flush_work(&srv->sched_work);
 		if (rk_mpp_kunit_stop_ret) {
 			/* As if it had started, on a core that is out of use. */
 			KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, job));
@@ -715,8 +698,7 @@ static void rk_mpp_hw_failed_core_isolated_kunit(struct kunit *test)
 
 	next = rk_mpp_kunit_alloc_job(test, job->session, hw);
 	mutex_lock(&hw->run_lock);
-	KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, next),
-			-ENODEV);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_install_job(hw, next), -EIO);
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_power_on(hw), -EIO);
 	mutex_unlock(&hw->run_lock);
 	hw->iommu.group = NULL;
@@ -772,7 +754,7 @@ static void rk_mpp_hw_abort_defers_to_frame_kunit(struct kunit *test)
 			   rk_mpp_hw_abort_defers_to_frame(hw,
 							   RK_MPP_END_SHUTDOWN));
 
-	/* A quarantined or offline core has no engine left to preserve. */
+	/* A core that has failed or is offline has no engine left to preserve. */
 	hw->admit.failed = true;
 	KUNIT_EXPECT_FALSE(test,
 			   rk_mpp_hw_abort_defers_to_frame(hw,

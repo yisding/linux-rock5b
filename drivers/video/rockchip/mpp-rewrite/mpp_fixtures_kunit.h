@@ -60,6 +60,10 @@ rk_mpp_kunit_alloc_session(struct kunit *test, struct rk_mpp_service *srv);
 struct rk_mpp_job *
 rk_mpp_kunit_alloc_job(struct kunit *test, struct rk_mpp_session *session,
 		       struct rk_mpp_hw *hw);
+/* A job of @session that waits for @hw.  The caller has one reference to it. */
+struct rk_mpp_job *
+rk_mpp_kunit_queue_job(struct kunit *test, struct rk_mpp_session *session,
+		       struct rk_mpp_hw *hw);
 /*
  * Put @job on @hw as a start does, and take it off again.  Neither touches a
  * register.  Return: the generation the job got.

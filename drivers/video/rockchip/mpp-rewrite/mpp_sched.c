@@ -231,6 +231,8 @@ rk_mpp_scheduler_take_job(struct rk_mpp_service *srv)
 	scan_stamp = ++srv->sched_scan_stamp;
 	list_for_each_entry(job, &srv->queued_jobs, sched_link) {
 		struct rk_mpp_session *session = job->session;
+		struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
+		bool failed = READ_ONCE(hw->admit.failed);
 
 		/*
 		 * Never start a job while an earlier job of the same session
@@ -240,13 +242,15 @@ rk_mpp_scheduler_take_job(struct rk_mpp_service *srv)
 		 * not produced.  It can only do so once the earlier frame has
 		 * started.  The queue is FIFO per session, so passing over one
 		 * job holds back every job behind it.
+		 *
+		 * On a core that has failed nothing starts.  Its jobs are handed
+		 * out all the same, and at once, to be told so.
 		 */
-		if (session->sched_defer_stamp == scan_stamp)
+		if (!failed && session->sched_defer_stamp == scan_stamp)
 			continue;
 
 		if (!READ_ONCE(job->canceled) &&
-		    rk_mpp_hw_usable(rk_mpp_job_hw(job)) &&
-		    rk_mpp_hw_is_idle(rk_mpp_job_hw(job))) {
+		    (failed || (rk_mpp_hw_usable(hw) && rk_mpp_hw_is_idle(hw)))) {
 			rk_mpp_job_unqueue_locked(job);
 			mutex_unlock(&srv->sched_lock);
 			return job;

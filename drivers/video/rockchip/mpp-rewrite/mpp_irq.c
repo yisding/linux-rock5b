@@ -11,7 +11,8 @@
 #include "mpp_power.h"
 #include "mpp_run.h"
 
-void rk_mpp_hw_quarantine_irq(struct rk_mpp_hw *hw)
+/* For a core that has failed.  Remove enables the line again, to free it. */
+void rk_mpp_hw_disable_irq(struct rk_mpp_hw *hw)
 {
 	if (!hw->irq.registered)
 		return;
@@ -112,7 +113,7 @@ irqreturn_t rk_mpp_hw_irq(int irq, void *data)
 {
 	struct rk_mpp_hw *hw = data;
 
-	/* Teardown may briefly balance a quarantined IRQ before freeing it. */
+	/* Remove enables the line of a failed core before it frees it. */
 	if (unlikely(READ_ONCE(hw->admit.failed)))
 		return IRQ_HANDLED;
 	if (!hw->ops->irq)

@@ -1665,13 +1665,6 @@ static void rk_mpp_hard_ccu_leave_kunit(struct kunit *test)
 	struct rk_mpp_job *queued;
 	u32 resets;
 
-	queued = rk_mpp_kunit_alloc_job(test, chain->session, cores[1]);
-	queued->result = -EINPROGRESS;
-	scoped_guard(mutex, &srv->sched_lock) {
-		list_add_tail(&queued->sched_link, &srv->queued_jobs);
-		atomic_inc(&cores[1]->admit.queued);
-	}
-
 	/* Ending the peers of a job leaves that job on its core. */
 	KUNIT_ASSERT_EQ(test, rk_mpp_kunit_force_stop(ccu), 0);
 	scoped_guard(mutex, &ccu->hard->chain_lock)
@@ -1685,6 +1678,7 @@ static void rk_mpp_hard_ccu_leave_kunit(struct kunit *test)
 	scoped_guard(mutex, &srv->hw_lock)
 		list_del_init(&cores[1]->admit.link);
 	cores[1]->admit.online = false;
+	queued = rk_mpp_kunit_queue_job(test, chain->session, cores[1]);
 	KUNIT_EXPECT_EQ(test, cores[1]->group_ops->leave(cores[1], &remove), 0);
 	KUNIT_EXPECT_EQ(test, chain->jobs[0]->result, -ENODEV);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(cores[0]));
@@ -1702,7 +1696,6 @@ static void rk_mpp_hard_ccu_leave_kunit(struct kunit *test)
 
 	guard(mutex)(&srv->sched_lock);
 	list_del_init(&queued->sched_link);
-	atomic_dec(&cores[1]->admit.queued);
 }
 
 /* A coordinator that was probed for soft CCU has no chain that a core can use. */

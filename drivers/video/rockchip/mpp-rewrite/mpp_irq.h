@@ -46,7 +46,7 @@ struct rk_mpp_hw_irq {
 	bool aux_active;
 };
 
-void rk_mpp_hw_quarantine_irq(struct rk_mpp_hw *hw);
+void rk_mpp_hw_disable_irq(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_pause_irq(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_pause_irq_nosync(struct rk_mpp_hw *hw);
 void rk_mpp_hw_resume_irq(struct rk_mpp_hw *hw, bool paused);
