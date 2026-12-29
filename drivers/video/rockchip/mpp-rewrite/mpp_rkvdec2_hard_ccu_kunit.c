@@ -342,6 +342,8 @@ static void rk_mpp_core_hold_kunit(struct kunit *test)
 				    cores[i]);
 		KUNIT_EXPECT_EQ(test, cores[i]->io.count, 1U);
 		KUNIT_EXPECT_EQ(test, refcount_read(&cores[i]->admit.refs), 2U);
+		KUNIT_ASSERT_EQ(test, rk_mpp_hw_open_window(cores[i], 0), 0);
+		cores[i]->io.irq_status = 0x1;
 	}
 
 	/* The job that stays in the chain takes over the very same references. */
@@ -377,8 +379,13 @@ static void rk_mpp_core_hold_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, jobs[0]->rkvdec2.hold.count, 0U);
 	KUNIT_EXPECT_EQ(test, jobs[1]->rkvdec2.hold.count, 2U);
 	KUNIT_EXPECT_EQ(test, cores[0]->io.count, 1U);
+	KUNIT_EXPECT_TRUE(test, cores[0]->io.window_open);
+	KUNIT_EXPECT_EQ(test, cores[0]->io.irq_status, 1U);
 
-	/* The last one lets everything go, and only once. */
+	/*
+	 * The last one lets everything go, and only once.  No interrupt handler
+	 * may touch a register when the clocks are off.
+	 */
 	for (i = 0; i < 2; i++)
 		rk_mpp_rkvdec2_hard_ccu_release(jobs[1]);
 	KUNIT_EXPECT_PTR_EQ(test, jobs[1]->rkvdec2.ccu, NULL);
@@ -386,6 +393,8 @@ static void rk_mpp_core_hold_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&ccu->hard->jobs));
 	for (i = 0; i < ARRAY_SIZE(hws); i++) {
 		KUNIT_EXPECT_EQ(test, hws[i]->io.count, 0U);
+		KUNIT_EXPECT_FALSE(test, hws[i]->io.window_open);
+		KUNIT_EXPECT_EQ(test, hws[i]->io.irq_status, 0U);
 		KUNIT_EXPECT_EQ(test, refcount_read(&hws[i]->admit.refs), 1U);
 		list_del_init(&hws[i]->admit.link);
 	}
@@ -1142,6 +1151,11 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 1);
 	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh(hw, false), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 2);
+	/* A core that was cut off from memory must not get its MMU back. */
+	hw->power.terminally_stopped = true;
+	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh(hw, true), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.iommu_refresh_count), 2);
+	hw->power.terminally_stopped = false;
 	mutex_unlock(&hw->run_lock);
 	hw->iommu.provider = RK_MPP_IOMMU_NONE;
 
