@@ -95,7 +95,7 @@ rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 	init_completion(&terminal_hw->admit.released);
 
 	uninstalled_job = rk_mpp_kunit_alloc_job(test, &session, NULL);
-	uninstalled = uninstalled_job->current_activation;
+	uninstalled = uninstalled_job->activation;
 	uninstalled->selected_hw = uninstalled_hw;
 	released = rk_mpp_activation_release_selected_hw(uninstalled);
 	KUNIT_ASSERT_TRUE(test, released);
@@ -108,7 +108,7 @@ rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, released);
 
 	terminal_job = rk_mpp_kunit_alloc_job(test, &session, NULL);
-	terminal = terminal_job->current_activation;
+	terminal = terminal_job->activation;
 	terminal->selected_hw = terminal_hw;
 	terminal->generation = 3;
 	terminal->slot_state = RK_MPP_ACTIVATION_SLOTTED;
@@ -153,9 +153,9 @@ static void rk_mpp_job_hw_pin_kunit(struct kunit *test)
 	KUNIT_ASSERT_PTR_EQ(test, pinned, hw);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 2);
 
-	released = rk_mpp_activation_release_selected_hw(job->current_activation);
+	released = rk_mpp_job_drop_hw(job);
 	KUNIT_ASSERT_TRUE(test, released);
-	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 1);
 	KUNIT_EXPECT_FALSE(test, completion_done(&hw->admit.released));
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_get_hw(job), NULL);

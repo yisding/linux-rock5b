@@ -225,8 +225,8 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 			(snapshot_ns - job->queued_ns) / NSEC_PER_MSEC : 0;
 
 		seq_printf(s, "%s %d %u %u %u %u %u %#x %u %llu\n",
-			   dev_name(job->current_activation->selected_hw->dev),
-			   job->current_activation->selected_hw->core_id,
+			   dev_name(rk_mpp_job_hw(job)->dev),
+			   rk_mpp_job_hw(job)->core_id,
 			   job->session->id, job->id,
 			   job->client_type, job->req_cnt,
 			   job->reg_image.reg_words, job->flags,

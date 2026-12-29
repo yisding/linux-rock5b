@@ -149,7 +149,7 @@ int rk_mpp_job_validate_write_regs(
 	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
 	u32 start_offset)
 {
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	u32 i;
 
 	for (i = 0; i < job->req_cnt; i++) {
@@ -196,7 +196,7 @@ static int rk_mpp_job_write_owned_word(struct rk_mpp_job *job, u32 index,
 	const struct rk_mpp_owned_write *owned = ctx;
 	struct rk_mpp_activation_resources *resources =
 		rk_mpp_job_resources(job);
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	const struct rk_mpp_request req = {
 		.offset = index * sizeof(u32),
 		.size = sizeof(u32),
@@ -297,7 +297,7 @@ int rk_mpp_job_write_regs(
 	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
 	u32 start_offset, u32 *start_value)
 {
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_owned_write owned = { .start_offset = start_offset };
 	u32 i;
 
@@ -362,7 +362,7 @@ int rk_mpp_job_write_regs(
 int rk_mpp_job_read_regs(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	u32 i;
 	int ret;
 

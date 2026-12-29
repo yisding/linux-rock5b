@@ -65,11 +65,11 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	session_a->client_type = RK_MPP_DEVICE_RKVDEC;
 	session_b->client_type = RK_MPP_DEVICE_RKVDEC;
 	busy_hw->admit.online = true;
-	active->current_activation->generation = 1;
-	active->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
+	active->activation->generation = 1;
+	active->activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&busy_hw->slot->active,
-						    active->current_activation));
+						    active->activation));
 	idle_hw->admit.online = true;
 
 	job1->client_type = RK_MPP_DEVICE_RKVDEC;
@@ -97,11 +97,11 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	 */
 	spin_lock_irqsave(&busy_hw->slot->lock, flags);
 	claimed = rk_mpp_hw_claim_active_locked(busy_hw,
-						active->current_activation, 0,
+						active->activation, 0,
 						RK_MPP_END_START_FAILURE,
 						&active_claim);
 	spin_unlock_irqrestore(&busy_hw->slot->lock, flags);
-	KUNIT_ASSERT_PTR_EQ(test, claimed, active->current_activation);
+	KUNIT_ASSERT_PTR_EQ(test, claimed, active->activation);
 	mutex_lock(&busy_hw->run_lock);
 	finished =
 		rk_mpp_kunit_finish_observed(busy_hw, NULL,
@@ -112,11 +112,11 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&active_claim));
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), job1);
-	job1->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-	job1->current_activation->generation = 2;
+	job1->activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
+	job1->activation->generation = 2;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&busy_hw->slot->active,
-						    job1->current_activation));
+						    job1->activation));
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_scheduler_take_job(srv), job2);
 	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);
@@ -160,18 +160,18 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	list_add_tail(&original->admit.link, &srv->hw_list);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), -ENODEV);
-	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), NULL);
 
 	session->explicit_map_dev = get_device(map_dev);
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), 0);
-	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, original);
-	released = rk_mpp_activation_release_selected_hw(job->current_activation);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), original);
+	released = rk_mpp_job_drop_hw(job);
 	KUNIT_ASSERT_TRUE(test, released);
-	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), NULL);
 
 	original->admit.online = false;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), -ENODEV);
-	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), NULL);
 
 	rebound->dev = map_dev;
 	rk_mpp_kunit_set_match(rebound, &rk_mpp_rkvenc2_core);
@@ -180,10 +180,10 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	list_add_tail(&rebound->admit.link, &srv->hw_list);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), 0);
-	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, rebound);
-	released = rk_mpp_activation_release_selected_hw(job->current_activation);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), rebound);
+	released = rk_mpp_job_drop_hw(job);
 	KUNIT_ASSERT_TRUE(test, released);
-	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), NULL);
 
 	put_device(session->explicit_map_dev);
 }

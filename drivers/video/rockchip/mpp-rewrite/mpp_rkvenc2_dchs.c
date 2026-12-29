@@ -67,8 +67,8 @@ struct mutex *rk_mpp_rkvenc2_dchs_lifecycle_lock(struct rk_mpp_job *job)
 {
 	struct rk_mpp_service *srv;
 
-	if (job->client_type != RK_MPP_DEVICE_RKVENC || !job->current_activation->selected_hw ||
-	    !job->current_activation->selected_hw->ccu_node)
+	if (job->client_type != RK_MPP_DEVICE_RKVENC || !rk_mpp_job_hw(job) ||
+	    !rk_mpp_job_hw(job)->ccu_node)
 		return NULL;
 
 	srv = job->session->srv;
@@ -87,7 +87,7 @@ int rk_mpp_rkvenc2_dchs_patch(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_service *srv = job->session->srv;
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_rkvenc_dchs_entry *entry;
 	unsigned long flags;
 	u32 id_valid = GENMASK(RK_MPP_RKVENC_MAX_DCHS_ID - 1, 0);

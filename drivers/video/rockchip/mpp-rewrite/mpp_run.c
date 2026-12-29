@@ -169,12 +169,12 @@ rk_mpp_activation_observation_matches(const struct rk_mpp_activation *activation
 
 void rk_mpp_activation_init(struct rk_mpp_job *job)
 {
-	struct rk_mpp_activation *activation = &job->activation_storage;
+	struct rk_mpp_activation *activation = &job->first_activation;
 
 	INIT_LIST_HEAD(&job->activations);
 	rk_mpp_activation_storage_init(activation, job);
 	list_add_tail(&activation->job_link, &job->activations);
-	WRITE_ONCE(job->current_activation, activation);
+	WRITE_ONCE(job->activation, activation);
 }
 
 static bool
@@ -300,7 +300,7 @@ rk_mpp_activation_install_locked(struct rk_mpp_hw *hw,
 VISIBLE_IF_KUNIT u64 rk_mpp_hw_install_active_locked(struct rk_mpp_hw *hw,
 						     struct rk_mpp_job *job)
 {
-	struct rk_mpp_activation *activation = job->current_activation;
+	struct rk_mpp_activation *activation = job->activation;
 	u64 generation;
 
 	lockdep_assert_held(&hw->slot->lock);
@@ -343,7 +343,7 @@ rk_mpp_hw_claim_active_locked(struct rk_mpp_hw *hw,
 
 	activation = hw->slot->active.activation;
 	if (!activation || !activation->job ||
-	    activation->job->current_activation != activation ||
+	    activation->job->activation != activation ||
 	    hw->slot->active.generation != activation->generation ||
 	    (match && activation != match) ||
 	    (generation && hw->slot->active.generation != generation) ||
@@ -375,7 +375,7 @@ VISIBLE_IF_KUNIT bool rk_mpp_hw_restore_active_locked(struct rk_mpp_hw *hw,
 	activation = token->ref.activation;
 	if (WARN_ON_ONCE(activation &&
 			 (!activation->job ||
-			  activation->job->current_activation != activation ||
+			  activation->job->activation != activation ||
 			  list_empty(&activation->job_link))))
 		return false;
 
@@ -556,7 +556,7 @@ struct rk_mpp_hw *rk_mpp_job_get_hw(struct rk_mpp_job *job)
 	struct rk_mpp_hw *hw;
 
 	mutex_lock(&session->lock);
-	hw = job->current_activation->selected_hw;
+	hw = rk_mpp_job_hw(job);
 	rk_mpp_hw_get(hw);
 	mutex_unlock(&session->lock);
 
@@ -576,7 +576,7 @@ rk_mpp_activation_selected_hw_releasable_locked(struct rk_mpp_activation *activa
 	lockdep_assert_held(&job->session->lock);
 	if (list_empty(&activation->job_link))
 		return false;
-	selected_activation = READ_ONCE(job->current_activation);
+	selected_activation = READ_ONCE(job->activation);
 	selected = activation->selected_hw;
 	if (expected_hw && selected != expected_hw)
 		return false;
@@ -643,6 +643,15 @@ rk_mpp_activation_release_selected_hw(struct rk_mpp_activation *activation)
 		rk_mpp_hw_put(hw);
 
 	return released;
+}
+
+/*
+ * Give back the core that @job was given to.  Return: false, and nothing
+ * happens, while the core may still be working on the job.
+ */
+bool rk_mpp_job_drop_hw(struct rk_mpp_job *job)
+{
+	return rk_mpp_activation_release_selected_hw(READ_ONCE(job->activation));
 }
 
 /* Stop the core running @job, the way this kind of core needs it. */
@@ -764,7 +773,7 @@ rk_mpp_activation_finish_terminal_locked(struct rk_mpp_hw *hw,
 		return false;
 	activation = token->ref.activation;
 	job = activation->job;
-	if (!job || activation != READ_ONCE(job->current_activation) ||
+	if (!job || activation != READ_ONCE(job->activation) ||
 	    activation->selected_hw != hw || list_empty(&activation->job_link) ||
 	    activation->generation != token->ref.generation ||
 	    activation->transition_reason != token->reason ||
@@ -845,7 +854,7 @@ rk_mpp_activation_finish_observed_terminal_locked(struct rk_mpp_hw *hw,
 		return false;
 	activation = token->ref.activation;
 	job = activation->job;
-	if (!job || activation != READ_ONCE(job->current_activation) ||
+	if (!job || activation != READ_ONCE(job->activation) ||
 	    activation->selected_hw != hw || list_empty(&activation->job_link) ||
 	    activation->generation != token->ref.generation ||
 	    activation->transition_reason != token->reason ||
@@ -1097,7 +1106,7 @@ bool rk_mpp_hw_clear_active_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	if (!token)
 		return false;
 	spin_lock_irqsave(&hw->slot->lock, flags);
-	activation = rk_mpp_hw_claim_active_locked(hw, job->current_activation, 0,
+	activation = rk_mpp_hw_claim_active_locked(hw, job->activation, 0,
 						   reason, token);
 	if (activation) {
 		rk_mpp_hw_clear_irq_record_locked(hw);
@@ -1195,7 +1204,7 @@ bool rk_mpp_hw_take_active_if(struct rk_mpp_hw *hw,
 	bool taken = false;
 
 	spin_lock_irqsave(&hw->slot->lock, flags);
-	if (rk_mpp_hw_claim_active_locked(hw, match->current_activation, 0,
+	if (rk_mpp_hw_claim_active_locked(hw, match->activation, 0,
 					  RK_MPP_END_CCU_DONE, token)) {
 		if (irq_status)
 			*irq_status = hw->io.irq_status;
@@ -1333,7 +1342,7 @@ rk_mpp_hw_active_job_is(struct rk_mpp_hw *hw, const struct rk_mpp_job *match)
 	bool active;
 
 	spin_lock_irqsave(&hw->slot->lock, flags);
-	active = rk_mpp_hw_active_activation_locked(hw) == match->current_activation;
+	active = rk_mpp_hw_active_activation_locked(hw) == match->activation;
 	spin_unlock_irqrestore(&hw->slot->lock, flags);
 
 	return active;
@@ -1348,7 +1357,7 @@ rk_mpp_hw_job_is_quarantined(struct rk_mpp_hw *hw,
 	bool quarantined;
 
 	spin_lock_irqsave(&hw->slot->lock, flags);
-	activation = READ_ONCE(job->current_activation);
+	activation = READ_ONCE(job->activation);
 	quarantined = activation && activation->selected_hw == hw &&
 		activation->slot_state == RK_MPP_ACTIVATION_QUARANTINED;
 	spin_unlock_irqrestore(&hw->slot->lock, flags);

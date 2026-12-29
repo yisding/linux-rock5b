@@ -23,7 +23,7 @@ rk_mpp_activation_selectable_locked(struct rk_mpp_job *job,
 	lockdep_assert_held(&job->session->lock);
 
 	return job->state == RK_MPP_JOB_STAGED && activation &&
-	       activation == READ_ONCE(job->current_activation) &&
+	       activation == READ_ONCE(job->activation) &&
 	       activation->job == job && !list_empty(&activation->job_link) &&
 	       activation->slot_state == RK_MPP_ACTIVATION_UNINSTALLED &&
 	       activation->transition_reason == RK_MPP_END_NONE &&
@@ -44,7 +44,7 @@ int rk_mpp_job_select_hw(struct rk_mpp_job *job)
 	int ret = 0;
 
 	mutex_lock(&session->lock);
-	activation = READ_ONCE(job->current_activation);
+	activation = READ_ONCE(job->activation);
 	if (!rk_mpp_activation_selectable_locked(job, activation))
 		ret = -EINVAL;
 	else if (activation->selected_hw)
@@ -110,7 +110,7 @@ VISIBLE_IF_KUNIT int rk_mpp_job_queue_current_locked(struct rk_mpp_job *job)
 	job->queued_ns = ktime_get_mono_fast_ns();
 	mutex_lock(&srv->sched_lock);
 	list_add_tail(&job->sched_link, &srv->queued_jobs);
-	atomic_inc(&job->current_activation->selected_hw->admit.queued);
+	atomic_inc(&rk_mpp_job_hw(job)->admit.queued);
 	atomic_inc(&srv->counters.queued_job_count);
 	rk_mpp_count_scheduled_core(job);
 	mutex_unlock(&srv->sched_lock);
@@ -129,10 +129,10 @@ int rk_mpp_job_submit(struct rk_mpp_job *job)
 	const struct rk_mpp_backend_ops *ops;
 	int ret = 0;
 
-	if (!job->current_activation->selected_hw)
+	if (!rk_mpp_job_hw(job))
 		return -ENODEV;
 
-	ops = job->current_activation->selected_hw->ops;
+	ops = rk_mpp_job_hw(job)->ops;
 	if (!ops->submit)
 		return -EOPNOTSUPP;
 	if (ops->prepare)
@@ -175,7 +175,7 @@ unlock_hw:
 static void rk_mpp_job_unqueue_locked(struct rk_mpp_job *job)
 {
 	list_del_init(&job->sched_link);
-	atomic_dec(&job->current_activation->selected_hw->admit.queued);
+	atomic_dec(&rk_mpp_job_hw(job)->admit.queued);
 	atomic_dec(&job->session->srv->counters.queued_job_count);
 }
 
@@ -208,8 +208,8 @@ static void rk_mpp_hw_abort_queued_matching(struct rk_mpp_hw *target,
 	mutex_lock(&srv->sched_lock);
 	list_for_each_entry_safe(job, tmp, &srv->queued_jobs, sched_link) {
 		if (ccu_dependents ?
-		    job->current_activation->selected_hw->ccu_node != target->dev->of_node :
-		    job->current_activation->selected_hw != target)
+		    rk_mpp_job_hw(job)->ccu_node != target->dev->of_node :
+		    rk_mpp_job_hw(job) != target)
 			continue;
 
 		WRITE_ONCE(job->canceled, true);
@@ -270,8 +270,8 @@ rk_mpp_scheduler_take_job(struct rk_mpp_service *srv)
 			continue;
 
 		if (!READ_ONCE(job->canceled) &&
-		    rk_mpp_hw_usable(job->current_activation->selected_hw) &&
-		    rk_mpp_hw_is_idle(job->current_activation->selected_hw)) {
+		    rk_mpp_hw_usable(rk_mpp_job_hw(job)) &&
+		    rk_mpp_hw_is_idle(rk_mpp_job_hw(job))) {
 			rk_mpp_job_unqueue_locked(job);
 			mutex_unlock(&srv->sched_lock);
 			return job;

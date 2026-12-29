@@ -448,7 +448,7 @@ static void rk_mpp_rkvdec2_release_power_transfer_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&lease->power_lease_refs), 1U);
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_power_lease_core_count(to), 2U);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 0),
-			    from->current_activation->selected_hw);
+			    rk_mpp_job_hw(from));
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_power_lease_core(to, 1), core1);
 	KUNIT_EXPECT_TRUE(test, completion_done(&ccu->admit.released));
 }
@@ -824,7 +824,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	rk_mpp_session_init(&session, srv);
 	hw->iommu.domain = &domain;
 	hw->slot->last_generation = 7;
-	initial = job0->current_activation;
+	initial = job0->activation;
 	successor = rk_mpp_activation_alloc_successor(job0);
 	KUNIT_ASSERT_NOT_NULL(test, successor);
 	successor2 = rk_mpp_activation_alloc_successor(job0);
@@ -846,26 +846,26 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	hw->io.irq_status = 0x1234;
 	hw->slot->fault_pending = true;
 	hw->slot->fault_generation = 7;
-	job1->current_activation->closure.state =
+	job1->activation->closure.state =
 		RK_MPP_ACTIVATION_CLOSURE_PENDING;
-	released = rk_mpp_activation_storage_released(job1->current_activation);
+	released = rk_mpp_activation_storage_released(job1->activation);
 	KUNIT_EXPECT_FALSE(test, released);
 	spin_lock_irqsave(&hw->slot->lock, flags);
-	installed = rk_mpp_activation_install_locked(hw, job1->current_activation);
+	installed = rk_mpp_activation_install_locked(hw, job1->activation);
 	spin_unlock_irqrestore(&hw->slot->lock, flags);
 	KUNIT_EXPECT_EQ(test, installed, 0ULL);
 	KUNIT_EXPECT_EQ(test, hw->slot->last_generation, 7ULL);
-	job1->current_activation->slot_state = RK_MPP_ACTIVATION_CLAIMED;
-	job1->current_activation->transition_reason = RK_MPP_END_IRQ;
-	released = rk_mpp_activation_storage_released(job1->current_activation);
+	job1->activation->slot_state = RK_MPP_ACTIVATION_CLAIMED;
+	job1->activation->transition_reason = RK_MPP_END_IRQ;
+	released = rk_mpp_activation_storage_released(job1->activation);
 	KUNIT_EXPECT_FALSE(test, released);
-	job1->current_activation->slot_state = RK_MPP_ACTIVATION_UNINSTALLED;
-	job1->current_activation->transition_reason = RK_MPP_END_NONE;
-	memset(&job1->current_activation->closure, 0,
-	       sizeof(job1->current_activation->closure));
+	job1->activation->slot_state = RK_MPP_ACTIVATION_UNINSTALLED;
+	job1->activation->transition_reason = RK_MPP_END_NONE;
+	memset(&job1->activation->closure, 0,
+	       sizeof(job1->activation->closure));
 
 	mutex_lock(&hw->run_lock);
-	ready = rk_mpp_hw_active_retry_ready(hw, job1, job1->current_activation);
+	ready = rk_mpp_hw_active_retry_ready(hw, job1, job1->activation);
 	KUNIT_EXPECT_FALSE(test, ready);
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_hw_active_retry_ready(hw, job0, initial));
@@ -881,14 +881,14 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hw->io.irq_status, 0x1234U);
 	KUNIT_EXPECT_TRUE(test, hw->slot->fault_pending);
 	KUNIT_EXPECT_EQ(test, hw->slot->fault_generation, 7ULL);
-	KUNIT_EXPECT_PTR_EQ(test, job0->current_activation, initial);
+	KUNIT_EXPECT_PTR_EQ(test, job0->activation, initial);
 
 	committed = rk_mpp_hw_commit_active_retry(hw, job0, initial,
 						  successor, bad_group,
 						  &token);
 	KUNIT_EXPECT_FALSE(test, committed);
 	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, initial);
-	KUNIT_EXPECT_PTR_EQ(test, job0->current_activation, initial);
+	KUNIT_EXPECT_PTR_EQ(test, job0->activation, initial);
 	KUNIT_EXPECT_EQ(test, hw->slot->last_generation, 7ULL);
 	KUNIT_EXPECT_PTR_EQ(test, token.ref.activation, NULL);
 	KUNIT_EXPECT_EQ(test, token.ref.generation, 0ULL);
@@ -899,7 +899,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 						  &token);
 	KUNIT_EXPECT_FALSE(test, committed);
 	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, initial);
-	KUNIT_EXPECT_PTR_EQ(test, job0->current_activation, initial);
+	KUNIT_EXPECT_PTR_EQ(test, job0->activation, initial);
 	KUNIT_EXPECT_EQ(test, hw->slot->last_generation, 7ULL);
 	KUNIT_EXPECT_PTR_EQ(test, token.ref.activation, NULL);
 	KUNIT_EXPECT_EQ(test, token.ref.generation, 0ULL);
@@ -908,7 +908,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 						  successor, group, &token);
 	KUNIT_EXPECT_TRUE(test, committed);
 	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, successor);
-	KUNIT_EXPECT_PTR_EQ(test, job0->current_activation, successor);
+	KUNIT_EXPECT_PTR_EQ(test, job0->activation, successor);
 	KUNIT_EXPECT_EQ(test, initial->generation, 7ULL);
 	KUNIT_EXPECT_EQ(test, initial->watchdog_deadline, 123UL);
 	KUNIT_EXPECT_TRUE(test, initial->watchdog_deadline_valid);
@@ -1045,7 +1045,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_NE(test, successor2, initial);
 	KUNIT_EXPECT_PTR_NE(test, successor2, successor);
 	KUNIT_EXPECT_PTR_EQ(test, hw->slot->active.activation, NULL);
-	KUNIT_EXPECT_PTR_EQ(test, job0->current_activation, successor2);
+	KUNIT_EXPECT_PTR_EQ(test, job0->activation, successor2);
 	KUNIT_EXPECT_EQ(test, successor->slot_state,
 			(enum rk_mpp_activation_slot_state)
 			RK_MPP_ACTIVATION_SUPERSEDED);
@@ -1103,7 +1103,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	successor2->resource_state = RK_MPP_ACTIVATION_RESOURCES_DRAINED;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_release_selected_hw(successor2));
-	released = rk_mpp_activation_release_selected_hw(job1->current_activation);
+	released = rk_mpp_job_drop_hw(job1);
 	KUNIT_ASSERT_TRUE(test, released);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 0);
 	KUNIT_EXPECT_EQ(test, refcount_read(&initial->refs), 1);
@@ -1183,7 +1183,7 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	list_add_tail(&core0->admit.link, &srv->hw_list);
 	list_add_tail(&core1->admit.link, &srv->hw_list);
 
-	queued->current_activation->selected_hw = core0;
+	queued->activation->selected_hw = core0;
 	queued->state = RK_MPP_JOB_ACTIVE;
 	queued->result = -EINPROGRESS;
 	refcount_set(&queued->refs, 2);
@@ -1191,15 +1191,15 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	list_add_tail(&queued->sched_link, &srv->queued_jobs);
 	atomic_set(&core0->admit.queued, 1);
 
-	active->current_activation->selected_hw = core1;
+	active->activation->selected_hw = core1;
 	active->state = RK_MPP_JOB_ACTIVE;
 	active->result = -EINPROGRESS;
 	list_add_tail(&active->session_link, &session->active_jobs);
-	active->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-	active->current_activation->generation = 1;
+	active->activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
+	active->activation->generation = 1;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&core1->slot->active,
-						    active->current_activation));
+						    active->activation));
 
 	core0->admit.failed = true;
 	mutex_lock(&ccu->ccu_recovery_lock);
@@ -1212,7 +1212,7 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&core0->admit.refs), 2);
 	KUNIT_EXPECT_PTR_EQ(test, core1->slot->active.activation, NULL);
 	KUNIT_EXPECT_EQ(test, active->result, -EIO);
-	KUNIT_EXPECT_PTR_EQ(test, active->current_activation->selected_hw, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(active), NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&core1->admit.refs), 1);
 	mutex_unlock(&ccu->ccu_recovery_lock);
@@ -1258,7 +1258,7 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, queued->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
 	KUNIT_EXPECT_EQ(test, queued->result, -ENODEV);
-	KUNIT_EXPECT_PTR_EQ(test, queued->current_activation->selected_hw, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(queued), NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&queued->refs), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&core0->admit.queued), 0);
 	KUNIT_EXPECT_EQ(test, refcount_read(&core0->admit.refs), 1);
@@ -1269,7 +1269,7 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
 	KUNIT_EXPECT_EQ(test, active->result, -EIO);
-	KUNIT_EXPECT_PTR_EQ(test, active->current_activation->selected_hw, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(active), NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&core1->admit.refs), 1);
 	KUNIT_EXPECT_EQ(test, session->active_job_count, 2U);
@@ -1355,29 +1355,29 @@ static void rk_mpp_iommu_hard_ccu_fault_target_kunit(struct kunit *test)
 	rk_mpp_activation_init(&fixture->owner_job);
 	rk_mpp_job_resources(&fixture->owner_job)->rkvdec_ccu_started = true;
 	rk_mpp_job_resources(&fixture->owner_job)->rkvdec_link_iova = 0x2000;
-	fixture->owner_job.current_activation->generation = 1;
-	fixture->owner_job.current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
+	fixture->owner_job.activation->generation = 1;
+	fixture->owner_job.activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&owner->slot->active,
-						    fixture->owner_job.current_activation));
+						    fixture->owner_job.activation));
 	refcount_set(&fixture->peer_job.refs, 1);
 	rk_mpp_activation_init(&fixture->peer_job);
 	rk_mpp_job_resources(&fixture->peer_job)->rkvdec_ccu_started = true;
 	rk_mpp_job_resources(&fixture->peer_job)->rkvdec_link_iova = 0x3000;
-	fixture->peer_job.current_activation->generation = 2;
-	fixture->peer_job.current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
+	fixture->peer_job.activation->generation = 2;
+	fixture->peer_job.activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&peer->slot->active,
-						    fixture->peer_job.current_activation));
+						    fixture->peer_job.activation));
 	refcount_set(&fixture->other_job.refs, 1);
 	rk_mpp_activation_init(&fixture->other_job);
 	rk_mpp_job_resources(&fixture->other_job)->rkvdec_ccu_started = true;
 	rk_mpp_job_resources(&fixture->other_job)->rkvdec_link_iova = 0x4000;
-	fixture->other_job.current_activation->generation = 3;
-	fixture->other_job.current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
+	fixture->other_job.activation->generation = 3;
+	fixture->other_job.activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&other->slot->active,
-						    fixture->other_job.current_activation));
+						    fixture->other_job.activation));
 
 	link[RK_MPP_RKVDEC_LINK_CFG_ADDR_BASE / sizeof(*link)] = 0x3000;
 	target = source->group_ops->fault_owner(source, &fault_hws, &descriptor);
@@ -1393,11 +1393,11 @@ static void rk_mpp_iommu_hard_ccu_fault_target_kunit(struct kunit *test)
 	rk_mpp_activation_init(&fixture->source_job);
 	rk_mpp_job_resources(&fixture->source_job)->rkvdec_ccu_started = true;
 	rk_mpp_job_resources(&fixture->source_job)->rkvdec_link_iova = 0x1000;
-	fixture->source_job.current_activation->generation = 4;
-	fixture->source_job.current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
+	fixture->source_job.activation->generation = 4;
+	fixture->source_job.activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&source->slot->active,
-						    fixture->source_job.current_activation));
+						    fixture->source_job.activation));
 	source->io.count = 1;
 	link[RK_MPP_RKVDEC_LINK_CFG_ADDR_BASE / sizeof(*link)] = 0x1000;
 	target = source->group_ops->fault_owner(source, &fault_hws, &descriptor);

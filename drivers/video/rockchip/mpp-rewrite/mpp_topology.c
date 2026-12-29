@@ -58,12 +58,12 @@ int rk_mpp_cluster_validate_job(const struct rk_mpp_cluster *cluster,
 {
 	int ret;
 
-	if (!job || !job->current_activation->selected_hw)
+	if (!job || !rk_mpp_job_hw(job))
 		return -EINVAL;
 	ret = rk_mpp_cluster_validate_ccu(cluster, rk_mpp_job_resources(job)->rkvdec_ccu);
 	if (ret)
 		return ret;
-	if (READ_ONCE(job->current_activation->selected_hw->admit.cluster) != cluster)
+	if (READ_ONCE(rk_mpp_job_hw(job)->admit.cluster) != cluster)
 		return -EXDEV;
 
 	return 0;
@@ -321,7 +321,7 @@ bool
 rk_mpp_job_hw_available_locked(struct rk_mpp_service *srv,
 			       const struct rk_mpp_job *job)
 {
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 
 	return hw && rk_mpp_hw_serving_locked(srv, hw);
 }

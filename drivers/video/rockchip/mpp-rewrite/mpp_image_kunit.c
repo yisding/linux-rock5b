@@ -236,7 +236,7 @@ static void rk_mpp_av1_post_offset_provenance_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 
 	hw->dev = dev;
-	job->current_activation->selected_hw = hw;
+	job->activation->selected_hw = hw;
 	job->client_type = RK_MPP_DEVICE_AV1DEC;
 	job->reg_image.regs = regs;
 	job->reg_image.reg_words = 512;
@@ -642,7 +642,7 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 	list_add_tail(&import->link, &session->imports);
 	hw->dev = dev;
 	job->client_type = RK_MPP_DEVICE_RKVDEC;
-	job->current_activation->selected_hw = hw;
+	job->activation->selected_hw = hw;
 	job->trans_count = 1;
 	job->reg_image.regs = regs;
 	job->reg_image.reg_words = 200;
@@ -698,7 +698,7 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, regs);
 		offset_jobs[i]->session = session;
 		offset_jobs[i]->client_type = RK_MPP_DEVICE_RKVDEC;
-		offset_jobs[i]->current_activation->selected_hw = hw;
+		offset_jobs[i]->activation->selected_hw = hw;
 		offset_jobs[i]->flags = MPP_FLAGS_REG_FD_NO_TRANS;
 		offset_jobs[i]->reg_image.regs = regs;
 		offset_jobs[i]->reg_image.reg_words = 200;

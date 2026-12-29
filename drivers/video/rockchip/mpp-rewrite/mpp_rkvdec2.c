@@ -173,7 +173,7 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 	struct rk_mpp_cluster_power_lease *lease;
 	struct rk_mpp_hw *cores[RK_MPP_RKVDEC_MAX_CCU_CORES];
 	struct rk_mpp_service *srv = job->session->srv;
-	struct rk_mpp_hw *core = job->current_activation->selected_hw;
+	struct rk_mpp_hw *core = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
 	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *hw;
@@ -295,7 +295,7 @@ VISIBLE_IF_KUNIT int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_rkvdec2_link_info *link_info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
 	struct rk_mpp_cluster *cluster;
 	void __iomem *ccu_regs;
@@ -347,7 +347,7 @@ VISIBLE_IF_KUNIT int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job)
  */
 static int rk_mpp_rkvdec2_soft_ccu_announce(struct rk_mpp_job *job)
 {
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
 
 	lockdep_assert_held(&hw->run_lock);
@@ -369,7 +369,7 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_publish_and_start_core(struct rk_mpp_job *jo
 							   u64 generation,
 							   u32 start_value)
 {
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	int ret;
 
 	rk_mpp_hw_assert_powered(hw);
@@ -386,7 +386,7 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_publish_and_start_core(struct rk_mpp_job *jo
 
 static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_job *job)
 {
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_hw *ccu;
 	int ret;
 
@@ -553,7 +553,7 @@ int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw, bool *checked)
 void rk_mpp_rkvdec2_read_perf_sel(struct rk_mpp_job *job,
 				  const struct rk_mpp_request *req)
 {
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	u32 *values = job->reg_result.rkvdec_perf_sel;
 	u32 start = (req->offset - RK_MPP_RKVDEC_PERF_SEL_OFFSET) / sizeof(u32);
 	u32 end = start + req->size / sizeof(u32);
@@ -593,7 +593,7 @@ void rk_mpp_rkvdec2_prepare(struct rk_mpp_job *job)
 	u32 timeout;
 	u32 session_id;
 
-	if (!job->current_activation->selected_hw->ccu_node)
+	if (!rk_mpp_job_hw(job)->ccu_node)
 		return;
 
 	session_id = session->id & (RK_MPP_RKVDEC_FILM_IDX_MASK >>
@@ -677,7 +677,7 @@ int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job)
 	}
 
 	mutex_lock(&hw->run_lock);
-	if (READ_ONCE(job->current_activation->selected_hw) != hw ||
+	if (rk_mpp_job_hw(job) != hw ||
 	    READ_ONCE(job->canceled)) {
 		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 		goto err_unlock;
@@ -851,7 +851,7 @@ out_put_hw:
 int rk_mpp_rkvdec2_validate(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	int ret;
 
 	ret = rk_mpp_job_validate_readbacks(job, image, hw);

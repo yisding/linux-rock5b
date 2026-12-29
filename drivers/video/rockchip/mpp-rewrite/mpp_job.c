@@ -149,13 +149,13 @@ VISIBLE_IF_KUNIT void rk_mpp_job_release_activation_storage(struct rk_mpp_job *j
 		if (WARN_ON_ONCE(!rk_mpp_activation_refs_released(activation)))
 			return;
 	}
-	WRITE_ONCE(job->current_activation, NULL);
+	WRITE_ONCE(job->activation, NULL);
 	list_for_each_entry_safe(activation, tmp, &job->activations,
 				 job_link) {
 		if (WARN_ON_ONCE(!refcount_dec_and_test(&activation->refs)))
 			return;
 		list_del_init(&activation->job_link);
-		if (activation != &job->activation_storage)
+		if (activation != &job->first_activation)
 			kfree(activation);
 	}
 }
@@ -229,7 +229,7 @@ bool rk_mpp_job_note_end_locked(struct rk_mpp_job *job,
 				enum rk_mpp_end_reason reason, int result)
 {
 	struct rk_mpp_activation *activation =
-		READ_ONCE(job->current_activation);
+		READ_ONCE(job->activation);
 
 	lockdep_assert_held(&job->session->lock);
 	if (!activation || activation->job != job)
@@ -247,7 +247,7 @@ bool rk_mpp_job_note_end_locked(struct rk_mpp_job *job,
 bool rk_mpp_job_result_fixed_locked(struct rk_mpp_job *job)
 {
 	struct rk_mpp_activation *activation =
-		READ_ONCE(job->current_activation);
+		READ_ONCE(job->activation);
 
 	lockdep_assert_held(&job->session->lock);
 
@@ -260,7 +260,7 @@ rk_mpp_activation_finalize_result(struct rk_mpp_job *job, int result,
 				  int *final_result)
 {
 	struct rk_mpp_activation *activation =
-		READ_ONCE(job->current_activation);
+		READ_ONCE(job->activation);
 	struct rk_mpp_session *session = job->session;
 	enum rk_mpp_end_reason reason;
 	bool finalized = false;
@@ -289,7 +289,7 @@ rk_mpp_activation_drain_resources(struct rk_mpp_activation *activation)
 	struct rk_mpp_job *job = activation ? activation->job : NULL;
 	struct rk_mpp_hw *hw;
 
-	if (!job || activation != READ_ONCE(job->current_activation))
+	if (!job || activation != READ_ONCE(job->activation))
 		return false;
 	if (activation->resource_state !=
 			RK_MPP_ACTIVATION_RESOURCES_PRISTINE &&
@@ -315,7 +315,7 @@ bool rk_mpp_job_complete(struct rk_mpp_job *job, int result)
 {
 	struct rk_mpp_session *session = job->session;
 	struct rk_mpp_activation *activation =
-		READ_ONCE(job->current_activation);
+		READ_ONCE(job->activation);
 	u64 hw_elapsed_ns;
 	int final_result;
 
@@ -328,13 +328,12 @@ bool rk_mpp_job_complete(struct rk_mpp_job *job, int result)
 	if (WARN_ON_ONCE(!rk_mpp_activation_drain_resources(activation)))
 		return false;
 	/*
-	 * Record DONE while the activation still holds its core: releasing it
-	 * clears selected_hw and drops the core reference, after which the
-	 * event could name no core.
+	 * Record DONE while the job still has its core; without one, the event
+	 * could not name it.
 	 */
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_DONE, final_result, 0,
 				hw_elapsed_ns);
-	if (WARN_ON_ONCE(!rk_mpp_activation_release_selected_hw(activation)))
+	if (WARN_ON_ONCE(!rk_mpp_job_drop_hw(job)))
 		return false;
 	rk_mpp_job_publish_outcome(job, final_result);
 	atomic_inc(&session->srv->counters.completed_job_count);

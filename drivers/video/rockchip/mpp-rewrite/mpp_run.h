@@ -60,6 +60,7 @@ rk_mpp_activation_take_selected_hw_locked(struct rk_mpp_activation *activation,
 					  struct rk_mpp_hw **selected_hw);
 bool
 rk_mpp_activation_release_selected_hw(struct rk_mpp_activation *activation);
+bool rk_mpp_job_drop_hw(struct rk_mpp_job *job);
 int rk_mpp_hw_begin_active_job(struct rk_mpp_hw *hw,
 			       struct rk_mpp_job *job,
 			       u64 *generation);

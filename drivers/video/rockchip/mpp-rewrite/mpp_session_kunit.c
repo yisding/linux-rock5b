@@ -78,7 +78,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, queued->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
 	KUNIT_EXPECT_EQ(test, refcount_read(&queued->refs), 1);
-	KUNIT_EXPECT_PTR_EQ(test, queued->current_activation->selected_hw,
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(queued),
 			    NULL);
 	KUNIT_EXPECT_EQ(test, atomic_read(&hw->admit.queued), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 0);
@@ -94,7 +94,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_ACTIVE);
 	KUNIT_EXPECT_EQ(test, refcount_read(&active->refs), 1);
-	KUNIT_EXPECT_PTR_EQ(test, active->current_activation->selected_hw, hw);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(active), hw);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 1);
 	KUNIT_EXPECT_FALSE(test, completion_done(&hw->admit.released));
 
@@ -126,7 +126,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active->result, -ECANCELED);
 	KUNIT_EXPECT_EQ(test, active->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
-	KUNIT_EXPECT_PTR_EQ(test, active->current_activation->selected_hw,
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(active),
 			    NULL);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 0);
 	KUNIT_EXPECT_TRUE(test, completion_done(&hw->admit.released));
@@ -180,7 +180,7 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 	rk_mpp_activation_init(active);
 
 	queued->session = &session;
-	queued->current_activation->selected_hw = hw;
+	queued->activation->selected_hw = hw;
 	queued->state = RK_MPP_JOB_ACTIVE;
 	queued->result = -EINPROGRESS;
 	refcount_set(&queued->refs, 3);
@@ -286,7 +286,7 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 
 	active->session = session;
 	rk_mpp_activation_init(active);
-	active->current_activation->selected_hw = hw;
+	active->activation->selected_hw = hw;
 	/* Freed with the job by the production release path. */
 	KUNIT_ASSERT_EQ(test, rk_mpp_job_bind_reg(active, 0, import, 0, 0), 0);
 	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_kfree,
@@ -300,11 +300,11 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 	INIT_LIST_HEAD(&active->sched_link);
 	INIT_LIST_HEAD(&active->rkvdec_ccu_node);
 	list_add_tail(&active->session_link, &session->active_jobs);
-	active->current_activation->generation = 1;
-	active->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
+	active->activation->generation = 1;
+	active->activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&hw->slot->active,
-						    active->current_activation));
+						    active->activation));
 
 	kunit_remove_action(test, rk_mpp_kunit_kfree,
 			    active->reg_image.bindings);
@@ -387,7 +387,7 @@ static void rk_mpp_file_release_public_cleanup_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active->result, -EINPROGRESS);
 	KUNIT_EXPECT_EQ(test, active->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_ACTIVE);
-	KUNIT_EXPECT_NE(test, active->current_activation->outcome_reason,
+	KUNIT_EXPECT_NE(test, active->activation->outcome_reason,
 			RK_MPP_END_SESSION_CLOSE);
 
 	/* Drop the session reference the kunit-owned job stood in for. */

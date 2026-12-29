@@ -130,7 +130,7 @@ static int rk_mpp_av1_validate(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_av1_afbc_config config;
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	int ret;
 
 	ret = rk_mpp_job_validate_readbacks(job, image, hw);
@@ -172,7 +172,7 @@ static int rk_mpp_av1_submit(struct rk_mpp_job *job)
 		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 
 	mutex_lock(&hw->run_lock);
-	if (READ_ONCE(job->current_activation->selected_hw) != hw ||
+	if (rk_mpp_job_hw(job) != hw ||
 	    !rk_mpp_hw_usable(hw) || READ_ONCE(job->canceled)) {
 		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 		goto err_unlock;

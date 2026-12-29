@@ -159,7 +159,7 @@ static int rk_mpp_rkvenc2_program_watchdog(struct rk_mpp_hw *hw)
 static int rk_mpp_rkvenc2_validate(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	int ret;
 
 	if (!rk_mpp_hw_find_clk(hw, "clk_core"))
@@ -217,7 +217,7 @@ static int rk_mpp_rkvenc2_submit(struct rk_mpp_job *job)
 		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 
 	mutex_lock(&hw->run_lock);
-	if (READ_ONCE(job->current_activation->selected_hw) != hw ||
+	if (rk_mpp_job_hw(job) != hw ||
 	    READ_ONCE(job->canceled)) {
 		ret = READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 		goto err_unlock;

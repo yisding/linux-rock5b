@@ -21,11 +21,11 @@ static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
 	hw = rk_mpp_kunit_alloc_hw(test, false);
 	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	hw->io.count = 1;
-	job->current_activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-	job->current_activation->generation = 7;
+	job->activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
+	job->activation->generation = 7;
 	KUNIT_ASSERT_TRUE(test,
 			  rk_mpp_activation_ref_get(&hw->slot->active,
-						    job->current_activation));
+						    job->activation));
 
 	KUNIT_ASSERT_EQ(test, rk_mpp_hw_open_window(hw, 7), 0);
 	raw_spin_lock_irqsave(&hw->io.lock, flags);

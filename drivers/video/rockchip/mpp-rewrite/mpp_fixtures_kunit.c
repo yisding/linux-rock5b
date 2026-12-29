@@ -131,7 +131,7 @@ rk_mpp_kunit_alloc_job(struct kunit *test, struct rk_mpp_session *session,
 	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job);
 	rk_mpp_job_init(job, session);
-	job->current_activation->selected_hw = hw;
+	job->activation->selected_hw = hw;
 
 	return job;
 }
@@ -375,7 +375,7 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 
 	rk_mpp_hw_get(ccu);
 	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
-	initial = job->current_activation;
+	initial = job->activation;
 	initial->selected_hw = hw;
 	rk_mpp_hw_get(hw);
 	rk_mpp_activation_storage_init(successor, job);

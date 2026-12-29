@@ -542,10 +542,17 @@ VISIBLE_IF_KUNIT int rk_mpp_job_bind_reg(struct rk_mpp_job *job, u32 index,
 	return 0;
 }
 
+/* KUnit builds jobs without hardware, so the device may be NULL. */
+static struct device *rk_mpp_job_dev(const struct rk_mpp_job *job)
+{
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
+
+	return hw ? hw->dev : NULL;
+}
+
 /*
  * Name the register a rejected job died on.  Userspace drives these paths, so
  * the log is ratelimited; the debug event and its counter are always recorded.
- * KUnit builds jobs without hardware, so the device pointer may be NULL.
  */
 static void rk_mpp_job_reject_reg(struct rk_mpp_job *job, u32 index, u32 offset,
 				  const struct rk_mpp_import *import, int ret)
@@ -556,8 +563,7 @@ static void rk_mpp_job_reject_reg(struct rk_mpp_job *job, u32 index, u32 offset,
 	if (image->fail_index < 0)
 		image->fail_index = index;
 
-	dev_err_ratelimited(job->current_activation->selected_hw ?
-				job->current_activation->selected_hw->dev : NULL,
+	dev_err_ratelimited(rk_mpp_job_dev(job),
 			    "reject reg %u offset %#x: %d (dma-buf size %zu)\n",
 			    index, offset, ret, size);
 }
@@ -565,7 +571,7 @@ static void rk_mpp_job_reject_reg(struct rk_mpp_job *job, u32 index, u32 offset,
 VISIBLE_IF_KUNIT int rk_mpp_job_hold_explicit_iova(struct rk_mpp_job *job, u32 index,
 						   void *unused)
 {
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	struct rk_mpp_reg_binding *binding;
 	struct rk_mpp_import *import;
 	dma_addr_t iova;
@@ -663,11 +669,10 @@ static int rk_mpp_job_translate_reg(struct rk_mpp_job *job, u32 index,
 	if (!fd)
 		return 0;
 
-	if (!job->current_activation->selected_hw)
+	if (!rk_mpp_job_hw(job))
 		return -ENODEV;
 	mutex_lock(&job->session->explicit_map_lock);
-	import = rk_mpp_import_fd(job->session, fd,
-				  job->current_activation->selected_hw,
+	import = rk_mpp_import_fd(job->session, fd, rk_mpp_job_hw(job),
 				  job->session_seq);
 	mutex_unlock(&job->session->explicit_map_lock);
 	if (IS_ERR(import))
@@ -734,8 +739,7 @@ VISIBLE_IF_KUNIT int rk_mpp_job_apply_reg_offsets(struct rk_mpp_job *job)
 		}
 		if (binding->import->dmabuf &&
 		    offset == binding->import->dmabuf->size)
-			dev_notice_once(job->current_activation->selected_hw ?
-					 job->current_activation->selected_hw->dev : NULL,
+			dev_notice_once(rk_mpp_job_dev(job),
 					"reg %u points one past its mapping (offset %#x): libmpp before the 2026-04 bitstream-top fix does this, and it faults only if the hardware wraps\n",
 					index, offset);
 
@@ -767,12 +771,12 @@ VISIBLE_IF_KUNIT bool rk_mpp_job_rkvdec_rcb_enabled(struct rk_mpp_job *job)
 	u64 width;
 
 	if (job->client_type != RK_MPP_DEVICE_RKVDEC ||
-	    !job->current_activation->selected_hw->rcb.min_width)
+	    !rk_mpp_job_hw(job)->rcb.min_width)
 		return true;
 
 	width = job->codec_info[RK_MPP_DEC_INFO_WIDTH];
 
-	return width >= job->current_activation->selected_hw->rcb.min_width;
+	return width >= rk_mpp_job_hw(job)->rcb.min_width;
 }
 
 static const struct rk_mpp_rcb_desc *
@@ -791,7 +795,7 @@ rk_mpp_hw_find_rcb_desc(const struct rk_mpp_hw *hw, u32 index)
 VISIBLE_IF_KUNIT int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	DECLARE_BITMAP(used, RK_MPP_MAX_RCB_ELEMS) = {};
 	dma_addr_t rcb_iova;
 	u32 rcb_offset = 0;

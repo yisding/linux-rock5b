@@ -638,8 +638,8 @@ struct rk_mpp_job {
 	struct list_head rkvdec_ccu_node;
 	struct list_head activations;
 	struct rk_mpp_session *session;
-	struct rk_mpp_activation activation_storage;
-	struct rk_mpp_activation *current_activation;
+	struct rk_mpp_activation first_activation;
+	struct rk_mpp_activation *activation;
 	enum rk_mpp_job_state state;
 	refcount_t refs;
 	u64 session_seq;
@@ -671,11 +671,17 @@ struct rk_mpp_job {
 	struct rk_mpp_job_req reqs[RK_MPP_MAX_MSG_NUM];
 };
 
+/* The core that @job was given to, or NULL. */
+static inline struct rk_mpp_hw *rk_mpp_job_hw(const struct rk_mpp_job *job)
+{
+	return READ_ONCE(READ_ONCE(job->activation)->selected_hw);
+}
+
 static __always_inline struct rk_mpp_activation_resources *
 rk_mpp_job_resources(const struct rk_mpp_job *job)
 {
 	struct rk_mpp_activation *activation =
-		READ_ONCE(job->current_activation);
+		READ_ONCE(job->activation);
 
 	return &activation->resources;
 }
