@@ -83,7 +83,7 @@ int rk_rga_check_dma_sgt(struct sg_table *sgt, size_t size, dma_addr_t *iova,
 }
 
 /* Is all of @size there, in whatever pieces? */
-bool rk_rga_dma_sgt_covers(struct sg_table *sgt, size_t size)
+static bool rk_rga_dma_sgt_covers(struct sg_table *sgt, size_t size)
 {
 	struct scatterlist *sg;
 	size_t mapped = 0;
@@ -103,27 +103,24 @@ bool rk_rga_dma_sgt_covers(struct sg_table *sgt, size_t size)
 }
 
 /*
- * Clear the bookkeeping left behind by an abandoned dma_map_sgtable().  Route B
- * programs its own IOVA over the same pages, so any residual SG_DMA_SWIOTLB
- * marking would send later dma_sync_sgtable_*() calls -- and the copy-back in
- * dma_unmap_sgtable() -- at a bounce buffer the hardware never touches.
+ * Find out how the engine of @hw gets at @map, which the DMA API has mapped as
+ * @sgt: by one address, or, through an MMU of its own, by those of all pieces.
+ * Quiet, because the caller may have another way to map the buffer.
  */
-void rk_rga_reset_sgt_dma_state(struct sg_table *sgt)
+int rk_rga_mapping_find_iova(struct rk_rga_hw *hw, struct rk_rga_mapping *map,
+			     struct sg_table *sgt)
 {
-	struct scatterlist *sg;
-	unsigned int i;
+	size_t size = map->import->size;
+	int ret = rk_rga_check_dma_sgt(sgt, size, &map->iova, false);
 
-	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
-		sg_dma_address(sg) = DMA_MAPPING_ERROR;
-#ifdef CONFIG_NEED_SG_DMA_LENGTH
-		sg_dma_len(sg) = 0;
-#endif
-#ifdef CONFIG_NEED_SG_DMA_FLAGS
-		sg->dma_flags &= ~(SG_DMA_BUS_ADDRESS | SG_DMA_SWIOTLB);
-#endif
+	if ((ret == -EOPNOTSUPP || ret == -EOVERFLOW) &&
+	    hw->engine->scattered && rk_rga_dma_sgt_covers(sgt, size)) {
+		map->iova = 0;
+		map->scattered = true;
+		return 0;
 	}
 
-	sgt->nents = sgt->orig_nents;
+	return ret;
 }
 
 unsigned int rk_rga_dma_max_segment_size(struct device *dev)

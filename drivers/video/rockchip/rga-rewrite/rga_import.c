@@ -94,8 +94,7 @@ void rk_rga_import_put(struct rk_rga_import *import)
 		rk_rga_import_destroy(import);
 }
 
-DEFINE_FREE(rk_rga_import, struct rk_rga_import *,
-	    if (_T) rk_rga_import_put(_T))
+DEFINE_FREE(rk_rga_import, struct rk_rga_import *, if (_T) rk_rga_import_put(_T))
 
 /* A new import, for the caller to give memory to.  Put frees what it has. */
 static struct rk_rga_import *rk_rga_import_alloc(struct rk_rga_service *rga,
@@ -158,38 +157,31 @@ bool rk_rga_extents_overlap(const struct rk_rga_extent *a, u32 a_count,
 	return false;
 }
 
-int
-rk_rga_dmabuf_build_extents(struct device *dev, struct sg_table *sgt,
-			    size_t size, struct rk_rga_extent **extents_out,
-			    unsigned int *extent_count_out)
+/*
+ * List the memory behind the attachment that this run uses.  The list is good
+ * for finding buffers of one task with memory in common, but only as long as
+ * the attachment is mapped: another one can use a different IOVA, bounce
+ * buffer, or staging allocation of the exporter for the same DMA-BUF.
+ */
+int rk_rga_dmabuf_build_extents(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 {
-	/*
-	 * Record the targets of the exact attachment used by this job. They
-	 * remain stable until that attachment is unmapped, so they are sound
-	 * for detecting hardware-visible aliases between this job's mappings.
-	 * They are deliberately not retained as DMA-BUF object provenance:
-	 * another attachment can use a different IOVA, bounce buffer, or
-	 * exporter-specific staging allocation for the same logical object.
-	 */
-	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-	struct rk_rga_extent *extents;
-	size_t remaining = size;
+	struct iommu_domain *domain = iommu_get_domain_for_dev(hw->dev);
+	size_t remaining = map->import->size;
 	struct scatterlist *sg;
 	size_t capacity = 0;
 	unsigned int i;
-	u32 count = 0;
-	int ret;
 
-	if (size > U32_MAX)
+	if (remaining > U32_MAX)
 		return -EOVERFLOW;
-	for_each_sgtable_dma_sg(sgt, sg, i)
+	for_each_sgtable_dma_sg(map->sgt, sg, i)
 		capacity += DIV_ROUND_UP(offset_in_page(sg_dma_address(sg)) +
 					 (size_t)sg_dma_len(sg), PAGE_SIZE);
-	extents = kvmalloc_array(capacity, sizeof(*extents), GFP_KERNEL);
-	if (!extents)
+	map->extents = kvmalloc_array(capacity, sizeof(*map->extents),
+				      GFP_KERNEL);
+	if (!map->extents)
 		return -ENOMEM;
 
-	for_each_sgtable_dma_sg(sgt, sg, i) {
+	for_each_sgtable_dma_sg(map->sgt, sg, i) {
 		size_t sg_remaining = min_t(size_t, remaining, sg_dma_len(sg));
 		dma_addr_t addr = sg_dma_address(sg);
 
@@ -202,27 +194,16 @@ rk_rga_dmabuf_build_extents(struct device *dev, struct sg_table *sgt,
 					     PAGE_SIZE - offset_in_page(phys));
 
 			/* Zero is the IOMMU API's unmapped result. */
-			if (domain && !phys) {
-				ret = -EOPNOTSUPP;
-				goto err_free;
-			}
-			rk_rga_extent_append(extents, &count, phys, length);
+			if (domain && !phys)
+				return -EOPNOTSUPP;
+			rk_rga_extent_append(map->extents, &map->extent_count,
+					     phys, length);
 			addr += length;
 			sg_remaining -= length;
 		}
 	}
-	ret = remaining ? -EINVAL : rk_rga_extents_sort(extents, count);
-	if (ret)
-		goto err_free;
 
-	*extents_out = extents;
-	*extent_count_out = count;
-
-	return 0;
-
-err_free:
-	kvfree(extents);
-	return ret;
+	return rk_rga_extents_sort(map->extents, map->extent_count);
 }
 
 VISIBLE_IF_KUNIT int rk_rga_userptr_build_extents(struct rk_rga_import *import)

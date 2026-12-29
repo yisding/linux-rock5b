@@ -185,7 +185,7 @@ static int rk_rga2_mmu_append_mapping(const struct rk_rga_mapping *map,
 				      u32 capacity, u32 *page_count,
 				      u64 *address)
 {
-	dma_addr_t start = map->rga2_mmu_required ? sg_dma_address(map->sgt->sgl) :
+	dma_addr_t start = map->scattered ? sg_dma_address(map->sgt->sgl) :
 					    map->iova;
 
 	if (length > map->import->size)
@@ -194,7 +194,7 @@ static int rk_rga2_mmu_append_mapping(const struct rk_rga_mapping *map,
 		return -EOVERFLOW;
 	*address = ((u64)*page_count << PAGE_SHIFT) + offset_in_page(start);
 
-	return map->rga2_mmu_required ?
+	return map->scattered ?
 	       rk_rga2_mmu_append_sgt(map->sgt, length, page_table, capacity,
 				      page_count) :
 	       rk_rga2_mmu_append_range(start, length, page_table, capacity,
@@ -326,8 +326,8 @@ int rk_rga2_map_image(struct rk_rga_hw *hw, struct rk_rga_run *run,
 	int ret;
 
 	for (u32 p = 0; p < RK_RGA_PLANES && planes[p]; p++) {
-		scattered |= planes[p]->rga2_mmu_required;
-		user |= planes[p]->rga2_mmu_required && planes[p]->userptr;
+		scattered |= planes[p]->scattered;
+		user |= planes[p]->scattered && planes[p]->view;
 	}
 	if (!scattered)
 		return 0;

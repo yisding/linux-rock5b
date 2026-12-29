@@ -5,24 +5,14 @@
  * Mapping needs hw->run_lock and a powered core: the IOMMU is in the core's
  * power domain and forgets to flush its TLB when that is off.  The job holds
  * the core and the imports for longer than their mappings last.
+ *
+ * A mapping is set up with user pages in the hands of the CPU.  They are the
+ * engine's between rk_rga_run_to_device() and rk_rga_run_unmap(), as
+ * run->mem.on_device says, so a run that fails before has nothing to copy back.
  */
 
 #include "rga_drv.h"
 #include <kunit/visibility.h>
-
-static void rk_rga_run_sync(struct rk_rga_hw *hw, struct rk_rga_run *run,
-			    bool for_device)
-{
-	for (u32 i = 0; i < run->mem.count; i++) {
-		struct rk_rga_mapping *mapping = &run->mem.maps[i];
-
-		if (mapping->userptr && mapping->sgt)
-			rk_rga_sync_userptr_sgt(hw->dev, mapping->sgt,
-						mapping->userptr_view,
-						mapping->iommu_mapped,
-						for_device);
-	}
-}
 
 /*
  * Give userspace pages to the engine.  DMA-BUF mappings need nothing here:
@@ -30,60 +20,54 @@ static void rk_rga_run_sync(struct rk_rga_hw *hw, struct rk_rga_run *run,
  */
 void rk_rga_run_to_device(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
-	rk_rga_run_sync(hw, run, true);
+	for (u32 i = 0; i < run->mem.count; i++)
+		if (run->mem.maps[i].view)
+			rk_rga_userptr_to_device(hw, &run->mem.maps[i]);
 	run->mem.on_device = true;
 }
 
+/* Undo what the fields of @map say was done. */
+static void rk_rga_mapping_release(struct rk_rga_hw *hw,
+				   struct rk_rga_mapping *map)
+{
+	if (map->view) {
+		rk_rga_userptr_unmap(hw, map);
+	} else if (map->attach) {
+		if (map->sgt)
+			dma_buf_unmap_attachment_unlocked(map->attach, map->sgt,
+							  map->dir);
+		dma_buf_detach(map->import->dmabuf, map->attach);
+		kvfree(map->extents);
+	}
+	memset(map, 0, sizeof(*map));
+}
+
 /*
- * Undo rk_rga_run_map() and rk_rga_run_to_device().  The engine must have
- * stopped, and the core must still have power, which its IOMMU shares.  This
- * is where copies go back to the user's pages (bounce buffers, shadow pages),
- * so it comes before the job is reported as complete.
+ * Undo rk_rga_run_map(), also one that failed, and rk_rga_run_to_device().  The
+ * engine must have stopped, and the core must still have power, which its IOMMU
+ * shares.  This is where copies go back to the user's pages (bounce buffers,
+ * shadow pages), so it comes before the job is reported as complete.
  */
 void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
-	unsigned long flags;
-	bool powered;
+	struct rk_rga_run_mem *mem = &run->mem;
 
 	lockdep_assert_held(&hw->run_lock);
-	WARN_ON_ONCE(run->hw != hw);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	powered = hw->regs_live_count;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	WARN_ON_ONCE(!powered);
 
-	if (run->mem.on_device) {
-		rk_rga_run_sync(hw, run, false);
-		run->mem.on_device = false;
+	if (mem->on_device) {
+		for (u32 i = 0; i < mem->count; i++)
+			if (mem->maps[i].view)
+				rk_rga_userptr_to_cpu(hw, &mem->maps[i]);
+		mem->on_device = false;
 	}
 
-	/* RGA2 page-table entries refer to the job mappings released below. */
+	/* RGA2's page tables refer to the mappings released below. */
 	if (hw->engine->unmap)
 		hw->engine->unmap(hw, run);
 
-	for (u32 i = 0; i < run->mem.count; i++) {
-		struct rk_rga_mapping *mapping = &run->mem.maps[i];
-
-		if (mapping->sgt && mapping->userptr) {
-			rk_rga_unmap_userptr_sgt(mapping->import->rga,
-						 hw->dev, mapping->sgt,
-						 mapping->userptr_view,
-						 mapping->domain,
-						 mapping->iova,
-						 mapping->iova_size,
-						 mapping->page_offset,
-						 mapping->iommu_mapped);
-		} else if (mapping->sgt) {
-			dma_buf_unmap_attachment_unlocked(mapping->attach,
-							  mapping->sgt,
-							  mapping->dma_dir);
-		}
-		kvfree(mapping->dmabuf_extents);
-		if (mapping->attach)
-			dma_buf_detach(mapping->import->dmabuf, mapping->attach);
-	}
-
-	run->mem.count = 0;
+	for (u32 i = 0; i < mem->count; i++)
+		rk_rga_mapping_release(hw, &mem->maps[i]);
+	mem->count = 0;
 }
 
 /*
@@ -109,162 +93,112 @@ VISIBLE_IF_KUNIT void rk_rga_run_exclude_rga2(struct rk_rga_run *run)
 	rk_rga_run_task(run)->core_mask &= ~RK_RGA_CORE_RGA2_MASK;
 }
 
-/* Map @import, unless another plane of the task already did. */
-static struct rk_rga_mapping *
-rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
-		      struct rk_rga_import *import)
+static int rk_rga_run_map_userptr(struct rk_rga_hw *hw, struct rk_rga_run *run,
+				  struct rk_rga_mapping *map)
 {
 	struct rk_rga_stats *stats = &hw->rga->stats;
-	struct rk_rga_extent *dmabuf_extents = NULL;
-	struct dma_buf_attachment *attach;
-	struct rk_rga_mapping *mapping;
-	struct device *dev = hw->dev;
-	struct sg_table *sgt;
-	unsigned int dmabuf_extent_count = 0;
-	enum dma_data_direction dma_dir;
-	bool rga2_mmu = false;
-	dma_addr_t iova;
 	int ret;
 
-	for (u32 i = 0; i < run->mem.count; i++)
-		if (run->mem.maps[i].import == import)
-			return &run->mem.maps[i];
+	if (!hw->engine->scattered)
+		return rk_rga_userptr_map(hw, map);
 
-	/* There is room for every plane of a task. */
-	if (WARN_ON_ONCE(run->mem.count == ARRAY_SIZE(run->mem.maps)))
-		return ERR_PTR(-EOVERFLOW);
-	mapping = &run->mem.maps[run->mem.count];
-	dma_dir = rk_rga_task_dma_dir(rk_rga_run_task(run), import);
+	atomic_inc(&stats->userptr_rga2_map_attempt_count);
+	ret = rk_rga_userptr_map(hw, map);
+	if (ret == -EIO)
+		rk_rga_run_exclude_rga2(run);
+	if (ret)
+		atomic_inc(&stats->userptr_rga2_map_failure_count);
+	else if (map->scattered)
+		atomic_inc(&stats->userptr_rga2_mmu_mapping_count);
 
-	if (import->type == RK_RGA_IMPORT_USERPTR) {
-		struct iommu_domain *domain;
-		struct rk_rga_userptr_view *view;
-		size_t iova_size;
-		bool iommu_mapped;
+	return ret;
+}
 
-		if (hw->engine->scattered)
-			atomic_inc(&stats->userptr_rga2_map_attempt_count);
-		ret = rk_rga_map_userptr_sgt(import, dev, dma_dir, &sgt,
-					     &view,
-					     &iova, &domain,
-					     &iova_size, &iommu_mapped,
-					     hw->engine->scattered,
-					     &rga2_mmu);
-		if (ret) {
-			if (hw->engine->scattered) {
-				if (ret == -EIO)
-					rk_rga_run_exclude_rga2(run);
-				atomic_inc(&stats->userptr_rga2_map_failure_count);
-			}
-			return ERR_PTR(ret);
-		}
-		if (hw->engine->scattered && rga2_mmu)
-			atomic_inc(&stats->userptr_rga2_mmu_mapping_count);
+/*
+ * The attachment is that of the core which runs the task: another one can get
+ * other addresses, bounce buffers or a staging copy from the exporter.
+ */
+static int rk_rga_run_map_dmabuf(struct rk_rga_hw *hw, struct rk_rga_run *run,
+				 struct rk_rga_mapping *map)
+{
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	int ret;
 
-		*mapping = (struct rk_rga_mapping) {
-			.import = import,
-			.sgt = sgt,
-			.userptr_view = view,
-			.domain = domain,
-			.iova = iova,
-			.iova_size = iova_size,
-			.page_offset = import->page_offset,
-			.dma_dir = dma_dir,
-			.userptr = true,
-			.iommu_mapped = iommu_mapped,
-			.rga2_mmu_required = rga2_mmu,
-		};
-		run->mem.count++;
-
-		return mapping;
-	}
-
-	attach = dma_buf_attach(import->dmabuf, dev);
+	attach = dma_buf_attach(map->import->dmabuf, hw->dev);
 	if (IS_ERR(attach))
-		return ERR_CAST(attach);
+		return PTR_ERR(attach);
+	map->attach = attach;
 
-	sgt = dma_buf_map_attachment_unlocked(attach, dma_dir);
+	sgt = dma_buf_map_attachment_unlocked(attach, map->dir);
 	if (IS_ERR(sgt)) {
 		ret = PTR_ERR(sgt);
-		if (hw->engine->scattered && ret == -EIO) {
+		if (ret == -EIO && hw->engine->scattered) {
 			rk_rga_run_exclude_rga2(run);
-			atomic_inc(&stats->dmabuf_rga2_map_failure_count);
+			atomic_inc(&hw->rga->stats.dmabuf_rga2_map_failure_count);
 		}
-		dma_buf_detach(import->dmabuf, attach);
-		return ERR_PTR(ret);
+		return ret;
 	}
+	map->sgt = sgt;
+
+	ret = rk_rga_mapping_find_iova(hw, map, sgt);
+	if (ret) {
+		/* Nothing is left to try, so now it is worth a line in the log. */
+		rk_rga_check_dma_sgt(sgt, map->import->size, &map->iova, true);
+		return ret;
+	}
+
+	ret = rk_rga_dmabuf_build_extents(hw, map);
+	if (ret)
+		return ret;
 
 	/*
-	 * A discontinuous selected-device mapping is a normal RGA2 input: its
-	 * internal MMU consumes the mapped DMA pages below.  Delay the rejection
-	 * diagnostic until that fallback has also failed so a successful job does
-	 * not leave a misleading "reject dma-buf remap" line in dmesg.
+	 * The rules about overlapping images compare imports.  Two DMA-BUFs
+	 * with some memory in common would get around them.
 	 */
-	ret = rk_rga_check_dma_sgt(sgt, import->size, &iova,
-				   !hw->engine->scattered);
-	if (ret && hw->engine->scattered &&
-	    (ret == -EOPNOTSUPP || ret == -EOVERFLOW) &&
-	    rk_rga_dma_sgt_covers(sgt, import->size)) {
-		/*
-		 * RGA2's internal MMU can consume a discontinuous selected-device
-		 * DMA mapping. Keep the attachment mapped so its page table can use
-		 * these exact DMA entries, including any DMA-API bounce storage.
-		 */
-		iova = 0;
-		rga2_mmu = true;
-		ret = 0;
-	}
-	if (ret) {
-		if (hw->engine->scattered)
-			rk_rga_check_dma_sgt(sgt, import->size, &iova, true);
-		dma_buf_unmap_attachment_unlocked(attach, sgt,
-						  dma_dir);
-		dma_buf_detach(import->dmabuf, attach);
-		return ERR_PTR(ret);
-	}
-
-	ret = rk_rga_dmabuf_build_extents(dev, sgt, import->size,
-					  &dmabuf_extents,
-					  &dmabuf_extent_count);
-	if (ret) {
-		dma_buf_unmap_attachment_unlocked(attach, sgt, dma_dir);
-		dma_buf_detach(import->dmabuf, attach);
-		return ERR_PTR(ret);
-	}
-
 	for (u32 i = 0; i < run->mem.count; i++) {
 		const struct rk_rga_mapping *other = &run->mem.maps[i];
 
-		if (other->userptr || other->import->dmabuf == import->dmabuf)
-			continue;
-		if (rk_rga_extents_overlap(other->dmabuf_extents,
-					   other->dmabuf_extent_count,
-					   dmabuf_extents,
-					   dmabuf_extent_count)) {
-			ret = -EOPNOTSUPP;
-			goto err_unmap_dmabuf;
-		}
+		if (rk_rga_extents_overlap(other->extents, other->extent_count,
+					   map->extents, map->extent_count))
+			return -EOPNOTSUPP;
 	}
 
-	*mapping = (struct rk_rga_mapping) {
+	return 0;
+}
+
+/* Map @import, unless another plane of the task already did. */
+static struct rk_rga_mapping *
+rk_rga_run_map_import(struct rk_rga_hw *hw, struct rk_rga_run *run,
+		      const struct rk_rga_import *import)
+{
+	struct rk_rga_run_mem *mem = &run->mem;
+	struct rk_rga_mapping *map;
+	int ret;
+
+	for (u32 i = 0; i < mem->count; i++)
+		if (mem->maps[i].import == import)
+			return &mem->maps[i];
+
+	/* There is room for every plane of a task. */
+	if (WARN_ON_ONCE(mem->count == ARRAY_SIZE(mem->maps)))
+		return ERR_PTR(-EOVERFLOW);
+	map = &mem->maps[mem->count];
+	*map = (struct rk_rga_mapping) {
 		.import = import,
-		.attach = attach,
-		.sgt = sgt,
-		.dmabuf_extents = dmabuf_extents,
-		.iova = iova,
-		.dmabuf_extent_count = dmabuf_extent_count,
-		.dma_dir = dma_dir,
-		.rga2_mmu_required = rga2_mmu,
+		.dir = rk_rga_task_dma_dir(rk_rga_run_task(run), import),
 	};
-	run->mem.count++;
+	ret = import->type == RK_RGA_IMPORT_USERPTR ?
+	      rk_rga_run_map_userptr(hw, run, map) :
+	      rk_rga_run_map_dmabuf(hw, run, map);
+	if (ret) {
+		rk_rga_mapping_release(hw, map);
+		return ERR_PTR(ret);
+	}
+	/* Only from here on does it exist for anybody else. */
+	mem->count++;
 
-	return mapping;
-
-err_unmap_dmabuf:
-	kvfree(dmabuf_extents);
-	dma_buf_unmap_attachment_unlocked(attach, sgt, dma_dir);
-	dma_buf_detach(import->dmabuf, attach);
-	return ERR_PTR(ret);
+	return map;
 }
 
 /* Map image @which of the task and put its addresses into the plan. */

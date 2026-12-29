@@ -56,99 +56,46 @@ static void rk_rga_userptr_shadow_layout_kunit(struct kunit *test)
 			-EINVAL);
 }
 
-static void rk_rga_userptr_shadow_copy_kunit(struct kunit *test)
-{
-	struct rk_rga_userptr_view view = { .shadow_count = 1 };
-	struct rk_rga_userptr_shadow_page *shadow = &view.shadows[0];
-	struct sg_table sgt = {};
-	struct device *dev;
-	u8 *original;
-	u8 *copy;
-
-	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dev);
-	view.rga = rk_rga_kunit_alloc_service(test);
-	KUNIT_ASSERT_NOT_NULL(test, view.rga);
-	KUNIT_EXPECT_FALSE(test, rk_rga_userptr_sync_needed(&view, true));
-	KUNIT_EXPECT_TRUE(test, rk_rga_userptr_sync_needed(&view, false));
-	KUNIT_EXPECT_EQ(test, rk_rga_userptr_unmap_attrs(&view), 0UL);
-	view.cpu_owned = true;
-	KUNIT_EXPECT_TRUE(test, rk_rga_userptr_sync_needed(&view, true));
-	KUNIT_EXPECT_FALSE(test, rk_rga_userptr_sync_needed(&view, false));
-	KUNIT_EXPECT_EQ(test, rk_rga_userptr_unmap_attrs(&view),
-			(unsigned long)DMA_ATTR_SKIP_CPU_SYNC);
-	shadow->original = alloc_page(GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, shadow->original);
-	shadow->shadow = alloc_page(GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, shadow->shadow);
-	shadow->before = alloc_page(GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, shadow->before);
-	shadow->offset = 17;
-	shadow->length = 31;
-
-	original = kmap_local_page(shadow->original);
-	memset(original, 0xa5, PAGE_SIZE);
-	kunmap_local(original);
-	copy = kmap_local_page(shadow->shadow);
-	memset(copy, 0x5a, PAGE_SIZE);
-	kunmap_local(copy);
-
-	rk_rga_userptr_shadow_fill(&view);
-	KUNIT_EXPECT_EQ(test,
-			atomic64_read(&view.rga->stats.shadow_copy_to_bytes), 31LL);
-	copy = kmap_local_page(shadow->shadow);
-	KUNIT_EXPECT_EQ(test, copy[16], (u8)0x5a);
-	KUNIT_EXPECT_EQ(test, copy[17], (u8)0xa5);
-	KUNIT_EXPECT_EQ(test, copy[47], (u8)0xa5);
-	KUNIT_EXPECT_EQ(test, copy[48], (u8)0x5a);
-	memset(copy + shadow->offset, 0xc3, shadow->length - 1);
-	kunmap_local(copy);
-	/* Another job finishes a row this one was not asked to write. */
-	original = kmap_local_page(shadow->original);
-	original[47] = 0x99;
-	kunmap_local(original);
-
-	rk_rga_userptr_shadow_drain(&view);
-	KUNIT_EXPECT_EQ(test,
-			atomic64_read(&view.rga->stats.shadow_copy_from_bytes),
-			31LL);
-	original = kmap_local_page(shadow->original);
-	KUNIT_EXPECT_EQ(test, original[16], (u8)0xa5);
-	KUNIT_EXPECT_EQ(test, original[17], (u8)0xc3);
-	KUNIT_EXPECT_EQ(test, original[46], (u8)0xc3);
-	KUNIT_EXPECT_EQ(test, original[47], (u8)0x99);
-	KUNIT_EXPECT_EQ(test, original[48], (u8)0xa5);
-	/* The CPU may have moved on by the time a source is handed back. */
-	memset(original + shadow->offset, 0x77, shadow->length);
-	kunmap_local(original);
-
-	view.dma_dir = DMA_TO_DEVICE;
-	view.cpu_owned = false;
-	rk_rga_sync_userptr_sgt(dev, &sgt, &view, true, false);
-	KUNIT_EXPECT_TRUE(test, view.cpu_owned);
-	original = kmap_local_page(shadow->original);
-	KUNIT_EXPECT_EQ(test, original[17], (u8)0x77);
-	KUNIT_EXPECT_EQ(test, original[47], (u8)0x77);
-	kunmap_local(original);
-
-	__free_page(shadow->before);
-	__free_page(shadow->shadow);
-	__free_page(shadow->original);
-}
-
-static void rk_rga_userptr_shadow_zeroed_kunit(struct kunit *test)
-{
-	struct rk_rga_userptr_view view = { .page_count = 1 };
-	struct page *pages[1];
+/* A run whose only mapping is a page of user memory with a shadow. */
+struct rk_rga_kunit_shadow {
+	struct rk_rga_hw *hw;
+	struct rk_rga_run *run;
+	struct rk_rga_mapping *map;
 	struct page *original;
+	struct page *pages[1];
+	struct rk_rga_import import;
+	struct rk_rga_userptr_view view;
+};
+
+static struct rk_rga_kunit_shadow *
+rk_rga_kunit_shadow(struct kunit *test, enum dma_data_direction dir)
+{
+	struct rk_rga_kunit_shadow *s = kunit_kzalloc(test, sizeof(*s),
+						      GFP_KERNEL);
 	struct page *stale;
-	u8 *addr;
 
-	original = alloc_page(GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, original);
-	pages[0] = original;
-	view.pages = pages;
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->hw = rk_rga_kunit_alloc_hw(test);
+	s->hw->dev = kunit_kzalloc(test, sizeof(*s->hw->dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->hw->dev);
+	s->hw->rga = rk_rga_kunit_alloc_service(test);
+	KUNIT_ASSERT_NOT_NULL(test, s->hw->rga);
+	s->original = alloc_page(GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->original);
+	s->pages[0] = s->original;
+	s->view.pages = s->pages;
+	s->import.rga = s->hw->rga;
 
+	s->run = rk_rga_kunit_run(test, NULL);
+	s->run->mem.count = 1;
+	s->map = &s->run->mem.maps[0];
+	*s->map = (struct rk_rga_mapping) {
+		.import = &s->import,
+		.dir = dir,
+		.view = &s->view,
+		/* Nothing behind it: there is no scatterlist to maintain. */
+		.iova_size = PAGE_SIZE,
+	};
 	/*
 	 * Best effort: leave a recognisable pattern in the page the allocator
 	 * is most likely to hand out next, so a missing clear is visible even
@@ -156,27 +103,86 @@ static void rk_rga_userptr_shadow_zeroed_kunit(struct kunit *test)
 	 */
 	stale = alloc_page(GFP_KERNEL);
 	if (stale) {
-		addr = kmap_local_page(stale);
-		memset(addr, 0x5a, PAGE_SIZE);
-		kunmap_local(addr);
+		memset(page_address(stale), 0x5a, PAGE_SIZE);
 		__free_page(stale);
 	}
+	KUNIT_EXPECT_EQ(test, rk_rga_userptr_add_shadow(s->map, 0, 17, 31,
+							GFP_KERNEL), 0);
+	KUNIT_EXPECT_EQ(test, s->view.shadow_count, 1U);
 
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_add_userptr_shadow(&view, 0, 17, 31, GFP_KERNEL),
-			0);
-	KUNIT_EXPECT_EQ(test, view.shadow_count, (u8)1);
-	if (view.shadow_count == 1) {
-		KUNIT_EXPECT_PTR_EQ(test, view.shadows[0].original, original);
-		KUNIT_EXPECT_PTR_EQ(test, pages[0], view.shadows[0].shadow);
-		addr = kmap_local_page(view.shadows[0].shadow);
-		KUNIT_EXPECT_NULL(test, memchr_inv(addr, 0, PAGE_SIZE));
-		kunmap_local(addr);
-		__free_page(view.shadows[0].shadow);
-		KUNIT_ASSERT_NOT_NULL(test, view.shadows[0].before);
-		__free_page(view.shadows[0].before);
-	}
-	__free_page(original);
+	return s;
+}
+
+static void rk_rga_kunit_shadow_free(struct rk_rga_kunit_shadow *s)
+{
+	__free_page(s->view.shadows[0].shadow);
+	if (s->view.shadows[0].before)
+		__free_page(s->view.shadows[0].before);
+	__free_page(s->original);
+}
+
+static void rk_rga_userptr_shadow_copy_kunit(struct kunit *test)
+{
+	struct rk_rga_kunit_shadow *s =
+		rk_rga_kunit_shadow(test, DMA_BIDIRECTIONAL);
+	struct rk_rga_stats *stats = &s->hw->rga->stats;
+	struct rk_rga_run *run = s->run;
+	u8 *original = page_address(s->original);
+	u8 *copy = page_address(s->view.shadows[0].shadow);
+
+	memset(original, 0xa5, PAGE_SIZE);
+	memset(copy, 0x5a, PAGE_SIZE);
+
+	rk_rga_run_to_device(s->hw, run);
+	KUNIT_EXPECT_TRUE(test, run->mem.on_device);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&stats->shadow_copy_to_bytes), 31LL);
+	KUNIT_EXPECT_EQ(test, copy[16], (u8)0x5a);
+	KUNIT_EXPECT_EQ(test, copy[17], (u8)0xa5);
+	KUNIT_EXPECT_EQ(test, copy[47], (u8)0xa5);
+	KUNIT_EXPECT_EQ(test, copy[48], (u8)0x5a);
+	memset(copy + 17, 0xc3, 30);
+	/* Another job finishes a row this one was not asked to write. */
+	original[47] = 0x99;
+
+	rk_rga_userptr_to_cpu(s->hw, s->map);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&stats->shadow_copy_from_bytes),
+			31LL);
+	KUNIT_EXPECT_EQ(test, original[16], (u8)0xa5);
+	KUNIT_EXPECT_EQ(test, original[17], (u8)0xc3);
+	KUNIT_EXPECT_EQ(test, original[46], (u8)0xc3);
+	KUNIT_EXPECT_EQ(test, original[47], (u8)0x99);
+	KUNIT_EXPECT_EQ(test, original[48], (u8)0xa5);
+
+	/* The CPU may have moved on by the time a source is handed back. */
+	memset(original + 17, 0x77, 31);
+	s->map->dir = DMA_TO_DEVICE;
+	rk_rga_userptr_to_cpu(s->hw, s->map);
+	KUNIT_EXPECT_EQ(test, original[17], (u8)0x77);
+	KUNIT_EXPECT_EQ(test, original[47], (u8)0x77);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&stats->shadow_copy_from_bytes),
+			31LL);
+
+	rk_rga_kunit_shadow_free(s);
+}
+
+/* The engine can read all of a shadow page, not only what is copied into it. */
+static void rk_rga_userptr_shadow_zeroed_kunit(struct kunit *test)
+{
+	struct rk_rga_kunit_shadow *s;
+
+	s = rk_rga_kunit_shadow(test, DMA_BIDIRECTIONAL);
+	KUNIT_EXPECT_PTR_EQ(test, s->view.shadows[0].original, s->original);
+	KUNIT_EXPECT_PTR_EQ(test, s->pages[0], s->view.shadows[0].shadow);
+	KUNIT_EXPECT_NOT_NULL(test, s->view.shadows[0].before);
+	KUNIT_EXPECT_NULL(test,
+			  memchr_inv(page_address(s->view.shadows[0].shadow),
+				     0, PAGE_SIZE));
+	rk_rga_kunit_shadow_free(s);
+
+	/* What is only read is never compared. */
+	s = rk_rga_kunit_shadow(test, DMA_TO_DEVICE);
+	KUNIT_EXPECT_NULL(test, s->view.shadows[0].before);
+	rk_rga_kunit_shadow_free(s);
 }
 
 static struct kunit_case rk_rga_userptr_test_cases[] = {

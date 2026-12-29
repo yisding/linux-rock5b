@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Pinned user pages as one job sees them: a scatterlist of its own, with shadow
+ * Pinned user pages as one run sees them: a scatterlist of its own, with shadow
  * pages for the ends.
  *
  * A user buffer rarely begins or ends on a cache line.  Maintenance of a line
  * it shares with other data would lose what the CPU writes there meanwhile, so
  * the engine gets a copy of such a page, and only the buffer's own bytes
  * return.
+ *
+ * The CPU owns the pages from the end of rk_rga_userptr_map() until
+ * rk_rga_userptr_to_device(), and again after rk_rga_userptr_to_cpu().  Every
+ * other step finds them with the CPU, so unmapping never copies anything.
  *
  * A view belongs to one run; hw->run_lock is held for all of it.
  */
@@ -55,11 +59,12 @@ static gfp_t rk_rga_userptr_shadow_gfp(struct device *dev)
 	return gfp;
 }
 
-/* Let @view show a new page in place of @page. */
-VISIBLE_IF_KUNIT int rk_rga_add_userptr_shadow(struct rk_rga_userptr_view *view,
+/* Let the view of @map show a new page in place of @page. */
+VISIBLE_IF_KUNIT int rk_rga_userptr_add_shadow(struct rk_rga_mapping *map,
 					       u32 page, size_t offset,
 					       size_t length, gfp_t gfp)
 {
+	struct rk_rga_userptr_view *view = map->view;
 	struct rk_rga_userptr_shadow_page *shadow;
 
 	if (WARN_ON_ONCE(view->shadow_count == ARRAY_SIZE(view->shadows)))
@@ -75,7 +80,7 @@ VISIBLE_IF_KUNIT int rk_rga_add_userptr_shadow(struct rk_rga_userptr_view *view,
 	shadow->shadow = alloc_page(gfp | __GFP_ZERO);
 	if (!shadow->shadow)
 		return -ENOMEM;
-	if (view->dma_dir != DMA_TO_DEVICE) {
+	if (map->dir != DMA_TO_DEVICE) {
 		shadow->before = alloc_page(GFP_KERNEL);
 		if (!shadow->before)
 			return -ENOMEM;
@@ -88,11 +93,58 @@ VISIBLE_IF_KUNIT int rk_rga_add_userptr_shadow(struct rk_rga_userptr_view *view,
 	return 0;
 }
 
-static void rk_rga_userptr_view_release(struct rk_rga_userptr_view *view)
+static int rk_rga_userptr_view_create(struct rk_rga_hw *hw,
+				      struct rk_rga_mapping *map)
 {
-	if (!view)
-		return;
+	const struct rk_rga_import *import = map->import;
+	gfp_t gfp = rk_rga_userptr_shadow_gfp(hw->dev);
+	struct rk_rga_userptr_shadow_layout layout;
+	struct rk_rga_userptr_view *view;
+	int ret;
 
+	ret = rk_rga_userptr_shadow_layout(import->page_offset, import->size,
+					   import->page_count,
+					   dma_get_cache_alignment(),
+					   ARCH_DMA_MINALIGN, &layout);
+	if (ret)
+		return ret;
+
+	view = kzalloc_obj(*view, GFP_KERNEL);
+	if (!view)
+		return -ENOMEM;
+	map->view = view;
+	view->pages = kvmemdup(import->pages,
+			       array_size(import->page_count,
+					  sizeof(*view->pages)), GFP_KERNEL);
+	if (!view->pages)
+		return -ENOMEM;
+
+	/* One shadow is enough for both ends in one page. */
+	if (layout.head || (layout.tail && !layout.tail_page))
+		ret = rk_rga_userptr_add_shadow(map, 0, import->page_offset,
+						min(import->size,
+						    PAGE_SIZE - import->page_offset),
+						gfp);
+	if (!ret && layout.tail && layout.tail_page)
+		ret = rk_rga_userptr_add_shadow(map, layout.tail_page, 0,
+						layout.tail_length, gfp);
+	if (ret)
+		return ret;
+
+	view->shadow_head = layout.head;
+	view->shadow_tail = layout.tail;
+	if (view->shadow_head)
+		atomic_inc(&hw->rga->stats.shadow_head_active_count);
+	if (view->shadow_tail)
+		atomic_inc(&hw->rga->stats.shadow_tail_active_count);
+
+	return 0;
+}
+
+static void rk_rga_userptr_view_release(struct rk_rga_hw *hw,
+					struct rk_rga_userptr_view *view)
+{
+	sg_free_table(&view->sgt);
 	for (u32 i = 0; i < view->shadow_count; i++) {
 		if (view->shadows[i].shadow)
 			__free_page(view->shadows[i].shadow);
@@ -100,82 +152,17 @@ static void rk_rga_userptr_view_release(struct rk_rga_userptr_view *view)
 			__free_page(view->shadows[i].before);
 	}
 	if (view->shadow_head)
-		atomic_dec(&view->rga->stats.shadow_head_active_count);
+		atomic_dec(&hw->rga->stats.shadow_head_active_count);
 	if (view->shadow_tail)
-		atomic_dec(&view->rga->stats.shadow_tail_active_count);
+		atomic_dec(&hw->rga->stats.shadow_tail_active_count);
 	kvfree(view->pages);
 	kfree(view);
 }
 
-static int rk_rga_userptr_view_create(struct rk_rga_import *import,
-				      struct device *dev,
-				      enum dma_data_direction dma_dir,
-				      struct rk_rga_userptr_view **view_out)
+VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_fill(struct rk_rga_mapping *map)
 {
-	struct rk_rga_userptr_shadow_layout layout;
-	struct rk_rga_userptr_view *view;
-	gfp_t gfp = rk_rga_userptr_shadow_gfp(dev);
-	size_t pages_size;
-	int ret;
+	struct rk_rga_userptr_view *view = map->view;
 
-	*view_out = NULL;
-	ret = rk_rga_userptr_shadow_layout(import->page_offset, import->size,
-					   import->page_count,
-					   dma_get_cache_alignment(),
-					   ARCH_DMA_MINALIGN, &layout);
-	if (ret)
-		goto err_count;
-
-	view = kzalloc(sizeof(*view), GFP_KERNEL);
-	if (!view) {
-		ret = -ENOMEM;
-		goto err_count;
-	}
-	view->rga = import->rga;
-	view->dma_dir = dma_dir;
-	view->page_count = import->page_count;
-	pages_size = array_size(view->page_count, sizeof(*view->pages));
-	if (pages_size == SIZE_MAX) {
-		ret = -EOVERFLOW;
-		goto err_release;
-	}
-	view->pages = kvmemdup(import->pages, pages_size, GFP_KERNEL);
-	if (!view->pages) {
-		ret = -ENOMEM;
-		goto err_release;
-	}
-
-	/* One shadow is enough for both ends in one page. */
-	if (layout.head || (layout.tail && !layout.tail_page))
-		ret = rk_rga_add_userptr_shadow(view, 0, import->page_offset,
-						min(import->size,
-						    PAGE_SIZE - import->page_offset),
-						gfp);
-	if (!ret && layout.tail && layout.tail_page)
-		ret = rk_rga_add_userptr_shadow(view, layout.tail_page, 0,
-						layout.tail_length, gfp);
-	if (ret)
-		goto err_release;
-
-	view->shadow_head = layout.head;
-	view->shadow_tail = layout.tail;
-	if (view->shadow_head)
-		atomic_inc(&view->rga->stats.shadow_head_active_count);
-	if (view->shadow_tail)
-		atomic_inc(&view->rga->stats.shadow_tail_active_count);
-	*view_out = view;
-
-	return 0;
-
-err_release:
-	rk_rga_userptr_view_release(view);
-err_count:
-	atomic_inc(&import->rga->stats.shadow_setup_failure_count);
-	return ret;
-}
-
-VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_fill(struct rk_rga_userptr_view *view)
-{
 	for (u32 i = 0; i < view->shadow_count; i++) {
 		struct rk_rga_userptr_shadow_page *shadow = &view->shadows[i];
 
@@ -186,7 +173,7 @@ VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_fill(struct rk_rga_userptr_view *vie
 				    shadow->shadow, shadow->offset,
 				    shadow->length);
 		atomic64_add(shadow->length,
-			     &view->rga->stats.shadow_copy_to_bytes);
+			     &map->import->rga->stats.shadow_copy_to_bytes);
 	}
 }
 
@@ -196,8 +183,10 @@ VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_fill(struct rk_rga_userptr_view *vie
  * it: another job, or the CPU, can have written the rest since the shadow was
  * filled.  Bytes the engine rewrote with the value they had need no copy.
  */
-VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_drain(struct rk_rga_userptr_view *view)
+VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_drain(struct rk_rga_mapping *map)
 {
+	struct rk_rga_userptr_view *view = map->view;
+
 	for (u32 i = 0; i < view->shadow_count; i++) {
 		struct rk_rga_userptr_shadow_page *shadow = &view->shadows[i];
 		u8 *original = kmap_local_page(shadow->original);
@@ -212,143 +201,58 @@ VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_drain(struct rk_rga_userptr_view *vi
 		kunmap_local(copy);
 		kunmap_local(original);
 		atomic64_add(shadow->length,
-			     &view->rga->stats.shadow_copy_from_bytes);
+			     &map->import->rga->stats.shadow_copy_from_bytes);
 	}
 }
 
-VISIBLE_IF_KUNIT unsigned long
-rk_rga_userptr_unmap_attrs(const struct rk_rga_userptr_view *view)
+/* Undo rk_rga_userptr_map(), also one that failed half way. */
+void rk_rga_userptr_unmap(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 {
-	return view && view->cpu_owned ? DMA_ATTR_SKIP_CPU_SYNC : 0;
+	if (map->iova_size)
+		rk_rga_userptr_iommu_unmap(hw, map);
+	else if (map->sgt)
+		dma_unmap_sgtable(hw->dev, map->sgt, map->dir,
+				  DMA_ATTR_SKIP_CPU_SYNC);
+	rk_rga_userptr_view_release(hw, map->view);
 }
 
-void rk_rga_unmap_userptr_sgt(struct rk_rga_service *rga,
-			      struct device *dev, struct sg_table *sgt,
-			      struct rk_rga_userptr_view *view,
-			      struct iommu_domain *domain,
-			      dma_addr_t iova, size_t iova_size,
-			      unsigned int page_offset,
-			      bool iommu_mapped)
+/* Give the pages to the engine, with what the user has put into them. */
+void rk_rga_userptr_to_device(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 {
-	unsigned long attrs;
-
-	if (!sgt)
-		return;
-	if (view && !view->cpu_owned)
-		rk_rga_sync_userptr_sgt(dev, sgt, view, iommu_mapped, false);
-	attrs = rk_rga_userptr_unmap_attrs(view);
-
-	/*
-	 * The two mappings are mutually exclusive: route B dropped the
-	 * DMA-API mapping before programming its own IOVA, so unmapping it
-	 * again here would be a second unmap of an already-released mapping.
-	 */
-	if (iommu_mapped)
-		rk_rga_unmap_userptr_iommu(rga, domain, iova, iova_size,
-					   page_offset);
+	rk_rga_userptr_shadow_fill(map);
+	if (map->iova_size)
+		rk_rga_userptr_iommu_sync(hw, map, true);
 	else
-		dma_unmap_sgtable(dev, sgt,
-				  view ? view->dma_dir : DMA_BIDIRECTIONAL,
-				  attrs);
-
-	sg_free_table(sgt);
-	kfree(sgt);
-	rk_rga_userptr_view_release(view);
+		dma_sync_sgtable_for_device(hw->dev, map->sgt, map->dir);
 }
 
-static void
-rk_rga_sync_raw_userptr_sgt(struct device *dev, struct sg_table *sgt,
-			    enum dma_data_direction dma_dir, bool for_device)
+/* Take the pages back, and give the user what the engine has put into them. */
+void rk_rga_userptr_to_cpu(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 {
-	struct scatterlist *sg;
-	unsigned int i;
-
-	if (dev_is_dma_coherent(dev))
-		return;
-
-	/*
-	 * Route B intentionally discarded the DMA-API mapping before installing
-	 * a driver-owned IOVA.  Its SG DMA fields are therefore invalid and must
-	 * not be passed back to dma_sync_sgtable_*().  Match the cache-maintenance
-	 * half of iommu-dma directly over the physical pages instead.
-	 */
-	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
-		if (for_device)
-			arch_sync_dma_for_device(sg_phys(sg), sg->length,
-						 dma_dir);
-		else
-			arch_sync_dma_for_cpu(sg_phys(sg), sg->length,
-					      dma_dir);
-	}
+	if (map->iova_size)
+		rk_rga_userptr_iommu_sync(hw, map, false);
+	else
+		dma_sync_sgtable_for_cpu(hw->dev, map->sgt, map->dir);
+	/* A source's shadows only hold what the CPU put there. */
+	if (map->dir != DMA_TO_DEVICE)
+		rk_rga_userptr_shadow_drain(map);
 }
 
-VISIBLE_IF_KUNIT bool
-rk_rga_userptr_sync_needed(const struct rk_rga_userptr_view *view,
-			   bool for_device)
+/*
+ * Map the pages of @map->import, which are the CPU's afterwards.  After an
+ * error, what has been done is for rk_rga_userptr_unmap() to undo.
+ */
+int rk_rga_userptr_map(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 {
-	return view && view->cpu_owned == for_device;
-}
-
-void rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
-			     struct rk_rga_userptr_view *view,
-			     bool iommu_mapped, bool for_device)
-{
-	if (!rk_rga_userptr_sync_needed(view, for_device))
-		return;
-
-	if (for_device) {
-		rk_rga_userptr_shadow_fill(view);
-		if (iommu_mapped)
-			rk_rga_sync_raw_userptr_sgt(dev, sgt, view->dma_dir,
-						    true);
-		else
-			dma_sync_sgtable_for_device(dev, sgt, view->dma_dir);
-		view->cpu_owned = false;
-	} else {
-		if (iommu_mapped)
-			rk_rga_sync_raw_userptr_sgt(dev, sgt, view->dma_dir,
-						    false);
-		else
-			dma_sync_sgtable_for_cpu(dev, sgt, view->dma_dir);
-		/* A source's shadows only hold what the CPU put there. */
-		if (view->dma_dir != DMA_TO_DEVICE)
-			rk_rga_userptr_shadow_drain(view);
-		view->cpu_owned = true;
-	}
-}
-
-int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
-			   struct device *dev,
-			   enum dma_data_direction dma_dir,
-			   struct sg_table **sgt_out,
-			   struct rk_rga_userptr_view **view_out,
-			   dma_addr_t *iova_out,
-			   struct iommu_domain **domain_out,
-			   size_t *iova_size_out,
-			   bool *iommu_mapped_out,
-			   bool allow_rga2_mmu,
-			   bool *rga2_mmu_out)
-{
-	struct rk_rga_userptr_view *view;
+	const struct rk_rga_import *import = map->import;
+	struct device *dev = hw->dev;
 	struct sg_table *sgt;
-	bool force_iommu;
 	int ret;
 
-	*sgt_out = NULL;
-	*view_out = NULL;
-	*domain_out = NULL;
-	*iova_size_out = 0;
-	*iommu_mapped_out = false;
-	*rga2_mmu_out = false;
-
-	ret = rk_rga_userptr_view_create(import, dev, dma_dir, &view);
-	if (ret)
+	ret = rk_rga_userptr_view_create(hw, map);
+	if (ret) {
+		atomic_inc(&hw->rga->stats.shadow_setup_failure_count);
 		return ret;
-
-	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
-	if (!sgt) {
-		ret = -ENOMEM;
-		goto err_release_view;
 	}
 
 	/*
@@ -359,81 +263,36 @@ int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
 	 * selected DMA backend can map; RGA2's internal MMU already consumes the
 	 * resulting multi-entry view.
 	 */
-	ret = sg_alloc_table_from_pages_segment(sgt, view->pages,
+	sgt = &map->view->sgt;
+	ret = sg_alloc_table_from_pages_segment(sgt, map->view->pages,
 						import->page_count,
 						import->page_offset,
 						import->size,
 						rk_rga_dma_max_segment_size(dev),
 						GFP_KERNEL);
 	if (ret)
-		goto err_free_sgt;
+		return ret;
 
-	ret = dma_map_sgtable(dev, sgt, dma_dir, 0);
+	ret = dma_map_sgtable(dev, sgt, map->dir, 0);
 	if (ret)
-		goto err_free_table;
+		return ret;
 
-	force_iommu = READ_ONCE(import->rga->route_b_force_remap);
-	ret = rk_rga_check_dma_sgt(sgt, import->size, iova_out, false);
-	if (!ret && !force_iommu) {
-		dma_sync_sgtable_for_cpu(dev, sgt, dma_dir);
-		view->cpu_owned = true;
-		*sgt_out = sgt;
-		*view_out = view;
-		return 0;
-	}
-	if (!force_iommu && allow_rga2_mmu &&
-	    (ret == -EOPNOTSUPP || ret == -EOVERFLOW) &&
-	    rk_rga_dma_sgt_covers(sgt, import->size)) {
-		/*
-		 * Keep the RGA2 DMA mapping alive. Its mapped DMA entries may
-		 * include SWIOTLB storage, and the internal RGA MMU page table
-		 * must point at exactly those device-visible addresses.
-		 */
-		dma_sync_sgtable_for_cpu(dev, sgt, dma_dir);
-		view->cpu_owned = true;
-		*iova_out = 0;
-		*sgt_out = sgt;
-		*view_out = view;
-		*rga2_mmu_out = true;
+	ret = READ_ONCE(hw->rga->route_b_force_remap) ?
+	      -EOPNOTSUPP : rk_rga_mapping_find_iova(hw, map, sgt);
+	if (!ret) {
+		map->sgt = sgt;
+		dma_sync_sgtable_for_cpu(dev, sgt, map->dir);
 		return 0;
 	}
 
 	/*
-	 * Route B maps the pinned pages under a driver-owned IOVA, so the
-	 * DMA-API mapping is abandoned here.  Release it and clear its
-	 * bookkeeping before remapping: leaving a SWIOTLB-bounced mapping
-	 * alive would point the later dma_sync_sgtable_*() calls at the bounce
-	 * buffer instead of the pages the device reads and writes, and the
-	 * copy-back in dma_unmap_sgtable() would overwrite the device's output
-	 * with a pre-job snapshot.
+	 * Give up this mapping before the driver makes one of its own: a bounce
+	 * buffer that stays alive would be copied over the engine's output.
+	 * This is the one unmap that the pages come back with.
 	 */
-	dma_unmap_sgtable(dev, sgt, dma_dir, 0);
-	rk_rga_reset_sgt_dma_state(sgt);
+	dma_unmap_sgtable(dev, sgt, map->dir, 0);
+	if (ret != -EOPNOTSUPP && ret != -EOVERFLOW)
+		return ret;
 
-	if (ret && ret != -EOPNOTSUPP && ret != -EOVERFLOW)
-		goto err_free_table;
-
-	atomic_inc(&import->rga->stats.route_b_attempt_count);
-	ret = rk_rga_map_userptr_sgt_iommu(import, dev, dma_dir, sgt, iova_out,
-					   domain_out, iova_size_out);
-	if (ret)
-		goto err_free_table;
-
-	atomic_inc(&import->rga->stats.route_b_ok_count);
-	atomic_inc(&import->rga->stats.route_b_active_count);
-
-	*sgt_out = sgt;
-	*view_out = view;
-	*iommu_mapped_out = true;
-	view->cpu_owned = true;
-
-	return 0;
-
-err_free_table:
-	sg_free_table(sgt);
-err_free_sgt:
-	kfree(sgt);
-err_release_view:
-	rk_rga_userptr_view_release(view);
-	return ret;
+	return rk_rga_userptr_iommu_map(hw, map);
 }

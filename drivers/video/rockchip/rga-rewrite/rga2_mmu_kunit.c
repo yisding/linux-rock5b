@@ -79,7 +79,7 @@ static void rk_rga2_mmu_plane_layout_kunit(struct kunit *test)
 	const struct rk_rga_mapping y = {
 		.import = &y_import,
 		.sgt = &y_sgt,
-		.rga2_mmu_required = true,
+		.scattered = true,
 	};
 	/* In one piece itself, but in an image that needs a table. */
 	const struct rk_rga_mapping uv = {

@@ -2,6 +2,8 @@
 #ifndef __RGA_MEM_H__
 #define __RGA_MEM_H__
 
+#include <linux/dma-direction.h>
+#include <linux/scatterlist.h>
 #include <linux/types.h>
 
 #include "rga_uapi.h"
@@ -10,16 +12,22 @@
 struct device;
 struct dma_buf;
 struct dma_buf_attachment;
-struct iommu_domain;
 struct page;
 struct rk_rga2_mmu;
 struct rk_rga_hw;
 struct rk_rga_service;
 struct rk_rga_run;
 struct rk_rga_task;
-struct sg_table;
 
 #define RK_RGA_IOMMU_DMA_LIMIT		(DMA_BIT_MASK(32) - SZ_512M)
+
+/* Which ends of a user buffer need a shadow page, see rga_userptr.c. */
+struct rk_rga_userptr_shadow_layout {
+	bool head;
+	bool tail;
+	u32 tail_page;		/* the last one; 0: it is the first one, too */
+	size_t tail_length;	/* of the buffer in that page */
+};
 
 struct rk_rga_userptr_shadow_page {
 	struct page *original;
@@ -30,24 +38,14 @@ struct rk_rga_userptr_shadow_page {
 	size_t length;
 };
 
-/* Which ends of a user buffer need a shadow page, see rga_userptr.c. */
-struct rk_rga_userptr_shadow_layout {
-	bool head;
-	bool tail;
-	u32 tail_page;		/* the last one; 0: it is the first one, too */
-	size_t tail_length;	/* of the buffer in that page */
-};
-
+/* The pages of a user buffer as one run sees them. */
 struct rk_rga_userptr_view {
-	struct rk_rga_service *rga;
-	struct page **pages;
+	struct page **pages;	/* those of the import, but for the shadows */
+	struct sg_table sgt;	/* of these pages */
 	struct rk_rga_userptr_shadow_page shadows[2];
-	enum dma_data_direction dma_dir;
-	u32 page_count;
-	u8 shadow_count;
+	u32 shadow_count;
 	bool shadow_head;
 	bool shadow_tail;
-	bool cpu_owned;
 };
 
 /* One run of physically contiguous memory. */
@@ -70,29 +68,43 @@ struct rk_rga_import {
 	bool userptr_anon_backed;
 };
 
-/* One import mapped for one core. */
+/**
+ * struct rk_rga_mapping - one import mapped for the core of a run
+ * @import: held by the job
+ * @dir: what the engine does with it
+ * @sgt: as the DMA API has mapped it; NULL if it has not
+ * @iova: where the engine finds it, 0 if @scattered
+ * @scattered: it has gaps, so only an engine with its own MMU can use it
+ * @attach: DMA-BUF: the attachment of the core
+ * @extents: DMA-BUF: the physical memory behind @sgt, in order
+ * @extent_count: how many
+ * @view: user memory: its pages, and copies of some
+ * @iova_size: user memory: of the IOVA that this driver has allocated instead
+ *	of @sgt, see rga_userptr_iommu.c
+ *
+ * Every field but the first two is set when that step has been done, which is
+ * how rk_rga_mapping_release() can also end a setup that has failed half way.
+ */
 struct rk_rga_mapping {
-	struct rk_rga_import *import;
-	struct dma_buf_attachment *attach;
+	const struct rk_rga_import *import;
+	enum dma_data_direction dir;
 	struct sg_table *sgt;
-	struct rk_rga_userptr_view *userptr_view;
-	struct rk_rga_extent *dmabuf_extents;
-	struct iommu_domain *domain;
 	dma_addr_t iova;
+	bool scattered;
+
+	struct dma_buf_attachment *attach;
+	struct rk_rga_extent *extents;
+	u32 extent_count;
+
+	struct rk_rga_userptr_view *view;
 	size_t iova_size;
-	unsigned int dmabuf_extent_count;
-	unsigned int page_offset;
-	enum dma_data_direction dma_dir;
-	bool userptr;
-	bool iommu_mapped;
-	bool rga2_mmu_required;
 };
 
 /* The memory of a run while it has a core. */
 struct rk_rga_run_mem {
 	struct rk_rga_mapping maps[RK_RGA_IMAGES * RK_RGA_PLANES];
 	u32 count;
-	bool on_device;			/* the engine owns the pages now */
+	bool on_device;			/* user pages: not the CPU's now */
 	struct rk_rga2_mmu *rga2_mmu;	/* RGA2: page tables, if it needs any */
 };
 
@@ -102,49 +114,24 @@ void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run);
 int rk_rga_run_map(struct rk_rga_hw *hw, struct rk_rga_run *run);
 
 /* rga_userptr.c */
-void rk_rga_unmap_userptr_sgt(struct rk_rga_service *rga,
-			      struct device *dev, struct sg_table *sgt,
-			      struct rk_rga_userptr_view *view,
-			      struct iommu_domain *domain,
-			      dma_addr_t iova, size_t iova_size,
-			      unsigned int page_offset,
-			      bool iommu_mapped);
-void rk_rga_sync_userptr_sgt(struct device *dev, struct sg_table *sgt,
-			     struct rk_rga_userptr_view *view,
-			     bool iommu_mapped, bool for_device);
-int rk_rga_map_userptr_sgt(struct rk_rga_import *import,
-			   struct device *dev,
-			   enum dma_data_direction dma_dir,
-			   struct sg_table **sgt_out,
-			   struct rk_rga_userptr_view **view_out,
-			   dma_addr_t *iova_out,
-			   struct iommu_domain **domain_out,
-			   size_t *iova_size_out,
-			   bool *iommu_mapped_out,
-			   bool allow_rga2_mmu,
-			   bool *rga2_mmu_out);
+int rk_rga_userptr_map(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
+void rk_rga_userptr_unmap(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
+void rk_rga_userptr_to_device(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
+void rk_rga_userptr_to_cpu(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
 
 /* rga_userptr_iommu.c */
-void rk_rga_unmap_userptr_iommu(struct rk_rga_service *rga,
-				struct iommu_domain *domain,
-				dma_addr_t iova, size_t iova_size,
-				unsigned int page_offset);
-int rk_rga_map_userptr_sgt_iommu(struct rk_rga_import *import,
-				 struct device *dev,
-				 enum dma_data_direction dma_dir,
-				 struct sg_table *sgt,
-				 dma_addr_t *iova_out,
-				 struct iommu_domain **domain_out,
-				 size_t *iova_size_out);
+int rk_rga_userptr_iommu_map(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
+void rk_rga_userptr_iommu_unmap(struct rk_rga_hw *hw,
+				struct rk_rga_mapping *map);
+void rk_rga_userptr_iommu_sync(struct rk_rga_hw *hw, struct rk_rga_mapping *map,
+			       bool for_device);
 
 /* rga_import.c */
 void rk_rga_import_put(struct rk_rga_import *import);
 bool rk_rga_extents_overlap(const struct rk_rga_extent *a, u32 a_count,
 			    const struct rk_rga_extent *b, u32 b_count);
-int
-rk_rga_dmabuf_build_extents(struct device *dev, struct sg_table *sgt,
-			    size_t size, struct rk_rga_extent **extents_out,
-			    unsigned int *extent_count_out);
+int rk_rga_dmabuf_build_extents(struct rk_rga_hw *hw,
+				struct rk_rga_mapping *map);
 struct rk_rga_import *
 rk_rga_add_import(struct rk_rga_import **imports, u32 *import_count,
 		  struct rk_rga_import *import);
@@ -165,8 +152,8 @@ int rk_rga_check_iova_span(dma_addr_t iova, size_t size,
 			   const char *source, bool log_errors);
 int rk_rga_check_dma_sgt(struct sg_table *sgt, size_t size, dma_addr_t *iova,
 			 bool log);
-bool rk_rga_dma_sgt_covers(struct sg_table *sgt, size_t size);
-void rk_rga_reset_sgt_dma_state(struct sg_table *sgt);
+int rk_rga_mapping_find_iova(struct rk_rga_hw *hw, struct rk_rga_mapping *map,
+			     struct sg_table *sgt);
 unsigned int rk_rga_dma_max_segment_size(struct device *dev);
 
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -177,21 +164,14 @@ rk_rga_task_dma_dir(const struct rk_rga_task *task,
 void rk_rga_run_exclude_rga2(struct rk_rga_run *run);
 
 /* rga_userptr.c */
-int
-rk_rga_userptr_shadow_layout(unsigned int page_offset, size_t size,
-			     unsigned int page_count, size_t cache_align,
-			     size_t min_dma_align,
-			     struct rk_rga_userptr_shadow_layout *layout);
-int rk_rga_add_userptr_shadow(struct rk_rga_userptr_view *view,
-			      u32 page, size_t offset,
-			      size_t length, gfp_t gfp);
-void rk_rga_userptr_shadow_fill(struct rk_rga_userptr_view *view);
-void rk_rga_userptr_shadow_drain(struct rk_rga_userptr_view *view);
-unsigned long
-rk_rga_userptr_unmap_attrs(const struct rk_rga_userptr_view *view);
-bool
-rk_rga_userptr_sync_needed(const struct rk_rga_userptr_view *view,
-			   bool for_device);
+int rk_rga_userptr_shadow_layout(unsigned int page_offset, size_t size,
+				 unsigned int page_count, size_t cache_align,
+				 size_t min_dma_align,
+				 struct rk_rga_userptr_shadow_layout *layout);
+int rk_rga_userptr_add_shadow(struct rk_rga_mapping *map, u32 page,
+			      size_t offset, size_t length, gfp_t gfp);
+void rk_rga_userptr_shadow_fill(struct rk_rga_mapping *map);
+void rk_rga_userptr_shadow_drain(struct rk_rga_mapping *map);
 
 /* rga_import.c */
 unsigned long rk_rga_userptr_pin_limit_pages(void);
