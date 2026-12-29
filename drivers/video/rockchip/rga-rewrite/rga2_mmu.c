@@ -264,6 +264,10 @@ static int rk_rga2_mmu_append_import(struct rk_rga_job *job,
 	return 0;
 }
 
+/*
+ * Append the entries of @img to @page_table, which may be NULL to count them,
+ * and give @img the addresses at which RGA2 finds it through them.
+ */
 VISIBLE_IF_KUNIT int rk_rga2_mmu_fill_img(struct rk_rga_job *job,
 					  struct rga_img_info_t *img,
 					  struct rk_rga_import *const planes[RK_RGA_PLANES],
@@ -271,56 +275,26 @@ VISIBLE_IF_KUNIT int rk_rga2_mmu_fill_img(struct rk_rga_job *job,
 					  struct rk_rga_hw *hw, u32 *page_table,
 					  u32 capacity, u32 *page_count)
 {
+	size_t size[] = {
+		layout->yrgb_size, layout->uv_size, layout->v_size
+	};
+	u64 base[RK_RGA_PLANES] = {};
 	int ret;
 
-	if (planes[1] == planes[0] &&
-	    (!planes[2] || planes[2] == planes[0])) {
-		ret = rk_rga2_mmu_append_import(job, planes[0], hw, 0,
-						layout->total_size, page_table,
-						capacity, page_count,
-						&img->yrgb_addr);
+	/* The planes have one import together, or each has its own. */
+	if (planes[1] == planes[0])
+		size[0] = layout->total_size;
+	for (u32 p = 0; p < RK_RGA_PLANES && planes[p]; p++) {
+		if (p && planes[p] == planes[0])
+			continue;
+		ret = rk_rga2_mmu_append_import(job, planes[p], hw, 0, size[p],
+						page_table, capacity,
+						page_count, &base[p]);
 		if (ret)
 			return ret;
-		if (rk_rga_img_single_buffer_compressed(img)) {
-			img->uv_addr = img->yrgb_addr;
-			img->v_addr = 0;
-			return 0;
-		}
-		if (!layout->uv_size) {
-			img->uv_addr = 0;
-			img->v_addr = 0;
-			return 0;
-		}
-		ret = rk_rga_addr_add_size(img->yrgb_addr, layout->yrgb_size,
-					   &img->uv_addr);
-		if (ret)
-			return ret;
-		if (layout->v_size)
-			return rk_rga_addr_add_size(img->uv_addr,
-						    layout->uv_size,
-						    &img->v_addr);
-		img->v_addr = 0;
-		return 0;
 	}
 
-	ret = rk_rga2_mmu_append_import(job, planes[0], hw, 0,
-					layout->yrgb_size, page_table, capacity,
-					page_count, &img->yrgb_addr);
-	if (ret || !layout->uv_size)
-		return ret;
-	ret = rk_rga2_mmu_append_import(job, planes[1], hw, 0,
-					layout->uv_size, page_table, capacity,
-					page_count, &img->uv_addr);
-	if (ret)
-		return ret;
-	if (layout->v_size)
-		return rk_rga2_mmu_append_import(job, planes[2], hw, 0,
-						 layout->v_size, page_table,
-						 capacity, page_count,
-						 &img->v_addr);
-	img->v_addr = 0;
-
-	return 0;
+	return rk_rga_img_place(img, layout, planes, base);
 }
 
 static int rk_rga2_prepare_img_mmu(struct rk_rga_job *job,

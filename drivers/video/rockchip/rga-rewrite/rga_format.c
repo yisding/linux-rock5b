@@ -246,10 +246,34 @@ rk_rga_validate_virtual_row_strides(const struct rga_img_info_t *img)
 	return 0;
 }
 
-int rk_rga_addr_add_size(__u64 base, size_t offset, __u64 *addr)
+/*
+ * Plane addresses of @img, given in @base where each import starts.  Planes
+ * that share the first import follow each other in it; others start their own.
+ */
+int rk_rga_img_place(struct rga_img_info_t *img,
+		     const struct rk_rga_img_layout *layout,
+		     struct rk_rga_import *const planes[RK_RGA_PLANES],
+		     const u64 base[RK_RGA_PLANES])
 {
-	if (check_add_overflow(base, (__u64)offset, addr))
-		return -EOVERFLOW;
+	const size_t size[] = {
+		layout->yrgb_size, layout->uv_size, layout->v_size
+	};
+	u64 addr[RK_RGA_PLANES] = { base[0] };
+
+	if (rk_rga_img_single_buffer_compressed(img)) {
+		addr[1] = addr[0];
+	} else {
+		for (u32 p = 1; p < RK_RGA_PLANES && size[p]; p++) {
+			if (planes[p] != planes[0])
+				addr[p] = base[p];
+			else if (check_add_overflow(addr[p - 1],
+						    (u64)size[p - 1], &addr[p]))
+				return -EOVERFLOW;
+		}
+	}
+	img->yrgb_addr = addr[0];
+	img->uv_addr = addr[1];
+	img->v_addr = addr[2];
 
 	return 0;
 }

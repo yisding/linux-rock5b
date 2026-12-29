@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
+#include <linux/prandom.h>
 
 /*
  * 10-bit semi-planar Y/UV plane sizes are byte-literal: incompact rows carry
@@ -209,8 +210,215 @@ static void rk_rga_format_table_kunit(struct kunit *test)
 	}
 }
 
+/* A plane follows the one before it, or starts an import of its own. */
+static void rk_rga_img_place_kunit(struct kunit *test)
+{
+	struct rk_rga_import *a = kunit_kcalloc(test, 3, sizeof(*a), GFP_KERNEL);
+	struct rk_rga_import *one[RK_RGA_PLANES] = { a, a, a };
+	struct rk_rga_import *own[RK_RGA_PLANES] = { a, a + 1, a + 2 };
+	static const u64 base[RK_RGA_PLANES] = { 0x1003, 0x20000, 0x30001 };
+	static const u64 high[RK_RGA_PLANES] = { U64_MAX - 33 * 9 + 1 };
+	struct rga_img_info_t img = {
+		.format = RK_RGA_FORMAT_YCBCR_420_P,
+		.vir_w = 33,
+		.vir_h = 9,
+	};
+	struct rk_rga_img_layout layout;
+
+	KUNIT_ASSERT_NOT_NULL(test, a);
+	KUNIT_ASSERT_EQ(test, rk_rga_img_layout(&img, &layout), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_img_place(&img, &layout, one, base), 0);
+	KUNIT_EXPECT_EQ(test, img.yrgb_addr, 0x1003ULL);
+	KUNIT_EXPECT_EQ(test, img.uv_addr, 0x1003ULL + 33 * 9);
+	KUNIT_EXPECT_EQ(test, img.v_addr, 0x1003ULL + 33 * 9 + 17 * 5);
+
+	KUNIT_ASSERT_EQ(test, rk_rga_img_place(&img, &layout, own, base), 0);
+	KUNIT_EXPECT_EQ(test, img.yrgb_addr, base[0]);
+	KUNIT_EXPECT_EQ(test, img.uv_addr, base[1]);
+	KUNIT_EXPECT_EQ(test, img.v_addr, base[2]);
+
+	/* A failure leaves the image alone. */
+	KUNIT_EXPECT_EQ(test, rk_rga_img_place(&img, &layout, one, high),
+			-EOVERFLOW);
+	KUNIT_EXPECT_EQ(test, img.yrgb_addr, base[0]);
+
+	/* What the image has no plane for is zero. */
+	img.format = RK_RGA_FORMAT_YCBCR_420_SP;
+	KUNIT_ASSERT_EQ(test, rk_rga_img_layout(&img, &layout), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_img_place(&img, &layout, own, base), 0);
+	KUNIT_EXPECT_EQ(test, img.uv_addr, base[1]);
+	KUNIT_EXPECT_EQ(test, img.v_addr, 0ULL);
+
+	/* The engine finds both parts of a compressed image by its start. */
+	img.rd_mode = RK_RGA_FBC_MODE;
+	KUNIT_ASSERT_EQ(test, rk_rga_img_layout(&img, &layout), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_img_place(&img, &layout, one, base), 0);
+	KUNIT_EXPECT_EQ(test, img.yrgb_addr, base[0]);
+	KUNIT_EXPECT_EQ(test, img.uv_addr, base[0]);
+	KUNIT_EXPECT_EQ(test, img.v_addr, 0ULL);
+}
+
+/*
+ * TEMPORARY: the placement as rk_rga_job_rebase_img_to_hw() and
+ * rk_rga2_mmu_fill_img() had it, to compare with rk_rga_img_place().
+ */
+static int rk_rga_old_rebase(struct rga_img_info_t *img,
+			     const struct rk_rga_img_layout *layout,
+			     struct rk_rga_import *const planes[RK_RGA_PLANES],
+			     const u64 base[RK_RGA_PLANES])
+{
+	if (!planes[0])
+		return -EINVAL;
+	img->yrgb_addr = base[0];
+	if (rk_rga_img_single_buffer_compressed(img)) {
+		if (planes[1] != planes[0] || planes[2])
+			return -EINVAL;
+		img->uv_addr = img->yrgb_addr;
+		img->v_addr = 0;
+		return 0;
+	}
+	if (!layout->uv_size) {
+		if (planes[1] || planes[2])
+			return -EINVAL;
+		img->uv_addr = 0;
+		img->v_addr = 0;
+		return 0;
+	}
+	if (!planes[1])
+		return -EINVAL;
+
+	if (planes[1] == planes[0]) {
+		if (check_add_overflow(img->yrgb_addr, (u64)layout->yrgb_size,
+				       &img->uv_addr))
+			return -EOVERFLOW;
+	} else {
+		img->uv_addr = base[1];
+	}
+
+	if (!layout->v_size) {
+		if (planes[2])
+			return -EINVAL;
+		img->v_addr = 0;
+		return 0;
+	}
+	if (!planes[2])
+		return -EINVAL;
+	if (planes[2] == planes[0]) {
+		if (planes[1] != planes[0])
+			return -EINVAL;
+		if (check_add_overflow(img->uv_addr, (u64)layout->uv_size,
+				       &img->v_addr))
+			return -EOVERFLOW;
+	} else {
+		if (planes[2] == planes[1])
+			return -EINVAL;
+		img->v_addr = base[2];
+	}
+
+	return 0;
+}
+
+static int rk_rga_old_fill(struct rga_img_info_t *img,
+			   const struct rk_rga_img_layout *layout,
+			   struct rk_rga_import *const planes[RK_RGA_PLANES],
+			   const u64 base[RK_RGA_PLANES])
+{
+	if (planes[1] == planes[0] &&
+	    (!planes[2] || planes[2] == planes[0])) {
+		img->yrgb_addr = base[0];
+		if (rk_rga_img_single_buffer_compressed(img)) {
+			img->uv_addr = img->yrgb_addr;
+			img->v_addr = 0;
+			return 0;
+		}
+		if (!layout->uv_size) {
+			img->uv_addr = 0;
+			img->v_addr = 0;
+			return 0;
+		}
+		if (check_add_overflow(img->yrgb_addr, (u64)layout->yrgb_size,
+				       &img->uv_addr))
+			return -EOVERFLOW;
+		if (layout->v_size)
+			return check_add_overflow(img->uv_addr,
+						  (u64)layout->uv_size,
+						  &img->v_addr) ?
+			       -EOVERFLOW : 0;
+		img->v_addr = 0;
+		return 0;
+	}
+
+	img->yrgb_addr = base[0];
+	if (!layout->uv_size)
+		return 0;
+	img->uv_addr = base[1];
+	img->v_addr = layout->v_size ? base[2] : 0;
+
+	return 0;
+}
+
+static void rk_rga_place_old_new_kunit(struct kunit *test)
+{
+	struct rk_rga_import *import;
+	struct rnd_state rnd;
+	u32 compared = 0, failed = 0, shared = 0;
+
+	import = kunit_kcalloc(test, RK_RGA_PLANES, sizeof(*import), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, import);
+	prandom_seed_state(&rnd, 0x71ace);
+
+	for (u32 i = 0; i < 2000000; i++) {
+		struct rga_img_info_t img = {
+			.format = prandom_u32_state(&rnd) & 0x3f,
+			.vir_w = prandom_u32_state(&rnd),
+			.vir_h = prandom_u32_state(&rnd),
+			.rd_mode = prandom_u32_state(&rnd) & 3 ?
+				   RK_RGA_RASTER_MODE : RK_RGA_FBC_MODE,
+		};
+		struct rk_rga_import *planes[RK_RGA_PLANES] = { import };
+		struct rga_img_info_t rebased, filled;
+		struct rk_rga_img_layout layout;
+		u64 base[RK_RGA_PLANES];
+		bool fbc = img.rd_mode == RK_RGA_FBC_MODE;
+		bool split = !fbc && (prandom_u32_state(&rnd) & 1);
+		int ret;
+
+		if (rk_rga_img_layout(&img, &layout))
+			continue;
+		if (fbc || layout.uv_size)
+			planes[1] = split ? &import[1] : import;
+		if (layout.v_size)
+			planes[2] = split ? &import[2] : import;
+		for (u32 p = 0; p < RK_RGA_PLANES; p++) {
+			base[p] = ((u64)prandom_u32_state(&rnd) << 32 |
+				   prandom_u32_state(&rnd)) >>
+				  (prandom_u32_state(&rnd) & 63);
+			if (!(prandom_u32_state(&rnd) & 7))
+				base[p] = ~base[p];
+		}
+		rebased = img;
+		ret = rk_rga_old_rebase(&rebased, &layout, planes, base);
+		filled = rebased;
+		KUNIT_ASSERT_EQ(test, rk_rga_old_fill(&filled, &layout, planes,
+						      base), ret);
+		KUNIT_ASSERT_EQ(test, rk_rga_img_place(&img, &layout, planes,
+						       base), ret);
+		compared++;
+		shared += planes[1] == planes[0];
+		failed += !!ret;
+		if (ret)
+			continue;
+		KUNIT_ASSERT_EQ(test, memcmp(&rebased, &filled, sizeof(img)), 0);
+		KUNIT_ASSERT_EQ(test, memcmp(&rebased, &img, sizeof(img)), 0);
+	}
+	kunit_info(test, "placed %u images, %u in one import, %u too high\n",
+		   compared, shared, failed);
+}
+
 static struct kunit_case rk_rga_format_test_cases[] = {
 	KUNIT_CASE(rk_rga_format_table_kunit),
+	KUNIT_CASE(rk_rga_img_place_kunit),
+	KUNIT_CASE(rk_rga_place_old_new_kunit),
 	KUNIT_CASE(rk_rga_layout_yuv10_kunit),
 	KUNIT_CASE(rk_rga_raster_row_layout_kunit),
 	{ }

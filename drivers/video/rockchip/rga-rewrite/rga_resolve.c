@@ -390,34 +390,26 @@ static u32 rk_rga_import_base_offset(const struct rk_rga_import *import)
 }
 
 /*
- * Predict rk_rga2_check_img_base_align() before a core is chosen. An RGA2
- * plane address is a page-aligned MMU address plus the import's sub-page
- * offset, and a plane carried in the same import follows the previous one,
- * as rk_rga2_mmu_fill_img() lays them out.
+ * Predict rk_rga2_check_img_base_align() before a core is chosen.  Through
+ * RGA2's MMU an import starts at a page plus its offset in that page.
  */
 static bool rk_rga2_img_base_aligned(const struct rga_img_info_t *img,
 				     struct rk_rga_import *const planes[RK_RGA_PLANES],
 				     bool write)
 {
-	struct rga_img_info_t probe;
+	struct rga_img_info_t placed = *img;
 	struct rk_rga_img_layout layout;
+	u64 base[RK_RGA_PLANES] = {};
 
 	if (!planes[0])
 		return true;
-	if (rk_rga_img_layout(img, &layout))
-		return false;
+	for (u32 p = 0; p < RK_RGA_PLANES; p++)
+		if (planes[p])
+			base[p] = rk_rga_import_base_offset(planes[p]);
 
-	probe = *img;
-	probe.yrgb_addr = rk_rga_import_base_offset(planes[0]);
-	if (!planes[1] || planes[1] == planes[0]) {
-		if (rk_rga_addr_add_size(probe.yrgb_addr, layout.yrgb_size,
-					 &probe.uv_addr))
-			return false;
-	} else {
-		probe.uv_addr = rk_rga_import_base_offset(planes[1]);
-	}
-
-	return !rk_rga2_check_img_base_align(&probe, write);
+	return !rk_rga_img_layout(img, &layout) &&
+	       !rk_rga_img_place(&placed, &layout, planes, base) &&
+	       !rk_rga2_check_img_base_align(&placed, write);
 }
 
 /*

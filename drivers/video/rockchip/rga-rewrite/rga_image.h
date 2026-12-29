@@ -142,9 +142,12 @@ int rk_rga_fbc_strides(const struct rga_img_info_t *img,
 bool rk_rga_img_single_buffer_compressed(const struct rga_img_info_t *img);
 int rk_rga_img_layout(const struct rga_img_info_t *img,
 		      struct rk_rga_img_layout *layout);
+int rk_rga_img_place(struct rga_img_info_t *img,
+		     const struct rk_rga_img_layout *layout,
+		     struct rk_rga_import *const planes[RK_RGA_PLANES],
+		     const u64 base[RK_RGA_PLANES]);
 int
 rk_rga_validate_virtual_row_strides(const struct rga_img_info_t *img);
-int rk_rga_addr_add_size(__u64 base, size_t offset, __u64 *addr);
 bool rk_rga_img_yuv10_compact(const struct rga_img_info_t *img);
 bool rk_rga_format_is_565(u32 format);
 

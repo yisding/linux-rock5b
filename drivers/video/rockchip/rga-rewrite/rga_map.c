@@ -339,84 +339,30 @@ VISIBLE_IF_KUNIT int rk_rga_job_rebase_img_to_hw(struct rk_rga_job *job,
 {
 	const struct rk_rga_engine *engine = hw->engine;
 	struct rk_rga_img_layout layout;
+	u64 base[RK_RGA_PLANES] = {};
 	dma_addr_t iova;
 	int ret;
 
-	if (!planes[0])
-		return -EINVAL;
 	ret = rk_rga_img_layout(img, &layout);
 	if (ret)
 		return ret;
 
-	ret = rk_rga_job_map_import(job, planes[0], hw, &iova);
-	if (ret)
-		return ret;
-	ret = rk_rga_check_mapped_base(job, hw, iova);
-	if (ret)
-		return ret;
-	img->yrgb_addr = iova;
-	if (rk_rga_img_single_buffer_compressed(img)) {
-		if (planes[1] != planes[0] || planes[2])
-			return -EINVAL;
-		img->uv_addr = img->yrgb_addr;
-		img->v_addr = 0;
-		goto map_image;
-	}
-	if (!layout.uv_size) {
-		if (planes[1] || planes[2])
-			return -EINVAL;
-		img->uv_addr = 0;
-		img->v_addr = 0;
-		goto map_image;
-	}
-	if (!planes[1])
-		return -EINVAL;
-
-	if (planes[1] == planes[0]) {
-		ret = rk_rga_addr_add_size(img->yrgb_addr, layout.yrgb_size,
-					   &img->uv_addr);
-		if (ret)
-			return ret;
-	} else {
-		ret = rk_rga_job_map_import(job, planes[1], hw, &iova);
+	/* The planes have one import together, or each has its own. */
+	for (u32 p = 0; p < RK_RGA_PLANES && planes[p]; p++) {
+		if (p && planes[p] == planes[0])
+			continue;
+		ret = rk_rga_job_map_import(job, planes[p], hw, &iova);
 		if (ret)
 			return ret;
 		ret = rk_rga_check_mapped_base(job, hw, iova);
 		if (ret)
 			return ret;
-		img->uv_addr = iova;
+		base[p] = iova;
 	}
+	ret = rk_rga_img_place(img, &layout, planes, base);
+	if (ret)
+		return ret;
 
-	if (layout.v_size) {
-		if (!planes[2])
-			return -EINVAL;
-		if (planes[2] == planes[0]) {
-			if (planes[1] != planes[0])
-				return -EINVAL;
-			ret = rk_rga_addr_add_size(img->uv_addr,
-						   layout.uv_size,
-						   &img->v_addr);
-			if (ret)
-				return ret;
-		} else {
-			if (planes[2] == planes[1])
-				return -EINVAL;
-			ret = rk_rga_job_map_import(job, planes[2], hw,
-						    &iova);
-			if (ret)
-				return ret;
-			ret = rk_rga_check_mapped_base(job, hw, iova);
-			if (ret)
-				return ret;
-			img->v_addr = iova;
-		}
-	} else {
-		if (planes[2])
-			return -EINVAL;
-		img->v_addr = 0;
-	}
-
-map_image:
 	if (engine->map_image) {
 		ret = engine->map_image(job, img, planes, &layout, hw,
 					channel);
