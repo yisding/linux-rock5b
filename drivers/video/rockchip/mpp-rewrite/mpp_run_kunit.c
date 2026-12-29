@@ -1198,21 +1198,23 @@ static void rk_mpp_hw_start_order_kunit(struct kunit *test)
 
 	hw->io.count = 1;
 	for (round = 0; round < 32; round++) {
-		hw->slot->deadline = 0;
 		init_completion(&watch.ready);
 		task = kthread_run(rk_mpp_kunit_watch_start, &watch,
 				   "mpp-start-watch");
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
 		wait_for_completion(&watch.ready);
 		mutex_lock(&hw->run_lock);
+		hw->slot->deadline = 0;
 		ret = rk_mpp_hw_start(hw, 1, watch.reg);
-		mutex_unlock(&hw->run_lock);
 		kthread_stop(task);
 		KUNIT_EXPECT_EQ(test, ret, 0);
 		KUNIT_EXPECT_TRUE(test, watch.armed);
 		KUNIT_EXPECT_TRUE(test, watch.open);
 
+		/* If the machine stalls, the timer may be over: end nothing. */
 		rk_mpp_hw_disarm_watchdog(hw);
+		hw->slot->deadline = jiffies + 60 * HZ;
+		mutex_unlock(&hw->run_lock);
 		rk_mpp_hw_close_window(hw);
 		writel(0, start);
 	}
