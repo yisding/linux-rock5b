@@ -225,8 +225,7 @@ struct rk_rga_hw {
 	wait_queue_head_t idle;
 	spinlock_t job_lock;
 	struct mutex run_lock; /* serializes start, timeout, IRQ, and remove */
-	struct delayed_work timeout_work;
-	struct work_struct iommu_fault_work;
+	struct delayed_work recover_work;	/* the deadline or a fault */
 	struct list_head job_queue;
 	struct rk_rga_job *active;	/* the slot, with the queue's reference */
 	atomic_t irq_disable_depth;
@@ -435,9 +434,8 @@ void rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_job *job, bool stopped);
 int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job);
 irqreturn_t rk_rga_irq_handler(int irq, void *data);
 irqreturn_t rk_rga_irq_thread(int irq, void *data);
-bool rk_rga_hw_mark_iommu_fault(struct rk_rga_hw *hw);
-void rk_rga_hw_timeout_work(struct work_struct *work);
-void rk_rga_hw_iommu_fault_work(struct work_struct *work);
+void rk_rga_hw_note_fault(struct rk_rga_hw *hw);
+void rk_rga_hw_recover_work(struct work_struct *work);
 
 /* rga_core.c */
 void rk_rga_hw_put(struct rk_rga_hw *hw);

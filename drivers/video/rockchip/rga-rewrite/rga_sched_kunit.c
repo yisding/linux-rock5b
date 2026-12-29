@@ -326,7 +326,7 @@ static void rk_rga_hw_abort_queued_jobs_kunit(struct kunit *test)
 	struct dma_fence *fence0;
 	struct dma_fence *fence1;
 
-	/* timeout_work uses INIT_DELAYED_WORK(), so keep its owner off-stack. */
+	/* recover_work uses INIT_DELAYED_WORK(), so keep its owner off-stack. */
 	hw = rk_rga_kunit_alloc_hw(test);
 	refcount_set(&hw->refs, 3);
 

@@ -185,7 +185,7 @@ void rk_rga_kunit_sync_cleanup(void *data)
 	rk_rga_hw_abort_session_jobs(cleanup->hw, cleanup->session,
 				     -ECANCELED, NULL);
 	cancel_work_sync(&cleanup->ioctl->work);
-	cancel_delayed_work_sync(&cleanup->hw->timeout_work);
+	cancel_delayed_work_sync(&cleanup->hw->recover_work);
 }
 
 struct rk_rga_service *
@@ -398,6 +398,12 @@ static void rk_rga_kunit_fake_clear_irq(struct rk_rga_hw *hw)
 {
 }
 
+static void rk_rga_kunit_fake_start(struct rk_rga_hw *hw,
+				    const struct rk_rga_run *run)
+{
+	rk_rga_kunit_engine_of(hw)->starts++;
+}
+
 static int rk_rga_kunit_fake_soft_reset(struct rk_rga_hw *hw)
 {
 	rk_rga_kunit_engine_of(hw)->resets++;
@@ -421,6 +427,7 @@ struct rk_rga_hw *rk_rga_kunit_fake_hw(struct kunit *test)
 		.read_irq = rk_rga_kunit_fake_read_irq,
 		.read_status = rk_rga_kunit_fake_read_status,
 		.clear_irq = rk_rga_kunit_fake_clear_irq,
+		.start = rk_rga_kunit_fake_start,
 		.soft_reset = rk_rga_kunit_fake_soft_reset,
 	};
 	hw->engine = &engine->ops;

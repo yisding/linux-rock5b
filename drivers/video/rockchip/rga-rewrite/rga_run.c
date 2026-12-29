@@ -12,6 +12,9 @@
  * rk_rga_run_claim(), does, by rk_rga_run_end().  Everybody else sees a run
  * only through the slot and under hw->job_lock, so it is never counted.
  *
+ * hw->recover_work watches the slot: it is armed when a run starts, sent off at
+ * once by an IOMMU fault and disarmed by the claim.
+ *
  * Registers are behind hw->engine; no register name appears here.
  */
 
@@ -55,6 +58,7 @@ struct rk_rga_job *rk_rga_run_claim(struct rk_rga_hw *hw,
 		break;
 	}
 	hw->active = NULL;
+	cancel_delayed_work(&hw->recover_work);
 
 	return job;
 }
@@ -170,7 +174,9 @@ static void rk_rga_run_arm_deadline(struct rk_rga_hw *hw, struct rk_rga_run *run
 	guard(spinlock_irqsave)(&hw->job_lock);
 	/* First, so that the work never runs ahead of it. */
 	run->deadline = jiffies + timeout;
-	mod_delayed_work(system_wq, &hw->timeout_work, timeout);
+	/* The IOMMU may have complained while the run was being prepared. */
+	mod_delayed_work(system_wq, &hw->recover_work,
+			 run->fault_seen ? 0 : timeout);
 }
 
 /* An interrupt while @run was in the core's slot; NULL if it was empty. */
@@ -255,7 +261,6 @@ VISIBLE_IF_KUNIT int rk_rga_run_go(struct rk_rga_hw *hw, struct rk_rga_run *run)
 		int ret = engine->pre_start(hw);
 
 		if (ret) {
-			cancel_delayed_work(&hw->timeout_work);
 			run->start_ns = 0;
 			return ret;
 		}
@@ -419,7 +424,6 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 	}
 
 	run = &job->run;
-	cancel_delayed_work(&hw->timeout_work);
 	result = run->fault_seen ? -EIO : run->irq.error;
 	if (run->irq.error && hw->engine->report_error)
 		hw->engine->report_error(hw, &run->irq);
@@ -442,22 +446,23 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 }
 
 /* In the hard interrupt of the IOMMU.  Without a job there is nothing to end. */
-bool rk_rga_hw_mark_iommu_fault(struct rk_rga_hw *hw)
+void rk_rga_hw_note_fault(struct rk_rga_hw *hw)
 {
 	guard(spinlock_irqsave)(&hw->job_lock);
 	if (!hw->active)
-		return false;
+		return;
 	hw->active->run.fault_seen = true;
-
-	return true;
+	mod_delayed_work(system_wq, &hw->recover_work, 0);
 }
 
 /*
  * End the run whose deadline has passed or whose IOMMU has reported a fault.
  * Either way the engine is reset, because it may still be at work.
  */
-static void rk_rga_hw_recover(struct rk_rga_hw *hw)
+void rk_rga_hw_recover_work(struct work_struct *work)
 {
+	struct rk_rga_hw *hw = container_of(to_delayed_work(work),
+					    struct rk_rga_hw, recover_work);
 	struct rk_rga_irq irq = {};
 	struct rk_rga_job *job;
 	unsigned long flags;
@@ -481,7 +486,6 @@ static void rk_rga_hw_recover(struct rk_rga_hw *hw)
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
 	if (job->run.fault_seen) {
-		cancel_delayed_work(&hw->timeout_work);
 		result = -EIO;
 		dev_err(hw->dev, "job failed on IOMMU fault\n");
 	} else {
@@ -504,16 +508,4 @@ static void rk_rga_hw_recover(struct rk_rga_hw *hw)
 		return;
 	}
 	rk_rga_hw_finish_job_locked(hw, job, result);
-}
-
-void rk_rga_hw_timeout_work(struct work_struct *work)
-{
-	rk_rga_hw_recover(container_of(to_delayed_work(work), struct rk_rga_hw,
-				       timeout_work));
-}
-
-void rk_rga_hw_iommu_fault_work(struct work_struct *work)
-{
-	rk_rga_hw_recover(container_of(work, struct rk_rga_hw,
-				       iommu_fault_work));
 }

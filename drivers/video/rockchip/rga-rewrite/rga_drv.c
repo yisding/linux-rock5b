@@ -52,8 +52,7 @@ static int rk_rga_iommu_fault_handler(struct iommu_domain *domain,
 	struct rk_rga_hw *hw = arg;
 
 	atomic_inc(&hw->rga->stats.iommu_fault_count);
-	if (rk_rga_hw_mark_iommu_fault(hw))
-		schedule_work(&hw->iommu_fault_work);
+	rk_rga_hw_note_fault(hw);
 	dev_err_ratelimited(hw->dev, "IOMMU fault iova %#lx status %#x\n", iova,
 			    status);
 
@@ -144,8 +143,7 @@ VISIBLE_IF_KUNIT void rk_rga_hw_state_init(struct rk_rga_hw *hw)
 	init_waitqueue_head(&hw->idle);
 	spin_lock_init(&hw->job_lock);
 	mutex_init(&hw->run_lock);
-	INIT_DELAYED_WORK(&hw->timeout_work, rk_rga_hw_timeout_work);
-	INIT_WORK(&hw->iommu_fault_work, rk_rga_hw_iommu_fault_work);
+	INIT_DELAYED_WORK(&hw->recover_work, rk_rga_hw_recover_work);
 	INIT_LIST_HEAD(&hw->job_queue);
 	INIT_LIST_HEAD(&hw->node);
 }
@@ -274,7 +272,7 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 
 err_unhook_faults:
 	rk_rga_hw_unhook_faults(hw);
-	cancel_work_sync(&hw->iommu_fault_work);
+	cancel_delayed_work_sync(&hw->recover_work);
 	pm_runtime_disable(dev);
 
 	return dev_err_probe(dev, ret, "no free public core slot\n");
@@ -307,7 +305,7 @@ static void rk_rga_hw_remove(struct platform_device *pdev)
 		}
 	} while (stop_ret);
 	rk_rga_hw_unhook_faults(hw);
-	cancel_work_sync(&hw->iommu_fault_work);
+	cancel_delayed_work_sync(&hw->recover_work);
 	wait_event(hw->idle, rk_rga_hw_unreferenced(hw));
 	/* The fail-fast handler makes balancing safe before devres frees the IRQ. */
 	rk_rga_hw_restore_irq_depth(hw);
@@ -349,13 +347,12 @@ static int rk_rga_hw_suspend(struct device *dev)
 		goto restore_admission;
 	}
 
-	cancel_delayed_work_sync(&hw->timeout_work);
-	flush_work(&hw->iommu_fault_work);
+	cancel_delayed_work_sync(&hw->recover_work);
 	if (hw->has_iommu) {
 		ret = rockchip_iommu_sync_fault_handler(hw->dev);
 		if (ret)
 			goto restore_admission;
-		flush_work(&hw->iommu_fault_work);
+		cancel_delayed_work_sync(&hw->recover_work);
 	}
 	/* A callback already in flight may have published work after snapshot 1. */
 	if (rk_rga_hw_suspend_busy(hw)) {
@@ -452,7 +449,7 @@ static void rk_rga_hw_shutdown(struct platform_device *pdev)
 
 	rk_rga_hw_disable_irq(hw);
 	rk_rga_hw_unhook_faults(hw);
-	cancel_work_sync(&hw->iommu_fault_work);
+	cancel_delayed_work_sync(&hw->recover_work);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(rk_rga_hw_pm_ops,

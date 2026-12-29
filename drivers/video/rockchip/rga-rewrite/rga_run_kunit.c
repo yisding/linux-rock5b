@@ -25,7 +25,7 @@ static void rk_rga_kunit_start_is_watched(struct rk_rga_hw *hw,
 {
 	struct kunit *test = kunit_get_current_test();
 
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->recover_work));
 	KUNIT_EXPECT_FALSE(test, run->irq_seen);
 }
 
@@ -64,6 +64,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		struct rk_rga_engine watched = *engines[i].engine;
 		u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
 		struct rk_rga_run *run = rk_rga_kunit_run(test, hw);
+		struct rk_rga_job *job;
 		int ret;
 
 		KUNIT_ASSERT_NOT_NULL(test, regs);
@@ -71,7 +72,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, hw->rga);
 		ret = kunit_add_action_or_reset(test,
 						rk_rga_kunit_cancel_delayed_work,
-						&hw->timeout_work);
+						&hw->recover_work);
 		KUNIT_ASSERT_EQ(test, ret, 0);
 		hw->engine = engines[i].engine;
 		hw->index = i + 1;
@@ -82,7 +83,10 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		hw->engine = &broken;
 		KUNIT_EXPECT_EQ(test, rk_rga_run_go(hw, run), -ETIMEDOUT);
 		KUNIT_EXPECT_EQ(test, regs[engines[i].doorbell / 4], 0U);
-		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->timeout_work));
+		/* The start takes its job back, and that disarms the deadline. */
+		job = rk_rga_run_claim(hw, RK_RGA_CLAIM_ABORT, NULL);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->recover_work));
+		hw->active = job;
 		KUNIT_EXPECT_EQ(test, run->start_ns, 0ULL);
 		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.started_job_count),
 				0);
@@ -99,7 +103,7 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 				engines[i].ring);
 		KUNIT_EXPECT_EQ(test, regs[RK_RGA2_SYS_CTRL / 4],
 				engines[i].sys_ctrl);
-		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->timeout_work));
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->recover_work));
 		KUNIT_EXPECT_NE(test, run->start_ns, 0ULL);
 		KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.started_job_count),
 				2);
@@ -297,18 +301,18 @@ static void rk_rga_kunit_end_run(struct kunit *test,
 	regs[offset / 4] = intr;
 	switch (end) {
 	case RK_RGA_KUNIT_END_IRQ_AFTER_FAULT:
-		KUNIT_EXPECT_TRUE(test, rk_rga_hw_mark_iommu_fault(hw));
+		job->run.fault_seen = true;
 		fallthrough;
 	case RK_RGA_KUNIT_END_IRQ:
 		KUNIT_EXPECT_EQ(test, rk_rga_irq_handler(0, hw), IRQ_WAKE_THREAD);
 		KUNIT_EXPECT_EQ(test, rk_rga_irq_thread(0, hw), IRQ_HANDLED);
 		break;
 	case RK_RGA_KUNIT_END_DEADLINE:
-		rk_rga_hw_timeout_work(&hw->timeout_work.work);
+		rk_rga_hw_recover_work(&hw->recover_work.work);
 		break;
 	default:
-		KUNIT_EXPECT_TRUE(test, rk_rga_hw_mark_iommu_fault(hw));
-		rk_rga_hw_iommu_fault_work(&hw->iommu_fault_work);
+		rk_rga_hw_note_fault(hw);
+		flush_delayed_work(&hw->recover_work);
 	}
 
 	KUNIT_EXPECT_TRUE(test, job->done);
@@ -479,7 +483,7 @@ static int rk_rga_kunit_deadline_thread(void *data)
 			continue;
 		}
 		round++;
-		rk_rga_hw_timeout_work(&race->hw->timeout_work.work);
+		rk_rga_hw_recover_work(&race->hw->recover_work.work);
 		atomic_set_release(&race->ended, round);
 	}
 
@@ -522,9 +526,11 @@ static void rk_rga_deadline_races_irq_kunit(struct kunit *test)
 		job->run.deadline = jiffies;
 		atomic_set_release(&race->round, round);
 
-		/* Come at another moment each time. */
-		for (int spin = round % 128; spin; spin--)
-			cpu_relax();
+		/*
+		 * Come at another moment each time, sometimes too late: it
+		 * takes the other thread about a microsecond to notice.
+		 */
+		ndelay(round % 128 * 20);
 		if (rk_rga_irq_handler(0, hw) == IRQ_WAKE_THREAD)
 			rk_rga_irq_thread(0, hw);
 		while (atomic_read_acquire(&race->ended) != round)
@@ -556,8 +562,8 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 	engine->reset_result = -ETIMEDOUT;
 	rk_rga_kunit_install(hw, job);
 
-	KUNIT_ASSERT_TRUE(test, rk_rga_hw_mark_iommu_fault(hw));
-	rk_rga_hw_iommu_fault_work(&hw->iommu_fault_work);
+	rk_rga_hw_note_fault(hw);
+	flush_delayed_work(&hw->recover_work);
 	KUNIT_EXPECT_EQ(test, engine->resets, 1U);
 	KUNIT_EXPECT_TRUE(test, hw->recovery_failed);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, job);
@@ -567,8 +573,8 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 
 	/* The next fault tries again. */
 	engine->reset_result = 0;
-	KUNIT_ASSERT_TRUE(test, rk_rga_hw_mark_iommu_fault(hw));
-	rk_rga_hw_iommu_fault_work(&hw->iommu_fault_work);
+	rk_rga_hw_note_fault(hw);
+	flush_delayed_work(&hw->recover_work);
 	KUNIT_EXPECT_EQ(test, engine->resets, 2U);
 	KUNIT_EXPECT_TRUE(test, hw->recovery_failed);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, NULL);
@@ -615,12 +621,12 @@ static void rk_rga_late_events_kunit(struct kunit *test)
 	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 
 	/* A fault without a job is nobody's. */
-	KUNIT_EXPECT_FALSE(test, rk_rga_hw_mark_iommu_fault(hw));
+	rk_rga_hw_note_fault(hw);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->recover_work));
 
 	rk_rga_kunit_install(hw, job);
 	job->run.deadline = jiffies + HZ * 60;
-	rk_rga_hw_timeout_work(&hw->timeout_work.work);
-	rk_rga_hw_iommu_fault_work(&hw->iommu_fault_work);
+	rk_rga_hw_recover_work(&hw->recover_work.work);
 	KUNIT_EXPECT_EQ(test, rk_rga_irq_thread(0, hw), IRQ_HANDLED);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, job);
 
@@ -638,6 +644,36 @@ static void rk_rga_late_events_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 }
 
+/*
+ * The IOMMU can complain between the choice of a job and its start.  Arming
+ * the deadline takes the work back that the fault had sent off, if it has not
+ * run yet.  It must not put it off by a second.
+ */
+static void rk_rga_fault_before_start_kunit(struct kunit *test)
+{
+	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
+	struct rk_rga_kunit_engine *engine = rk_rga_kunit_engine_of(hw);
+
+	job->rga = hw->rga;
+	rk_rga_kunit_install(hw, job);
+	mutex_lock(&hw->run_lock);
+	job->run.fault_seen = true;
+	KUNIT_EXPECT_EQ(test, rk_rga_run_go(hw, &job->run), 0);
+	KUNIT_EXPECT_EQ(test, engine->starts, 1U);
+	mutex_unlock(&hw->run_lock);
+
+	/* This does not wait for a timer that has yet to expire. */
+	flush_work(&hw->recover_work.work);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active, NULL);
+	KUNIT_EXPECT_TRUE(test, job->done);
+	KUNIT_EXPECT_EQ(test, job->result, -EIO);
+	KUNIT_EXPECT_EQ(test, engine->resets, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.timeout_count), 0);
+	if (hw->active)
+		rk_rga_kunit_uninstall(hw);
+}
+
 static struct kunit_case rk_rga_run_test_cases[] = {
 	KUNIT_CASE(rk_rga_start_order_kunit),
 	KUNIT_CASE(rk_rga_read_irq_kunit),
@@ -649,6 +685,7 @@ static struct kunit_case rk_rga_run_test_cases[] = {
 	KUNIT_CASE(rk_rga_reset_failure_retains_active_kunit),
 	KUNIT_CASE(rk_rga_abort_reset_failure_retains_dma_kunit),
 	KUNIT_CASE(rk_rga_late_events_kunit),
+	KUNIT_CASE(rk_rga_fault_before_start_kunit),
 	{ }
 };
 

@@ -429,7 +429,6 @@ int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
 	int reset_ret = 0;
 	LIST_HEAD(aborted);
 
-	cancel_delayed_work_sync(&hw->timeout_work);
 	irq_disabled = rk_rga_hw_disable_irq(hw);
 
 	mutex_lock(&hw->run_lock);
@@ -448,7 +447,6 @@ int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
 	}
 	rk_rga_hw_enable_irq(hw, irq_disabled);
 	mutex_unlock(&hw->run_lock);
-	cancel_delayed_work_sync(&hw->timeout_work);
 
 	if (active && !reset_ret)
 		rk_rga_job_complete_queued(active, result);
@@ -491,7 +489,6 @@ VISIBLE_IF_KUNIT bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
 	if (active) {
-		cancel_delayed_work(&hw->timeout_work);
 		reset_ret = rk_rga_hw_reset_for_recovery(hw);
 		rk_rga_run_end(hw, active, !reset_ret);
 	}
