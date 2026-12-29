@@ -277,76 +277,59 @@ static void rk_rga3_librga_translate_emit_kunit(struct kunit *test)
 	rk_rga3_kunit_expect_placed(test, cmd, &task.dst);
 }
 
-static void rk_rga3_librga_rotate_emit_kunit(struct kunit *test)
+/* Copies onto a canvas of 1280x720 that turn and mirror the source. */
+static void rk_rga3_librga_turn_emit_kunit(struct kunit *test)
 {
-	struct rga_req task =
-		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
-					  RK_RGA_FORMAT_RGBA_8888);
+	static const struct {
+		u8 rotate_mode;
+		s32 sina;
+		u16 src_w;
+		u16 src_h;
+		u32 ctrl;
+	} cases[] = {
+		{ 1, 65536, 720, 1280, RK_RGA3_WIN0_ROT },
+		{ 1 | (4 << 4), 65536, 720, 1280, RK_RGA3_WIN0_ROT |
+		  RK_RGA3_WIN0_XMIRROR | RK_RGA3_WIN0_YMIRROR },
+		{ 2, 0, 1280, 720, RK_RGA3_WIN0_XMIRROR },
+	};
+	const u32 unscaled = RK_RGA3_WIN0_HOR_BY | RK_RGA3_WIN0_VER_BY;
+	struct rga_req task = { };
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
 	u32 *cmd = rk_rga_kunit_cmd(job);
-	u32 ctrl;
 
-	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
-				    720, 1280);
-	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
-				    1280, 720);
-	task.rotate_mode = 1;
-	task.sina = 65536;
-	task.cosa = 0;
-	task.yuv2rgb_mode = 0;
-	/* librga submits the 90-degree destination window pre-swapped. */
-	swap(task.dst.act_w, task.dst.act_h);
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
+						 RK_RGA_FORMAT_RGBA_8888);
+		task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
+					    cases[i].src_w, cases[i].src_h);
+		/* librga submits the window as it is before the turn. */
+		task.dst.act_w = cases[i].src_w;
+		task.dst.act_h = cases[i].src_h;
+		task.rotate_mode = cases[i].rotate_mode;
+		task.sina = cases[i].sina;
+		task.yuv2rgb_mode = 0;
 
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
-
-	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_ENABLE);
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_ROT);
-	KUNIT_EXPECT_FALSE(test, ctrl & RK_RGA3_WIN0_XMIRROR);
-	KUNIT_EXPECT_FALSE(test, ctrl & RK_RGA3_WIN0_YMIRROR);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_SIZE_OFFSET / 4],
-			720U | (1280U << 16));
-	/* The write window is canvas-oriented: 1280 wide, 720 tall. */
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_DST_SIZE_OFFSET / 4],
-			1280U | (720U << 16));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_Y_BASE_OFFSET / 4],
-			lower_32_bits(task.dst.yrgb_addr));
-}
-
-static void rk_rga3_librga_rotate_flip_emit_kunit(struct kunit *test)
-{
-	struct rga_req task =
-		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
-					  RK_RGA_FORMAT_RGBA_8888);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = rk_rga_kunit_cmd(job);
-	u32 ctrl;
-
-	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
-				    720, 1280);
-	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
-				    1280, 720);
-	task.rotate_mode = 1 | (4 << 4);
-	task.sina = 65536;
-	task.cosa = 0;
-	task.yuv2rgb_mode = 0;
-	/* librga submits the 90-degree destination window pre-swapped. */
-	swap(task.dst.act_w, task.dst.act_h);
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
-
-	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_ENABLE);
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_ROT);
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_XMIRROR);
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_YMIRROR);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_ACT_SIZE_OFFSET / 4],
-			720U | (1280U << 16));
-	/* The write window is canvas-oriented: 1280 wide, 720 tall. */
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_DST_SIZE_OFFSET / 4],
-			1280U | (720U << 16));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_Y_BASE_OFFSET / 4],
-			lower_32_bits(task.dst.yrgb_addr));
+		KUNIT_EXPECT_EQ_MSG(test, rk_rga_kunit_emit(job),
+				    RK_RGA_CORE_RGA3_MASK, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4] &
+				    (RK_RGA3_WIN0_ENABLE | RK_RGA3_WIN0_ROT |
+				     RK_RGA3_WIN0_XMIRROR |
+				     RK_RGA3_WIN0_YMIRROR | unscaled),
+				    RK_RGA3_WIN0_ENABLE | unscaled |
+				    cases[i].ctrl, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    cmd[RK_RGA3_WIN0_ACT_SIZE_OFFSET / 4],
+				    cases[i].src_w | (cases[i].src_h << 16),
+				    "case %u", i);
+		/* The write window is canvas-oriented: 1280 wide, 720 tall. */
+		KUNIT_EXPECT_EQ_MSG(test,
+				    cmd[RK_RGA3_WIN0_DST_SIZE_OFFSET / 4],
+				    1280U | (720U << 16), "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[RK_RGA3_WR_Y_BASE_OFFSET / 4],
+				    lower_32_bits(task.dst.yrgb_addr),
+				    "case %u", i);
+	}
 }
 
 static void rk_rga3_librga_center_rotate_emit_kunit(struct kunit *test)
@@ -450,37 +433,6 @@ static void rk_rga3_overlap_copy_rotate_emit_kunit(struct kunit *test)
 				    cmd[RK_RGA3_WIN0_ACT_OFF_OFFSET / 4], 64U,
 				    "%s", orientations[i].name);
 	}
-}
-
-static void rk_rga3_librga_flip_emit_kunit(struct kunit *test)
-{
-	struct rga_req task =
-		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
-					  RK_RGA_FORMAT_RGBA_8888);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
-	u32 *cmd = rk_rga_kunit_cmd(job);
-	u32 ctrl;
-
-	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
-				    1280, 720);
-	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
-				    1280, 720);
-	task.rotate_mode = 2;
-	task.yuv2rgb_mode = 0;
-
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA3_MASK);
-
-	ctrl = cmd[RK_RGA3_WIN0_RD_CTRL_OFFSET / 4];
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_ENABLE);
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_XMIRROR);
-	KUNIT_EXPECT_FALSE(test, ctrl & RK_RGA3_WIN0_YMIRROR);
-	KUNIT_EXPECT_FALSE(test, ctrl & RK_RGA3_WIN0_ROT);
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_HOR_BY);
-	KUNIT_EXPECT_TRUE(test, ctrl & RK_RGA3_WIN0_VER_BY);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WIN0_DST_SIZE_OFFSET / 4],
-			1280U | (720U << 16));
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA3_WR_Y_BASE_OFFSET / 4],
-			lower_32_bits(task.dst.yrgb_addr));
 }
 
 static void rk_rga3_librga_side_border_kunit(struct kunit *test)
@@ -1877,11 +1829,9 @@ static struct kunit_case rk_rga_rga3_emit_test_cases[] = {
 	KUNIT_CASE(rk_rga3_librga_copy_splice_task_kunit),
 	KUNIT_CASE(rk_rga3_multitask_emit_clears_stale_regs_kunit),
 	KUNIT_CASE(rk_rga3_librga_translate_emit_kunit),
-	KUNIT_CASE(rk_rga3_librga_rotate_emit_kunit),
-	KUNIT_CASE(rk_rga3_librga_rotate_flip_emit_kunit),
+	KUNIT_CASE(rk_rga3_librga_turn_emit_kunit),
 	KUNIT_CASE(rk_rga3_librga_center_rotate_emit_kunit),
 	KUNIT_CASE(rk_rga3_overlap_copy_rotate_emit_kunit),
-	KUNIT_CASE(rk_rga3_librga_flip_emit_kunit),
 	KUNIT_CASE(rk_rga3_librga_side_border_kunit),
 	KUNIT_CASE(rk_rga3_librga_padding_kunit),
 	KUNIT_CASE(rk_rga3_librga_afbc_copy_emit_kunit),
