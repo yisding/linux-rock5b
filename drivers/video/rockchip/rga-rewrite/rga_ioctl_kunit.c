@@ -544,9 +544,9 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 2);
 		/* The queued job's, plus the dispatcher's until it returns. */
 		KUNIT_EXPECT_GE(test, refcount_read(&hw->refs), 2);
-		KUNIT_EXPECT_TRUE(test,
-			  rk_rga_hw_abort_session_jobs(hw, &session,
-						       0, NULL));
+		KUNIT_EXPECT_EQ(test,
+				rk_rga_hw_abort_session_jobs(hw, &session, 0),
+				0);
 	} else {
 		unsigned long flags;
 
@@ -554,7 +554,7 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 		spin_lock_irqsave(&hw->job_lock, flags);
 		hw->removing = true;
 		spin_unlock_irqrestore(&hw->job_lock, flags);
-		rk_rga_hw_abort_session_jobs(hw, &session, -ETIMEDOUT, NULL);
+		rk_rga_hw_abort_session_jobs(hw, &session, -ETIMEDOUT);
 	}
 
 	completed = wait_for_completion_timeout(&ioctl->completed,
@@ -572,7 +572,7 @@ static void rk_rga_legacy_blit_sync_wait_kunit(struct kunit *test)
 		spin_lock_irqsave(&hw->job_lock, drain_flags);
 		hw->removing = true;
 		spin_unlock_irqrestore(&hw->job_lock, drain_flags);
-		rk_rga_hw_abort_session_jobs(hw, &session, -ETIMEDOUT, NULL);
+		rk_rga_hw_abort_session_jobs(hw, &session, -ETIMEDOUT);
 		cancel_work_sync(&ioctl->work);
 	}
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(ioctl->done));

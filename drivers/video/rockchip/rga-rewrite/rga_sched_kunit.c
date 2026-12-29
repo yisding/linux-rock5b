@@ -328,6 +328,7 @@ static void rk_rga_hw_abort_queued_jobs_kunit(struct kunit *test)
 
 	/* recover_work uses INIT_DELAYED_WORK(), so keep its owner off-stack. */
 	hw = rk_rga_kunit_alloc_hw(test);
+	hw->removing = true;
 	refcount_set(&hw->refs, 3);
 
 	job0 = kzalloc_obj(*job0, GFP_KERNEL);
@@ -517,47 +518,163 @@ static void rk_rga_queue_on_recovery_failed_hw_kunit(struct kunit *test)
 	kunit_release_action(test, rk_rga_kunit_fence_put, fence);
 }
 
+/* A dead core fails its queue, although it still has the job that killed it. */
 static void rk_rga_recovery_failed_dispatch_kunit(struct kunit *test)
 {
-	struct rk_rga_hw hw = { .recovery_failed = true };
-	struct rk_rga_job *job0;
-	struct rk_rga_job *job1;
+	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
+	struct rk_rga_job *active = rk_rga_kunit_bare_job(test);
+	struct rk_rga_job *jobs[2];
 
-	mutex_init(&hw.run_lock);
-	spin_lock_init(&hw.job_lock);
-	init_waitqueue_head(&hw.idle);
-	INIT_LIST_HEAD(&hw.job_queue);
-	refcount_set(&hw.refs, 3);
+	hw->recovery_failed = true;
+	rk_rga_kunit_install(hw, active);
+	for (u32 i = 0; i < ARRAY_SIZE(jobs); i++) {
+		jobs[i] = rk_rga_kunit_bare_job(test);
+		refcount_inc(&hw->refs);
+		jobs[i]->run.hw = hw;
+		rk_rga_job_get(jobs[i]);
+		list_add_tail(&jobs[i]->node, &hw->job_queue);
+		hw->queued_jobs++;
+	}
 
-	job0 = kzalloc_obj(*job0, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job0);
-	job1 = kzalloc_obj(*job1, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job1);
-	rk_rga_job_init(job0);
-	rk_rga_job_init(job1);
-	rk_rga_job_get(job0);
-	rk_rga_job_get(job1);
-	job0->run.hw = &hw;
-	job1->run.hw = &hw;
-	list_add_tail(&job0->node, &hw.job_queue);
-	list_add_tail(&job1->node, &hw.job_queue);
-	hw.queued_jobs = 2;
+	rk_rga_sched_dispatch(hw);
 
-	rk_rga_sched_dispatch(&hw);
+	KUNIT_EXPECT_TRUE(test, list_empty(&hw->job_queue));
+	KUNIT_EXPECT_EQ(test, hw->queued_jobs, 0U);
+	for (u32 i = 0; i < ARRAY_SIZE(jobs); i++) {
+		KUNIT_EXPECT_TRUE(test, jobs[i]->done);
+		KUNIT_EXPECT_EQ(test, jobs[i]->result, -EIO);
+		KUNIT_EXPECT_EQ(test, refcount_read(&jobs[i]->refs), 1);
+	}
+	KUNIT_EXPECT_PTR_EQ(test, hw->active, active);
+	KUNIT_EXPECT_FALSE(test, active->done);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 2);
+	rk_rga_kunit_uninstall(hw);
+}
 
-	KUNIT_EXPECT_TRUE(test, list_empty(&hw.job_queue));
-	KUNIT_EXPECT_EQ(test, hw.queued_jobs, 0U);
-	KUNIT_EXPECT_PTR_EQ(test, hw.active, NULL);
-	KUNIT_EXPECT_TRUE(test, job0->done);
-	KUNIT_EXPECT_TRUE(test, job1->done);
-	KUNIT_EXPECT_EQ(test, job0->result, -EIO);
-	KUNIT_EXPECT_EQ(test, job1->result, -EIO);
-	KUNIT_EXPECT_EQ(test, refcount_read(&job0->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&job1->refs), 1);
-	KUNIT_EXPECT_EQ(test, refcount_read(&hw.refs), 1);
+/* A job of @count tasks, for a fake core that can start it. */
+static struct rk_rga_job *
+rk_rga_kunit_startable_job(struct kunit *test, struct rk_rga_session *session,
+			   u32 count, u32 core_mask)
+{
+	struct rga_req *reqs = kunit_kcalloc(test, count, sizeof(*reqs),
+					     GFP_KERNEL);
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 
-	rk_rga_job_put(job0);
-	rk_rga_job_put(job1);
+	KUNIT_ASSERT_NOT_NULL(test, reqs);
+	rk_rga_kunit_set_tasks(test, job, reqs, count);
+	for (u32 i = 0; i < count; i++)
+		job->tasks[i].core_mask = core_mask;
+	job->rga = session->rga;
+	KUNIT_ASSERT_EQ(test, rk_rga_session_track_job(session, job), 0);
+
+	return job;
+}
+
+/*
+ * A job holds one reference on its core, from queueing until its task is over.
+ * Each task takes its own.
+ */
+static void rk_rga_job_holds_core_kunit(struct kunit *test)
+{
+	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
+	struct rk_rga_kunit_engine *engine = rk_rga_kunit_engine_of(hw);
+	struct rk_rga_session *session;
+	struct rk_rga_job *job;
+
+	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, session);
+	rk_rga_session_init(session, hw->rga);
+	rk_rga_kunit_add_device(test, hw);
+	hw->core_mask = BIT(0);
+	list_add_tail(&hw->node, &hw->rga->hw_list);
+	engine->irq.done = true;
+
+	job = rk_rga_kunit_startable_job(test, session, 2, BIT(0));
+	KUNIT_ASSERT_EQ(test, rk_rga_sched_queue(job), 0);
+	for (u32 i = 0; i < 2; i++) {
+		KUNIT_EXPECT_PTR_EQ(test, hw->active, job);
+		KUNIT_EXPECT_EQ(test, job->current_task, i);
+		KUNIT_EXPECT_EQ(test, engine->starts, i + 1);
+		KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 2);
+		/* The case's, the session's and the scheduler's. */
+		KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 3);
+		KUNIT_EXPECT_FALSE(test, job->done);
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->recover_work));
+
+		KUNIT_ASSERT_EQ(test, rk_rga_irq_handler(0, hw),
+				IRQ_WAKE_THREAD);
+		rk_rga_irq_thread(0, hw);
+	}
+	KUNIT_EXPECT_PTR_EQ(test, hw->active, NULL);
+	KUNIT_EXPECT_TRUE(test, job->done);
+	KUNIT_EXPECT_EQ(test, job->result, 0);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->recover_work));
+	KUNIT_EXPECT_EQ(test, hw->regs_live_count, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.completed_job_count),
+			1);
+}
+
+/*
+ * A task that lost RGA2 while it was mapped goes to another core, and takes its
+ * reference along.  Without another core, or after any other error, it fails.
+ */
+static void rk_rga_start_failure_kunit(struct kunit *test)
+{
+	struct rk_rga_hw *rga2 = rk_rga_kunit_fake_hw(test);
+	struct rk_rga_hw *rga3 = rk_rga_kunit_fake_hw(test);
+	struct rk_rga_service *rga = rga2->rga;
+	struct rk_rga_session *session;
+	struct rk_rga_job *job;
+
+	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, session);
+	rk_rga_session_init(session, rga);
+	rk_rga_kunit_add_device(test, rga2);
+	rk_rga_kunit_add_device(test, rga3);
+	rga2->core_mask = BIT(2);
+	rga3->core_mask = BIT(0);
+	rga3->rga = rga;
+	list_add_tail(&rga2->node, &rga->hw_list);
+	list_add_tail(&rga3->node, &rga->hw_list);
+	rk_rga_kunit_engine_of(rga2)->start_result = -EIO;
+
+	job = rk_rga_kunit_startable_job(test, session, 1, BIT(0));
+	refcount_inc(&rga2->refs);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_queue_on_hw(job, rga2, true), 0);
+	KUNIT_EXPECT_PTR_EQ(test, rga2->active, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, rga3->active, job);
+	KUNIT_EXPECT_FALSE(test, job->done);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rga2->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rga3->refs), 2);
+	KUNIT_EXPECT_EQ(test, rga2->regs_live_count, 1U);
+	KUNIT_EXPECT_EQ(test,
+			atomic_read(&rga->stats.dmabuf_rga2_reroute_count), 1);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_abort_session_jobs(rga3, session,
+							   -ECANCELED), 0);
+	KUNIT_EXPECT_EQ(test, job->result, -ECANCELED);
+
+	/* RGA2 is still in the mask: the error had another reason. */
+	job = rk_rga_kunit_startable_job(test, session, 1, BIT(0) | BIT(2));
+	refcount_inc(&rga2->refs);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_queue_on_hw(job, rga2, true), 0);
+	KUNIT_EXPECT_TRUE(test, job->done);
+	KUNIT_EXPECT_EQ(test, job->result, -EIO);
+
+	/* No other core is left. */
+	list_del_init(&rga3->node);
+	job = rk_rga_kunit_startable_job(test, session, 1, BIT(0));
+	refcount_inc(&rga2->refs);
+	KUNIT_EXPECT_EQ(test, rk_rga_sched_queue_on_hw(job, rga2, true), 0);
+	KUNIT_EXPECT_TRUE(test, job->done);
+	KUNIT_EXPECT_EQ(test, job->result, -EIO);
+
+	KUNIT_EXPECT_EQ(test, refcount_read(&rga2->refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rga3->refs), 1);
+	KUNIT_EXPECT_EQ(test,
+			atomic_read(&rga->stats.dmabuf_rga2_reroute_count), 1);
+	KUNIT_EXPECT_TRUE(test, rk_rga_session_dispatches_idle(session));
 }
 
 static void rk_rga_pending_multitask_core_mask_kunit(struct kunit *test)
@@ -1036,6 +1153,8 @@ static struct kunit_case rk_rga_sched_test_cases[] = {
 	KUNIT_CASE(rk_rga_queue_on_suspended_hw_kunit),
 	KUNIT_CASE(rk_rga_queue_on_recovery_failed_hw_kunit),
 	KUNIT_CASE(rk_rga_recovery_failed_dispatch_kunit),
+	KUNIT_CASE(rk_rga_job_holds_core_kunit),
+	KUNIT_CASE(rk_rga_start_failure_kunit),
 	KUNIT_CASE(rk_rga_pending_multitask_core_mask_kunit),
 	KUNIT_CASE(rk_rga_mixed_task_engine_kunit),
 	KUNIT_CASE(rk_rga_mixed_task_core_handoff_kunit),

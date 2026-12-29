@@ -34,6 +34,7 @@ enum rk_rga_kunit_race_op {
 struct rk_rga_kunit_engine {
 	struct rk_rga_engine ops;
 	struct rk_rga_irq irq;	/* what its interrupt register says */
+	int start_result;
 	int reset_result;	/* 0: a reset stops it */
 	unsigned int starts;
 	unsigned int resets;
@@ -98,6 +99,7 @@ struct rga_req rk_rga_ffmpeg_bitblt_task(u32 src_format,
 					 u32 dst_format);
 struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test);
 struct rk_rga_hw *rk_rga_kunit_fake_hw(struct kunit *test);
+void rk_rga_kunit_add_device(struct kunit *test, struct rk_rga_hw *hw);
 struct rk_rga_job *rk_rga_kunit_bare_job(struct kunit *test);
 void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job);
 void rk_rga_kunit_uninstall(struct rk_rga_hw *hw);

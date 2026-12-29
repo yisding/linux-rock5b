@@ -205,85 +205,145 @@ static struct rk_rga_hw *rk_rga_hw_get_for_job(struct rk_rga_job *job)
 	return hw;
 }
 
+/*
+ * Move the next job from the queue into the slot.  NULL if there is none, or if
+ * none may start now.
+ */
+static struct rk_rga_job *rk_rga_sched_take_next(struct rk_rga_hw *hw)
+{
+	struct rk_rga_job *job;
+
+	lockdep_assert_held(&hw->run_lock);
+	guard(spinlock_irqsave)(&hw->job_lock);
+
+	if (hw->removing || hw->suspended || hw->recovery_failed ||
+	    hw->active || list_empty(&hw->job_queue))
+		return NULL;
+
+	job = list_first_entry(&hw->job_queue, struct rk_rga_job, node);
+	list_del_init(&job->node);
+	hw->queued_jobs--;
+	hw->active = job;
+	atomic_inc(&hw->rga->stats.dispatched_job_count);
+	atomic_inc(&hw->rga->stats.dispatched_core_count[hw->index]);
+
+	return job;
+}
+
+/*
+ * The mapping of @job for @hw failed and has taken RGA2 out of the task's core
+ * mask.  Another core may still be able to run it.
+ */
+static bool rk_rga_sched_reroute(struct rk_rga_hw *hw, struct rk_rga_job *job)
+{
+	struct rk_rga_session *session = job->session;
+	struct rk_rga_hw *other;
+
+	if (!session || !rk_rga_session_begin_job_dispatch(session))
+		return false;
+
+	other = rk_rga_hw_get_for_job(job);
+	if (other) {
+		rk_rga_debug_record(hw->rga, RK_RGA_DEBUG_JOB_REROUTE, job,
+				    job->current_task, -EIO, 0, -EIO);
+		atomic_inc(&hw->rga->stats.dmabuf_rga2_reroute_count);
+		rk_rga_job_release_hw(job);
+		rk_rga_sched_queue_on_hw(job, other, false);
+	}
+	rk_rga_session_end_job_dispatch(session);
+
+	return other;
+}
+
+static void rk_rga_sched_start_failed(struct rk_rga_hw *hw,
+				      struct rk_rga_job *job, int error)
+{
+	u32 core_mask = job->tasks[job->current_task].core_mask;
+
+	if (error == -EIO && !(core_mask & hw->core_mask) &&
+	    rk_rga_sched_reroute(hw, job))
+		return;
+
+	rk_rga_debug_record(hw->rga, RK_RGA_DEBUG_JOB_FAIL, job,
+			    job->current_task, error, 0, 0);
+	rk_rga_job_complete_queued(job, error);
+}
+
+/*
+ * Nothing starts any more on a core that is dead or did not come back from
+ * sleep, so nothing may wait for it.  A dead core also takes the jobs along
+ * that still wait for a fence and that no other core could finish.  A core
+ * that did not come back does not: the next resume can bring it back.
+ */
+static void rk_rga_sched_fail_queue_if_dead(struct rk_rga_hw *hw)
+{
+	unsigned long flags;
+	bool dead, failed;
+
+	spin_lock_irqsave(&hw->job_lock, flags);
+	dead = !hw->removing && hw->recovery_failed;
+	failed = !hw->removing && hw->resume_failed;
+	spin_unlock_irqrestore(&hw->job_lock, flags);
+
+	if (dead || failed)
+		rk_rga_hw_abort_queued_jobs(hw, -EIO);
+	if (dead)
+		rk_rga_jobs_abort_stranded(hw->rga, -EIO);
+}
+
+/* Start what can start.  Call it without locks: it may complete jobs. */
 void rk_rga_sched_dispatch(struct rk_rga_hw *hw)
 {
-	struct rk_rga_service *rga = hw->rga;
+	struct rk_rga_job *job;
+	int ret;
 
-	for (;;) {
-		struct rk_rga_job *job;
-		struct rk_rga_hw *fallback_hw;
-		struct rk_rga_session *dispatch_session;
-		unsigned long flags;
-		bool recovery_failed;
-		int ret;
-
+	/* A loop, never recursion: userspace chooses the length of the queue. */
+	do {
 		mutex_lock(&hw->run_lock);
-		spin_lock_irqsave(&hw->job_lock, flags);
-		if (hw->removing || hw->suspended || hw->active ||
-		    list_empty(&hw->job_queue)) {
-			spin_unlock_irqrestore(&hw->job_lock, flags);
-			mutex_unlock(&hw->run_lock);
-			return;
-		}
-
-		job = list_first_entry(&hw->job_queue, struct rk_rga_job,
-				       node);
-		list_del_init(&job->node);
-		hw->queued_jobs--;
-		recovery_failed = hw->recovery_failed;
-		if (!recovery_failed)
-			hw->active = job;
-		spin_unlock_irqrestore(&hw->job_lock, flags);
-		if (recovery_failed) {
-			rk_rga_job_complete_queued(job, -EIO);
-			mutex_unlock(&hw->run_lock);
-			continue;
-		}
-
-		atomic_inc(&rga->stats.dispatched_job_count);
-		atomic_inc(&rga->stats.dispatched_core_count[hw->index]);
-		ret = rk_rga_run_start(hw, job);
-		if (!ret) {
-			mutex_unlock(&hw->run_lock);
-			return;
-		}
-
-		/* The failed mapping took RGA2 out of the task's core mask. */
-		if (ret == -EIO &&
-		    !(job->tasks[job->current_task].core_mask &
-		      hw->core_mask)) {
-			dispatch_session = READ_ONCE(job->session);
-			if (dispatch_session &&
-			    rk_rga_session_begin_job_dispatch(dispatch_session)) {
-				fallback_hw = rk_rga_hw_get_for_job(job);
-				if (fallback_hw) {
-					rk_rga_debug_record(rga,
-							    RK_RGA_DEBUG_JOB_REROUTE,
-							    job, job->current_task,
-							    ret, 0, ret);
-					atomic_inc(&rga->stats.dmabuf_rga2_reroute_count);
-					rk_rga_job_release_hw(job);
-					mutex_unlock(&hw->run_lock);
-					rk_rga_sched_queue_on_hw(
-						job, fallback_hw, false);
-					rk_rga_session_end_job_dispatch(dispatch_session);
-					/*
-					 * Loop, never recurse: every queued job
-					 * can take this path, and the queue
-					 * length is set by userspace.
-					 */
-					continue;
-				}
-				rk_rga_session_end_job_dispatch(dispatch_session);
-			}
-		}
-
-		rk_rga_debug_record(rga, RK_RGA_DEBUG_JOB_FAIL, job,
-				    job->current_task, ret, 0, 0);
-
-		rk_rga_job_complete_queued(job, ret);
+		job = rk_rga_sched_take_next(hw);
+		ret = job ? rk_rga_run_start(hw, job) : 0;
 		mutex_unlock(&hw->run_lock);
+		if (ret)
+			rk_rga_sched_start_failed(hw, job, ret);
+	} while (ret);
+
+	rk_rga_sched_fail_queue_if_dead(hw);
+}
+
+/* Queue @job, whose task went well, for its next one. */
+static bool rk_rga_sched_queue_next_task(struct rk_rga_job *job)
+{
+	struct rk_rga_session *session = job->session;
+
+	rk_rga_job_release_hw(job);
+	if (!session || !rk_rga_session_begin_job_dispatch(session))
+		return false;
+
+	job->current_task++;
+	rk_rga_sched_queue_ref(job, false);
+	rk_rga_session_end_job_dispatch(session);
+
+	return true;
+}
+
+/*
+ * What follows every run: the job goes on to its next task or is complete, and
+ * the core to its next job.  @job is what ended, with the scheduler's reference,
+ * or NULL if its engine could not be stopped.
+ */
+void rk_rga_sched_run_done(struct rk_rga_hw *hw, struct rk_rga_job *job,
+			   int result)
+{
+	bool more = job && !result && job->current_task + 1 < job->task_count;
+
+	if (more && !rk_rga_sched_queue_next_task(job)) {
+		result = -EFAULT;
+		more = false;
 	}
+	if (job && !more)
+		rk_rga_job_complete_queued(job, result);
+
+	rk_rga_sched_dispatch(hw);
 }
 
 static void rk_rga_hw_age_jobs_after(struct rk_rga_hw *hw,
@@ -420,27 +480,20 @@ void rk_rga_hw_fail_resume(struct rk_rga_hw *hw)
 	rk_rga_hw_abort_queued_jobs(hw, -EIO);
 }
 
+/*
+ * End everything on a core that is going away, so nothing is queued or started
+ * on it any more.  A nonzero return means that the engine could not be stopped
+ * and still has its job.
+ */
 int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
 {
-	struct rk_rga_job *job, *tmp;
 	struct rk_rga_job *active;
-	unsigned long flags;
 	bool irq_disabled;
 	int reset_ret = 0;
-	LIST_HEAD(aborted);
 
 	irq_disabled = rk_rga_hw_disable_irq(hw);
-
 	mutex_lock(&hw->run_lock);
 	active = rk_rga_run_claim(hw, RK_RGA_CLAIM_ABORT, NULL);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	list_for_each_entry_safe(job, tmp, &hw->job_queue, node) {
-		list_del_init(&job->node);
-		list_add_tail(&job->node, &aborted);
-	}
-	hw->queued_jobs = 0;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-
 	if (active) {
 		reset_ret = rk_rga_hw_reset_for_recovery(hw);
 		rk_rga_run_end(hw, active, !reset_ret);
@@ -448,31 +501,23 @@ int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
 	rk_rga_hw_enable_irq(hw, irq_disabled);
 	mutex_unlock(&hw->run_lock);
 
-	if (active && !reset_ret)
-		rk_rga_job_complete_queued(active, result);
-
-	list_for_each_entry_safe(job, tmp, &aborted, node) {
-		list_del_init(&job->node);
-		rk_rga_job_complete_queued(job, result);
-	}
+	rk_rga_sched_run_done(hw, reset_ret ? NULL : active, result);
+	rk_rga_hw_abort_queued_jobs(hw, result);
 
 	return reset_ret;
 }
 
-VISIBLE_IF_KUNIT bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
-						   struct rk_rga_session *session,
-						   int result, int *stop_ret)
+/* The same for what one closing session has on a core. */
+VISIBLE_IF_KUNIT int rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
+						  struct rk_rga_session *session,
+						  int result)
 {
 	struct rk_rga_job *job, *tmp;
 	struct rk_rga_job *active;
 	unsigned long flags;
-	bool dispatch = false;
 	bool irq_disabled;
 	int reset_ret = 0;
 	LIST_HEAD(aborted);
-
-	if (stop_ret)
-		*stop_ret = 0;
 
 	irq_disabled = rk_rga_hw_disable_irq(hw);
 	mutex_lock(&hw->run_lock);
@@ -482,9 +527,8 @@ VISIBLE_IF_KUNIT bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 		if (job->session != session)
 			continue;
 
-		list_del_init(&job->node);
+		list_move_tail(&job->node, &aborted);
 		hw->queued_jobs--;
-		list_add_tail(&job->node, &aborted);
 	}
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
@@ -495,20 +539,13 @@ VISIBLE_IF_KUNIT bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 	rk_rga_hw_enable_irq(hw, irq_disabled);
 	mutex_unlock(&hw->run_lock);
 
-	if (active && !reset_ret) {
-		rk_rga_job_complete_queued(active, result);
-		dispatch = true;
-	}
-	if (stop_ret)
-		*stop_ret = reset_ret;
-
+	rk_rga_sched_run_done(hw, reset_ret ? NULL : active, result);
 	list_for_each_entry_safe(job, tmp, &aborted, node) {
 		list_del_init(&job->node);
 		rk_rga_job_complete_queued(job, result);
-		dispatch = true;
 	}
 
-	return dispatch;
+	return reset_ret;
 }
 
 void rk_rga_session_abort_hw_jobs(struct rk_rga_session *session,
@@ -529,26 +566,18 @@ void rk_rga_session_abort_hw_jobs(struct rk_rga_session *session,
 	mutex_unlock(&session->rga->hw_lock);
 
 	for (u32 i = 0; i < count; i++) {
-		unsigned int stop_attempt = 0;
-		int stop_ret;
+		unsigned int attempt = 0;
+		int ret;
 
 		hw = hws[i];
-		do {
-			if (rk_rga_hw_abort_session_jobs(hw, session, result,
-							 &stop_ret))
-				rk_rga_sched_dispatch(hw);
-			if (stop_ret) {
-				rk_rga_hw_abort_queued_jobs(hw, -EIO);
-				rk_rga_jobs_abort_stranded(session->rga, -EIO);
-				if (!(stop_attempt++ % 10))
-					dev_crit(hw->dev,
-						 "close retrying: active DMA is not yet stopped or isolated: %d\n",
-						 stop_ret);
-				msleep(1000);
-			}
-		} while (stop_ret);
-		if (READ_ONCE(hw->recovery_failed))
-			rk_rga_jobs_abort_stranded(session->rga, -EIO);
+		while ((ret = rk_rga_hw_abort_session_jobs(hw, session,
+							   result))) {
+			if (!(attempt++ % 10))
+				dev_crit(hw->dev,
+					 "close retrying: active DMA is not yet stopped or isolated: %d\n",
+					 ret);
+			msleep(1000);
+		}
 		rk_rga_hw_put(hw);
 	}
 }

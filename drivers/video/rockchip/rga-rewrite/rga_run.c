@@ -365,54 +365,12 @@ irqreturn_t rk_rga_irq_handler(int irq, void *data)
 	return ret;
 }
 
-/*
- * Retire a job whose current task has just ended, and drop hw->run_lock.
- *
- * A multi-task request whose task succeeded goes back on the queue for its
- * next task; anything else completes. Both the completion IRQ and the watchdog
- * recovery path end this way. The recovery path used to complete
- * unconditionally, so a salvaged completion reported a request whose remaining
- * tasks never ran as a success.
- */
-static void rk_rga_hw_finish_job_locked(struct rk_rga_hw *hw,
-					struct rk_rga_job *job, int result)
-{
-	struct rk_rga_session *session = job->session;
-	bool requeued = false;
-
-	if (!result && job->current_task + 1 < job->task_count) {
-		rk_rga_job_release_hw(job);
-		requeued = session && rk_rga_session_begin_job_dispatch(session);
-		if (requeued)
-			job->current_task++;
-		else
-			result = -EFAULT;
-	}
-
-	mutex_unlock(&hw->run_lock);
-
-	if (requeued) {
-		rk_rga_sched_queue_ref(job, false);
-		rk_rga_session_end_job_dispatch(session);
-	} else {
-		rk_rga_job_complete_queued(job, result);
-	}
-	rk_rga_sched_dispatch(hw);
-	/*
-	 * A reset that stopped DMA can still have quarantined the core, when
-	 * its MMU could not be put back into translation.  The dispatch above
-	 * then failed the queue; work blocked in acquire needs the same.
-	 */
-	if (READ_ONCE(hw->recovery_failed))
-		rk_rga_jobs_abort_stranded(hw->rga, -EIO);
-}
-
 irqreturn_t rk_rga_irq_thread(int irq, void *data)
 {
 	struct rk_rga_hw *hw = data;
 	struct rk_rga_job *job;
 	struct rk_rga_run *run;
-	int reset_ret = 0;
+	bool stopped;
 	int result;
 
 	atomic_inc(&hw->rga->stats.irq_thread_count);
@@ -427,20 +385,15 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 	result = run->fault_seen ? -EIO : run->irq.error;
 	if (run->irq.error && hw->engine->report_error)
 		hw->engine->report_error(hw, &run->irq);
-	if (result) {
-		reset_ret = rk_rga_hw_reset_for_recovery(hw);
-		/* Prevent a failed reset from retriggering on powered-off MMIO. */
-		if (reset_ret)
-			rk_rga_hw_quarantine_irq(hw);
-	}
-	rk_rga_run_end(hw, job, !reset_ret);
-	if (reset_ret) {
-		mutex_unlock(&hw->run_lock);
-		rk_rga_hw_abort_queued_jobs(hw, -EIO);
-		rk_rga_jobs_abort_stranded(hw->rga, -EIO);
-		return IRQ_HANDLED;
-	}
-	rk_rga_hw_finish_job_locked(hw, job, result);
+	/* After a task that went well the engine is idle. */
+	stopped = !result || !rk_rga_hw_reset_for_recovery(hw);
+	/* Prevent a failed reset from retriggering on powered-off MMIO. */
+	if (!stopped)
+		rk_rga_hw_quarantine_irq(hw);
+	rk_rga_run_end(hw, job, stopped);
+	mutex_unlock(&hw->run_lock);
+
+	rk_rga_sched_run_done(hw, stopped ? job : NULL, result);
 
 	return IRQ_HANDLED;
 }
@@ -467,7 +420,7 @@ void rk_rga_hw_recover_work(struct work_struct *work)
 	struct rk_rga_job *job;
 	unsigned long flags;
 	bool irq_disabled;
-	int reset_ret;
+	bool stopped;
 	int result;
 
 	/* This waits for the interrupt thread, which takes run_lock. */
@@ -498,14 +451,10 @@ void rk_rga_hw_recover_work(struct work_struct *work)
 		result = irq.done ? irq.error : -EBUSY;
 	}
 
-	reset_ret = rk_rga_hw_reset_for_recovery(hw);
-	rk_rga_run_end(hw, job, !reset_ret);
+	stopped = !rk_rga_hw_reset_for_recovery(hw);
+	rk_rga_run_end(hw, job, stopped);
 	rk_rga_hw_enable_irq(hw, irq_disabled);
-	if (reset_ret) {
-		mutex_unlock(&hw->run_lock);
-		rk_rga_hw_abort_queued_jobs(hw, -EIO);
-		rk_rga_jobs_abort_stranded(hw->rga, -EIO);
-		return;
-	}
-	rk_rga_hw_finish_job_locked(hw, job, result);
+	mutex_unlock(&hw->run_lock);
+
+	rk_rga_sched_run_done(hw, stopped ? job : NULL, result);
 }

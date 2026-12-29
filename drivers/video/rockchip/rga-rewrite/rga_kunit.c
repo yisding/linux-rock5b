@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
+#include <kunit/platform_device.h>
 
 /*
  * The engines that can run one task of a synthetic job, each as the mask of
@@ -183,7 +184,7 @@ void rk_rga_kunit_sync_cleanup(void *data)
 	cleanup->hw->removing = true;
 	spin_unlock_irqrestore(&cleanup->hw->job_lock, flags);
 	rk_rga_hw_abort_session_jobs(cleanup->hw, cleanup->session,
-				     -ECANCELED, NULL);
+				     -ECANCELED);
 	cancel_work_sync(&cleanup->ioctl->work);
 	cancel_delayed_work_sync(&cleanup->hw->recover_work);
 }
@@ -404,6 +405,21 @@ static void rk_rga_kunit_fake_start(struct rk_rga_hw *hw,
 	rk_rga_kunit_engine_of(hw)->starts++;
 }
 
+static int rk_rga_kunit_fake_validate(const struct rga_req *task,
+				      union rk_rga_profile *profile)
+{
+	return 0;
+}
+
+static void rk_rga_kunit_fake_emit(const struct rk_rga_plan *plan, u32 *cmd)
+{
+}
+
+static int rk_rga_kunit_fake_pre_start(struct rk_rga_hw *hw)
+{
+	return rk_rga_kunit_engine_of(hw)->start_result;
+}
+
 static int rk_rga_kunit_fake_soft_reset(struct rk_rga_hw *hw)
 {
 	rk_rga_kunit_engine_of(hw)->resets++;
@@ -424,6 +440,10 @@ struct rk_rga_hw *rk_rga_kunit_fake_hw(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, engine);
 	engine->ops = (struct rk_rga_engine) {
 		.name = "fake",
+		.cmd_size = SZ_64,
+		.validate = rk_rga_kunit_fake_validate,
+		.emit = rk_rga_kunit_fake_emit,
+		.pre_start = rk_rga_kunit_fake_pre_start,
 		.read_irq = rk_rga_kunit_fake_read_irq,
 		.read_status = rk_rga_kunit_fake_read_status,
 		.clear_irq = rk_rga_kunit_fake_clear_irq,
@@ -437,6 +457,27 @@ struct rk_rga_hw *rk_rga_kunit_fake_hw(struct kunit *test)
 	hw->regs_live_count = 1;
 
 	return hw;
+}
+
+static void rk_rga_kunit_disable_pm(void *data)
+{
+	pm_runtime_disable(data);
+}
+
+/* Give a fake core what it takes to start a job: power and command memory. */
+void rk_rga_kunit_add_device(struct kunit *test, struct rk_rga_hw *hw)
+{
+	struct platform_device *pdev =
+		kunit_platform_device_alloc(test, "rga-fake",
+					    PLATFORM_DEVID_AUTO);
+
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	hw->dev = &pdev->dev;
+	pm_runtime_enable(hw->dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							rk_rga_kunit_disable_pm,
+							hw->dev), 0);
 }
 
 /* A new job without tasks. */

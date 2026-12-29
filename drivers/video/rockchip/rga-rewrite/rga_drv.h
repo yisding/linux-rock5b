@@ -417,6 +417,8 @@ u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
 			       const struct rk_rga_engine *engine);
 int rk_rga_job_validate_tasks(struct rk_rga_job *job);
 void rk_rga_sched_dispatch(struct rk_rga_hw *hw);
+void rk_rga_sched_run_done(struct rk_rga_hw *hw, struct rk_rga_job *job,
+			   int result);
 int rk_rga_sched_queue_ref(struct rk_rga_job *job, bool take_ref);
 int rk_rga_sched_queue(struct rk_rga_job *job);
 void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result);
@@ -517,9 +519,8 @@ int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,
 			   u32 *core_mask);
 void rk_rga_hw_enqueue_job_locked(struct rk_rga_hw *hw,
 				  struct rk_rga_job *job);
-bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
-				  struct rk_rga_session *session,
-				  int result, int *stop_ret);
+int rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
+				 struct rk_rga_session *session, int result);
 
 /* rga_run.c */
 void rk_rga_run_forget_irq(struct rk_rga_hw *hw, struct rk_rga_run *run);
