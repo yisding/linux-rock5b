@@ -175,7 +175,7 @@ static void rk_rga_run_arm_deadline(struct rk_rga_hw *hw, struct rk_rga_run *run
 	/* First, so that the work never runs ahead of it. */
 	run->deadline = jiffies + timeout;
 	/* The IOMMU may have complained while the run was being prepared. */
-	mod_delayed_work(system_wq, &hw->recover_work,
+	mod_delayed_work(system_percpu_wq, &hw->recover_work,
 			 run->fault_seen ? 0 : timeout);
 }
 
@@ -402,7 +402,7 @@ void rk_rga_hw_note_fault(struct rk_rga_hw *hw)
 	if (!hw->active)
 		return;
 	hw->active->run.fault_seen = true;
-	mod_delayed_work(system_wq, &hw->recover_work, 0);
+	mod_delayed_work(system_percpu_wq, &hw->recover_work, 0);
 }
 
 /*
