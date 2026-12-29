@@ -1,4 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Page tables for RGA2's own MMU.
+ *
+ * RGA2 takes scattered memory through a table of 32-bit page addresses, one per
+ * channel, which lives as long as the run.  Guard entries around each table
+ * send an access that strays outside the image to sink pages, which belong to
+ * the core and are checked after every run.
+ *
+ * hw->run_lock is held for all of it.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 

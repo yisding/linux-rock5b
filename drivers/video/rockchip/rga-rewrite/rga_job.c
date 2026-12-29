@@ -1,4 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * A job is one submitted request: its tasks, what they use, and its result.
+ *
+ * It is counted.  The session's list, the scheduler and every reference to one
+ * of its runs hold it, and the last one frees all that it owns, sleeping.
+ * session->job_lock protects the session's list and its closing flag.
+ *
+ * How a task gets a core is in rga_sched.c, what happens there in rga_run.c.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 #include "rga2_regs.h"

@@ -1,4 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Can RGA2 run a task?
+ *
+ * Everything that rga2_emit.c could not express in command words is refused
+ * here, before anything is mapped.  The answer comes with a profile, what the
+ * checks found out, which the emitter reads instead of finding it out again.
+ *
+ * Pure functions of a request.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 #include "rga2_regs.h"

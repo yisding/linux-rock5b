@@ -1,4 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * The file operations of /dev/rga: open, release and every ioctl.
+ *
+ * One open file is one session.  session->lock protects its handles and
+ * requests, and is held while a request is turned into a job.  Release closes
+ * the session to new work first, then aborts and waits for what is left.
+ *
+ * Errnos are part of the ABI (ABI.rst): a failed submit is always -EFAULT, and
+ * the real reason goes to the debugfs event ring.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 

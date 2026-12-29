@@ -1,4 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * The registers of RGA2, and its engine table.
+ *
+ * RGA2 fetches its command words from memory; only starting, stopping, line
+ * interrupts and the full colour conversion matrix go through registers.  It
+ * has no IOMMU but an MMU of its own (rga2_mmu.c).
+ *
+ * rga_run.c calls the hooks and holds the locks that struct rk_rga_engine
+ * names.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 #include "rga2_regs.h"

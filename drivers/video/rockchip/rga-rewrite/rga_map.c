@@ -1,4 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * The buffers that a run has mapped, and their way to the engine and back.
+ *
+ * Mapping needs hw->run_lock and a powered core: the IOMMU is in the core's
+ * power domain and forgets to flush its TLB when that is off.  A mapping holds
+ * the core and the device; the import it maps is held by the job.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 

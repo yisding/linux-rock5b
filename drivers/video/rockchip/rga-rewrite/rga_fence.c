@@ -1,4 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Fences: the one a job signals when it is done, and those it waits for.
+ *
+ * An acquire fence can signal in any context, so its callback only counts down.
+ * Whoever takes the last count, a callback or an abort, schedules a work item,
+ * and that alone passes the job to a core or fails it.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 

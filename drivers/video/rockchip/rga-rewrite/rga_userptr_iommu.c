@@ -1,4 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * "Route B": user pages behind an IOVA that this driver allocates itself.
+ *
+ * The DMA API may map a scattered buffer in pieces, but RGA3 needs one piece.
+ * When that happens the pages go into the device's IOMMU domain directly, in a
+ * range taken from the DMA API's own IOVA allocator, so the two cannot collide.
+ *
+ * debugfs route_b/ counts it, and force_remap there makes every mapping take
+ * this way.
+ */
+
 #include "rga_drv.h"
 
 static int rk_rga_iommu_prot(struct device *dev, enum dma_data_direction dir)

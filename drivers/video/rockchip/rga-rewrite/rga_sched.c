@@ -1,4 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Which cores can run a task, which one gets it, and the queue of each core.
+ *
+ * hw->job_lock protects a queue.  Only rk_rga_sched_dispatch() takes a job from
+ * the queue into the core's slot, under hw->run_lock.  It runs whenever that
+ * could have become possible: after queueing, after a run, after resume.
+ *
+ * It does not touch registers; that is behind rga_run.c.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 

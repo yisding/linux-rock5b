@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Minimal Rockchip RGA compatibility rewrite.
+ * Rockchip RGA: the module, /dev/rga, and the platform driver of a core.
  *
- * The driver owns /dev/rga and preserves the userspace ioctl surface used by
- * librga.  Buffer import/release, request lifetime, prepared job resource
- * ownership, and the first RK3588 RGA2/RGA3 execution paths are implemented.
+ * All cores and all open files hang off one service object.  rga->hw_lock
+ * protects the list of cores, rga->session_lock the list of sessions.  This
+ * file brings cores in and takes them out: probe, remove, sleep, shutdown.  A
+ * core goes only after its engine has stopped; as long as that cannot be
+ * proven, remove and shutdown keep trying.
+ *
+ * ABI.rst describes what librga and other users rely on.
  *
  * Provenance: an independent implementation written against the Rockchip BSP
  * driver as a behavioural reference. No BSP source is compiled, adapted, or

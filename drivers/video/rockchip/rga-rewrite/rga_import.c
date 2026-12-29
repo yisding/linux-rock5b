@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Memory from userspace that outlives a request: DMA-BUFs and pinned pages.
+ *
+ * An import is counted and does not change after it is made.  Nothing is mapped
+ * for a device here (rga_map.c).  Pages are pinned for as long as userspace
+ * keeps the handle, so they count against a limit for the whole driver, the
+ * module parameter userptr_pin_limit_mb.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 

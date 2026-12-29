@@ -77,18 +77,10 @@ struct rk_rga_transform {
 	bool y_mirror;
 };
 
+/* rga_resolve.c */
 void
 rk_rga_task_use_import_identities(struct rga_req *task,
 				  const struct rk_rga_task_imports *imports);
-int rk_rga_fbc_strides(const struct rga_img_info_t *img,
-		       u32 *header_stride, u32 *payload_stride);
-bool rk_rga_img_single_buffer_compressed(const struct rga_img_info_t *img);
-int rk_rga_img_layout(const struct rga_img_info_t *img,
-		      struct rk_rga_img_layout *layout);
-int
-rk_rga_validate_virtual_row_strides(const struct rga_img_info_t *img);
-int rk_rga_addr_add_size(__u64 base, size_t offset, __u64 *addr);
-struct rga_img_info_t rk_rga_canvas_dst(const struct rga_req *task);
 int rk_rga_preflight_direct_task(const struct rga_req *task);
 int
 rk_rga_validate_task_import_aliases(const struct rga_req *task,
@@ -103,14 +95,12 @@ bool rk_rga2_task_bases_aligned(const struct rk_rga_job *job,
 				u32 task_index);
 bool rk_rga_task_rga3_misaligned(const struct rk_rga_job *job,
 				 u32 task_index);
-bool rk_rga_format_is_yuv(u32 format);
-bool rk_rga_format_is_yuv10(u32 format);
-bool rk_rga_format_is_alpha(u32 format);
-bool rk_rga_img_yuv10_compact(const struct rga_img_info_t *img);
+
+/* rga_task.c */
+struct rga_img_info_t rk_rga_canvas_dst(const struct rga_req *task);
 int rk_rga_raster_layout(const struct rga_img_info_t *img, u32 align,
 			 struct rk_rga_img_layout *layout);
 bool rk_rga_img_has_addr(const struct rga_img_info_t *img);
-bool rk_rga_format_is_565(u32 format);
 u16 rk_rga_feature_flags(const struct rga_req *task);
 int rk_rga_decode_transform(const struct rga_req *task,
 			    enum rk_rga_mirror_rule rule,
@@ -124,7 +114,23 @@ bool rk_rga_same_window(const struct rga_img_info_t *src,
 bool rk_rga_in_place_bitblt_allowed(const struct rga_req *task);
 int rk_rga_task_validate_ignored_semantics(const struct rga_req *task);
 
+/* rga_format.c */
+int rk_rga_fbc_strides(const struct rga_img_info_t *img,
+		       u32 *header_stride, u32 *payload_stride);
+bool rk_rga_img_single_buffer_compressed(const struct rga_img_info_t *img);
+int rk_rga_img_layout(const struct rga_img_info_t *img,
+		      struct rk_rga_img_layout *layout);
+int
+rk_rga_validate_virtual_row_strides(const struct rga_img_info_t *img);
+int rk_rga_addr_add_size(__u64 base, size_t offset, __u64 *addr);
+bool rk_rga_format_is_yuv(u32 format);
+bool rk_rga_format_is_yuv10(u32 format);
+bool rk_rga_format_is_alpha(u32 format);
+bool rk_rga_img_yuv10_compact(const struct rga_img_info_t *img);
+bool rk_rga_format_is_565(u32 format);
+
 #if IS_ENABLED(CONFIG_KUNIT)
+/* rga_resolve.c */
 int rk_rga_resolve_handle_locked(struct rk_rga_session *session,
 				 __u64 handle, size_t required_size,
 				 struct rk_rga_import **imports,

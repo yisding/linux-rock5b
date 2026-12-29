@@ -1,4 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Pinned user pages as one job sees them: a scatterlist of its own, with shadow
+ * pages for the ends.
+ *
+ * A user buffer rarely begins or ends on a cache line.  Maintenance of a line
+ * it shares with other data would lose what the CPU writes there meanwhile, so
+ * the engine gets a copy of such a page, and only the buffer's own bytes
+ * return.
+ *
+ * A view belongs to one run; hw->run_lock is held for all of it.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 

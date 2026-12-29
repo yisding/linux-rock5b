@@ -1,4 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * One task on one core, from start to end.
+ *
+ * hw->run_lock serializes the start, the end and everything a run has mapped.
+ * hw->job_lock protects the slot (active_ref) and what the hard interrupt
+ * records.  Interrupt thread, deadline, IOMMU fault, session close and unbind
+ * can all want to end the same run: whoever takes it out of the slot under
+ * job_lock does, by rk_rga_run_end().  A reference names a run and its
+ * generation, so one that comes late cannot mistake the next run for its own.
+ *
+ * Registers are behind hw->engine; no register name appears here.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 

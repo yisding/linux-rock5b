@@ -1,4 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * What both engines agree on about pixel formats and the layout of an image:
+ * strides, plane sizes and what lies where.
+ *
+ * Pure functions of a request.  What an engine can do with a format is in
+ * rga2_format.c and rga3_format.c.
+ */
+
 #include "rga_drv.h"
 
 int rk_rga_fbc_strides(const struct rga_img_info_t *img,

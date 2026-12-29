@@ -1,4 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * The registers of RGA3, and its engine table.
+ *
+ * RGA3 fetches its command words from memory.  It sits behind an IOMMU and
+ * shares the interrupt line with it.
+ *
+ * rga_run.c calls the hooks and holds the locks that struct rk_rga_engine
+ * names.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 #include "rga3_regs.h"

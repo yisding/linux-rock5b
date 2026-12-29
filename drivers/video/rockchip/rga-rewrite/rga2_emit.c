@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * The command words of RGA2.
+ *
+ * Writes only to the run's command buffer.  Cannot fail: rga2_validate.c has
+ * refused what has no encoding here.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 #include "rga2_regs.h"

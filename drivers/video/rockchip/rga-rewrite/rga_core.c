@@ -1,4 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * One core as an object: references, power, interrupt line, reset.
+ *
+ * hw->job_lock protects regs_live_count.  The hard interrupt handler reads
+ * registers only while that is not zero, so it goes up after the clocks are on
+ * and down before they go off.
+ *
+ * A core whose reset fails may still be writing to memory.  It is marked with
+ * recovery_failed and never used again.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 

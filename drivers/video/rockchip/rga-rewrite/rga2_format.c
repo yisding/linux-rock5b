@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/* How RGA2 names each pixel format, and what it can do with it. */
+
 #include "rga_drv.h"
 
 int rk_rga2_format_info(u32 format, bool write,

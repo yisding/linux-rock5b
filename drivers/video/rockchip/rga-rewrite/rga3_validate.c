@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/* Can RGA3 run a task?  See rga2_validate.c, which does the same for RGA2. */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 #include "rga3_regs.h"

@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * The command words of RGA3.
+ *
+ * Writes only to the run's command buffer.  Cannot fail: rga3_validate.c has
+ * refused what has no encoding here.
+ */
+
 #include "rga_drv.h"
 #include "rga3_regs.h"
 

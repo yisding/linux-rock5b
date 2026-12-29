@@ -1,4 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * /sys/kernel/debug/rk_rga_rewrite: a file per counter, and a ring of the last
+ * refused or failed requests with their real errnos.
+ *
+ * Counters are atomic and need no lock.  debug_lock protects the ring, and lets
+ * an event be recorded in any context.
+ */
+
 #include "rga_drv.h"
 
 static const char *rk_rga_debug_event_name(enum rk_rga_debug_event_type type)
@@ -92,9 +100,9 @@ static int rk_rga_debug_events_show(struct seq_file *sf, void *unused)
 		return 0;
 
 	/*
-	 * Copy under the lock and format outside it: the ring is written from
-	 * hard-IRQ context, and seq_printf() into a userspace-sized buffer is
-	 * not something to do with a raw spinlock held.
+	 * Copy under the lock and format outside it: seq_printf() into a
+	 * userspace-sized buffer is not something to do with a raw spinlock
+	 * held.
 	 */
 	snapshot = kcalloc(RK_RGA_DEBUG_EVENT_COUNT, sizeof(*snapshot),
 			   GFP_KERNEL);

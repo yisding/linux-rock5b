@@ -1,4 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Which imports a task's addresses mean.
+ *
+ * Userspace names memory by handle, by DMA-BUF fd or by pointer, in fields
+ * whose meaning depends on the request.  This turns all of them into counted
+ * imports of the job, once, at submit, and refuses requests that name the same
+ * memory in a way that two mappings would corrupt.
+ *
+ * Called with session->lock held, which protects the handles.
+ */
+
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 

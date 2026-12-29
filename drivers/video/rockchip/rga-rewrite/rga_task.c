@@ -1,4 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Rules about a request that do not depend on the engine: how it turns and
+ * mirrors, which part of the destination that covers, when it may work in
+ * place, and which fields must be zero because nobody would honour them.
+ *
+ * Pure functions of a request.
+ */
+
 #include "rga_drv.h"
 #include "rga2_regs.h"
 

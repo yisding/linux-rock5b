@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * What a mapped scatterlist must look like for an engine: within 32 bits, and
+ * for an engine that takes one address, without a gap.
+ *
+ * Pure checks.  Whoever mapped the list unmaps it when they fail.
+ */
+
 #include "rga_drv.h"
 
 int rk_rga_check_iova_span(dma_addr_t iova, size_t size,
