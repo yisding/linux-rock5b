@@ -457,6 +457,8 @@ void rk_rga_session_unlink(struct rk_rga_session *session);
 int rk_rga_import_one(struct rk_rga_session *session,
 		      struct rga_external_buffer *buffer,
 		      struct rk_rga_import **import_out);
+void rk_rga_undo_import(struct rk_rga_session *session, int handle,
+			struct rk_rga_import *import);
 int rk_rga_request_check(const struct rga_user_request *user);
 long rk_rga_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 int rk_rga_release(struct inode *inode, struct file *file);

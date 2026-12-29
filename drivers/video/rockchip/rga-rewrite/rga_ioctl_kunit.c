@@ -871,6 +871,82 @@ static void rk_rga_import_buffer_ioctl_errors_kunit(struct kunit *test)
 	idr_destroy(&session.imports);
 }
 
+/* An import that fails, however late, leaves no handle and no pinned page. */
+static void rk_rga_import_undo_kunit(struct kunit *test)
+{
+	static const struct {
+		u32 last_type;
+		unsigned long prot;	/* of the array, which gets the handles */
+		long ret;
+	} cases[] = {
+		/* The last handle, as in the vendor driver. */
+		{ RGA_VIRTUAL_ADDRESS, PROT_READ | PROT_WRITE, 2 },
+		{ RGA_PHYSICAL_ADDRESS, PROT_READ | PROT_WRITE, -EOPNOTSUPP },
+		{ RGA_VIRTUAL_ADDRESS, PROT_READ, -EFAULT },
+	};
+	struct rga_buffer_pool pool = { .size = 2 };
+	struct rk_rga_session session = {};
+	struct rk_rga_import *ours, *theirs;
+	struct rk_rga_service *rga;
+	void __user *pool_user = rk_rga_kunit_user_buffer(test, sizeof(pool));
+	void __user *memory = rk_rga_kunit_user_buffer(test, PAGE_SIZE);
+
+	KUNIT_ASSERT_NOT_NULL(test, pool_user);
+	KUNIT_ASSERT_NOT_NULL(test, memory);
+	rga = rk_rga_kunit_session_init(test, &session);
+	KUNIT_ASSERT_NOT_NULL(test, rga);
+
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct rga_external_buffer buffers[2] = {
+			[0 ... 1] = {
+				.memory = (uintptr_t)memory,
+				.type = RGA_VIRTUAL_ADDRESS,
+				.memory_parm.size = PAGE_SIZE,
+			},
+		};
+		struct page *page;
+		long ret;
+
+		buffers[1].type = cases[i].last_type;
+		pool.buffers_ptr = kunit_vm_mmap(test, NULL, 0, PAGE_SIZE,
+						 cases[i].prot,
+						 MAP_ANONYMOUS | MAP_PRIVATE, 0);
+		KUNIT_ASSERT_NE(test, pool.buffers_ptr, 0ULL);
+		/* As a debugger writes to memory that is read-only. */
+		KUNIT_ASSERT_EQ(test,
+				get_user_pages_unlocked(pool.buffers_ptr, 1,
+							&page, FOLL_WRITE |
+							FOLL_FORCE), 1L);
+		memcpy_to_page(page, 0, (void *)buffers, sizeof(buffers));
+		put_page(page);
+		KUNIT_ASSERT_EQ(test, copy_to_user(pool_user, &pool,
+						   sizeof(pool)), 0UL);
+
+		ret = rk_rga_kunit_ioctl(&session, RGA_IOC_IMPORT_BUFFER,
+					 pool_user);
+		KUNIT_EXPECT_EQ_MSG(test, ret, cases[i].ret, "case %u", i);
+		if (ret > 0) {
+			KUNIT_EXPECT_EQ(test,
+					atomic_read(&rga->stats.import_count),
+					2);
+			KUNIT_EXPECT_EQ(test,
+					rk_rga_kunit_ioctl(&session,
+							   RGA_IOC_RELEASE_BUFFER,
+							   pool_user), 0L);
+		}
+		KUNIT_EXPECT_TRUE(test, idr_is_empty(&session.imports));
+		KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.import_count), 0);
+		KUNIT_EXPECT_EQ(test, atomic_long_read(&rga->pinned_userptr_pages),
+				0L);
+	}
+
+	/* Another thread has released our handle and got the number again. */
+	rk_rga_kunit_add_imports(test, &session, 1, &theirs, 2, &ours);
+	rk_rga_undo_import(&session, 1, ours);
+	KUNIT_EXPECT_EQ(test, refcount_read(&theirs->refs), 1);
+	rk_rga_kunit_drop_imports(test, &session, 1, theirs, 2, ours);
+}
+
 static void rk_rga_release_buffer_ioctl_kunit(struct kunit *test)
 {
 	struct rk_rga_service *rga;
@@ -911,13 +987,20 @@ static void rk_rga_release_buffer_ioctl_kunit(struct kunit *test)
 	import_a->rga = rga;
 	import_b->rga = rga;
 	KUNIT_ASSERT_EQ(test,
-			idr_alloc(&session.imports, import_a, 11, 12,
-				  GFP_KERNEL),
-			11);
-	KUNIT_ASSERT_EQ(test,
 			idr_alloc(&session.imports, import_b, 12, 13,
 				  GFP_KERNEL),
 			12);
+	/* The first bad handle ends it. */
+	KUNIT_EXPECT_EQ(test,
+			rk_rga_kunit_ioctl(&session, RGA_IOC_RELEASE_BUFFER,
+					   pool_user),
+			-EINVAL);
+	KUNIT_EXPECT_PTR_EQ(test, idr_find(&session.imports, 12), import_b);
+
+	KUNIT_ASSERT_EQ(test,
+			idr_alloc(&session.imports, import_a, 11, 12,
+				  GFP_KERNEL),
+			11);
 	atomic_set(&rga->stats.import_count, 2);
 
 	KUNIT_EXPECT_EQ(test,
@@ -938,6 +1021,7 @@ static void rk_rga_release_buffer_ioctl_kunit(struct kunit *test)
 			-EFAULT);
 
 	pool.size = RGA_BUFFER_POOL_SIZE_MAX + 1;
+	pool.buffers_ptr = 0;
 	uncopied = copy_to_user(pool_user, &pool, sizeof(pool));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test,
@@ -946,7 +1030,6 @@ static void rk_rga_release_buffer_ioctl_kunit(struct kunit *test)
 			-EFBIG);
 
 	pool.size = 1;
-	pool.buffers_ptr = 0;
 	uncopied = copy_to_user(pool_user, &pool, sizeof(pool));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test,
@@ -1017,6 +1100,7 @@ static struct kunit_case rk_rga_ioctl_test_cases[] = {
 	KUNIT_CASE(rk_rga_version_queries_kunit),
 	KUNIT_CASE(rk_rga_legacy_noop_ioctls_kunit),
 	KUNIT_CASE(rk_rga_import_buffer_ioctl_errors_kunit),
+	KUNIT_CASE(rk_rga_import_undo_kunit),
 	KUNIT_CASE(rk_rga_release_buffer_ioctl_kunit),
 	KUNIT_CASE(rk_rga_buffer_pool_zero_count_kunit),
 	{ }

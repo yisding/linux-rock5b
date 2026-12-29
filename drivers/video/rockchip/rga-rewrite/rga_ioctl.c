@@ -109,8 +109,9 @@ rk_rga_copy_pool(unsigned long arg, struct rga_buffer_pool *pool)
  * and got the same number for a buffer of its own: idr_alloc() hands out the
  * lowest free one.
  */
-static void rk_rga_undo_import(struct rk_rga_session *session, int handle,
-			       struct rk_rga_import *import)
+VISIBLE_IF_KUNIT void rk_rga_undo_import(struct rk_rga_session *session,
+					 int handle,
+					 struct rk_rga_import *import)
 {
 	bool ours;
 
