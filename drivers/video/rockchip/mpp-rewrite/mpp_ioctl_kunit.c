@@ -309,7 +309,10 @@ static void rk_mpp_poll_request_limit_kunit(struct kunit *test)
 	static const struct {
 		u32 cmd;
 		int ret;
+		u32 size;
 	} steps[] = {
+		/* A size without data behind it. */
+		{ MPP_CMD_SET_REG_ADDR_OFFSET, -EINVAL, 8 },
 		{ MPP_CMD_POLL_HW_FINISH, 0 },
 		{ MPP_CMD_POLL_HW_FINISH, -EINVAL },
 		{ MPP_CMD_POLL_HW_IRQ, -EINVAL },
@@ -326,7 +329,10 @@ static void rk_mpp_poll_request_limit_kunit(struct kunit *test)
 
 	/* A job has one completion, so its batch can wait for it once. */
 	for (i = 0; i < ARRAY_SIZE(steps); i++) {
-		struct rk_mpp_request req = { .cmd = steps[i].cmd };
+		struct rk_mpp_request req = {
+			.cmd = steps[i].cmd,
+			.size = steps[i].size,
+		};
 
 		KUNIT_EXPECT_EQ(test,
 				rk_mpp_process_request(session, &req, batch),
@@ -340,7 +346,7 @@ static void rk_mpp_poll_request_limit_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job->req_cnt, 2U);
 	KUNIT_EXPECT_FALSE(test, job->poll_irq);
 	/* Each refusal left an event. */
-	KUNIT_EXPECT_EQ(test, session->srv->debug_event_next_seq, 2ULL);
+	KUNIT_EXPECT_EQ(test, session->srv->debug_event_next_seq, 3ULL);
 }
 
 static void rk_mpp_poll_interrupt_result_kunit(struct kunit *test)

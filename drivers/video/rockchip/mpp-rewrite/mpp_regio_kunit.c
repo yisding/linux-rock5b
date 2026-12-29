@@ -16,6 +16,24 @@ static u32 rk_mpp_kunit_hw_word(const struct rk_mpp_hw *hw, u32 region,
 	return readl(hw->regs[region] + word * sizeof(u32));
 }
 
+/* Let message @i of @job write the word at @offset, and make it the last. */
+static void rk_mpp_kunit_set_write(struct kunit *test, struct rk_mpp_job *job,
+				   u32 i, u32 offset)
+{
+	struct rk_mpp_span *span = &job->reg_image.writes[i];
+	struct rk_mpp_request *req = &job->reqs[i].req;
+
+	req->cmd = MPP_CMD_SET_REG_WRITE;
+	req->offset = offset;
+	req->size = sizeof(u32);
+	span->req = req;
+	KUNIT_ASSERT_EQ(test,
+			rk_mpp_job_find_regs(job, offset, sizeof(u32),
+					     &span->region, &span->offset), 0);
+	job->reg_image.write_count = i + 1;
+	job->req_cnt = i + 1;
+}
+
 /*
  * A register file that still holds another job's values must not leak them
  * into the words the kernel validated: whatever the write spans leave out is
@@ -62,10 +80,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	image->reg_words = RK_MPP_RKVDEC_START_BASE / sizeof(u32) + 1;
 	image->reg_bytes = image->reg_words * sizeof(u32);
 	regs[RK_MPP_RKVDEC_START_BASE / sizeof(u32)] = RK_MPP_RKVDEC_START_EN;
-	job->req_cnt = 1;
-	job->reqs[0].req.cmd = MPP_CMD_SET_REG_WRITE;
-	job->reqs[0].req.offset = RK_MPP_RKVDEC_START_BASE;
-	job->reqs[0].req.size = sizeof(u32);
+	rk_mpp_kunit_set_write(test, job, 0, RK_MPP_RKVDEC_START_BASE);
 
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_job_write_regs(job, image,
@@ -99,10 +114,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	regs[164] = 0x80001000;
 	job->trans_table[0] = 64;
 	job->trans_count = 1;
-	job->req_cnt = 2;
-	job->reqs[1].req.cmd = MPP_CMD_SET_REG_WRITE;
-	job->reqs[1].req.offset = 164 * sizeof(u32);
-	job->reqs[1].req.size = sizeof(u32);
+	rk_mpp_kunit_set_write(test, job, 1, 164 * sizeof(u32));
 
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_job_write_regs(job, image,
@@ -122,8 +134,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	/* RKVENC2: the handshake word takes the kernel's patched value. */
 	job->client_type = RK_MPP_DEVICE_RKVENC;
 	job->trans_count = 0;
-	job->req_cnt = 1;
-	job->reqs[0].req.offset = RK_MPP_RKVENC_START_BASE;
+	rk_mpp_kunit_set_write(test, job, 0, RK_MPP_RKVENC_START_BASE);
 	hw->reg_size[0] = RK_MPP_RKVENC2_MIN_REG_SIZE;
 	memset32(mmio, stale, mmio_words);
 	memset(regs, 0, image_words * sizeof(u32));
@@ -171,7 +182,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 
 	/* AV1: a block no span programs is left alone altogether. */
 	job->client_type = RK_MPP_DEVICE_AV1DEC;
-	job->reqs[0].req.offset = RK_MPP_AV1_IRQ_BASE;
+	rk_mpp_kunit_set_write(test, job, 0, RK_MPP_AV1_IRQ_BASE);
 	hw->reg_size[0] = RK_MPP_AV1_VCD_MIN_REG_SIZE;
 	hw->regs[1] = (void __iomem *)cache_mmio;
 	hw->reg_size[1] = RK_MPP_AV1_CACHE_MIN_REG_SIZE;
@@ -210,10 +221,8 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	 * Once the job programs the cache block, its addresses follow.  The
 	 * image now selects AFBC too, so the words that size it follow.
 	 */
-	job->req_cnt = 2;
-	job->reqs[1].req.offset = RK_MPP_AV1_CACHE_ABI_OFFSET +
-				  RK_MPP_AV1_CACHE_STATUS0;
-	job->reqs[1].req.size = sizeof(u32);
+	rk_mpp_kunit_set_write(test, job, 1, RK_MPP_AV1_CACHE_ABI_OFFSET +
+			       RK_MPP_AV1_CACHE_STATUS0);
 	regs[RK_MPP_AV1_PP_CONFIG_WORD] = RK_MPP_AV1_PP_TILE_16X16;
 	regs[RK_MPP_AV1_DIMENSIONS_WORD] = (240U << 19) | (135U << 6);
 	regs[RK_MPP_AV1_PADDING_WORD] = 8U << 20;
@@ -242,13 +251,17 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 /* Readback goes to a copy: a retry programs the core from the image again. */
 static void rk_mpp_job_alloc_result_kunit(struct kunit *test)
 {
+	static const u32 values[] = { 0, 0x5a5aa5a5 };
+	static const struct rk_mpp_request req = {
+		.cmd = MPP_CMD_SET_REG_WRITE,
+		.size = sizeof(values),
+	};
 	struct rk_mpp_job *job;
 
 	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job->client_type = RK_MPP_DEVICE_RKVENC;
 	KUNIT_ASSERT_EQ(test,
-			rk_mpp_job_ensure_reg_bytes(job, 2 * sizeof(u32)), 0);
-	job->reg_image.regs[1] = 0x5a5aa5a5;
+			rk_mpp_job_materialize_request(job, &req, values), 0);
 
 	KUNIT_ASSERT_EQ(test, rk_mpp_job_alloc_result(job), 0);
 	KUNIT_ASSERT_NOT_NULL(test, job->reg_result.regions[0].regs);

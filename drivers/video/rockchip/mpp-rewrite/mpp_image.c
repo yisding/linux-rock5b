@@ -33,14 +33,6 @@ const struct rk_mpp_codec *rk_mpp_codec_for_type(u32 client_type)
 	}
 }
 
-static const struct rk_mpp_reg_layout *
-rk_mpp_reg_layout_for_type(u32 client_type)
-{
-	const struct rk_mpp_codec *codec = rk_mpp_codec_for_type(client_type);
-
-	return codec ? &codec->layout : NULL;
-}
-
 VISIBLE_IF_KUNIT int
 rk_mpp_reg_region_for_span(const struct rk_mpp_reg_layout *layout,
 			   u32 offset, u32 size, u32 *region_index,
@@ -49,8 +41,7 @@ rk_mpp_reg_region_for_span(const struct rk_mpp_reg_layout *layout,
 	u32 end;
 	u32 i;
 
-	if (!layout || !size || offset % sizeof(u32) ||
-	    size % sizeof(u32))
+	if (!size || offset % sizeof(u32) || size % sizeof(u32))
 		return -EINVAL;
 	if (check_add_overflow(offset, size, &end))
 		return -EOVERFLOW;
@@ -58,64 +49,56 @@ rk_mpp_reg_region_for_span(const struct rk_mpp_reg_layout *layout,
 	for (i = 0; i < layout->region_count; i++) {
 		const struct rk_mpp_reg_region_desc *region =
 			&layout->regions[i];
-		u32 region_end;
 
-		if (check_add_overflow(region->abi_offset, region->size,
-				       &region_end))
-			return -EOVERFLOW;
-		if (offset < region->abi_offset || end > region_end)
+		if (offset < region->abi_offset ||
+		    end > region->abi_offset + region->size)
 			continue;
 
-		if (region_index)
-			*region_index = i;
-		if (region_offset)
-			*region_offset = offset - region->abi_offset;
+		*region_index = i;
+		*region_offset = offset - region->abi_offset;
 		return 0;
 	}
 
 	return -ERANGE;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_request_check_reg_span(const struct rk_mpp_request *req)
+/*
+ * Find the block with the @size bytes at @offset, as userspace counts them.
+ * Without a known kind of core there is one block and its size is not known.
+ * The job collects its messages all the same, and is refused when submitted.
+ */
+int rk_mpp_job_find_regs(const struct rk_mpp_job *job, u32 offset, u32 size,
+			 u32 *region, u32 *region_offset)
 {
-	if (!req->size)
-		return 0;
-	if (req->offset > RK_MPP_MAX_REG_IMAGE_BYTES ||
-	    req->size > RK_MPP_MAX_REG_IMAGE_BYTES - req->offset)
+	const struct rk_mpp_codec *codec = rk_mpp_codec_for_type(job->client_type);
+
+	if (codec)
+		return rk_mpp_reg_region_for_span(&codec->layout, offset, size,
+						  region, region_offset);
+
+	if (offset > RK_MPP_MAX_REG_IMAGE_BYTES ||
+	    size > RK_MPP_MAX_REG_IMAGE_BYTES - offset)
 		return -ENOMEM;
+	*region = 0;
+	*region_offset = offset;
 
 	return 0;
 }
 
-int rk_mpp_job_request_reg_region(struct rk_mpp_job *job,
-				  const struct rk_mpp_request *req,
-				  u32 *region_index, u32 *region_offset)
+static int rk_mpp_job_find_word(const struct rk_mpp_job *job, u32 index,
+				u32 *region, u32 *region_offset)
 {
-	const struct rk_mpp_reg_layout *layout =
-		rk_mpp_reg_layout_for_type(job->client_type);
+	u32 offset;
 
-	if (!layout) {
-		int ret = rk_mpp_request_check_reg_span(req);
+	if (check_mul_overflow(index, (u32)sizeof(u32), &offset))
+		return -EOVERFLOW;
 
-		if (ret)
-			return ret;
-		*region_index = 0;
-		*region_offset = req->offset;
-		return 0;
-	}
-
-	return rk_mpp_reg_region_for_span(layout, req->offset, req->size,
-					  region_index, region_offset);
+	return rk_mpp_job_find_regs(job, offset, sizeof(u32), region,
+				    region_offset);
 }
 
-bool rk_mpp_job_is_rkvdec_perf_read(struct rk_mpp_job *job,
-				    const struct rk_mpp_request *req)
-{
-	return job->client_type == RK_MPP_DEVICE_RKVDEC &&
-	       req->offset >= RK_MPP_RKVDEC_PERF_SEL_OFFSET;
-}
-
-int rk_mpp_request_check_rkvdec_perf_span(const struct rk_mpp_request *req)
+VISIBLE_IF_KUNIT int
+rk_mpp_request_check_rkvdec_perf_span(const struct rk_mpp_request *req)
 {
 	u32 max_size = RK_MPP_RKVDEC_PERF_SEL_NUM * sizeof(u32);
 	u32 offset;
@@ -134,133 +117,79 @@ int rk_mpp_request_check_rkvdec_perf_span(const struct rk_mpp_request *req)
 	return 0;
 }
 
+/* Make a block of the image at least @reg_bytes long.  New words are zero. */
 static int rk_mpp_job_ensure_region_bytes(struct rk_mpp_job *job,
 					  u32 region_index, u32 reg_bytes)
 {
-	struct rk_mpp_reg_image *image = &job->reg_image;
-	const struct rk_mpp_reg_layout *layout =
-		rk_mpp_reg_layout_for_type(job->client_type);
-	struct rk_mpp_reg_region *region;
-	u32 max_bytes = RK_MPP_MAX_REG_IMAGE_BYTES;
-	u32 old_words;
-	u32 new_words;
-	size_t old_bytes;
-	size_t new_bytes;
+	struct rk_mpp_reg_region *region =
+		&job->reg_image.regions[region_index];
+	u32 words = DIV_ROUND_UP(reg_bytes, sizeof(*region->regs));
 	u32 *regs;
 
-	if (region_index >= RK_MPP_MAX_REGIONS)
-		return -EINVAL;
-	if (layout) {
-		if (region_index >= layout->region_count)
-			return -EINVAL;
-		max_bytes = layout->regions[region_index].size;
-	} else if (region_index) {
-		return -EINVAL;
-	}
-	if (reg_bytes > max_bytes)
-		return -ENOMEM;
-
-	region = &image->regions[region_index];
 	if (reg_bytes <= region->reg_bytes)
 		return 0;
 
-	old_words = region->reg_words;
-	new_words = DIV_ROUND_UP(reg_bytes, sizeof(*region->regs));
-	if (new_words > max_bytes / sizeof(*region->regs))
-		return -ENOMEM;
-
-	new_bytes = (size_t)new_words * sizeof(*region->regs);
-	old_bytes = (size_t)old_words * sizeof(*region->regs);
-
-	regs = krealloc(region->regs, new_bytes, GFP_KERNEL);
+	regs = krealloc_array(region->regs, words, sizeof(*regs),
+			      GFP_KERNEL | __GFP_ZERO);
 	if (!regs)
 		return -ENOMEM;
 
-	if (new_bytes > old_bytes)
-		memset((u8 *)regs + old_bytes, 0, new_bytes - old_bytes);
-
 	region->regs = regs;
-	region->reg_words = new_words;
+	region->reg_words = words;
 	region->reg_bytes = reg_bytes;
 
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_job_ensure_reg_bytes(struct rk_mpp_job *job, u32 reg_bytes)
-{
-	return rk_mpp_job_ensure_region_bytes(job, 0, reg_bytes);
-}
-
 static int
 rk_mpp_job_reg_word(struct rk_mpp_job *job, u32 index, bool create, u32 **word)
 {
-	const struct rk_mpp_reg_layout *layout =
-		rk_mpp_reg_layout_for_type(job->client_type);
-	struct rk_mpp_reg_region *region;
-	u32 absolute_offset;
-	u32 region_offset;
-	u32 region_index;
+	u32 region;
+	u32 offset;
 	int ret;
 
 	*word = NULL;
-	if (check_mul_overflow(index, (u32)sizeof(u32), &absolute_offset))
-		return -EOVERFLOW;
+	ret = rk_mpp_job_find_word(job, index, &region, &offset);
+	if (!ret && create)
+		ret = rk_mpp_job_ensure_region_bytes(job, region,
+						     offset + sizeof(u32));
+	if (ret)
+		return ret;
+	*word = rk_mpp_region_word(&job->reg_image.regions[region], offset);
 
-	if (layout) {
-		ret = rk_mpp_reg_region_for_span(layout, absolute_offset,
-						 sizeof(u32), &region_index,
-						 &region_offset);
-		if (ret)
-			return ret;
-	} else {
-		if (absolute_offset >= RK_MPP_MAX_REG_IMAGE_BYTES)
-			return -ENOMEM;
-		region_index = 0;
-		region_offset = absolute_offset;
-	}
-
-	region = &job->reg_image.regions[region_index];
-	if (create) {
-		ret = rk_mpp_job_ensure_region_bytes(job, region_index,
-						     region_offset + sizeof(u32));
-		if (ret)
-			return ret;
-	} else if (region_offset >= region->reg_bytes) {
-		return 0;
-	}
-
-	*word = &region->regs[region_offset / sizeof(u32)];
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_job_store_reg_write(struct rk_mpp_job *job,
-						const struct rk_mpp_job_req *job_req)
+static int rk_mpp_job_fill_span(struct rk_mpp_job *job,
+				const struct rk_mpp_request *req,
+				struct rk_mpp_span *span)
 {
-	const struct rk_mpp_request *req = &job_req->req;
-	struct rk_mpp_reg_region *region;
-	u32 region_index;
-	u32 region_offset;
-	u32 reg_end;
 	int ret;
 
-	if (!req->size)
-		return 0;
-	if (!job_req->payload)
-		return -EINVAL;
-
-	ret = rk_mpp_job_request_reg_region(job, req, &region_index,
-					    &region_offset);
+	span->req = req;
+	ret = rk_mpp_job_find_regs(job, req->offset, req->size, &span->region,
+				   &span->offset);
 	if (ret)
 		return ret;
 
-	reg_end = region_offset + req->size;
-	ret = rk_mpp_job_ensure_region_bytes(job, region_index, reg_end);
+	return rk_mpp_job_ensure_region_bytes(job, span->region,
+					      span->offset + req->size);
+}
+
+static int rk_mpp_job_store_reg_write(struct rk_mpp_job *job,
+				      const struct rk_mpp_request *req,
+				      const void *payload)
+{
+	struct rk_mpp_reg_image *image = &job->reg_image;
+	struct rk_mpp_span *span = &image->writes[image->write_count];
+	int ret;
+
+	ret = rk_mpp_job_fill_span(job, req, span);
 	if (ret)
 		return ret;
-
-	region = &job->reg_image.regions[region_index];
-	memcpy((u8 *)region->regs + region_offset, job_req->payload,
+	memcpy((u8 *)image->regions[span->region].regs + span->offset, payload,
 	       req->size);
+	image->write_count++;
 
 	return 0;
 }
@@ -269,105 +198,67 @@ static int rk_mpp_job_store_reg_read(struct rk_mpp_job *job,
 				     const struct rk_mpp_request *req)
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;
-	u32 region_index;
-	u32 region_offset;
-	u32 reg_end;
+	struct rk_mpp_span *span = &image->reads[image->read_count];
 	int ret;
 
-	if (!req->size)
-		return 0;
-
-	if (image->read_req_count >= ARRAY_SIZE(image->read_reqs))
-		return -EINVAL;
-
-	if (rk_mpp_job_is_rkvdec_perf_read(job, req)) {
+	if (job->client_type == RK_MPP_DEVICE_RKVDEC &&
+	    req->offset >= RK_MPP_RKVDEC_PERF_SEL_OFFSET) {
 		ret = rk_mpp_request_check_rkvdec_perf_span(req);
-		if (ret)
-			return ret;
-		image->read_reqs[image->read_req_count++] = *req;
-		return 0;
+		*span = (struct rk_mpp_span) {
+			.req = req,
+			.region = RK_MPP_PERF_REGION,
+			.offset = req->offset - RK_MPP_RKVDEC_PERF_SEL_OFFSET,
+		};
+	} else {
+		ret = rk_mpp_job_fill_span(job, req, span);
 	}
-
-	ret = rk_mpp_job_request_reg_region(job, req, &region_index,
-					    &region_offset);
 	if (ret)
 		return ret;
-
-	reg_end = region_offset + req->size;
-	ret = rk_mpp_job_ensure_region_bytes(job, region_index, reg_end);
-	if (ret)
-		return ret;
-
-	image->read_reqs[image->read_req_count++] = *req;
+	image->read_count++;
 
 	return 0;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_job_store_reg_offsets(struct rk_mpp_job *job,
-						  const struct rk_mpp_job_req *job_req)
+static int rk_mpp_job_store_reg_offsets(struct rk_mpp_job *job,
+					const struct rk_mpp_request *req,
+					const void *payload)
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;
-	const struct rk_mpp_request *req = &job_req->req;
-	u32 count;
+	u32 count = req->size / sizeof(image->offsets[0]);
 
-	if (!req->size)
-		return 0;
-	if (!job_req->payload)
-		return -EINVAL;
 	if (req->size % sizeof(image->offsets[0]))
 		return -EINVAL;
-
-	count = req->size / sizeof(image->offsets[0]);
 	if (count > ARRAY_SIZE(image->offsets) - image->offset_count)
 		return -EINVAL;
 
-	memcpy(&image->offsets[image->offset_count], job_req->payload,
-	       req->size);
+	memcpy(&image->offsets[image->offset_count], payload, req->size);
 	image->offset_count += count;
 
 	return 0;
 }
 
+/* Later jobs of the session use the same row buffers until it names others. */
 static int rk_mpp_job_store_rcb_info(struct rk_mpp_job *job,
-				     const struct rk_mpp_job_req *job_req)
+				     const struct rk_mpp_request *req,
+				     const void *payload)
 {
+	const struct rk_mpp_codec *codec = rk_mpp_codec_for_type(job->client_type);
+	u32 limit = codec ? codec->rcb_limit : RK_MPP_MAX_RCB_ELEMS;
 	struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_session *session = job->session;
-	const struct rk_mpp_request *req = &job_req->req;
-	const struct rk_mpp_codec *codec;
-	u32 count;
-	u32 limit;
+	u32 count = req->size / sizeof(image->rcb_descs[0]);
 
-	if (!req->size)
-		return 0;
-	if (!job_req->payload)
-		return -EINVAL;
-	if (req->size % sizeof(image->rcb_descs[0]))
+	if (req->size % sizeof(image->rcb_descs[0]) || count > limit)
 		return -EINVAL;
 
-	codec = rk_mpp_codec_for_type(session->client_type);
-	limit = codec ? codec->rcb_limit : RK_MPP_MAX_RCB_ELEMS;
-	count = req->size / sizeof(image->rcb_descs[0]);
-	if (count > limit)
-		return -EINVAL;
-
-	memcpy(image->rcb_descs, job_req->payload, req->size);
+	memcpy(image->rcb_descs, payload, req->size);
 	image->rcb_count = count;
 
-	mutex_lock(&session->lock);
-	memcpy(session->rcb_descs, image->rcb_descs, req->size);
+	guard(mutex)(&session->lock);
+	memcpy(session->rcb_descs, payload, req->size);
 	session->rcb_count = count;
-	mutex_unlock(&session->lock);
 
 	return 0;
-}
-
-static int rk_mpp_job_ensure_reg_word(struct rk_mpp_job *job, u32 index)
-{
-	if (index >= RK_MPP_MAX_REG_IMAGE_BYTES / sizeof(u32))
-		return -ENOMEM;
-
-	return rk_mpp_job_ensure_reg_bytes(job, (index + 1) * sizeof(u32));
 }
 
 VISIBLE_IF_KUNIT struct rk_mpp_reg_binding *
@@ -633,13 +524,11 @@ VISIBLE_IF_KUNIT int rk_mpp_job_apply_reg_offsets(struct rk_mpp_job *job)
  */
 static u32 rk_mpp_client_reg_words(u32 client_type)
 {
-	const struct rk_mpp_reg_layout *layout =
-		rk_mpp_reg_layout_for_type(client_type);
+	const struct rk_mpp_codec *codec = rk_mpp_codec_for_type(client_type);
+	u32 bytes = codec ? codec->layout.regions[0].size :
+			    RK_MPP_MAX_REG_IMAGE_BYTES;
 
-	if (!layout || !layout->region_count)
-		return RK_MPP_MAX_REG_IMAGE_BYTES / sizeof(u32);
-
-	return layout->regions[0].size / sizeof(u32);
+	return bytes / sizeof(u32);
 }
 
 VISIBLE_IF_KUNIT bool rk_mpp_job_rkvdec_rcb_enabled(struct rk_mpp_job *job)
@@ -693,12 +582,13 @@ VISIBLE_IF_KUNIT int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 		u32 max_words = rk_mpp_client_reg_words(job->client_type);
 		u32 trusted_index;
 		u32 next_offset;
+		u32 *word;
 
 		/*
 		 * Bound against the client's own register region, not the
 		 * generic image ceiling. The deeper check in
-		 * rk_mpp_job_ensure_reg_word() uses the region size and returns
-		 * -ENOMEM, and session->rcb_descs is sticky, so a single
+		 * rk_mpp_job_reg_word() uses the region size and returns
+		 * -ERANGE, and session->rcb_descs is sticky, so a single
 		 * out-of-range descriptor otherwise killed every later job on
 		 * that session. The BSP skips these (mpp_rkvdec2.c).
 		 */
@@ -724,7 +614,7 @@ VISIBLE_IF_KUNIT int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 				       (dma_addr_t)rcb_offset, &rcb_iova))
 			return -EOVERFLOW;
 
-		ret = rk_mpp_job_ensure_reg_word(job, desc->index);
+		ret = rk_mpp_job_reg_word(job, desc->index, true, &word);
 		if (ret) {
 			/*
 			 * Recorded here rather than at the call site: this now
@@ -746,7 +636,7 @@ VISIBLE_IF_KUNIT int rk_mpp_job_apply_rcb_info(struct rk_mpp_job *job)
 			if (ret)
 				return ret;
 		}
-		image->regs[desc->index] = lower_32_bits(rcb_iova);
+		*word = lower_32_bits(rcb_iova);
 		__set_bit(trusted_index, used);
 		rcb_offset = next_offset;
 	}
@@ -885,12 +775,9 @@ VISIBLE_IF_KUNIT int rk_mpp_job_validate_explicit_iovas(struct rk_mpp_job *job)
 
 static bool rk_mpp_job_has_reg_image(const struct rk_mpp_job *job)
 {
-	const struct rk_mpp_reg_layout *layout =
-		rk_mpp_reg_layout_for_type(job->client_type);
-	u32 region_count = layout ? layout->region_count : 1;
 	u32 i;
 
-	for (i = 0; i < region_count; i++) {
+	for (i = 0; i < RK_MPP_MAX_REGIONS; i++) {
 		if (job->reg_image.regions[i].reg_words)
 			return true;
 	}
@@ -956,18 +843,23 @@ int rk_mpp_job_translate_reg_image(struct rk_mpp_job *job)
 	return 0;
 }
 
+/* Put the registers that one message sends, or asks for, in the image. */
 int rk_mpp_job_materialize_request(struct rk_mpp_job *job,
-				   const struct rk_mpp_job_req *job_req)
+				   const struct rk_mpp_request *req,
+				   const void *payload)
 {
-	switch (job_req->req.cmd) {
+	if (!req->size)
+		return 0;
+
+	switch (req->cmd) {
 	case MPP_CMD_SET_REG_WRITE:
-		return rk_mpp_job_store_reg_write(job, job_req);
+		return rk_mpp_job_store_reg_write(job, req, payload);
 	case MPP_CMD_SET_REG_READ:
-		return rk_mpp_job_store_reg_read(job, &job_req->req);
+		return rk_mpp_job_store_reg_read(job, req);
 	case MPP_CMD_SET_REG_ADDR_OFFSET:
-		return rk_mpp_job_store_reg_offsets(job, job_req);
+		return rk_mpp_job_store_reg_offsets(job, req, payload);
 	case MPP_CMD_SET_RCB_INFO:
-		return rk_mpp_job_store_rcb_info(job, job_req);
+		return rk_mpp_job_store_rcb_info(job, req, payload);
 	default:
 		return 0;
 	}
@@ -977,31 +869,15 @@ int rk_mpp_reg_image_word(const struct rk_mpp_job *job,
 			  const struct rk_mpp_reg_image *image,
 			  u32 index, const u32 **word)
 {
-	const struct rk_mpp_reg_layout *layout =
-		rk_mpp_reg_layout_for_type(job->client_type);
-	u32 absolute_offset;
-	u32 region_offset;
-	u32 region_index;
+	u32 region;
+	u32 offset;
 	int ret;
 
 	*word = NULL;
-	if (check_mul_overflow(index, (u32)sizeof(u32), &absolute_offset))
-		return -EOVERFLOW;
-	if (layout) {
-		ret = rk_mpp_reg_region_for_span(layout, absolute_offset,
-						 sizeof(u32), &region_index,
-						 &region_offset);
-		if (ret)
-			return ret;
-	} else {
-		region_index = 0;
-		region_offset = absolute_offset;
-	}
-	if (region_index >= RK_MPP_MAX_REGIONS ||
-	    region_offset >= image->regions[region_index].reg_bytes)
-		return 0;
-	*word = &image->regions[region_index]
-			.regs[region_offset / sizeof(u32)];
+	ret = rk_mpp_job_find_word(job, index, &region, &offset);
+	if (ret)
+		return ret;
+	*word = rk_mpp_region_word(&image->regions[region], offset);
 
 	return 0;
 }

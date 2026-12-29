@@ -96,41 +96,40 @@ static void rk_mpp_av1_lazy_regions_kunit(struct kunit *test)
 	u32 vcd[] = { 0x11223344, 0x55667788 };
 	u32 cache = 0xa5a5a5a5;
 	u32 afbc = 0x5a5a5a5a;
-	struct rk_mpp_job *job;
-	struct rk_mpp_job_req reqs[] = {
-		{
-			.req = {
-				.cmd = MPP_CMD_SET_REG_WRITE,
-				.offset = 0,
-				.size = sizeof(vcd),
-			},
-			.payload = vcd,
-		},
-		{
-			.req = {
-				.cmd = MPP_CMD_SET_REG_WRITE,
-				.offset = RK_MPP_AV1_CACHE_ABI_OFFSET + 0x34,
-				.size = sizeof(cache),
-			},
-			.payload = &cache,
-		},
-		{
-			.req = {
-				.cmd = MPP_CMD_SET_REG_WRITE,
-				.offset = RK_MPP_AV1_AFBC_ABI_OFFSET + 0x100,
-				.size = sizeof(afbc),
-			},
-			.payload = &afbc,
-		},
+	const struct {
+		struct rk_mpp_request req;
+		const void *payload;
+		u32 offset;
+	} msgs[] = {
+		{ { .cmd = MPP_CMD_SET_REG_WRITE,
+		    .size = sizeof(vcd) }, vcd, 0 },
+		{ { .cmd = MPP_CMD_SET_REG_WRITE,
+		    .offset = RK_MPP_AV1_CACHE_ABI_OFFSET + 0x34,
+		    .size = sizeof(cache) }, &cache, 0x34 },
+		{ { .cmd = MPP_CMD_SET_REG_WRITE,
+		    .offset = RK_MPP_AV1_AFBC_ABI_OFFSET + 0x100,
+		    .size = sizeof(afbc) }, &afbc, 0x100 },
 	};
+	struct rk_mpp_job *job;
 	u32 i;
 
 	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job->client_type = RK_MPP_DEVICE_AV1DEC;
 
-	for (i = 0; i < ARRAY_SIZE(reqs); i++)
+	for (i = 0; i < ARRAY_SIZE(msgs); i++) {
 		KUNIT_ASSERT_EQ(test,
-				rk_mpp_job_store_reg_write(job, &reqs[i]), 0);
+				rk_mpp_job_materialize_request(job,
+							       &msgs[i].req,
+							       msgs[i].payload),
+				0);
+		KUNIT_ASSERT_EQ(test, job->reg_image.write_count, i + 1);
+		KUNIT_EXPECT_PTR_EQ(test, job->reg_image.writes[i].req,
+				    &msgs[i].req);
+		KUNIT_EXPECT_EQ(test, job->reg_image.writes[i].region, i);
+		KUNIT_EXPECT_EQ(test, job->reg_image.writes[i].offset,
+				msgs[i].offset);
+	}
+	KUNIT_EXPECT_EQ(test, job->reg_image.read_count, 0U);
 
 	KUNIT_ASSERT_NOT_NULL(test, job->reg_image.regions[0].regs);
 	KUNIT_ASSERT_NOT_NULL(test, job->reg_image.regions[1].regs);
@@ -337,18 +336,16 @@ static void rk_mpp_reg_offsets_kunit(struct kunit *test)
 		{ .index = 3, .offset = 0x20 },
 	};
 	struct rk_mpp_job *job;
-	struct rk_mpp_job_req job_req = {
-		.req = {
-			.cmd = MPP_CMD_SET_REG_ADDR_OFFSET,
-			.size = sizeof(offsets),
-		},
-		.payload = offsets,
+	struct rk_mpp_request req = {
+		.cmd = MPP_CMD_SET_REG_ADDR_OFFSET,
+		.size = sizeof(offsets),
 	};
 
 	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job);
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_job_store_reg_offsets(job, &job_req), 0);
+	KUNIT_EXPECT_EQ(test,
+			rk_mpp_job_materialize_request(job, &req, offsets), 0);
 	KUNIT_EXPECT_EQ(test, job->reg_image.offset_count,
 			(u32)ARRAY_SIZE(offsets));
 	KUNIT_EXPECT_EQ(test, job->reg_image.offsets[0].index, 1U);
@@ -373,24 +370,18 @@ static void rk_mpp_reg_offsets_kunit(struct kunit *test)
 	kfree(job->reg_image.regs);
 	memset(job, 0, sizeof(*job));
 
-	job_req.req.size = 0;
-	job_req.payload = NULL;
-	KUNIT_EXPECT_EQ(test, rk_mpp_job_store_reg_offsets(job, &job_req), 0);
+	req.size = 0;
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_materialize_request(job, &req, NULL),
+			0);
 	KUNIT_EXPECT_EQ(test, job->reg_image.offset_count, 0U);
 
-	job_req.req.size = sizeof(offsets) - 1;
-	job_req.payload = offsets;
-	KUNIT_EXPECT_EQ(test, rk_mpp_job_store_reg_offsets(job, &job_req),
+	req.size = sizeof(offsets) - 1;
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_materialize_request(job, &req, offsets),
 			-EINVAL);
 
-	job_req.req.size = sizeof(offsets[0]);
-	job_req.payload = NULL;
-	KUNIT_EXPECT_EQ(test, rk_mpp_job_store_reg_offsets(job, &job_req),
-			-EINVAL);
-
+	req.size = sizeof(offsets[0]);
 	job->reg_image.offset_count = RK_MPP_MAX_REG_TRANS_NUM;
-	job_req.payload = offsets;
-	KUNIT_EXPECT_EQ(test, rk_mpp_job_store_reg_offsets(job, &job_req),
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_materialize_request(job, &req, offsets),
 			-EINVAL);
 }
 
@@ -485,35 +476,46 @@ static void rk_mpp_reg_offset_dma_bounds_kunit(struct kunit *test)
 			RK_MPP_RKVENC_BS_TOP_WORD);
 }
 
+/* A session that did not say what it is for has one block of unknown size. */
 static void rk_mpp_request_check_reg_span_kunit(struct kunit *test)
 {
-	struct rk_mpp_request req = {};
+	static const struct {
+		u32 offset;
+		u32 size;
+		int ret;
+	} spans[] = {
+		{ 0, RK_MPP_MAX_REG_IMAGE_BYTES, 0 },
+		{ RK_MPP_MAX_REG_IMAGE_BYTES - 4, 4, 0 },
+		{ RK_MPP_MAX_REG_IMAGE_BYTES - 4, 5, -ENOMEM },
+		{ RK_MPP_MAX_REG_IMAGE_BYTES, 1, -ENOMEM },
+		{ RK_MPP_MAX_REG_IMAGE_BYTES + 1, 1, -ENOMEM },
+	};
+	struct rk_mpp_request req = { .cmd = MPP_CMD_SET_REG_READ };
+	struct rk_mpp_job *job;
+	u32 i;
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_reg_span(&req), 0);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
+	for (i = 0; i < ARRAY_SIZE(spans); i++) {
+		u32 region = U32_MAX;
+		u32 offset = U32_MAX;
+		int ret;
 
+		ret = rk_mpp_job_find_regs(job, spans[i].offset, spans[i].size,
+					   &region, &offset);
+		KUNIT_EXPECT_EQ(test, ret, spans[i].ret);
+		if (!ret) {
+			KUNIT_EXPECT_EQ(test, region, 0U);
+			KUNIT_EXPECT_EQ(test, offset, spans[i].offset);
+		}
+	}
+
+	/* A message without registers is good, wherever it points. */
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_materialize_request(job, &req, NULL),
+			0);
 	req.offset = RK_MPP_MAX_REG_IMAGE_BYTES + 1;
-	req.size = 0;
-	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_reg_span(&req), 0);
-
-	req.offset = 0;
-	req.size = RK_MPP_MAX_REG_IMAGE_BYTES;
-	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_reg_span(&req), 0);
-
-	req.offset = RK_MPP_MAX_REG_IMAGE_BYTES - 4;
-	req.size = 4;
-	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_reg_span(&req), 0);
-
-	req.offset = RK_MPP_MAX_REG_IMAGE_BYTES - 4;
-	req.size = 5;
-	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_reg_span(&req), -ENOMEM);
-
-	req.offset = RK_MPP_MAX_REG_IMAGE_BYTES;
-	req.size = 1;
-	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_reg_span(&req), -ENOMEM);
-
-	req.offset = RK_MPP_MAX_REG_IMAGE_BYTES + 1;
-	req.size = 1;
-	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_reg_span(&req), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, rk_mpp_job_materialize_request(job, &req, NULL),
+			0);
+	KUNIT_EXPECT_EQ(test, job->reg_image.read_count, 0U);
 }
 
 static void rk_mpp_request_check_rkvdec_perf_span_kunit(struct kunit *test)
@@ -591,7 +593,7 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	rk_mpp_session_init(&session, srv);
 	session.client_type = RK_MPP_DEVICE_RKVDEC;
 	job->client_type = RK_MPP_DEVICE_RKVDEC;
-	job->req_cnt = 1;
+	job->req_cnt = 2;
 	hw->dev = dev;
 	hw->irq.line = 42;
 	hw->regs[0] = (void __iomem *)0x1;
@@ -619,13 +621,18 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	job->reg_image.regs[160] = raw_vp9_160;
 	job->reg_image.regs[162] = raw_vp9_162;
 	job->reg_image.regs[173] = raw_h264_only_173;
-	job->reg_image.read_req_count = 1;
-	job->reg_image.read_reqs[0].cmd = MPP_CMD_SET_REG_READ;
-	job->reg_image.read_reqs[0].offset = RK_MPP_RKVDEC_INT_STA_BASE;
-	job->reg_image.read_reqs[0].size = sizeof(u32);
 	job->reqs[0].req.cmd = MPP_CMD_SET_REG_WRITE;
 	job->reqs[0].req.offset = RK_MPP_RKVDEC_START_BASE;
 	job->reqs[0].req.size = sizeof(u32);
+	job->reqs[1].req.cmd = MPP_CMD_SET_REG_READ;
+	job->reqs[1].req.offset = RK_MPP_RKVDEC_INT_STA_BASE;
+	job->reqs[1].req.size = sizeof(u32);
+	job->reg_image.write_count = 1;
+	job->reg_image.writes[0].req = &job->reqs[0].req;
+	job->reg_image.writes[0].offset = RK_MPP_RKVDEC_START_BASE;
+	job->reg_image.read_count = 1;
+	job->reg_image.reads[0].req = &job->reqs[1].req;
+	job->reg_image.reads[0].offset = RK_MPP_RKVDEC_INT_STA_BASE;
 
 	KUNIT_ASSERT_EQ(test, rk_mpp_job_translate_reg_image(job), 0);
 	KUNIT_EXPECT_TRUE(test, job->reg_image.translated);

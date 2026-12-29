@@ -16,47 +16,6 @@
 #include "mpp_rkvdec2_regs.h"
 #include "mpp_rkvenc2_regs.h"
 
-int rk_mpp_job_copy_readback(struct rk_mpp_job *job)
-{
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	u32 i;
-
-	for (i = 0; i < image->read_req_count; i++) {
-		const struct rk_mpp_request *req = &image->read_reqs[i];
-		const struct rk_mpp_reg_region *region;
-		u32 region_index;
-		u32 region_offset;
-		int ret;
-
-		if (rk_mpp_job_is_rkvdec_perf_read(job, req)) {
-			u32 offset = req->offset - RK_MPP_RKVDEC_PERF_SEL_OFFSET;
-
-			if (rk_mpp_request_check_rkvdec_perf_span(req))
-				return -EINVAL;
-			if (copy_to_user(req->data,
-					 (u8 *)job->reg_result.rkvdec_perf_sel +
-					 offset,
-					 req->size))
-				return -EFAULT;
-			continue;
-		}
-
-		ret = rk_mpp_job_request_reg_region(job, req, &region_index,
-						    &region_offset);
-		if (ret)
-			return ret;
-		region = &job->reg_result.regions[region_index];
-		if (region_offset > region->reg_bytes ||
-		    req->size > region->reg_bytes - region_offset)
-			return -EINVAL;
-		if (copy_to_user(req->data, (u8 *)region->regs + region_offset,
-				 req->size))
-			return -EFAULT;
-	}
-
-	return 0;
-}
-
 bool rk_mpp_hw_reg_range_valid(struct rk_mpp_hw *hw, u32 region,
 			       u32 offset, u32 size)
 {
@@ -69,76 +28,41 @@ bool rk_mpp_hw_reg_range_valid(struct rk_mpp_hw *hw, u32 region,
 	return true;
 }
 
-int rk_mpp_job_store_result_word(struct rk_mpp_job *job, u32 offset,
-				 u32 value)
+static bool rk_mpp_hw_has_span(struct rk_mpp_hw *hw,
+			       const struct rk_mpp_span *span)
 {
-	const struct rk_mpp_request req = {
-		.offset = offset,
-		.size = sizeof(value),
-	};
-	struct rk_mpp_reg_region *region;
-	u32 region_index;
-	u32 region_offset;
+	/* One register selects the counters, three more show them. */
+	if (span->region == RK_MPP_PERF_REGION)
+		return rk_mpp_hw_reg_range_valid(hw, 0,
+						 RK_MPP_RKVDEC_PERF_SEL_BASE,
+						 4 * sizeof(u32));
 
-	if (offset % sizeof(u32))
-		return -EINVAL;
-	if (rk_mpp_job_request_reg_region(job, &req, &region_index,
-					  &region_offset))
-		return -EINVAL;
-
-	region = &job->reg_result.regions[region_index];
-	if (!region->regs || region_offset >= region->reg_bytes)
-		return -EINVAL;
-
-	region->regs[region_offset / sizeof(u32)] = value;
-	return 0;
+	return rk_mpp_hw_reg_range_valid(hw, span->region, span->offset,
+					 span->req->size);
 }
 
 int rk_mpp_job_validate_readbacks(
 	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
 	struct rk_mpp_hw *hw)
 {
-	int ret;
 	u32 i;
 
-	for (i = 0; i < image->read_req_count; i++) {
-		const struct rk_mpp_request *req = &image->read_reqs[i];
-		u32 region_index;
-		u32 region_offset;
-
-		if (rk_mpp_job_is_rkvdec_perf_read(job, req)) {
-			ret = rk_mpp_request_check_rkvdec_perf_span(req);
-			if (ret)
-				return ret;
-			if (!rk_mpp_hw_reg_range_valid(hw, 0,
-						       RK_MPP_RKVDEC_PERF_SEL_BASE,
-						       4 * sizeof(u32)))
-				return -EOPNOTSUPP;
-			continue;
-		}
-
-		ret = rk_mpp_job_request_reg_region(job, req, &region_index,
-						    &region_offset);
-		if (ret)
-			return ret;
-		if (!rk_mpp_hw_reg_range_valid(hw, region_index,
-					       region_offset, req->size))
+	for (i = 0; i < image->read_count; i++) {
+		if (!rk_mpp_hw_has_span(hw, &image->reads[i]))
 			return -EOPNOTSUPP;
 	}
 
 	return 0;
 }
 
-static bool rk_mpp_job_write_span_covers(const struct rk_mpp_job *job,
-					 u32 offset)
+static bool rk_mpp_image_write_covers(const struct rk_mpp_reg_image *image,
+				      u32 offset)
 {
 	u32 i;
 
-	for (i = 0; i < job->req_cnt; i++) {
-		const struct rk_mpp_request *req = &job->reqs[i].req;
+	for (i = 0; i < image->write_count; i++) {
+		const struct rk_mpp_request *req = image->writes[i].req;
 
-		if (req->cmd != MPP_CMD_SET_REG_WRITE)
-			continue;
 		if (offset >= req->offset && offset - req->offset < req->size)
 			return true;
 	}
@@ -150,32 +74,88 @@ int rk_mpp_job_validate_write_regs(
 	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image,
 	u32 start_offset)
 {
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	u32 i;
 
-	for (i = 0; i < job->req_cnt; i++) {
-		const struct rk_mpp_request *req = &job->reqs[i].req;
-		const struct rk_mpp_reg_region *region;
-		u32 region_index;
-		u32 region_offset;
-		int ret;
-
-		if (req->cmd != MPP_CMD_SET_REG_WRITE || !req->size)
-			continue;
-		ret = rk_mpp_job_request_reg_region(job, req, &region_index,
-						    &region_offset);
-		if (ret)
-			return ret;
-		region = &image->regions[region_index];
-		if (region_offset > region->reg_bytes ||
-		    req->size > region->reg_bytes - region_offset)
-			return -EINVAL;
-		if (!rk_mpp_hw_reg_range_valid(hw, region_index,
-					       region_offset, req->size))
+	for (i = 0; i < image->write_count; i++) {
+		if (!rk_mpp_hw_has_span(rk_mpp_job_hw(job), &image->writes[i]))
 			return -EINVAL;
 	}
 
-	return rk_mpp_job_write_span_covers(job, start_offset) ? 0 : -EINVAL;
+	return rk_mpp_image_write_covers(image, start_offset) ? 0 : -EINVAL;
+}
+
+/* Where the values of a span that is read are kept until userspace asks. */
+static u32 *rk_mpp_job_span_result(struct rk_mpp_job *job,
+				   const struct rk_mpp_span *span)
+{
+	const struct rk_mpp_reg_region *region;
+
+	if (span->region == RK_MPP_PERF_REGION)
+		return &job->reg_result.rkvdec_perf_sel[span->offset / sizeof(u32)];
+
+	/* rk_mpp_job_alloc_result() made it as long as the image. */
+	region = &job->reg_result.regions[span->region];
+	if (WARN_ON_ONCE(span->offset + span->req->size > region->reg_bytes))
+		return NULL;
+
+	return rk_mpp_region_word(region, span->offset);
+}
+
+int rk_mpp_job_copy_readback(struct rk_mpp_job *job)
+{
+	const struct rk_mpp_reg_image *image = &job->reg_image;
+	u32 i;
+
+	for (i = 0; i < image->read_count; i++) {
+		const struct rk_mpp_span *span = &image->reads[i];
+		const u32 *values = rk_mpp_job_span_result(job, span);
+
+		if (!values)
+			return -EINVAL;
+		if (copy_to_user(span->req->data, values, span->req->size))
+			return -EFAULT;
+	}
+
+	return 0;
+}
+
+int rk_mpp_job_store_result_word(struct rk_mpp_job *job, u32 offset,
+				 u32 value)
+{
+	u32 region;
+	u32 region_offset;
+	u32 *word;
+
+	if (rk_mpp_job_find_regs(job, offset, sizeof(value), &region,
+				 &region_offset))
+		return -EINVAL;
+	word = rk_mpp_region_word(&job->reg_result.regions[region],
+				  region_offset);
+	if (!word)
+		return -EINVAL;
+	*word = value;
+
+	return 0;
+}
+
+/* Write one word of the image, unless the kernel has its own idea of it. */
+static void rk_mpp_job_write_word(struct rk_mpp_job *job, u32 region,
+				  u32 offset, u32 value)
+{
+	/*
+	 * mpp_av1_afbc.c derives this block from the validated VCD image.
+	 * Never let a raw sparse-class request overwrite those kernel-owned
+	 * addresses afterward.
+	 */
+	if (job->client_type == RK_MPP_DEVICE_AV1DEC &&
+	    region == RK_MPP_AV1_AFBC_REGION)
+		return;
+	if (job->client_type == RK_MPP_DEVICE_RKVENC &&
+	    offset == RK_MPP_RKVENC_DCHS_WORD * sizeof(u32) &&
+	    job->rkvenc2.dchs_override_valid)
+		value = job->rkvenc2.dchs_value;
+
+	writel_relaxed(value, rk_mpp_job_hw(job)->regs[region] + offset);
 }
 
 /* What the span loop did: the word it held back and the blocks it wrote. */
@@ -194,43 +174,27 @@ struct rk_mpp_owned_write {
 static int rk_mpp_job_write_owned_word(struct rk_mpp_job *job, u32 index,
 				       void *ctx)
 {
+	const struct rk_mpp_reg_image *image = &job->reg_image;
 	const struct rk_mpp_owned_write *owned = ctx;
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
-	const struct rk_mpp_request req = {
-		.offset = index * sizeof(u32),
-		.size = sizeof(u32),
-	};
-	const struct rk_mpp_reg_region *region;
-	u32 region_index;
-	u32 region_offset;
-	u32 value = 0;
+	u32 abi_offset = index * sizeof(u32);
+	const u32 *word;
+	u32 region;
+	u32 offset;
 
 	/* The span loop wrote it, or holds it back as the start value. */
-	if (req.offset == owned->start_offset ||
-	    rk_mpp_job_write_span_covers(job, req.offset))
+	if (abi_offset == owned->start_offset ||
+	    rk_mpp_image_write_covers(image, abi_offset))
 		return 0;
-	if (rk_mpp_job_request_reg_region(job, &req, &region_index,
-					  &region_offset))
+	if (rk_mpp_job_find_regs(job, abi_offset, sizeof(u32), &region,
+				 &offset))
 		return 0;
-	if (!(owned->written & BIT(region_index)))
-		return 0;
-	/* The AV1 AFBC block is programmed from the kernel's own config. */
-	if (job->client_type == RK_MPP_DEVICE_AV1DEC &&
-	    region_index == RK_MPP_AV1_AFBC_REGION)
-		return 0;
-	if (!rk_mpp_hw_reg_range_valid(hw, region_index, region_offset,
+	if (!(owned->written & BIT(region)) ||
+	    !rk_mpp_hw_reg_range_valid(rk_mpp_job_hw(job), region, offset,
 				       sizeof(u32)))
 		return 0;
 
-	region = &job->reg_image.regions[region_index];
-	if (region_offset + sizeof(u32) <= region->reg_bytes)
-		value = region->regs[region_offset / sizeof(u32)];
-	if (job->client_type == RK_MPP_DEVICE_RKVENC &&
-	    index == RK_MPP_RKVENC_DCHS_WORD &&
-	    job->rkvenc2.dchs_override_valid)
-		value = job->rkvenc2.dchs_value;
-
-	writel_relaxed(value, hw->regs[region_index] + region_offset);
+	word = rk_mpp_region_word(&image->regions[region], offset);
+	rk_mpp_job_write_word(job, region, offset, word ? *word : 0);
 
 	return 0;
 }
@@ -304,54 +268,26 @@ int rk_mpp_job_write_regs(
 
 	/* Task-register writes land in the core's own register file. */
 	rk_mpp_hw_assert_powered(hw);
-	for (i = 0; i < job->req_cnt; i++) {
-		const struct rk_mpp_request *req = &job->reqs[i].req;
-		const struct rk_mpp_reg_region *region;
-		u32 region_index;
-		u32 region_offset;
-		u32 offset;
-		u32 end;
-		int ret;
+	for (i = 0; i < image->write_count; i++) {
+		const struct rk_mpp_span *span = &image->writes[i];
+		const u32 *values = rk_mpp_region_word(&image->regions[span->region],
+						       span->offset);
+		u32 pos;
 
-		if (req->cmd != MPP_CMD_SET_REG_WRITE || !req->size)
-			continue;
-		ret = rk_mpp_job_request_reg_region(job, req, &region_index,
-						    &region_offset);
-		if (ret)
-			return ret;
-		region = &image->regions[region_index];
-		if (region_offset > region->reg_bytes ||
-		    req->size > region->reg_bytes - region_offset)
+		/* The job was validated for this core. */
+		if (WARN_ON_ONCE(!values || !rk_mpp_hw_has_span(hw, span)))
 			return -EINVAL;
-		if (!rk_mpp_hw_reg_range_valid(hw, region_index,
-					       region_offset, req->size))
-			return -EINVAL;
-		owned.written |= BIT(region_index);
+		owned.written |= BIT(span->region);
 
-		end = req->offset + req->size;
-		for (offset = req->offset; offset < end; offset += sizeof(u32)) {
-			u32 local = region_offset + offset - req->offset;
-			u32 value = region->regs[local / sizeof(u32)];
+		for (pos = 0; pos < span->req->size; pos += sizeof(u32)) {
+			u32 value = values[pos / sizeof(u32)];
 
-			/*
-			 * AV1 AFBC control is derived from the validated VCD
-			 * image below.  Never let a raw sparse-class request
-			 * overwrite those kernel-owned addresses afterward.
-			 */
-			if (job->client_type == RK_MPP_DEVICE_AV1DEC &&
-			    region_index == RK_MPP_AV1_AFBC_REGION)
-				continue;
-			if (job->client_type == RK_MPP_DEVICE_RKVENC &&
-			    region_index == 0 &&
-			    local / sizeof(u32) == RK_MPP_RKVENC_DCHS_WORD &&
-			    job->rkvenc2.dchs_override_valid)
-				value = job->rkvenc2.dchs_value;
-			if (offset == start_offset) {
+			if (span->req->offset + pos == start_offset)
 				*start_value = value;
-				continue;
-			}
-
-			writel_relaxed(value, hw->regs[region_index] + local);
+			else
+				rk_mpp_job_write_word(job, span->region,
+						      span->offset + pos,
+						      value);
 		}
 	}
 
@@ -363,47 +299,24 @@ int rk_mpp_job_read_regs(struct rk_mpp_job *job)
 	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	u32 i;
-	int ret;
 
-	for (i = 0; i < image->read_req_count; i++) {
-		const struct rk_mpp_request *req = &image->read_reqs[i];
-		struct rk_mpp_reg_region *region;
-		u32 region_index;
-		u32 region_offset;
-		u32 offset;
-		u32 end;
+	for (i = 0; i < image->read_count; i++) {
+		const struct rk_mpp_span *span = &image->reads[i];
+		u32 *values = rk_mpp_job_span_result(job, span);
+		u32 pos;
 
-		if (rk_mpp_job_is_rkvdec_perf_read(job, req)) {
-			ret = rk_mpp_request_check_rkvdec_perf_span(req);
-			if (ret)
-				return ret;
-			if (!rk_mpp_hw_reg_range_valid(hw, 0,
-						       RK_MPP_RKVDEC_PERF_SEL_BASE,
-						       4 * sizeof(u32)))
-				return -EOPNOTSUPP;
-			rk_mpp_rkvdec2_read_perf_sel(job, req);
+		/* The job was validated for this core. */
+		if (!values || WARN_ON_ONCE(!rk_mpp_hw_has_span(hw, span)))
+			return -EINVAL;
+		if (span->region == RK_MPP_PERF_REGION) {
+			rk_mpp_rkvdec2_read_perf_sel(job, span->req);
 			continue;
 		}
 
-		ret = rk_mpp_job_request_reg_region(job, req, &region_index,
-						    &region_offset);
-		if (ret)
-			return ret;
-		region = &job->reg_result.regions[region_index];
-		if (region_offset > region->reg_bytes ||
-		    req->size > region->reg_bytes - region_offset)
-			return -EINVAL;
-		if (!rk_mpp_hw_reg_range_valid(hw, region_index,
-					       region_offset, req->size))
-			return -EOPNOTSUPP;
-
-		end = req->offset + req->size;
-		for (offset = req->offset; offset < end; offset += sizeof(u32)) {
-			u32 local = region_offset + offset - req->offset;
-
-			region->regs[local / sizeof(u32)] =
-				readl_relaxed(hw->regs[region_index] + local);
-		}
+		for (pos = 0; pos < span->req->size; pos += sizeof(u32))
+			values[pos / sizeof(u32)] =
+				readl_relaxed(hw->regs[span->region] +
+					      span->offset + pos);
 	}
 
 	return 0;

@@ -80,6 +80,21 @@ struct rk_mpp_reg_region {
 	u32 reg_bytes;
 };
 
+/* Stands for the decoder's performance counters in a span to read. */
+#define RK_MPP_PERF_REGION		RK_MPP_MAX_REGIONS
+
+/**
+ * struct rk_mpp_span - the registers that one message reads or writes
+ * @req: the message
+ * @region: the block they are in, or RK_MPP_PERF_REGION
+ * @offset: bytes into the block
+ */
+struct rk_mpp_span {
+	const struct rk_mpp_request *req;
+	u32 region;
+	u32 offset;
+};
+
 /**
  * struct rk_mpp_reg_image - every register value that a job wants written
  * @regions: the values, by block.  Block 0 also has the names @regs, @reg_words
@@ -87,8 +102,11 @@ struct rk_mpp_reg_region {
  * @regs: values of block 0
  * @reg_words: its allocated size
  * @reg_bytes: how much of it the job uses
- * @read_reqs: what userspace wants to read back
- * @read_req_count: how many
+ * @reads: what userspace wants to read back, at most one span per message
+ * @read_count: how many
+ * @writes: what userspace wants written.  @regions reach at least as far, and
+ *	    also hold what the kernel adds.
+ * @write_count: how many
  * @offsets: offsets to add to addresses
  * @offset_count: how many
  * @bindings: the addresses that the kernel put in
@@ -109,8 +127,10 @@ struct rk_mpp_reg_image {
 			u32 reg_bytes;
 		};
 	};
-	struct rk_mpp_request read_reqs[RK_MPP_MAX_REG_REQS];
-	u32 read_req_count;
+	struct rk_mpp_span reads[RK_MPP_MAX_MSG_NUM];
+	u32 read_count;
+	struct rk_mpp_span writes[RK_MPP_MAX_MSG_NUM];
+	u32 write_count;
 	struct rk_mpp_reg_offset offsets[RK_MPP_MAX_REG_TRANS_NUM];
 	u32 offset_count;
 	struct rk_mpp_reg_binding *bindings;
@@ -128,15 +148,19 @@ struct rk_mpp_reg_result {
 	u32 rkvdec_perf_sel[RK_MPP_RKVDEC_PERF_SEL_NUM];
 };
 
+/* The word @offset bytes into a block, or NULL if the block ends before it. */
+static inline u32 *rk_mpp_region_word(const struct rk_mpp_reg_region *region,
+				      u32 offset)
+{
+	return offset < region->reg_bytes ?
+		&region->regs[offset / sizeof(u32)] : NULL;
+}
+
 typedef int (*rk_mpp_reg_fn)(struct rk_mpp_job *job, u32 index, void *ctx);
 
 const struct rk_mpp_codec *rk_mpp_codec_for_type(u32 client_type);
-int rk_mpp_job_request_reg_region(struct rk_mpp_job *job,
-				  const struct rk_mpp_request *req,
-				  u32 *region_index, u32 *region_offset);
-bool rk_mpp_job_is_rkvdec_perf_read(struct rk_mpp_job *job,
-				    const struct rk_mpp_request *req);
-int rk_mpp_request_check_rkvdec_perf_span(const struct rk_mpp_request *req);
+int rk_mpp_job_find_regs(const struct rk_mpp_job *job, u32 offset, u32 size,
+			 u32 *region, u32 *region_offset);
 int rk_mpp_job_walk_table(struct rk_mpp_job *job,
 			  const struct rk_mpp_trans_table *table,
 			  rk_mpp_reg_fn fn, void *ctx);
@@ -147,7 +171,8 @@ int rk_mpp_job_walk_codec_addresses(struct rk_mpp_job *job,
 void rk_mpp_job_sync_rkvenc_inputs(const struct rk_mpp_job *job);
 int rk_mpp_job_translate_reg_image(struct rk_mpp_job *job);
 int rk_mpp_job_materialize_request(struct rk_mpp_job *job,
-				   const struct rk_mpp_job_req *job_req);
+				   const struct rk_mpp_request *req,
+				   const void *payload);
 int rk_mpp_reg_image_word(const struct rk_mpp_job *job,
 			  const struct rk_mpp_reg_image *image,
 			  u32 index, const u32 **word);
@@ -157,12 +182,7 @@ int
 rk_mpp_reg_region_for_span(const struct rk_mpp_reg_layout *layout,
 			   u32 offset, u32 size, u32 *region_index,
 			   u32 *region_offset);
-int rk_mpp_request_check_reg_span(const struct rk_mpp_request *req);
-int rk_mpp_job_ensure_reg_bytes(struct rk_mpp_job *job, u32 reg_bytes);
-int rk_mpp_job_store_reg_write(struct rk_mpp_job *job,
-			       const struct rk_mpp_job_req *job_req);
-int rk_mpp_job_store_reg_offsets(struct rk_mpp_job *job,
-				 const struct rk_mpp_job_req *job_req);
+int rk_mpp_request_check_rkvdec_perf_span(const struct rk_mpp_request *req);
 struct rk_mpp_reg_binding *
 rk_mpp_job_find_reg_binding(struct rk_mpp_job *job, u32 index);
 int rk_mpp_job_bind_reg(struct rk_mpp_job *job, u32 index,

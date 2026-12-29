@@ -193,29 +193,26 @@ static int rk_mpp_job_take_request(struct rk_mpp_job *job,
 				   const struct rk_mpp_request *req)
 {
 	const struct rk_mpp_command *command = rk_mpp_find_command(req->cmd);
-	struct rk_mpp_job_req *job_req;
+	struct rk_mpp_request *job_req;
+	void *payload __free(kfree) = NULL;
 	int ret;
 
 	ret = rk_mpp_job_check_request(job, command, req);
 	if (ret)
 		return ret;
 
-	job_req = &job->reqs[job->req_cnt];
-	job_req->req = *req;
 	if (command->copies_payload && req->size) {
-		void *payload = memdup_user(req->data, req->size);
-
+		payload = memdup_user(req->data, req->size);
 		if (IS_ERR(payload))
 			return PTR_ERR(payload);
-		job_req->payload = payload;
 	}
 
-	ret = rk_mpp_job_materialize_request(job, job_req);
-	if (ret) {
-		kfree(job_req->payload);
-		job_req->payload = NULL;
+	/* The image refers to the job's copy of the message. */
+	job_req = &job->reqs[job->req_cnt].req;
+	*job_req = *req;
+	ret = rk_mpp_job_materialize_request(job, job_req, payload);
+	if (ret)
 		return ret;
-	}
 
 	job->req_cnt++;
 	job->flags |= req->flags;
