@@ -449,12 +449,10 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 {
 	struct rk_rga_run_ref claim = {};
 	struct rk_rga_run_ref fault = {};
-	struct rk_rga_retirement retirement = {};
 	struct rk_rga_run *target;
 	struct rk_rga_run *taken;
 	struct rk_rga_hw *hw;
 	unsigned long flags;
-	bool quarantined = false;
 
 	hw = rk_rga_kunit_alloc_hw(test);
 	hw->activation_generation_seq = 6;
@@ -467,18 +465,12 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 	taken = rk_rga_hw_take_active_locked(hw, &claim);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	if (taken == target)
-		quarantined = rk_rga_run_end(hw, &claim, -EIO, false,
-					     &retirement);
+		rk_rga_run_end(hw, &claim, false);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_PTR_EQ(test, taken, target);
-	KUNIT_ASSERT_TRUE(test, quarantined);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.run, target);
 	KUNIT_EXPECT_EQ(test, hw->active_ref.generation, 7ULL);
 	KUNIT_EXPECT_EQ(test, target->state, RK_RGA_RUN_QUARANTINED);
-	KUNIT_EXPECT_PTR_EQ(test, retirement.job, target->job);
-	KUNIT_EXPECT_EQ(test, retirement.result, -EIO);
-	KUNIT_EXPECT_EQ(test, retirement.disposition,
-			RK_RGA_RETIRE_QUARANTINED);
 	KUNIT_EXPECT_TRUE(test, rk_rga_run_ref_empty(&claim));
 	KUNIT_EXPECT_FALSE(test, rk_rga_hw_take_iommu_fault_ref(hw, &claim));
 

@@ -139,11 +139,8 @@ struct rk_rga_run {
 	struct rk_rga_hw *hw;
 	struct rk_rga_plan plan;
 	struct rk_rga_run_mem mem;
-	struct rk_rga_hw *cmd_hw;
-	struct device *cmd_dev;
 	u32 *cmd;
 	dma_addr_t cmd_dma;
-	size_t cmd_size;
 	refcount_t refs;
 	u64 generation;
 	u64 start_ns;
@@ -152,7 +149,7 @@ struct rk_rga_run {
 	bool irq_seen;
 	bool iommu_fault_seen;
 	bool iommu_fault_work_pending;
-	bool power_owned;
+	bool powered;
 };
 
 struct rk_rga_run_ref {
@@ -292,17 +289,6 @@ struct rk_rga_service {
 	atomic_long_t pinned_userptr_pages;
 	struct rk_rga_stats stats;
 	bool route_b_force_remap;
-};
-
-enum rk_rga_retire_disposition {
-	RK_RGA_RETIRE_DESTROYED,
-	RK_RGA_RETIRE_QUARANTINED,
-};
-
-struct rk_rga_retirement {
-	struct rk_rga_job *job;
-	int result;
-	enum rk_rga_retire_disposition disposition;
 };
 
 static inline u32 rk_rga_read(struct rk_rga_hw *hw, u32 offset)
@@ -470,9 +456,8 @@ struct rk_rga_run *
 rk_rga_hw_take_active_if_locked(struct rk_rga_hw *hw, struct rk_rga_run *match,
 				struct rk_rga_run_ref *claim);
 void rk_rga_job_record_hw_stats(struct rk_rga_job *job);
-bool rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_run_ref *claim,
-		    int result, bool dma_stopped,
-		    struct rk_rga_retirement *retirement);
+void rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_run_ref *claim,
+		    bool stopped);
 void rk_rga_hw_cancel_timeout(struct rk_rga_hw *hw);
 void rk_rga_hw_cancel_timeout_sync(struct rk_rga_hw *hw);
 int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job);

@@ -209,8 +209,6 @@ void rk_rga_sched_dispatch(struct rk_rga_hw *hw)
 	struct rk_rga_service *rga = hw->rga;
 
 	for (;;) {
-		struct rk_rga_retirement retirement = {};
-		struct rk_rga_run_ref claim = {};
 		struct rk_rga_run *run;
 		struct rk_rga_job *job;
 		struct rk_rga_hw *fallback_hw;
@@ -252,21 +250,6 @@ void rk_rga_sched_dispatch(struct rk_rga_hw *hw)
 			mutex_unlock(&hw->run_lock);
 			return;
 		}
-
-		spin_lock_irqsave(&hw->job_lock, flags);
-		run = rk_rga_hw_take_active_if_locked(hw, run, &claim);
-		spin_unlock_irqrestore(&hw->job_lock, flags);
-		if (WARN_ON_ONCE(!run)) {
-			mutex_unlock(&hw->run_lock);
-			return;
-		}
-		if (WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, ret, true,
-						 &retirement))) {
-			mutex_unlock(&hw->run_lock);
-			return;
-		}
-		job = retirement.job;
-		ret = retirement.result;
 
 		/* The failed mapping took RGA2 out of the task's core mask. */
 		if (ret == -EIO &&
@@ -457,7 +440,6 @@ void rk_rga_hw_fail_resume(struct rk_rga_hw *hw)
 
 int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
 {
-	struct rk_rga_retirement retirement = {};
 	struct rk_rga_run_ref claim = {};
 	struct rk_rga_run *active_run = NULL;
 	struct rk_rga_job *job, *tmp;
@@ -484,13 +466,7 @@ int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
 
 	if (active) {
 		reset_ret = rk_rga_hw_reset_for_recovery(hw);
-		if (reset_ret) {
-			WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, result, false,
-						     &retirement));
-		} else {
-			WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, result, true,
-						     &retirement));
-		}
+		rk_rga_run_end(hw, &claim, !reset_ret);
 	}
 	rk_rga_hw_enable_irq(hw, irq_disabled);
 	mutex_unlock(&hw->run_lock);
@@ -511,7 +487,6 @@ VISIBLE_IF_KUNIT bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 						   struct rk_rga_session *session,
 						   int result, int *stop_ret)
 {
-	struct rk_rga_retirement retirement = {};
 	struct rk_rga_run_ref claim = {};
 	struct rk_rga_run *active_run = NULL;
 	struct rk_rga_job *job, *tmp;
@@ -549,13 +524,7 @@ VISIBLE_IF_KUNIT bool rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 	if (active) {
 		rk_rga_hw_cancel_timeout(hw);
 		reset_ret = rk_rga_hw_reset_for_recovery(hw);
-		if (reset_ret) {
-			WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, result, false,
-						     &retirement));
-		} else {
-			WARN_ON_ONCE(!rk_rga_run_end(hw, &claim, result, true,
-						     &retirement));
-		}
+		rk_rga_run_end(hw, &claim, !reset_ret);
 	}
 	rk_rga_hw_enable_irq(hw, irq_disabled);
 	mutex_unlock(&hw->run_lock);

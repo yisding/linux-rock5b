@@ -54,10 +54,8 @@ int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result)
 	if (run->state == RK_RGA_RUN_UNINSTALLED)
 		run->state = RK_RGA_RUN_RETIRED;
 	ret = rk_rga_job_advance_task(job, result);
-	if (ret > 0) {
+	if (ret > 0)
 		job->run->cmd = run->cmd;
-		job->run->cmd_size = run->cmd_size;
-	}
 
 	return ret;
 }
@@ -101,7 +99,6 @@ struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 	rk_rga_job_init(job);
 	rk_rga_kunit_set_tasks(test, job, reqs, task_count);
 	job->import_count = import_count;
-	job->run->cmd_size = cmd_size;
 	job->run->cmd = kunit_kzalloc(test, cmd_size, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job->run->cmd);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
@@ -136,7 +133,7 @@ int rk_rga_kunit_emit_on(struct rk_rga_job *job,
 
 	if (ret)
 		return ret;
-	memset(run->cmd, 0, run->cmd_size);
+	memset(run->cmd, 0, engine->cmd_size);
 	engine->emit(&run->plan, run->cmd);
 
 	return 0;
