@@ -82,6 +82,8 @@ void __user *rk_rga_kunit_user_buffer(struct kunit *test, size_t size);
 void rk_rga_kunit_fence_put(void *data);
 void rk_rga_kunit_close_fd(void *data);
 void rk_rga_kunit_release_file(void *data);
+long rk_rga_kunit_ioctl(struct rk_rga_session *session, unsigned int cmd,
+			void __user *arg);
 int rk_rga_kunit_track_fd(struct kunit *test, int fd);
 void rk_rga_kunit_release_fd(struct kunit *test, int fd);
 int rk_rga_kunit_track_fence(struct kunit *test,

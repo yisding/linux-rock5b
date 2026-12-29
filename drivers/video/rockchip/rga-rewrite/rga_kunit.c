@@ -260,6 +260,15 @@ void rk_rga_kunit_release_file(void *data)
 		rk_rga_release(NULL, file);
 }
 
+/* What userspace gets for an ioctl on the file of @session. */
+long rk_rga_kunit_ioctl(struct rk_rga_session *session, unsigned int cmd,
+			void __user *arg)
+{
+	struct file file = { .private_data = session };
+
+	return rk_rga_ioctl(&file, cmd, (unsigned long)arg);
+}
+
 int rk_rga_kunit_track_fd(struct kunit *test, int fd)
 {
 	if (fd < 0)

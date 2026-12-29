@@ -13,7 +13,9 @@
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 
-#define DRIVER_MAJOR_VERISON		1
+/* The vendor driver that this one is compatible with. */
+#define DRIVER_VERSION			"1.3.11"
+#define DRIVER_MAJOR_VERSION		1
 #define DRIVER_MINOR_VERSION		3
 #define DRIVER_REVISION_VERSION		11
 
@@ -72,7 +74,7 @@ VISIBLE_IF_KUNIT int rk_rga_import_one(struct rk_rga_session *session,
 	mutex_lock(&session->lock);
 	handle = idr_alloc(&session->imports, import, 1, 0, GFP_KERNEL);
 	if (handle >= 0) {
-		/* Keep rollback identity stable even if another thread releases it. */
+		/* For the caller, whoever releases the handle meanwhile. */
 		refcount_inc(&import->refs);
 	}
 	mutex_unlock(&session->lock);
@@ -87,117 +89,103 @@ VISIBLE_IF_KUNIT int rk_rga_import_one(struct rk_rga_session *session,
 	return handle;
 }
 
-VISIBLE_IF_KUNIT long rk_rga_ioctl_import_buffer(unsigned long arg,
-						 struct rk_rga_session *session)
+/* What the import and the release ioctl take.  The caller frees the array. */
+static struct rga_external_buffer *
+rk_rga_copy_pool(unsigned long arg, struct rga_buffer_pool *pool)
 {
-	struct rk_rga_import *imported_obj[RGA_BUFFER_POOL_SIZE_MAX];
-	struct rga_buffer_pool pool;
+	if (copy_from_user(pool, (void __user *)arg, sizeof(*pool)))
+		return ERR_PTR(-EFAULT);
+	if (pool->size > RGA_BUFFER_POOL_SIZE_MAX)
+		return ERR_PTR(-EFBIG);
+	if (!pool->buffers_ptr)
+		return ERR_PTR(-EFAULT);
+
+	return memdup_array_user(u64_to_user_ptr(pool->buffers_ptr), pool->size,
+				 sizeof(struct rga_external_buffer));
+}
+
+/*
+ * Take back @handle, unless another thread that shares the file has released it
+ * and got the same number for a buffer of its own: idr_alloc() hands out the
+ * lowest free one.
+ */
+static void rk_rga_undo_import(struct rk_rga_session *session, int handle,
+			       struct rk_rga_import *import)
+{
+	bool ours;
+
+	scoped_guard(mutex, &session->lock) {
+		ours = idr_find(&session->imports, handle) == import;
+		if (ours)
+			idr_remove(&session->imports, handle);
+	}
+	if (ours)
+		rk_rga_import_put(import);
+}
+
+static long rk_rga_ioctl_import_buffer(unsigned long arg,
+				       struct rk_rga_session *session)
+{
+	struct rk_rga_import *imports[RGA_BUFFER_POOL_SIZE_MAX];
 	struct rga_external_buffer *buffers;
-	int imported[RGA_BUFFER_POOL_SIZE_MAX];
-	u32 imported_count = 0;
-	size_t bytes;
+	struct rga_buffer_pool pool;
 	int ret = 0;
+	u32 count;
 
-	if (copy_from_user(&pool, (void __user *)arg, sizeof(pool)))
-		return -EFAULT;
-	if (pool.size > RGA_BUFFER_POOL_SIZE_MAX)
-		return -EFBIG;
-	if (!pool.buffers_ptr)
-		return -EFAULT;
-
-	bytes = sizeof(*buffers) * pool.size;
-	buffers = memdup_user(u64_to_user_ptr(pool.buffers_ptr), bytes);
+	buffers = rk_rga_copy_pool(arg, &pool);
 	if (IS_ERR(buffers))
 		return PTR_ERR(buffers);
 
-	for (u32 i = 0; i < pool.size; i++) {
-		struct rk_rga_import *import = NULL;
-
-		ret = rk_rga_import_one(session, &buffers[i], &import);
+	for (count = 0; count < pool.size; count++) {
+		ret = rk_rga_import_one(session, &buffers[count],
+					&imports[count]);
 		if (ret < 0)
-			goto rollback;
-		imported_obj[imported_count] = import;
-		imported[imported_count++] = ret;
+			break;
 	}
-
-	if (copy_to_user(u64_to_user_ptr(pool.buffers_ptr), buffers, bytes)) {
+	if (ret >= 0 && copy_to_user(u64_to_user_ptr(pool.buffers_ptr), buffers,
+				     sizeof(*buffers) * pool.size))
 		ret = -EFAULT;
-		goto rollback;
-	}
-	while (imported_count)
-		rk_rga_import_put(imported_obj[--imported_count]);
 
-out:
+	while (count--) {
+		if (ret < 0)
+			rk_rga_undo_import(session, buffers[count].handle,
+					   imports[count]);
+		rk_rga_import_put(imports[count]);
+	}
 	kfree(buffers);
+
 	return ret;
-
-rollback:
-	while (imported_count) {
-		void *ptr = NULL;
-		int handle;
-
-		imported_count--;
-		handle = imported[imported_count];
-		/*
-		 * Another thread sharing this fd may have released one of these
-		 * handles and imported its own buffer in the window since we
-		 * allocated it, and idr_alloc() hands out the lowest free id,
-		 * so the same id can already belong to somebody else.  Undo the
-		 * slot only while it still holds the import this call put
-		 * there, or the rollback frees an unrelated live buffer.
-		 */
-		mutex_lock(&session->lock);
-		if (idr_find(&session->imports, handle) ==
-		    imported_obj[imported_count])
-			ptr = idr_remove(&session->imports, handle);
-		mutex_unlock(&session->lock);
-		if (ptr)
-			rk_rga_import_put(ptr);
-		rk_rga_import_put(imported_obj[imported_count]);
-	}
-	goto out;
 }
 
-VISIBLE_IF_KUNIT long rk_rga_ioctl_release_buffer(unsigned long arg,
-						  struct rk_rga_session *session)
+static long rk_rga_ioctl_release_buffer(unsigned long arg,
+					struct rk_rga_session *session)
 {
-	struct rga_buffer_pool pool;
 	struct rga_external_buffer *buffers;
-	size_t bytes;
+	struct rga_buffer_pool pool;
 	int ret = 0;
 
-	if (copy_from_user(&pool, (void __user *)arg, sizeof(pool)))
-		return -EFAULT;
-	if (pool.size > RGA_BUFFER_POOL_SIZE_MAX)
-		return -EFBIG;
-	if (!pool.buffers_ptr)
-		return -EFAULT;
-
-	bytes = sizeof(*buffers) * pool.size;
-	buffers = memdup_user(u64_to_user_ptr(pool.buffers_ptr), bytes);
+	buffers = rk_rga_copy_pool(arg, &pool);
 	if (IS_ERR(buffers))
 		return PTR_ERR(buffers);
 
 	for (u32 i = 0; i < pool.size; i++) {
-		void *ptr;
+		struct rk_rga_import *import;
 
-		mutex_lock(&session->lock);
-		ptr = idr_remove(&session->imports, buffers[i].handle);
-		mutex_unlock(&session->lock);
-		if (!ptr) {
+		scoped_guard(mutex, &session->lock)
+			import = idr_remove(&session->imports, buffers[i].handle);
+		if (!import) {
 			ret = -EINVAL;
-			goto out;
+			break;
 		}
-		rk_rga_import_put(ptr);
+		rk_rga_import_put(import);
 	}
-
-out:
 	kfree(buffers);
+
 	return ret;
 }
 
-VISIBLE_IF_KUNIT long rk_rga_ioctl_request_create(unsigned long arg,
-						  struct rk_rga_session *session)
+static long rk_rga_ioctl_request_create(unsigned long arg,
+					struct rk_rga_session *session)
 {
 	__u32 flags;
 	int id;
@@ -234,58 +222,78 @@ VISIBLE_IF_KUNIT int rk_rga_request_check(const struct rga_user_request *user)
 	return 0;
 }
 
-/* CONFIG builds the job only to report what a submit of these tasks would. */
-VISIBLE_IF_KUNIT long rk_rga_ioctl_request_submit(unsigned long arg,
-						  struct rk_rga_session *session,
-						  bool run)
+/* The job that @uarg describes.  @consume: its id is used up. */
+static struct rk_rga_job *
+rk_rga_request_to_job(struct rk_rga_session *session,
+		      const struct rga_user_request __user *uarg, bool consume)
 {
-	struct rga_user_request __user *uarg = (void __user *)arg;
 	struct rga_user_request user;
 	struct rk_rga_job *job;
 	struct rga_req *tasks;
 	int ret;
 
 	if (copy_from_user(&user, uarg, sizeof(user)))
-		return -EFAULT;
+		return ERR_PTR(-EFAULT);
 
 	ret = rk_rga_request_check(&user);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 
 	tasks = memdup_array_user(u64_to_user_ptr(user.task_ptr), user.task_num,
 				  sizeof(*tasks));
 	if (IS_ERR(tasks))
 		job = ERR_CAST(tasks);
 	else
-		job = rk_rga_job_create(session, &user, tasks, run);
-	if (IS_ERR(job)) {
-		/*
-		 * ABI.rst normalizes preparation failures to the BSP wrapper's
-		 * -EFAULT, which is deliberate and stays. Record the real
-		 * errno first: after the wrapper it is the only thing that
-		 * could have distinguished ~340 rejection causes, and it is
-		 * gone.
-		 */
-		rk_rga_debug_record(session->rga, RK_RGA_DEBUG_REJECT_CONFIG,
-				    NULL, 0, PTR_ERR(job), 0, 0);
-		return -EFAULT;
-	}
+		job = rk_rga_job_create(session, &user, tasks, consume);
+	if (!IS_ERR(job))
+		return job;
 
-	if (run) {
-		ret = rk_rga_job_submit(session, job,
-					(__s32 __user *)&uarg->release_fence_fd);
-		if (ret)
-			rk_rga_debug_record(session->rga,
-					    RK_RGA_DEBUG_REJECT_SUBMIT, NULL,
-					    0, ret, 0, 0);
-	}
-	rk_rga_job_put(job);
+	/* Only -EFAULT gets out (ABI.rst), so keep what it stands for. */
+	rk_rga_debug_record(session->rga, RK_RGA_DEBUG_REJECT_CONFIG, NULL, 0,
+			    PTR_ERR(job), 0, 0);
 
-	return ret ? -EFAULT : 0;
+	return ERR_PTR(-EFAULT);
 }
 
-VISIBLE_IF_KUNIT long rk_rga_ioctl_request_cancel(unsigned long arg,
-						  struct rk_rga_session *session)
+static long rk_rga_ioctl_request_submit(unsigned long arg,
+					struct rk_rga_session *session)
+{
+	struct rga_user_request __user *uarg = (void __user *)arg;
+	struct rk_rga_job *job;
+	int ret;
+
+	job = rk_rga_request_to_job(session, uarg, true);
+	if (IS_ERR(job))
+		return PTR_ERR(job);
+
+	ret = rk_rga_job_submit(session, job,
+				(__s32 __user *)&uarg->release_fence_fd);
+	rk_rga_job_put(job);
+	if (!ret)
+		return 0;
+
+	rk_rga_debug_record(session->rga, RK_RGA_DEBUG_REJECT_SUBMIT, NULL, 0,
+			    ret, 0, 0);
+
+	return -EFAULT;
+}
+
+/* Build the job only to find out whether that works. */
+static long rk_rga_ioctl_request_config(unsigned long arg,
+					struct rk_rga_session *session)
+{
+	struct rk_rga_job *job;
+
+	job = rk_rga_request_to_job(session, (void __user *)arg, false);
+	if (IS_ERR(job))
+		return PTR_ERR(job);
+	rk_rga_job_put(job);
+
+	return 0;
+}
+
+static long rk_rga_ioctl_request_cancel(unsigned long arg,
+					struct rk_rga_session *session)
 {
 	void *found;
 	__u32 id;
@@ -300,8 +308,8 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl_request_cancel(unsigned long arg,
 	return found ? 0 : -EINVAL;
 }
 
-VISIBLE_IF_KUNIT long rk_rga_ioctl_get_version(struct rk_rga_service *rga,
-						unsigned long arg)
+static long rk_rga_ioctl_get_version(struct rk_rga_service *rga,
+				     unsigned long arg)
 {
 	char version[RGA_VERSION_SIZE] = "0.00";
 	struct rk_rga_hw *hw;
@@ -319,8 +327,8 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl_get_version(struct rk_rga_service *rga,
 	return 0;
 }
 
-VISIBLE_IF_KUNIT long rk_rga_ioctl_get_rga2_version(struct rk_rga_service *rga,
-						     unsigned long arg)
+static long rk_rga_ioctl_get_rga2_version(struct rk_rga_service *rga,
+					  unsigned long arg)
 {
 	struct rga_version_t version = {};
 	struct rk_rga_hw *hw;
@@ -345,8 +353,8 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl_get_rga2_version(struct rk_rga_service *rga,
 	return true;
 }
 
-VISIBLE_IF_KUNIT long rk_rga_ioctl_get_hw_versions(struct rk_rga_service *rga,
-						    unsigned long arg)
+static long rk_rga_ioctl_get_hw_versions(struct rk_rga_service *rga,
+					 unsigned long arg)
 {
 	struct rga_hw_versions_t versions = {};
 	struct rk_rga_hw *hw;
@@ -362,10 +370,10 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl_get_hw_versions(struct rk_rga_service *rga,
 	return true;
 }
 
-VISIBLE_IF_KUNIT long rk_rga_ioctl_get_driver_version(unsigned long arg)
+static long rk_rga_ioctl_get_driver_version(unsigned long arg)
 {
 	struct rga_version_t version = {
-		.major = DRIVER_MAJOR_VERISON,
+		.major = DRIVER_MAJOR_VERSION,
 		.minor = DRIVER_MINOR_VERSION,
 		.revision = DRIVER_REVISION_VERSION,
 	};
@@ -378,8 +386,8 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl_get_driver_version(unsigned long arg)
 	return true;
 }
 
-VISIBLE_IF_KUNIT long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
-					__u32 sync_mode)
+static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
+			      __u32 sync_mode)
 {
 	const struct rga_user_request request = {
 		.task_num = 1,
@@ -405,7 +413,8 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session
 	return ret;
 }
 
-VISIBLE_IF_KUNIT long rk_rga_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+VISIBLE_IF_KUNIT long rk_rga_ioctl(struct file *file, unsigned int cmd,
+				   unsigned long arg)
 {
 	struct rk_rga_session *session = file->private_data;
 
@@ -439,9 +448,9 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl(struct file *file, unsigned int cmd, unsigned
 	case RGA_IOC_REQUEST_CREATE:
 		return rk_rga_ioctl_request_create(arg, session);
 	case RGA_IOC_REQUEST_SUBMIT:
-		return rk_rga_ioctl_request_submit(arg, session, true);
+		return rk_rga_ioctl_request_submit(arg, session);
 	case RGA_IOC_REQUEST_CONFIG:
-		return rk_rga_ioctl_request_submit(arg, session, false);
+		return rk_rga_ioctl_request_config(arg, session);
 	case RGA_IOC_REQUEST_CANCEL:
 		return rk_rga_ioctl_request_cancel(arg, session);
 	case RGA_IMPORT_DMA:

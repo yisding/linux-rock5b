@@ -6,8 +6,8 @@ static void rk_rga_kunit_sync_ioctl_work(struct work_struct *work)
 	struct rk_rga_kunit_sync_ioctl *ioctl =
 		container_of(work, struct rk_rga_kunit_sync_ioctl, work);
 
-	ioctl->ret = rk_rga_ioctl_blit((unsigned long)ioctl->task_user,
-				       ioctl->session, RGA_BLIT_SYNC);
+	ioctl->ret = rk_rga_kunit_ioctl(ioctl->session, RGA_BLIT_SYNC,
+					ioctl->task_user);
 	WRITE_ONCE(ioctl->done, true);
 	complete(&ioctl->completed);
 }
@@ -71,8 +71,8 @@ static void rk_rga_request_create_cancel_ioctl_kunit(struct kunit *test)
 			      rk_rga_kunit_session_init(test, &session));
 
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_request_create((unsigned long)user,
-						    &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_REQUEST_CREATE,
+					   user),
 			0L);
 	uncopied = copy_from_user(&id, user, sizeof(id));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
@@ -80,19 +80,21 @@ static void rk_rga_request_create_cancel_ioctl_kunit(struct kunit *test)
 	KUNIT_EXPECT_NOT_NULL(test, idr_find(&session.requests, id));
 
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_request_cancel((unsigned long)user,
-						    &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_REQUEST_CANCEL,
+					   user),
 			0L);
 	KUNIT_EXPECT_PTR_EQ(test, idr_find(&session.requests, id), NULL);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_request_cancel((unsigned long)user,
-						    &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_REQUEST_CANCEL,
+					   user),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_request_create(TASK_SIZE, &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_REQUEST_CREATE,
+					   (void __user *)TASK_SIZE),
 			-EFAULT);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_request_cancel(TASK_SIZE, &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_REQUEST_CANCEL,
+					   (void __user *)TASK_SIZE),
 			-EFAULT);
 
 	idr_destroy(&session.requests);
@@ -359,8 +361,8 @@ static void rk_rga_request_config_ioctl_acquire_kunit(struct kunit *test)
 	rk_rga_kunit_add_imports(test, &session, 51, &src_import,
 				 52, &dst_import);
 
-	ret = rk_rga_ioctl_request_submit((unsigned long)request_user,
-					  &session, false);
+	ret = rk_rga_kunit_ioctl(&session, RGA_IOC_REQUEST_CONFIG,
+				 request_user);
 	KUNIT_ASSERT_EQ(test, ret, 0L);
 	KUNIT_EXPECT_NOT_NULL(test, idr_find(&session.requests, 12));
 
@@ -452,8 +454,8 @@ static void rk_rga_release_configured_request_kunit(struct kunit *test)
 	uncopied = copy_to_user(request_user, &user, sizeof(user));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 
-	ret = rk_rga_ioctl_request_submit((unsigned long)request_user,
-					  session, false);
+	ret = rk_rga_kunit_ioctl(session, RGA_IOC_REQUEST_CONFIG,
+				 request_user);
 	KUNIT_ASSERT_EQ(test, ret, 0L);
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 2);
@@ -636,8 +638,7 @@ static void rk_rga_legacy_blit_async_acquire_kunit(struct kunit *test)
 	rk_rga_kunit_add_imports(test, &session, 11, &src_import,
 				 12, &dst_import);
 
-	ret = rk_rga_ioctl_blit((unsigned long)task_user, &session,
-				RGA_BLIT_ASYNC);
+	ret = rk_rga_kunit_ioctl(&session, RGA_BLIT_ASYNC, task_user);
 	KUNIT_ASSERT_EQ(test, ret, 0L);
 
 	uncopied = copy_from_user(&task, task_user, sizeof(task));
@@ -710,8 +711,8 @@ static void rk_rga_request_submit_async_acquire_kunit(struct kunit *test)
 	rk_rga_kunit_add_imports(test, &session, 11, &src_import,
 				 12, &dst_import);
 
-	ret = rk_rga_ioctl_request_submit((unsigned long)request_user,
-					  &session, true);
+	ret = rk_rga_kunit_ioctl(&session, RGA_IOC_REQUEST_SUBMIT,
+				 request_user);
 	KUNIT_ASSERT_EQ(test, ret, 0L);
 	KUNIT_EXPECT_PTR_EQ(test, idr_find(&session.requests, 7), NULL);
 
@@ -731,6 +732,7 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 	struct rk_rga_service *rga;
 	struct rk_rga_hw *rga3;
 	struct rk_rga_hw *rga2;
+	struct rk_rga_session session = {};
 	struct rga_hw_versions_t hw_versions = {};
 	struct rga_version_t driver_version = {};
 	char legacy_version[RGA_VERSION_SIZE] = {};
@@ -752,6 +754,7 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 
 	rga = rk_rga_kunit_alloc_service(test);
 	KUNIT_ASSERT_NOT_NULL(test, rga);
+	session.rga = rga;
 	rga3 = rk_rga_kunit_alloc_hw(test);
 	rga2 = rk_rga_kunit_alloc_hw(test);
 	rga3->core_mask = BIT(0);
@@ -762,8 +765,7 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 	list_add_tail(&rga2->node, &rga->hw_list);
 
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_get_version(rga,
-						 (unsigned long)legacy_user),
+			rk_rga_kunit_ioctl(&session, RGA_GET_VERSION, legacy_user),
 			0L);
 	uncopied = copy_from_user(legacy_version, legacy_user,
 				  sizeof(legacy_version));
@@ -771,8 +773,7 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, legacy_version, "3.00");
 
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_get_rga2_version(
-				rga, (unsigned long)rga2_user),
+			rk_rga_kunit_ioctl(&session, RGA2_GET_VERSION, rga2_user),
 			1L);
 	uncopied = copy_from_user(rga2_version, rga2_user,
 				  sizeof(rga2_version));
@@ -780,8 +781,7 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, rga2_version, "3.2.63318");
 
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_get_hw_versions(rga,
-						    (unsigned long)hw_user),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_GET_HW_VERSION, hw_user),
 			1L);
 	uncopied = copy_from_user(&hw_versions, hw_user, sizeof(hw_versions));
 	KUNIT_EXPECT_EQ(test, uncopied, 0UL);
@@ -790,7 +790,8 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, hw_versions.version[1].str, "3.2.63318");
 
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_get_driver_version((unsigned long)driver_user),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_GET_DRVIER_VERSION,
+					   driver_user),
 			1L);
 	uncopied = copy_from_user(&driver_version, driver_user,
 				  sizeof(driver_version));
@@ -798,7 +799,7 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, driver_version.major, 1U);
 	KUNIT_EXPECT_EQ(test, driver_version.minor, 3U);
 	KUNIT_EXPECT_EQ(test, driver_version.revision, 11U);
-	KUNIT_EXPECT_STREQ(test, driver_version.str, DRIVER_VERSION);
+	KUNIT_EXPECT_STREQ(test, driver_version.str, "1.3.11");
 
 	strscpy(rga2_version, "unchanged", sizeof(rga2_version));
 	uncopied = copy_to_user(rga2_user, rga2_version,
@@ -807,8 +808,7 @@ static void rk_rga_version_queries_kunit(struct kunit *test)
 
 	list_del_init(&rga2->node);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_get_rga2_version(
-				rga, (unsigned long)rga2_user),
+			rk_rga_kunit_ioctl(&session, RGA2_GET_VERSION, rga2_user),
 			-EFAULT);
 	memset(rga2_version, 0, sizeof(rga2_version));
 	uncopied = copy_from_user(rga2_version, rga2_user,
@@ -881,12 +881,12 @@ static void rk_rga_import_buffer_ioctl_errors_kunit(struct kunit *test)
 	uncopied = copy_to_user(buffer_user, &buffer, sizeof(buffer));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 
-	mutex_init(&session.lock);
-	idr_init(&session.imports);
+	KUNIT_ASSERT_NOT_NULL(test,
+			      rk_rga_kunit_session_init(test, &session));
 
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_import_buffer((unsigned long)pool_user,
-						   &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_IMPORT_BUFFER,
+					   pool_user),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_PTR_EQ(test, idr_find(&session.imports, 1), NULL);
 
@@ -895,21 +895,22 @@ static void rk_rga_import_buffer_ioctl_errors_kunit(struct kunit *test)
 	uncopied = copy_to_user(buffer_user, &buffer, sizeof(buffer));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_import_buffer((unsigned long)pool_user,
-						   &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_IMPORT_BUFFER,
+					   pool_user),
 			-EINVAL);
 	KUNIT_EXPECT_TRUE(test, idr_is_empty(&session.imports));
 
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_import_buffer(TASK_SIZE, &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_IMPORT_BUFFER,
+					   (void __user *)TASK_SIZE),
 			-EFAULT);
 
 	pool.size = RGA_BUFFER_POOL_SIZE_MAX + 1;
 	uncopied = copy_to_user(pool_user, &pool, sizeof(pool));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_import_buffer((unsigned long)pool_user,
-						   &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_IMPORT_BUFFER,
+					   pool_user),
 			-EFBIG);
 
 	pool.size = 1;
@@ -917,16 +918,16 @@ static void rk_rga_import_buffer_ioctl_errors_kunit(struct kunit *test)
 	uncopied = copy_to_user(pool_user, &pool, sizeof(pool));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_import_buffer((unsigned long)pool_user,
-						   &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_IMPORT_BUFFER,
+					   pool_user),
 			-EFAULT);
 
 	pool.buffers_ptr = TASK_SIZE;
 	uncopied = copy_to_user(pool_user, &pool, sizeof(pool));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_import_buffer((unsigned long)pool_user,
-						   &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_IMPORT_BUFFER,
+					   pool_user),
 			-EFAULT);
 
 	idr_destroy(&session.imports);
@@ -982,27 +983,28 @@ static void rk_rga_release_buffer_ioctl_kunit(struct kunit *test)
 	atomic_set(&rga->stats.import_count, 2);
 
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_release_buffer((unsigned long)pool_user,
-						    &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_RELEASE_BUFFER,
+					   pool_user),
 			0L);
 	KUNIT_EXPECT_PTR_EQ(test, idr_find(&session.imports, 11), NULL);
 	KUNIT_EXPECT_PTR_EQ(test, idr_find(&session.imports, 12), NULL);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.import_count), 0);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_release_buffer((unsigned long)pool_user,
-						    &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_RELEASE_BUFFER,
+					   pool_user),
 			-EINVAL);
 
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_release_buffer(TASK_SIZE, &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_RELEASE_BUFFER,
+					   (void __user *)TASK_SIZE),
 			-EFAULT);
 
 	pool.size = RGA_BUFFER_POOL_SIZE_MAX + 1;
 	uncopied = copy_to_user(pool_user, &pool, sizeof(pool));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_release_buffer((unsigned long)pool_user,
-						    &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_RELEASE_BUFFER,
+					   pool_user),
 			-EFBIG);
 
 	pool.size = 1;
@@ -1010,8 +1012,8 @@ static void rk_rga_release_buffer_ioctl_kunit(struct kunit *test)
 	uncopied = copy_to_user(pool_user, &pool, sizeof(pool));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_release_buffer((unsigned long)pool_user,
-						    &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_RELEASE_BUFFER,
+					   pool_user),
 			-EFAULT);
 
 	idr_destroy(&session.imports);
@@ -1031,20 +1033,20 @@ static void rk_rga_buffer_pool_zero_count_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, pool_user);
 	KUNIT_ASSERT_NOT_NULL(test, buffer_user);
 
-	mutex_init(&session.lock);
-	idr_init(&session.imports);
+	KUNIT_ASSERT_NOT_NULL(test,
+			      rk_rga_kunit_session_init(test, &session));
 
 	pool.size = 0;
 	pool.buffers_ptr = (uintptr_t)buffer_user;
 	uncopied = copy_to_user(pool_user, &pool, sizeof(pool));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_import_buffer((unsigned long)pool_user,
-						   &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_IMPORT_BUFFER,
+					   pool_user),
 			0L);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_release_buffer((unsigned long)pool_user,
-						    &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_RELEASE_BUFFER,
+					   pool_user),
 			0L);
 	KUNIT_EXPECT_TRUE(test, idr_is_empty(&session.imports));
 
@@ -1052,12 +1054,12 @@ static void rk_rga_buffer_pool_zero_count_kunit(struct kunit *test)
 	uncopied = copy_to_user(pool_user, &pool, sizeof(pool));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_import_buffer((unsigned long)pool_user,
-						   &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_IMPORT_BUFFER,
+					   pool_user),
 			-EFAULT);
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_ioctl_release_buffer((unsigned long)pool_user,
-						    &session),
+			rk_rga_kunit_ioctl(&session, RGA_IOC_RELEASE_BUFFER,
+					   pool_user),
 			-EFAULT);
 	KUNIT_EXPECT_TRUE(test, idr_is_empty(&session.imports));
 

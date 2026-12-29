@@ -68,7 +68,6 @@
 #define RK_RGA_MMU_SRC1		BIT(9)
 #define RK_RGA_MMU_DST		BIT(10)
 #define RK_RGA_MMU_ELSE		BIT(11)
-#define DRIVER_VERSION			"1.3.11"
 
 /* The fences that a job waits for, one after the other. */
 struct rk_rga_acquire {
@@ -455,27 +454,7 @@ void rk_rga_session_unlink(struct rk_rga_session *session);
 int rk_rga_import_one(struct rk_rga_session *session,
 		      struct rga_external_buffer *buffer,
 		      struct rk_rga_import **import_out);
-long rk_rga_ioctl_import_buffer(unsigned long arg,
-				struct rk_rga_session *session);
-long rk_rga_ioctl_release_buffer(unsigned long arg,
-				 struct rk_rga_session *session);
-long rk_rga_ioctl_request_create(unsigned long arg,
-				 struct rk_rga_session *session);
 int rk_rga_request_check(const struct rga_user_request *user);
-long rk_rga_ioctl_request_submit(unsigned long arg,
-				 struct rk_rga_session *session,
-				 bool run);
-long rk_rga_ioctl_request_cancel(unsigned long arg,
-				 struct rk_rga_session *session);
-long rk_rga_ioctl_get_version(struct rk_rga_service *rga,
-			       unsigned long arg);
-long rk_rga_ioctl_get_rga2_version(struct rk_rga_service *rga,
-				    unsigned long arg);
-long rk_rga_ioctl_get_hw_versions(struct rk_rga_service *rga,
-				   unsigned long arg);
-long rk_rga_ioctl_get_driver_version(unsigned long arg);
-long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
-		       __u32 sync_mode);
 long rk_rga_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 int rk_rga_release(struct inode *inode, struct file *file);
 

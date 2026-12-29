@@ -99,8 +99,7 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 	uncopied = copy_to_user(task_user, &task, sizeof(task));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 
-	ret = rk_rga_ioctl_blit((unsigned long)task_user, session,
-				RGA_BLIT_ASYNC);
+	ret = rk_rga_kunit_ioctl(session, RGA_BLIT_ASYNC, task_user);
 	KUNIT_ASSERT_EQ(test, ret, 0L);
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 3);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 3);
