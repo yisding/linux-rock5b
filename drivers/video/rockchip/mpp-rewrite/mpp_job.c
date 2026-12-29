@@ -2,7 +2,7 @@
 /*
  * The life of a job: allocation, references, which ending wins, completion.
  *
- * Locking: session->lock protects state and result.
+ * Locking: session->lock protects state, core and result.
  * Does not: touch the hardware.
  */
 
@@ -29,8 +29,8 @@ VISIBLE_IF_KUNIT void rk_mpp_reg_result_release(struct rk_mpp_reg_result *result
 }
 
 /*
- * Give the results their own copy of the register words: a retry programs the
- * core again from the submitted image, so readback must not overwrite it.
+ * Give the results their own copy of the register words, because nobody writes to
+ * the image of a job that is queued.
  */
 int rk_mpp_job_alloc_result(struct rk_mpp_job *job)
 {

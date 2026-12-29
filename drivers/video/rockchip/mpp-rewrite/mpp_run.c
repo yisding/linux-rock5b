@@ -4,7 +4,7 @@
  *
  * Locking: run_lock serialises start and end; slot->lock covers what interrupts read.
  * Whoever claims a job also takes its interrupt status, so io.lock comes first.
- * Does not: contain anything specific to one codec.
+ * Does not: know what the registers of a codec mean.
  */
 
 #include <kunit/visibility.h>
