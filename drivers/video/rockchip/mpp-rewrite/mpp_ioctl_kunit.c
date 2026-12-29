@@ -12,22 +12,55 @@ static void rk_mpp_kunit_batch_release(void *data)
 	rk_mpp_batch_release_jobs(data);
 }
 
+static struct rk_mpp_batch_state *rk_mpp_kunit_alloc_batch(struct kunit *test)
+{
+	struct rk_mpp_batch_state *batch;
+
+	batch = kunit_kzalloc(test, sizeof(*batch), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, batch);
+	INIT_LIST_HEAD(&batch->jobs);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  rk_mpp_kunit_batch_release,
+						  batch), 0);
+
+	return batch;
+}
+
 static void rk_mpp_check_cmd_v1_kunit(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_QUERY_HW_SUPPORT), 0);
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_INIT_CLIENT_TYPE), 0);
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_SET_REG_WRITE), 0);
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_POLL_HW_FINISH), 0);
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_POLL_HW_IRQ), 0);
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_RESET_SESSION), 0);
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_SET_ERR_REF_HACK), 0);
+	static const struct {
+		u32 base;
+		u32 butt;
+	} groups[] = {
+		{ MPP_CMD_QUERY_BASE, MPP_CMD_QUERY_BUTT },
+		{ MPP_CMD_INIT_BASE, MPP_CMD_INIT_BUTT },
+		{ MPP_CMD_SEND_BASE, MPP_CMD_SEND_BUTT },
+		{ MPP_CMD_POLL_BASE, MPP_CMD_POLL_BUTT },
+		{ MPP_CMD_CONTROL_BASE, MPP_CMD_CONTROL_BUTT },
+	};
+	u32 cmd;
+	u32 i;
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_QUERY_BUTT), -EINVAL);
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_INIT_BUTT), -EINVAL);
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_SEND_BUTT), -EINVAL);
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_POLL_BUTT), -EINVAL);
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(MPP_CMD_CONTROL_BUTT), -EINVAL);
-	KUNIT_EXPECT_EQ(test, rk_mpp_check_cmd_v1(U32_MAX), -EINVAL);
+	/* Every number of every group is in the table, and no other. */
+	for (i = 0; i < ARRAY_SIZE(groups); i++) {
+		for (cmd = groups[i].base; cmd < groups[i].butt; cmd++) {
+			const struct rk_mpp_command *command =
+				rk_mpp_find_command(cmd);
+
+			KUNIT_ASSERT_NOT_NULL_MSG(test, command, "%#x", cmd);
+			KUNIT_EXPECT_EQ(test, command->cmd, cmd);
+			KUNIT_EXPECT_EQ(test, !command->run,
+					cmd == MPP_CMD_SET_SESSION_FD);
+		}
+		KUNIT_EXPECT_NULL(test, rk_mpp_find_command(groups[i].butt));
+	}
+	KUNIT_EXPECT_NULL(test, rk_mpp_find_command(U32_MAX));
+}
+
+static int rk_mpp_kunit_check_flags(u32 cmd, u32 flags)
+{
+	return rk_mpp_check_msg_flags(rk_mpp_find_command(cmd), flags);
 }
 
 static void rk_mpp_check_msg_flags_kunit(struct kunit *test)
@@ -39,28 +72,28 @@ static void rk_mpp_check_msg_flags_kunit(struct kunit *test)
 			 MPP_FLAGS_POLL_NON_BLOCK;
 
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_check_msg_flags(MPP_CMD_QUERY_HW_SUPPORT,
-					       MPP_FLAGS_LAST_MSG), 0);
+			rk_mpp_kunit_check_flags(MPP_CMD_QUERY_HW_SUPPORT,
+						 MPP_FLAGS_LAST_MSG), 0);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_check_msg_flags(MPP_CMD_SET_REG_WRITE,
-					       job_flags), 0);
+			rk_mpp_kunit_check_flags(MPP_CMD_SET_REG_WRITE,
+						 job_flags), 0);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_check_msg_flags(MPP_CMD_POLL_HW_FINISH,
-					       poll_flags), 0);
+			rk_mpp_kunit_check_flags(MPP_CMD_POLL_HW_FINISH,
+						 poll_flags), 0);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_check_msg_flags(MPP_CMD_QUERY_HW_SUPPORT,
-					       MPP_FLAGS_REG_FD_NO_TRANS),
+			rk_mpp_kunit_check_flags(MPP_CMD_QUERY_HW_SUPPORT,
+						 MPP_FLAGS_REG_FD_NO_TRANS),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_check_msg_flags(MPP_CMD_SET_REG_WRITE,
-					       MPP_FLAGS_POLL_NON_BLOCK),
+			rk_mpp_kunit_check_flags(MPP_CMD_SET_REG_WRITE,
+						 MPP_FLAGS_POLL_NON_BLOCK),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_check_msg_flags(MPP_CMD_SET_REG_WRITE,
-					       MPP_FLAGS_SECURE_MODE),
+			rk_mpp_kunit_check_flags(MPP_CMD_SET_REG_WRITE,
+						 MPP_FLAGS_SECURE_MODE),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_check_msg_flags(MPP_CMD_SET_REG_WRITE, BIT(31)),
+			rk_mpp_kunit_check_flags(MPP_CMD_SET_REG_WRITE, BIT(31)),
 			-EINVAL);
 }
 
@@ -102,25 +135,29 @@ static void rk_mpp_msg_v1_to_request_kunit(struct kunit *test)
 
 static void rk_mpp_cmd_copies_payload_kunit(struct kunit *test)
 {
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_cmd_copies_payload(MPP_CMD_SET_REG_WRITE));
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_cmd_copies_payload(MPP_CMD_SET_REG_ADDR_OFFSET));
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_cmd_copies_payload(MPP_CMD_SET_RCB_INFO));
+	static const u32 copied[] = {
+		MPP_CMD_SET_REG_WRITE, MPP_CMD_SET_REG_ADDR_OFFSET,
+		MPP_CMD_SET_RCB_INFO,
+	};
+	static const u32 not_copied[] = {
+		MPP_CMD_SET_REG_READ, MPP_CMD_POLL_HW_FINISH,
+		MPP_CMD_TRANS_FD_TO_IOVA,
+	};
+	u32 i;
 
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_cmd_copies_payload(MPP_CMD_SET_REG_READ));
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_cmd_copies_payload(MPP_CMD_POLL_HW_FINISH));
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_cmd_copies_payload(MPP_CMD_TRANS_FD_TO_IOVA));
+	for (i = 0; i < ARRAY_SIZE(copied); i++)
+		KUNIT_EXPECT_TRUE(test,
+				  rk_mpp_find_command(copied[i])->copies_payload);
+	for (i = 0; i < ARRAY_SIZE(not_copied); i++)
+		KUNIT_EXPECT_FALSE(test,
+				   rk_mpp_find_command(not_copied[i])->copies_payload);
 }
 
 static void rk_mpp_set_err_ref_hack_kunit(struct kunit *test)
 {
 	u8 heap_payload[129] = {};
 	u32 stack_payload = 1;
+	struct rk_mpp_batch_state batch = {};
 	struct rk_mpp_session session = {};
 	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_SET_ERR_REF_HACK,
@@ -132,29 +169,29 @@ static void rk_mpp_set_err_ref_hack_kunit(struct kunit *test)
 					     sizeof(stack_payload));
 	KUNIT_ASSERT_NOT_NULL(test, req.data);
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, NULL),
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch),
 			-EINVAL);
 
 	session.initialized = true;
-	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, NULL), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch), 0);
 
 	req.size = 0;
 	req.data = NULL;
-	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, NULL), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch), 0);
 
 	req.size = sizeof(heap_payload);
 	req.data = rk_mpp_kunit_user_payload(test, heap_payload,
 					     sizeof(heap_payload));
 	KUNIT_ASSERT_NOT_NULL(test, req.data);
-	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, NULL), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch), 0);
 
 	req.size = PAGE_SIZE + 1;
-	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, NULL),
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch),
 			-ENOMEM);
 
 	req.size = sizeof(stack_payload);
 	req.data = (void __user *)ULONG_MAX;
-	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, NULL),
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch),
 			-EINVAL);
 }
 
@@ -188,18 +225,21 @@ static void rk_mpp_store_codec_info_kunit(struct kunit *test)
 		},
 	};
 	u8 payload[sizeof(elems) + 3] = {};
+	struct rk_mpp_batch_state batch = {};
 	struct rk_mpp_session session = {};
 	struct rk_mpp_request req = {
+		.cmd = MPP_CMD_SEND_CODEC_INFO,
 		.size = sizeof(payload),
 	};
 
 	rk_mpp_session_init(&session, NULL);
 	session.client_type = RK_MPP_DEVICE_RKVDEC;
+	session.initialized = true;
 	memcpy(payload, elems, sizeof(elems));
 	req.data = rk_mpp_kunit_user_payload(test, payload, sizeof(payload));
 	KUNIT_ASSERT_NOT_NULL(test, req.data);
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_store_codec_info(&session, &req), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch), 0);
 	KUNIT_EXPECT_EQ(test,
 			session.codec_info[RK_MPP_DEC_INFO_WIDTH], 1920ULL);
 	KUNIT_EXPECT_EQ(test,
@@ -243,53 +283,74 @@ static void rk_mpp_init_trans_table_kunit(struct kunit *test)
 
 	req.size = sizeof(session.trans_table) + 1;
 	session.trans_count = 3;
-	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, NULL),
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch),
 			-ENOMEM);
 	KUNIT_EXPECT_EQ(test, session.trans_count, 3U);
 
 	req.size = 1;
-	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, NULL),
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, session.trans_count, 3U);
 
 	req.size = sizeof(u16);
 	req.data = (void __user *)TASK_SIZE;
-	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, NULL),
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, session.trans_count, 3U);
 
 	req.size = 0;
 	req.data = NULL;
-	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, NULL), 0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch), 0);
 	KUNIT_EXPECT_EQ(test, session.trans_count, 0U);
 }
 
 static void rk_mpp_poll_request_limit_kunit(struct kunit *test)
 {
+	static const struct {
+		u32 cmd;
+		int ret;
+	} steps[] = {
+		{ MPP_CMD_POLL_HW_FINISH, 0 },
+		{ MPP_CMD_POLL_HW_FINISH, -EINVAL },
+		{ MPP_CMD_POLL_HW_IRQ, -EINVAL },
+		{ MPP_CMD_SET_REG_READ, 0 },
+	};
+	struct rk_mpp_session *session;
+	struct rk_mpp_batch_state *batch;
 	struct rk_mpp_job *job;
+	u32 i;
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
+	session = rk_mpp_kunit_alloc_session(test,
+					     rk_mpp_kunit_alloc_service(test));
+	batch = rk_mpp_kunit_alloc_batch(test);
+
+	/* A job has one completion, so its batch can wait for it once. */
+	for (i = 0; i < ARRAY_SIZE(steps); i++) {
+		struct rk_mpp_request req = { .cmd = steps[i].cmd };
+
+		KUNIT_EXPECT_EQ(test,
+				rk_mpp_process_request(session, &req, batch),
+				steps[i].ret);
+	}
+
+	job = batch->cur_job;
 	KUNIT_ASSERT_NOT_NULL(test, job);
-
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_check_poll_request(job,
-						      MPP_CMD_POLL_HW_FINISH), 0);
-	job->poll_cnt = 1;
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_check_poll_request(job,
-						      MPP_CMD_POLL_HW_FINISH),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_check_poll_request(job,
-						      MPP_CMD_POLL_HW_IRQ),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_job_check_poll_request(job,
-						      MPP_CMD_SET_REG_READ), 0);
+	KUNIT_EXPECT_EQ(test, job->poll_cnt, 1U);
+	KUNIT_EXPECT_EQ(test, job->set_cnt, 1U);
+	KUNIT_EXPECT_EQ(test, job->req_cnt, 2U);
+	KUNIT_EXPECT_FALSE(test, job->poll_irq);
+	/* Each refusal left an event. */
+	KUNIT_EXPECT_EQ(test, session->srv->debug_event_next_seq, 2ULL);
 }
 
 static void rk_mpp_poll_interrupt_result_kunit(struct kunit *test)
 {
+	static const u32 unsafe[] = {
+		MPP_CMD_TRANS_FD_TO_IOVA, MPP_CMD_RELEASE_FD,
+		MPP_CMD_RESET_SESSION,
+	};
+	u32 i;
+
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_poll_interrupt_result(-ERESTARTSYS, false),
 			-ERESTARTSYS);
@@ -299,13 +360,11 @@ static void rk_mpp_poll_interrupt_result_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_poll_interrupt_result(-EIO, true), -EIO);
 	KUNIT_EXPECT_EQ(test, rk_mpp_poll_interrupt_result(0, true), 0);
 
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_cmd_restart_unsafe(MPP_CMD_TRANS_FD_TO_IOVA));
-	KUNIT_EXPECT_TRUE(test, rk_mpp_cmd_restart_unsafe(MPP_CMD_RELEASE_FD));
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_cmd_restart_unsafe(MPP_CMD_RESET_SESSION));
+	for (i = 0; i < ARRAY_SIZE(unsafe); i++)
+		KUNIT_EXPECT_TRUE(test,
+				  rk_mpp_find_command(unsafe[i])->restart_unsafe);
 	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_cmd_restart_unsafe(MPP_CMD_POLL_HW_FINISH));
+			   rk_mpp_find_command(MPP_CMD_POLL_HW_FINISH)->restart_unsafe);
 }
 
 /*
@@ -559,18 +618,12 @@ static void rk_mpp_batch_session_switch_split_kunit(struct kunit *test)
 	struct rk_mpp_job *job0_second;
 	struct rk_mpp_job *job1;
 	struct rk_mpp_job *iter;
-	int ret;
 
 	/* Job release takes the lock of the service. */
 	srv = rk_mpp_kunit_alloc_service(test);
 	session0 = rk_mpp_kunit_alloc_session(test, srv);
 	session1 = rk_mpp_kunit_alloc_session(test, srv);
-	batch = kunit_kzalloc(test, sizeof(*batch), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, batch);
-	INIT_LIST_HEAD(&batch->jobs);
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_batch_release,
-					batch);
-	KUNIT_ASSERT_EQ(test, ret, 0);
+	batch = rk_mpp_kunit_alloc_batch(test);
 
 	job0 = rk_mpp_batch_get_job(batch, session0);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(job0));
@@ -617,13 +670,11 @@ static void rk_mpp_batch_session_snapshot_kunit(struct kunit *test)
 	struct rk_mpp_batch_state *batch;
 	struct rk_mpp_job *job0;
 	struct rk_mpp_job *job1;
-	int ret;
 
 	/* Job release takes the lock of the service. */
 	srv = rk_mpp_kunit_alloc_service(test);
 	session = rk_mpp_kunit_alloc_session(test, srv);
-	batch = kunit_kzalloc(test, sizeof(*batch), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, batch);
+	batch = rk_mpp_kunit_alloc_batch(test);
 	session->client_type = RK_MPP_DEVICE_RKVDEC;
 	session->initialized = true;
 	session->state_seq = 7;
@@ -634,10 +685,6 @@ static void rk_mpp_batch_session_snapshot_kunit(struct kunit *test)
 	session->rcb_descs[0].index = 4;
 	session->rcb_descs[0].size = 0x100;
 	session->codec_info[RK_MPP_DEC_INFO_WIDTH] = 1920;
-	INIT_LIST_HEAD(&batch->jobs);
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_batch_release,
-					batch);
-	KUNIT_ASSERT_EQ(test, ret, 0);
 
 	job0 = rk_mpp_batch_get_job(batch, session);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(job0));
@@ -685,22 +732,16 @@ static void rk_mpp_reset_session_staged_cancel_kunit(struct kunit *test)
 	struct rk_mpp_job *job1;
 	struct rk_mpp_job *job0_second;
 	struct rk_mpp_job *new_job0;
-	int ret;
 
 	srv = rk_mpp_kunit_alloc_service(test);
 	session0 = rk_mpp_kunit_alloc_session(test, srv);
 	session1 = rk_mpp_kunit_alloc_session(test, srv);
-	batch = kunit_kzalloc(test, sizeof(*batch), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, batch);
+	batch = rk_mpp_kunit_alloc_batch(test);
 	session0->client_type = RK_MPP_DEVICE_RKVDEC;
 	session0->initialized = true;
 	session0->state_seq = 10;
 	session1->client_type = RK_MPP_DEVICE_RKVENC;
 	session1->initialized = true;
-	INIT_LIST_HEAD(&batch->jobs);
-	ret = kunit_add_action_or_reset(test, rk_mpp_kunit_batch_release,
-					batch);
-	KUNIT_ASSERT_EQ(test, ret, 0);
 
 	job0 = rk_mpp_batch_get_job(batch, session0);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(job0));

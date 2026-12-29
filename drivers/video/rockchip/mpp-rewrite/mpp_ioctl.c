@@ -30,12 +30,13 @@
 					 MPP_FLAGS_SCL_FD_NO_TRANS | \
 					 MPP_FLAGS_REG_OFFSET_ALONE)
 
+#define RK_MPP_POLL_FLAGS		(RK_MPP_JOB_FLAGS | \
+					 MPP_FLAGS_POLL_NON_BLOCK)
+
 #define RK_MPP_KNOWN_FLAGS		(RK_MPP_TRANSPORT_FLAGS | \
-					 RK_MPP_JOB_FLAGS | \
-					 MPP_FLAGS_POLL_NON_BLOCK | \
+					 RK_MPP_POLL_FLAGS | \
 					 MPP_FLAGS_SECURE_MODE)
 
-#define RK_MPP_ENC_INFO_BUTT		RK_MPP_CODEC_INFO_MAX
 #define RK_MPP_CODEC_INFO_FLAG_NULL	0
 #define RK_MPP_MSG_V1_ABI_SIZE			24
 #define RK_MPP_MSG_V1_DATA_PTR_ABI_OFFSET	16
@@ -60,50 +61,18 @@ static_assert(_IOC_DIR(MPP_IOC_CFG_V1) == _IOC_WRITE);
 
 static_assert(_IOC_SIZE(MPP_IOC_CFG_V1) == sizeof(unsigned int));
 
-VISIBLE_IF_KUNIT int rk_mpp_check_cmd_v1(__u32 cmd)
+/* It follows the table, and the table follows the functions it names. */
+VISIBLE_IF_KUNIT const struct rk_mpp_command *rk_mpp_find_command(u32 cmd);
+
+VISIBLE_IF_KUNIT int rk_mpp_check_msg_flags(const struct rk_mpp_command *command,
+					    u32 flags)
 {
-	bool found;
-
-	found = cmd < MPP_CMD_QUERY_BUTT;
-	found = (cmd >= MPP_CMD_INIT_BASE && cmd < MPP_CMD_INIT_BUTT) ? true : found;
-	found = (cmd >= MPP_CMD_SEND_BASE && cmd < MPP_CMD_SEND_BUTT) ? true : found;
-	found = (cmd >= MPP_CMD_POLL_BASE && cmd < MPP_CMD_POLL_BUTT) ? true : found;
-	found = (cmd >= MPP_CMD_CONTROL_BASE && cmd < MPP_CMD_CONTROL_BUTT) ? true : found;
-
-	return found ? 0 : -EINVAL;
-}
-
-VISIBLE_IF_KUNIT int rk_mpp_check_msg_flags(__u32 cmd, __u32 flags)
-{
-	__u32 allowed = RK_MPP_TRANSPORT_FLAGS;
-
 	if (flags & ~RK_MPP_KNOWN_FLAGS)
 		return -EINVAL;
 	if (flags & MPP_FLAGS_SECURE_MODE)
 		return -EOPNOTSUPP;
 
-	if ((cmd >= MPP_CMD_SEND_BASE && cmd < MPP_CMD_SEND_BUTT &&
-	     cmd != MPP_CMD_SET_SESSION_FD) ||
-	    (cmd >= MPP_CMD_POLL_BASE && cmd < MPP_CMD_POLL_BUTT))
-		allowed |= RK_MPP_JOB_FLAGS;
-	if (cmd >= MPP_CMD_POLL_BASE && cmd < MPP_CMD_POLL_BUTT)
-		allowed |= MPP_FLAGS_POLL_NON_BLOCK;
-
-	return flags & ~allowed ? -EINVAL : 0;
-}
-
-static bool rk_mpp_cmd_is_poll(__u32 cmd)
-{
-	return cmd == MPP_CMD_POLL_HW_FINISH || cmd == MPP_CMD_POLL_HW_IRQ;
-}
-
-VISIBLE_IF_KUNIT int rk_mpp_job_check_poll_request(const struct rk_mpp_job *job,
-						   __u32 cmd)
-{
-	if (rk_mpp_cmd_is_poll(cmd) && job->poll_cnt)
-		return -EINVAL;
-
-	return 0;
+	return flags & ~(RK_MPP_TRANSPORT_FLAGS | command->flags) ? -EINVAL : 0;
 }
 
 int rk_mpp_poll_interrupt_result(int ret, bool progressed)
@@ -142,94 +111,6 @@ VISIBLE_IF_KUNIT void rk_mpp_msg_v1_to_request(const struct rk_mpp_msg_v1 *msg,
 	req->data = (void __user *)(uintptr_t)msg->data_ptr;
 }
 
-static int rk_mpp_copy_in_discard(struct rk_mpp_request *req)
-{
-	u8 stack_buf[128];
-	void *buf = stack_buf;
-	int ret = 0;
-
-	if (!req->size)
-		return 0;
-	if (req->size > PAGE_SIZE)
-		return -ENOMEM;
-	if (req->size > sizeof(stack_buf)) {
-		buf = kmalloc(req->size, GFP_KERNEL);
-		if (!buf)
-			return -ENOMEM;
-	}
-
-	if (copy_from_user(buf, req->data, req->size))
-		ret = -EINVAL;
-
-	if (buf != stack_buf)
-		kfree(buf);
-
-	return ret;
-}
-
-static u32 rk_mpp_session_codec_info_limit(const struct rk_mpp_session *session)
-{
-	switch (session->client_type) {
-	case RK_MPP_DEVICE_RKVDEC:
-		return RK_MPP_DEC_INFO_BUTT;
-	case RK_MPP_DEVICE_RKVENC:
-		return RK_MPP_ENC_INFO_BUTT;
-	default:
-		return RK_MPP_CODEC_INFO_MAX;
-	}
-}
-
-VISIBLE_IF_KUNIT int rk_mpp_store_codec_info(struct rk_mpp_session *session,
-					     const struct rk_mpp_request *req)
-{
-	struct rk_mpp_codec_info_elem elems[RK_MPP_CODEC_INFO_MAX] = {};
-	u32 limit = rk_mpp_session_codec_info_limit(session);
-	u32 count;
-	u32 i;
-
-	if (!req->size)
-		return 0;
-	if (!req->data)
-		return -EINVAL;
-
-	count = req->size / sizeof(elems[0]);
-	if (count > ARRAY_SIZE(elems))
-		count = ARRAY_SIZE(elems);
-	if (count > limit)
-		count = limit;
-	if (!count)
-		return 0;
-
-	if (copy_from_user(elems, req->data, count * sizeof(elems[0])))
-		return -EINVAL;
-
-	mutex_lock(&session->lock);
-	for (i = 0; i < count; i++) {
-		u32 type = elems[i].type;
-		u32 flag = elems[i].flag;
-
-		if (type > 0 && type < limit &&
-		    flag > RK_MPP_CODEC_INFO_FLAG_NULL &&
-		    flag < RK_MPP_CODEC_INFO_FLAG_BUTT)
-			session->codec_info[type] = elems[i].data;
-	}
-	mutex_unlock(&session->lock);
-
-	return 0;
-}
-
-VISIBLE_IF_KUNIT bool rk_mpp_cmd_copies_payload(u32 cmd)
-{
-	switch (cmd) {
-	case MPP_CMD_SET_REG_WRITE:
-	case MPP_CMD_SET_REG_ADDR_OFFSET:
-	case MPP_CMD_SET_RCB_INFO:
-		return true;
-	default:
-		return false;
-	}
-}
-
 VISIBLE_IF_KUNIT void rk_mpp_batch_release_jobs(struct rk_mpp_batch_state *batch)
 {
 	struct rk_mpp_job *job, *tmp;
@@ -246,14 +127,9 @@ static void rk_mpp_batch_cancel_session_jobs(struct rk_mpp_batch_state *batch,
 {
 	struct rk_mpp_job *job, *tmp;
 
-	if (!batch)
-		return;
-
 	list_for_each_entry_safe(job, tmp, &batch->jobs, link) {
 		if (job->session != session)
 			continue;
-		if (batch->cur_job == job)
-			batch->cur_job = NULL;
 		list_del_init(&job->link);
 		rk_mpp_job_put(job);
 	}
@@ -293,92 +169,85 @@ rk_mpp_batch_get_job(struct rk_mpp_batch_state *batch,
 	return job;
 }
 
+static int rk_mpp_job_check_request(const struct rk_mpp_job *job,
+				    const struct rk_mpp_command *command,
+				    const struct rk_mpp_request *req)
+{
+	if (job->req_cnt >= RK_MPP_MAX_MSG_NUM)
+		return -EINVAL;
+	/* A job has one completion to wait for. */
+	if (command->is_poll && job->poll_cnt)
+		return -EINVAL;
+	if (req->size > RK_MPP_MAX_JOB_PAYLOAD)
+		return -ENOMEM;
+	if (!req->size)
+		return 0;
+	if (!req->data)
+		return -EINVAL;
+	if (!command->copies_payload && !access_ok(req->data, req->size))
+		return -EFAULT;
+
+	return 0;
+}
+
+static int rk_mpp_job_take_request(struct rk_mpp_job *job,
+				   const struct rk_mpp_request *req)
+{
+	const struct rk_mpp_command *command = rk_mpp_find_command(req->cmd);
+	struct rk_mpp_job_req *job_req;
+	int ret;
+
+	ret = rk_mpp_job_check_request(job, command, req);
+	if (ret)
+		return ret;
+
+	job_req = &job->reqs[job->req_cnt];
+	job_req->req = *req;
+	if (command->copies_payload && req->size) {
+		void *payload = memdup_user(req->data, req->size);
+
+		if (IS_ERR(payload))
+			return PTR_ERR(payload);
+		job_req->payload = payload;
+	}
+
+	ret = rk_mpp_job_materialize_request(job, job_req);
+	if (ret) {
+		kfree(job_req->payload);
+		job_req->payload = NULL;
+		return ret;
+	}
+
+	job->req_cnt++;
+	job->flags |= req->flags;
+	if (command->is_poll) {
+		job->poll_cnt++;
+		job->poll_irq = req->cmd == MPP_CMD_POLL_HW_IRQ;
+		job->poll_req = *req;
+	} else {
+		job->set_cnt++;
+	}
+
+	return 0;
+}
+
 static int rk_mpp_job_add_request(struct rk_mpp_session *session,
-				  struct rk_mpp_request *req,
+				  const struct rk_mpp_request *req,
 				  struct rk_mpp_batch_state *batch)
 {
-	struct rk_mpp_job_req *job_req;
 	struct rk_mpp_job *job;
-	bool copy_payload;
 	int ret;
 
 	job = rk_mpp_batch_get_job(batch, session);
 	if (IS_ERR(job))
 		return PTR_ERR(job);
 
-	/*
-	 * These reject malformed userspace requests, so they record the same
-	 * request-fail event as a materialize failure below rather than
-	 * failing silently.
-	 */
-	if (job->req_cnt >= RK_MPP_MAX_MSG_NUM)
-		ret = -EINVAL;
-	else if (rk_mpp_job_check_poll_request(job, req->cmd))
-		ret = -EINVAL;
-	else if (req->size > RK_MPP_MAX_JOB_PAYLOAD)
-		ret = -ENOMEM;
-	else if (req->size && !req->data)
-		ret = -EINVAL;
-	else
-		ret = 0;
-	if (ret) {
+	ret = rk_mpp_job_take_request(job, req);
+	if (ret)
 		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_REQUEST_FAIL, ret,
 					0, req->cmd);
-		return ret;
-	}
 
-	copy_payload = rk_mpp_cmd_copies_payload(req->cmd);
-	if (req->size && !copy_payload && !access_ok(req->data, req->size)) {
-		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_REQUEST_FAIL, -EFAULT,
-					0, req->cmd);
-		return -EFAULT;
-	}
-
-	job_req = &job->reqs[job->req_cnt];
-	job_req->req = *req;
-	if (copy_payload && req->size) {
-		job_req->payload = memdup_user(req->data, req->size);
-		if (IS_ERR(job_req->payload)) {
-			void *payload = job_req->payload;
-
-			job_req->payload = NULL;
-			memset(job_req, 0, sizeof(*job_req));
-			rk_mpp_debug_record_job(job, RK_MPP_DEBUG_REQUEST_FAIL,
-						PTR_ERR(payload), 0, req->cmd);
-			return PTR_ERR(payload);
-		}
-	}
-
-	ret = rk_mpp_job_materialize_request(job, job_req);
-	if (ret) {
-		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_REQUEST_FAIL, ret,
-					0, req->cmd);
-		kfree(job_req->payload);
-		memset(job_req, 0, sizeof(*job_req));
-		return ret;
-	}
-
-	job->req_cnt++;
-	job->flags |= req->flags;
-
-	switch (req->cmd) {
-	case MPP_CMD_SET_REG_WRITE:
-	case MPP_CMD_SET_REG_READ:
-	case MPP_CMD_SET_REG_ADDR_OFFSET:
-	case MPP_CMD_SET_RCB_INFO:
-		job->set_cnt++;
-		break;
-	case MPP_CMD_POLL_HW_FINISH:
-	case MPP_CMD_POLL_HW_IRQ:
-		job->poll_cnt++;
-		job->poll_irq = req->cmd == MPP_CMD_POLL_HW_IRQ;
-		job->poll_req = *req;
-		break;
-	default:
-		break;
-	}
-
-	return 0;
+	return ret;
 }
 
 static int rk_mpp_job_session_status(struct rk_mpp_job *job)
@@ -536,129 +405,261 @@ static bool rk_mpp_session_initialized(struct rk_mpp_session *session)
 	return initialized;
 }
 
-/*
- * Commands that act while the batch is still being collected and do something
- * else when they run again: TRANS_FD_TO_IOVA replaces the caller's fds with
- * IOVAs, a repeated RELEASE_FD finds nothing to release, and a repeated reset
- * aborts work queued since the first one.
- */
-VISIBLE_IF_KUNIT bool rk_mpp_cmd_restart_unsafe(u32 cmd)
+static bool rk_mpp_client_type_supported(struct rk_mpp_service *srv, u32 type)
 {
-	return cmd == MPP_CMD_TRANS_FD_TO_IOVA || cmd == MPP_CMD_RELEASE_FD ||
-	       cmd == MPP_CMD_RESET_SESSION;
+	return type < RK_MPP_DEVICE_BUTT &&
+	       rk_mpp_get_hw_support(srv) & BIT(type);
+}
+
+static int rk_mpp_query_hw_support(struct rk_mpp_session *session,
+				   const struct rk_mpp_request *req,
+				   struct rk_mpp_batch_state *batch)
+{
+	return put_user(rk_mpp_get_hw_support(session->srv),
+			(u32 __user *)req->data);
+}
+
+/* Of the core that the session is for, or of the one that userspace names. */
+static int rk_mpp_query_hw_id(struct rk_mpp_session *session,
+			      const struct rk_mpp_request *req,
+			      struct rk_mpp_batch_state *batch)
+{
+	u32 __user *data = req->data;
+	bool initialized;
+	u32 type;
+
+	mutex_lock(&session->lock);
+	initialized = session->initialized;
+	type = session->client_type;
+	mutex_unlock(&session->lock);
+
+	if (!initialized && get_user(type, data))
+		return -EFAULT;
+	if (!rk_mpp_client_type_supported(session->srv, type))
+		return -EINVAL;
+
+	return put_user(rk_mpp_get_hw_id(session->srv, type), data);
+}
+
+static int rk_mpp_query_cmd_support(struct rk_mpp_session *session,
+				    const struct rk_mpp_request *req,
+				    struct rk_mpp_batch_state *batch)
+{
+	u32 __user *data = req->data;
+	u32 base;
+
+	/* -EINVAL and not -EFAULT, as in the vendor driver. */
+	if (get_user(base, data))
+		return -EINVAL;
+
+	return put_user(rk_mpp_get_cmd_butt(base), data);
+}
+
+static int rk_mpp_init_client_type(struct rk_mpp_session *session,
+				   const struct rk_mpp_request *req,
+				   struct rk_mpp_batch_state *batch)
+{
+	u32 type;
+
+	if (get_user(type, (u32 __user *)req->data))
+		return -EFAULT;
+	if (!rk_mpp_client_type_supported(session->srv, type))
+		return -EINVAL;
+
+	guard(mutex)(&session->lock);
+	if (session->initialized && session->client_type != type)
+		return -EBUSY;
+	session->client_type = type;
+	session->initialized = true;
+
+	return 0;
+}
+
+/* The vendor driver writes the value to a system register of some SoCs. */
+static int rk_mpp_init_driver_data(struct rk_mpp_session *session,
+				   const struct rk_mpp_request *req,
+				   struct rk_mpp_batch_state *batch)
+{
+	u32 value;
+
+	return get_user(value, (u32 __user *)req->data);
+}
+
+static int rk_mpp_init_trans_table(struct rk_mpp_session *session,
+				   const struct rk_mpp_request *req,
+				   struct rk_mpp_batch_state *batch)
+{
+	u16 trans_table[RK_MPP_MAX_REG_TRANS_NUM] = {};
+
+	if (req->size > sizeof(trans_table))
+		return -ENOMEM;
+	if (req->size % sizeof(trans_table[0]))
+		return -EINVAL;
+	if (req->size && copy_from_user(trans_table, req->data, req->size))
+		return -EINVAL;
+
+	guard(mutex)(&session->lock);
+	memcpy(session->trans_table, trans_table, sizeof(session->trans_table));
+	session->trans_count = req->size / sizeof(trans_table[0]);
+
+	return 0;
+}
+
+static int rk_mpp_reset_session(struct rk_mpp_session *session,
+				const struct rk_mpp_request *req,
+				struct rk_mpp_batch_state *batch)
+{
+	rk_mpp_batch_cancel_session_jobs(batch, session);
+	rk_mpp_session_abort_jobs(session, RK_MPP_END_SESSION_RESET);
+	rk_mpp_session_release_imports(session);
+
+	return 0;
+}
+
+static int rk_mpp_map_fds(struct rk_mpp_session *session,
+			  const struct rk_mpp_request *req,
+			  struct rk_mpp_batch_state *batch)
+{
+	return rk_mpp_trans_fd_to_iova(session, req);
+}
+
+static int rk_mpp_unmap_fds(struct rk_mpp_session *session,
+			    const struct rk_mpp_request *req,
+			    struct rk_mpp_batch_state *batch)
+{
+	return rk_mpp_release_fds(session, req);
+}
+
+static int rk_mpp_send_codec_info(struct rk_mpp_session *session,
+				  const struct rk_mpp_request *req,
+				  struct rk_mpp_batch_state *batch)
+{
+	struct rk_mpp_codec_info_elem elems[RK_MPP_CODEC_INFO_MAX] = {};
+	u32 limit = session->client_type == RK_MPP_DEVICE_RKVDEC ?
+		    RK_MPP_DEC_INFO_BUTT : RK_MPP_CODEC_INFO_MAX;
+	u32 count;
+	u32 i;
+
+	if (!req->size)
+		return 0;
+	if (!req->data)
+		return -EINVAL;
+
+	count = min_t(u32, req->size / sizeof(elems[0]), limit);
+	if (!count)
+		return 0;
+
+	if (copy_from_user(elems, req->data, count * sizeof(elems[0])))
+		return -EINVAL;
+
+	guard(mutex)(&session->lock);
+	for (i = 0; i < count; i++) {
+		u32 type = elems[i].type;
+		u32 flag = elems[i].flag;
+
+		if (type > 0 && type < limit &&
+		    flag > RK_MPP_CODEC_INFO_FLAG_NULL &&
+		    flag < RK_MPP_CODEC_INFO_FLAG_BUTT)
+			session->codec_info[type] = elems[i].data;
+	}
+
+	return 0;
+}
+
+/* The hint is not used, but data that cannot be read is still an error. */
+static int rk_mpp_set_err_ref_hack(struct rk_mpp_session *session,
+				   const struct rk_mpp_request *req,
+				   struct rk_mpp_batch_state *batch)
+{
+	void *hint;
+
+	if (!req->size)
+		return 0;
+	if (req->size > PAGE_SIZE)
+		return -ENOMEM;
+
+	hint = memdup_user(req->data, req->size);
+	if (IS_ERR(hint))
+		return PTR_ERR(hint) == -EFAULT ? -EINVAL : PTR_ERR(hint);
+	kfree(hint);
+
+	return 0;
+}
+
+static const struct rk_mpp_command rk_mpp_commands[] = {
+	{ MPP_CMD_QUERY_HW_SUPPORT, rk_mpp_query_hw_support },
+	{ MPP_CMD_QUERY_HW_ID, rk_mpp_query_hw_id },
+	{ MPP_CMD_QUERY_CMD_SUPPORT, rk_mpp_query_cmd_support },
+
+	{ MPP_CMD_INIT_CLIENT_TYPE, rk_mpp_init_client_type,
+	  .changes_session = true },
+	{ MPP_CMD_INIT_DRIVER_DATA, rk_mpp_init_driver_data,
+	  .needs_client = true },
+	{ MPP_CMD_INIT_TRANS_TABLE, rk_mpp_init_trans_table,
+	  .changes_session = true },
+
+	{ MPP_CMD_SET_REG_WRITE, rk_mpp_job_add_request, RK_MPP_JOB_FLAGS,
+	  .copies_payload = true },
+	{ MPP_CMD_SET_REG_READ, rk_mpp_job_add_request, RK_MPP_JOB_FLAGS },
+	{ MPP_CMD_SET_REG_ADDR_OFFSET, rk_mpp_job_add_request, RK_MPP_JOB_FLAGS,
+	  .copies_payload = true },
+	{ MPP_CMD_SET_RCB_INFO, rk_mpp_job_add_request, RK_MPP_JOB_FLAGS,
+	  .copies_payload = true },
+	{ MPP_CMD_SET_SESSION_FD },
+
+	{ MPP_CMD_POLL_HW_FINISH, rk_mpp_job_add_request, RK_MPP_POLL_FLAGS,
+	  .is_poll = true },
+	{ MPP_CMD_POLL_HW_IRQ, rk_mpp_job_add_request, RK_MPP_POLL_FLAGS,
+	  .is_poll = true },
+
+	{ MPP_CMD_RESET_SESSION, rk_mpp_reset_session,
+	  .needs_client = true, .changes_session = true,
+	  .restart_unsafe = true },
+	{ MPP_CMD_TRANS_FD_TO_IOVA, rk_mpp_map_fds,
+	  .restart_unsafe = true },
+	{ MPP_CMD_RELEASE_FD, rk_mpp_unmap_fds,
+	  .restart_unsafe = true },
+	{ MPP_CMD_SEND_CODEC_INFO, rk_mpp_send_codec_info,
+	  .needs_client = true, .changes_session = true },
+	{ MPP_CMD_SET_ERR_REF_HACK, rk_mpp_set_err_ref_hack,
+	  .needs_client = true },
+};
+
+/* NULL if there is no such command. */
+VISIBLE_IF_KUNIT const struct rk_mpp_command *rk_mpp_find_command(u32 cmd)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(rk_mpp_commands); i++) {
+		if (rk_mpp_commands[i].cmd == cmd)
+			return &rk_mpp_commands[i];
+	}
+
+	return NULL;
 }
 
 VISIBLE_IF_KUNIT int rk_mpp_process_request(struct rk_mpp_session *session,
-					    struct rk_mpp_request *req,
+					    const struct rk_mpp_request *req,
 					    struct rk_mpp_batch_state *batch)
 {
-	u32 value;
+	const struct rk_mpp_command *command = rk_mpp_find_command(req->cmd);
 	int ret;
 
-	switch (req->cmd) {
-	case MPP_CMD_QUERY_HW_SUPPORT:
-		value = rk_mpp_get_hw_support(session->srv);
-		if (put_user(value, (u32 __user *)req->data))
-			return -EFAULT;
-		return 0;
-	case MPP_CMD_QUERY_HW_ID:
-		mutex_lock(&session->lock);
-		if (session->initialized) {
-			value = session->client_type;
-			mutex_unlock(&session->lock);
-		} else {
-			mutex_unlock(&session->lock);
-			if (get_user(value, (u32 __user *)req->data))
-				return -EFAULT;
-		}
-		if (value >= RK_MPP_DEVICE_BUTT ||
-		    !(rk_mpp_get_hw_support(session->srv) & BIT(value)))
-			return -EINVAL;
-		value = rk_mpp_get_hw_id(session->srv, value);
-		if (put_user(value, (u32 __user *)req->data))
-			return -EFAULT;
-		return 0;
-	case MPP_CMD_QUERY_CMD_SUPPORT:
-		if (get_user(value, (u32 __user *)req->data))
-			return -EINVAL;
-		value = rk_mpp_get_cmd_butt(value);
-		if (put_user(value, (u32 __user *)req->data))
-			return -EFAULT;
-		return 0;
-	case MPP_CMD_INIT_CLIENT_TYPE:
-		if (get_user(value, (u32 __user *)req->data))
-			return -EFAULT;
-		if (value >= RK_MPP_DEVICE_BUTT ||
-		    !(rk_mpp_get_hw_support(session->srv) & BIT(value)))
-			return -EINVAL;
-		mutex_lock(&session->lock);
-		if (session->initialized && session->client_type != value) {
-			mutex_unlock(&session->lock);
-			return -EBUSY;
-		}
-		session->client_type = value;
-		session->initialized = true;
-		mutex_unlock(&session->lock);
-		if (batch)
-			batch->cur_job = NULL;
-		return 0;
-	case MPP_CMD_INIT_DRIVER_DATA:
-		if (!rk_mpp_session_initialized(session))
-			return -EINVAL;
-		if (get_user(value, (u32 __user *)req->data))
-			return -EFAULT;
-		return 0;
-	case MPP_CMD_INIT_TRANS_TABLE: {
-		u16 trans_table[RK_MPP_MAX_REG_TRANS_NUM] = {};
-
-		if (req->size > sizeof(trans_table))
-			return -ENOMEM;
-		if (req->size % sizeof(trans_table[0]))
-			return -EINVAL;
-		if (req->size && copy_from_user(trans_table, req->data, req->size))
-			return -EINVAL;
-
-		mutex_lock(&session->lock);
-		memcpy(session->trans_table, trans_table,
-		       sizeof(session->trans_table));
-		session->trans_count = req->size / sizeof(trans_table[0]);
-		mutex_unlock(&session->lock);
-		if (batch)
-			batch->cur_job = NULL;
-		return 0;
-	}
-	case MPP_CMD_SET_REG_WRITE:
-	case MPP_CMD_SET_REG_READ:
-	case MPP_CMD_SET_REG_ADDR_OFFSET:
-	case MPP_CMD_SET_RCB_INFO:
-	case MPP_CMD_POLL_HW_FINISH:
-	case MPP_CMD_POLL_HW_IRQ:
-		return rk_mpp_job_add_request(session, req, batch);
-	case MPP_CMD_RESET_SESSION:
-		if (!rk_mpp_session_initialized(session))
-			return -EINVAL;
-		rk_mpp_batch_cancel_session_jobs(batch, session);
-		rk_mpp_session_abort_jobs(session, RK_MPP_END_SESSION_RESET);
-		rk_mpp_session_release_imports(session);
-		return 0;
-	case MPP_CMD_TRANS_FD_TO_IOVA:
-		return rk_mpp_trans_fd_to_iova(session, req);
-	case MPP_CMD_RELEASE_FD:
-		return rk_mpp_release_fds(session, req);
-	case MPP_CMD_SEND_CODEC_INFO:
-		if (!rk_mpp_session_initialized(session))
-			return -EINVAL;
-		ret = rk_mpp_store_codec_info(session, req);
-		if (!ret && batch)
-			batch->cur_job = NULL;
-		return ret;
-	case MPP_CMD_SET_ERR_REF_HACK:
-		if (!rk_mpp_session_initialized(session))
-			return -EINVAL;
-		return rk_mpp_copy_in_discard(req);
-	default:
+	if (!command || !command->run)
 		return -EINVAL;
-	}
+	if (command->needs_client && !rk_mpp_session_initialized(session))
+		return -EINVAL;
+
+	ret = command->run(session, req, batch);
+	if (ret)
+		return ret;
+
+	if (command->changes_session)
+		batch->cur_job = NULL;
+	if (command->restart_unsafe)
+		batch->restart_unsafe = true;
+
+	return 0;
 }
 
 static bool
@@ -807,6 +808,7 @@ VISIBLE_IF_KUNIT int rk_mpp_collect_msgs(struct rk_mpp_session *session,
 	INIT_LIST_HEAD(&batch.jobs);
 
 	for (;;) {
+		const struct rk_mpp_command *command;
 		struct rk_mpp_msg_v1 msg;
 		struct rk_mpp_request req;
 		void __user *msg_user = arg;
@@ -824,11 +826,12 @@ VISIBLE_IF_KUNIT int rk_mpp_collect_msgs(struct rk_mpp_session *session,
 		}
 		arg += sizeof(msg);
 
-		if (rk_mpp_check_cmd_v1(msg.cmd)) {
+		command = rk_mpp_find_command(msg.cmd);
+		if (!command) {
 			ret = -EFAULT;
 			break;
 		}
-		ret = rk_mpp_check_msg_flags(msg.cmd, msg.flags);
+		ret = rk_mpp_check_msg_flags(command, msg.flags);
 		if (ret)
 			break;
 
@@ -867,8 +870,6 @@ VISIBLE_IF_KUNIT int rk_mpp_collect_msgs(struct rk_mpp_session *session,
 		ret = rk_mpp_process_request(session, &req, &batch);
 		if (ret)
 			break;
-		if (rk_mpp_cmd_restart_unsafe(req.cmd))
-			batch.restart_unsafe = true;
 		if (last)
 			break;
 	}

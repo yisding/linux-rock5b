@@ -48,9 +48,9 @@ struct rk_mpp_import *rk_mpp_import_fd(struct rk_mpp_session *session,
 				       int fd, struct rk_mpp_hw *map_hw,
 				       u64 state_seq);
 int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
-			    struct rk_mpp_request *req);
+			    const struct rk_mpp_request *req);
 int rk_mpp_release_fds(struct rk_mpp_session *session,
-		       struct rk_mpp_request *req);
+		       const struct rk_mpp_request *req);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 void rk_mpp_import_list_put(struct list_head *imports);

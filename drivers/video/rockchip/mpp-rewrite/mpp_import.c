@@ -397,7 +397,7 @@ VISIBLE_IF_KUNIT int rk_mpp_fd_array_count(const struct rk_mpp_request *req, u32
 }
 
 int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
-			    struct rk_mpp_request *req)
+			    const struct rk_mpp_request *req)
 {
 	struct rk_mpp_service *srv = session->srv;
 	struct rk_mpp_hw *map_hw = NULL;
@@ -496,7 +496,7 @@ unlock_session:
 }
 
 int rk_mpp_release_fds(struct rk_mpp_session *session,
-		       struct rk_mpp_request *req)
+		       const struct rk_mpp_request *req)
 {
 	u32 data[RK_MPP_MAX_REG_TRANS_NUM];
 	u32 count;

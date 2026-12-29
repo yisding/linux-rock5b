@@ -31,28 +31,53 @@ struct rk_mpp_batch_state {
 	bool restart_unsafe; /* a collected command must not run twice */
 };
 
+/**
+ * struct rk_mpp_command - what happens for one MPP_CMD_*
+ * @cmd: its number
+ * @run: carry it out.  NULL for MPP_CMD_SET_SESSION_FD: that one chooses the
+ *	 session of the messages behind it, so rk_mpp_collect_msgs() does it.
+ * @flags: the MPP_FLAGS_* it takes besides those that separate messages
+ * @copies_payload: the kernel copies the data now.  Of the other messages that
+ *		    belong to a job, userspace's buffer receives the result.
+ * @is_poll: it waits for the job; the others that belong to a job set it up
+ * @needs_client: refused before MPP_CMD_INIT_CLIENT_TYPE
+ * @changes_session: a job has a copy of the session's state, so the messages
+ *		     behind this one start a new job
+ * @restart_unsafe: it acts at once and must not run again when a signal
+ *		    restarts the ioctl.  A second MPP_CMD_TRANS_FD_TO_IOVA would
+ *		    find addresses where the fds were, MPP_CMD_RELEASE_FD nothing
+ *		    to release, and MPP_CMD_RESET_SESSION would abort jobs
+ *		    submitted since the first.
+ */
+struct rk_mpp_command {
+	u32 cmd;
+	int (*run)(struct rk_mpp_session *session,
+		   const struct rk_mpp_request *req,
+		   struct rk_mpp_batch_state *batch);
+	u32 flags;
+	bool copies_payload;
+	bool is_poll;
+	bool needs_client;
+	bool changes_session;
+	bool restart_unsafe;
+};
+
 int rk_mpp_poll_interrupt_result(int ret, bool progressed);
 long rk_mpp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
 
 #if IS_ENABLED(CONFIG_KUNIT)
-int rk_mpp_check_cmd_v1(__u32 cmd);
-int rk_mpp_check_msg_flags(__u32 cmd, __u32 flags);
-int rk_mpp_job_check_poll_request(const struct rk_mpp_job *job,
-				  __u32 cmd);
+const struct rk_mpp_command *rk_mpp_find_command(u32 cmd);
+int rk_mpp_check_msg_flags(const struct rk_mpp_command *command, u32 flags);
 __u32 rk_mpp_get_cmd_butt(__u32 cmd);
 void rk_mpp_msg_v1_to_request(const struct rk_mpp_msg_v1 *msg,
 			      struct rk_mpp_request *req);
-int rk_mpp_store_codec_info(struct rk_mpp_session *session,
-			    const struct rk_mpp_request *req);
-bool rk_mpp_cmd_copies_payload(u32 cmd);
 void rk_mpp_batch_release_jobs(struct rk_mpp_batch_state *batch);
 struct rk_mpp_job *
 rk_mpp_batch_get_job(struct rk_mpp_batch_state *batch,
 		     struct rk_mpp_session *session);
 int rk_mpp_execute_jobs(struct rk_mpp_batch_state *batch);
-bool rk_mpp_cmd_restart_unsafe(u32 cmd);
 int rk_mpp_process_request(struct rk_mpp_session *session,
-			   struct rk_mpp_request *req,
+			   const struct rk_mpp_request *req,
 			   struct rk_mpp_batch_state *batch);
 bool
 rk_mpp_is_batch_server_wait_ioctl(void __user *msg_base,
