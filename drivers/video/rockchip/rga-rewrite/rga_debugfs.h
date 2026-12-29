@@ -6,7 +6,6 @@
 
 #include "rga_uapi.h"
 
-struct rk_rga_hw;
 struct rk_rga_job;
 struct rk_rga_service;
 

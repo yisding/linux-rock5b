@@ -61,8 +61,6 @@ struct rk_rga_extent {
 	size_t length;
 };
 
-struct rk_rga_service;
-
 struct rk_rga_import {
 	refcount_t refs;
 	struct rk_rga_service *rga;
