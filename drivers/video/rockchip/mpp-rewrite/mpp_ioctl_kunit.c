@@ -30,7 +30,7 @@ static struct rk_mpp_batch_state *rk_mpp_kunit_alloc_batch(struct kunit *test)
 	return batch;
 }
 
-static void rk_mpp_check_cmd_v1_kunit(struct kunit *test)
+static void rk_mpp_find_command_kunit(struct kunit *test)
 {
 	static const struct {
 		u32 base;
@@ -981,7 +981,7 @@ static void rk_mpp_session_reinit_kunit(struct kunit *test)
 }
 
 static struct kunit_case rk_mpp_ioctl_test_cases[] = {
-	KUNIT_CASE(rk_mpp_check_cmd_v1_kunit),
+	KUNIT_CASE(rk_mpp_find_command_kunit),
 	KUNIT_CASE(rk_mpp_check_msg_flags_kunit),
 	KUNIT_CASE(rk_mpp_get_cmd_butt_kunit),
 	KUNIT_CASE(rk_mpp_msg_v1_to_request_kunit),

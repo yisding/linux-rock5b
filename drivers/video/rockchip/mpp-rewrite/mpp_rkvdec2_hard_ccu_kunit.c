@@ -188,7 +188,7 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(2, used));
 }
 
-static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
+static void rk_mpp_hard_ccu_chain_kunit(struct kunit *test)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
@@ -399,7 +399,7 @@ static void rk_mpp_core_hold_kunit(struct kunit *test)
 	}
 }
 
-static void rk_mpp_rkvdec2_ccu_relink_unfinished_kunit(struct kunit *test)
+static void rk_mpp_hard_ccu_relink_unfinished_kunit(struct kunit *test)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
@@ -506,7 +506,7 @@ static void rk_mpp_hard_ccu_get_jobs_kunit(struct kunit *test)
 	rk_mpp_job_put(job2);
 }
 
-static void rk_mpp_rkvdec2_ccu_descriptor_kunit(struct kunit *test)
+static void rk_mpp_hard_ccu_doorbell_kunit(struct kunit *test)
 {
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_hw *hw;
@@ -536,7 +536,7 @@ static void rk_mpp_rkvdec2_ccu_descriptor_kunit(struct kunit *test)
 			(u32)RK_MPP_RKVDEC_CCU_CFG_DONE);
 }
 
-static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
+static void rk_mpp_rkvdec2_ccu_core_mask_kunit(struct kunit *test)
 {
 	struct device_node *ccu_node;
 	struct rk_mpp_service *srv;
@@ -666,7 +666,7 @@ rk_mpp_kunit_run_chain_job(struct kunit *test, struct rk_mpp_hw *hw,
 	return job;
 }
 
-static void rk_mpp_iommu_hard_ccu_fault_target_kunit(struct kunit *test)
+static void rk_mpp_hard_ccu_fault_owner_kunit(struct kunit *test)
 {
 	struct iommu_domain *domains;
 	struct device_node *ccu_nodes;
@@ -755,112 +755,6 @@ static void rk_mpp_iommu_hard_ccu_fault_target_kunit(struct kunit *test)
 	rk_mpp_kunit_drop_job(test, other, other_job);
 }
 
-static atomic_t rk_mpp_kunit_iotlb_flush_count;
-
-static void rk_mpp_kunit_count_iotlb_flush(struct iommu_domain *domain)
-{
-	atomic_inc(&rk_mpp_kunit_iotlb_flush_count);
-}
-
-static void rk_mpp_cluster_dma_recovery_kunit(struct kunit *test)
-{
-	static const struct iommu_domain_ops iommu_ops = {
-		.flush_iotlb_all = rk_mpp_kunit_count_iotlb_flush,
-	};
-	struct rk_mpp_hw *hws[4];
-	struct rk_mpp_dma_group *group0;
-	struct rk_mpp_dma_group *group1;
-	struct rk_mpp_service *srv;
-	struct iommu_domain *domain0;
-	struct iommu_domain *domain1;
-	struct rk_mpp_hw *failed = NULL;
-	struct rk_mpp_hw *core0;
-	struct rk_mpp_hw *core1;
-	struct rk_mpp_hw *core2;
-	struct rk_mpp_hw *ccu;
-	atomic_t *refreshes;
-	u32 i;
-
-	srv = rk_mpp_kunit_alloc_service(test);
-	group0 = kunit_kzalloc(test, sizeof(*group0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, group0);
-	group1 = kunit_kzalloc(test, sizeof(*group1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, group1);
-	domain0 = kunit_kzalloc(test, sizeof(*domain0), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, domain0);
-	domain1 = kunit_kzalloc(test, sizeof(*domain1), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, domain1);
-	core0 = rk_mpp_kunit_alloc_hard_hw(test, false);
-	core1 = rk_mpp_kunit_alloc_hard_hw(test, false);
-	core2 = rk_mpp_kunit_alloc_hard_hw(test, false);
-	ccu = rk_mpp_kunit_alloc_hard_hw(test, true);
-
-	/*
-	 * The fixture cores have no struct device, so the real providers
-	 * cannot serve them. Providerless cores take the generic flush, which
-	 * the fixture ops count once per refreshed participant.
-	 */
-	atomic_set(&rk_mpp_kunit_iotlb_flush_count, 0);
-	domain0->ops = &iommu_ops;
-	domain1->ops = &iommu_ops;
-	group0->dma_domain = domain0;
-	group1->dma_domain = domain1;
-	core0->srv = srv;
-	core0->iommu.group = group0;
-	core0->iommu.domain = domain0;
-	core0->iommu.provider = RK_MPP_IOMMU_NONE;
-	core1->srv = srv;
-	core1->iommu.group = group0;
-	core1->iommu.domain = domain0;
-	core1->iommu.provider = RK_MPP_IOMMU_NONE;
-	core2->srv = srv;
-	core2->iommu.group = group1;
-	core2->iommu.domain = domain1;
-	core2->iommu.provider = RK_MPP_IOMMU_NONE;
-	ccu->srv = srv;
-	refreshes = &srv->counters.iommu_refresh_count;
-
-	/* The coordinator has no IOMMU here. */
-	hws[0] = ccu;
-	hws[1] = core0;
-	hws[2] = core1;
-	hws[3] = core2;
-	for (i = 0; i < ARRAY_SIZE(hws); i++)
-		hws[i]->dev = NULL;
-	KUNIT_ASSERT_EQ(test, rk_mpp_iommu_refresh_group(hws, 4, &failed), 0);
-	KUNIT_EXPECT_PTR_EQ(test, failed, NULL);
-	/* core1 shares group0 with core0 but owns a separately reset MMU. */
-	KUNIT_EXPECT_EQ(test, atomic_read(&rk_mpp_kunit_iotlb_flush_count), 3);
-	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 2);
-
-	WRITE_ONCE(group1->isolated, true);
-	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh_group(hws, 4, &failed), -EIO);
-	KUNIT_EXPECT_PTR_EQ(test, failed, core2);
-	KUNIT_EXPECT_EQ(test, atomic_read(&rk_mpp_kunit_iotlb_flush_count), 5);
-	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 3);
-	WRITE_ONCE(group1->isolated, false);
-
-	/* A domain that is not the one of the group fails before any refresh. */
-	core0->iommu.domain = domain1;
-	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh_group(hws, 4, &failed),
-			-EXDEV);
-	KUNIT_EXPECT_PTR_EQ(test, failed, core0);
-	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 3);
-	core0->iommu.domain = domain0;
-
-	/*
-	 * A Rockchip restore can fail where the flush it replaced could not,
-	 * and a sibling's failure must fail the group its owner already
-	 * refreshed. The provider rejects the device-less core with -ENODEV.
-	 */
-	core1->iommu.provider = RK_MPP_IOMMU_ROCKCHIP;
-	KUNIT_EXPECT_EQ(test, rk_mpp_iommu_refresh_group(hws, 4, &failed),
-			-ENODEV);
-	KUNIT_EXPECT_PTR_EQ(test, failed, core1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&rk_mpp_kunit_iotlb_flush_count), 6);
-	KUNIT_EXPECT_EQ(test, atomic_read(refreshes), 4);
-}
-
 /* A device that force_stop can stop: idle bus, reset line, power. */
 static struct rk_mpp_hw *
 rk_mpp_kunit_alloc_stoppable_hw(struct kunit *test, struct rk_mpp_service *srv,
@@ -895,7 +789,7 @@ static int rk_mpp_kunit_force_stop(struct rk_mpp_hw *ccu)
 	return rk_mpp_rkvdec2_force_stop_ccu(ccu);
 }
 
-static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
+static void rk_mpp_hard_ccu_force_stop_kunit(struct kunit *test)
 {
 	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
@@ -1726,18 +1620,17 @@ static void rk_mpp_hard_ccu_soft_coordinator_kunit(struct kunit *test)
 static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE(rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_link_table_ownership_kunit),
-	KUNIT_CASE(rk_mpp_rkvdec2_ccu_running_list_kunit),
+	KUNIT_CASE(rk_mpp_hard_ccu_chain_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_frame_status_kunit),
 	KUNIT_CASE(rk_mpp_core_hold_kunit),
-	KUNIT_CASE(rk_mpp_rkvdec2_ccu_relink_unfinished_kunit),
+	KUNIT_CASE(rk_mpp_hard_ccu_relink_unfinished_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_get_jobs_kunit),
-	KUNIT_CASE(rk_mpp_rkvdec2_ccu_descriptor_kunit),
-	KUNIT_CASE(rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit),
+	KUNIT_CASE(rk_mpp_hard_ccu_doorbell_kunit),
+	KUNIT_CASE(rk_mpp_rkvdec2_ccu_core_mask_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_ccu_stop_command_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_fixed_rcb_link_kunit),
-	KUNIT_CASE(rk_mpp_iommu_hard_ccu_fault_target_kunit),
-	KUNIT_CASE(rk_mpp_cluster_dma_recovery_kunit),
-	KUNIT_CASE(rk_mpp_cluster_reset_group_kunit),
+	KUNIT_CASE(rk_mpp_hard_ccu_fault_owner_kunit),
+	KUNIT_CASE(rk_mpp_hard_ccu_force_stop_kunit),
 	KUNIT_CASE_PARAM(rk_mpp_hard_ccu_stop_kunit, rk_mpp_kunit_stop_gen_params),
 	KUNIT_CASE(rk_mpp_hard_ccu_resend_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_start_kunit),

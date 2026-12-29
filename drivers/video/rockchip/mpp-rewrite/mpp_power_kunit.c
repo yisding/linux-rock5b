@@ -30,7 +30,7 @@ static bool rk_mpp_kunit_interrupt(struct rk_mpp_hw *hw, u32 status)
 	return rk_mpp_hw_irq(0, hw) == IRQ_WAKE_THREAD;
 }
 
-static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
+static void rk_mpp_hw_irq_window_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
 	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
@@ -93,7 +93,7 @@ static void rk_mpp_irq_register_lease_kunit(struct kunit *test)
 }
 
 static struct kunit_case rk_mpp_power_test_cases[] = {
-	KUNIT_CASE(rk_mpp_irq_register_lease_kunit),
+	KUNIT_CASE(rk_mpp_hw_irq_window_kunit),
 	{}
 };
 
