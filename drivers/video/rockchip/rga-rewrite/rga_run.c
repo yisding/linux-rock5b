@@ -341,7 +341,7 @@ irqreturn_t rk_rga_irq_handler(int irq, void *data)
 	irqreturn_t ret;
 	unsigned long flags;
 
-	/* Teardown may briefly balance a quarantined IRQ before freeing it. */
+	/* Remove unmasks the line of a dead core before it frees the interrupt. */
 	if (unlikely(READ_ONCE(hw->recovery_failed)))
 		return IRQ_HANDLED;
 
@@ -387,9 +387,6 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 		hw->engine->report_error(hw, &run->irq);
 	/* After a task that went well the engine is idle. */
 	stopped = !result || !rk_rga_hw_reset_for_recovery(hw);
-	/* Prevent a failed reset from retriggering on powered-off MMIO. */
-	if (!stopped)
-		rk_rga_hw_quarantine_irq(hw);
 	rk_rga_run_end(hw, job, stopped);
 	mutex_unlock(&hw->run_lock);
 
@@ -419,16 +416,15 @@ void rk_rga_hw_recover_work(struct work_struct *work)
 	struct rk_rga_irq irq = {};
 	struct rk_rga_job *job;
 	unsigned long flags;
-	bool irq_disabled;
 	bool stopped;
 	int result;
 
 	/* This waits for the interrupt thread, which takes run_lock. */
-	irq_disabled = rk_rga_hw_disable_irq(hw);
+	disable_irq(hw->irq);
 	mutex_lock(&hw->run_lock);
 	job = rk_rga_run_claim(hw, RK_RGA_CLAIM_RECOVER, NULL);
 	if (!job) {
-		rk_rga_hw_enable_irq(hw, irq_disabled);
+		enable_irq(hw->irq);
 		mutex_unlock(&hw->run_lock);
 		return;
 	}
@@ -453,7 +449,7 @@ void rk_rga_hw_recover_work(struct work_struct *work)
 
 	stopped = !rk_rga_hw_reset_for_recovery(hw);
 	rk_rga_run_end(hw, job, stopped);
-	rk_rga_hw_enable_irq(hw, irq_disabled);
+	enable_irq(hw->irq);
 	mutex_unlock(&hw->run_lock);
 
 	rk_rga_sched_run_done(hw, stopped ? job : NULL, result);

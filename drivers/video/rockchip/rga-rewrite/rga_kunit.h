@@ -100,6 +100,8 @@ struct rga_req rk_rga_ffmpeg_bitblt_task(u32 src_format,
 struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test);
 struct rk_rga_hw *rk_rga_kunit_fake_hw(struct kunit *test);
 void rk_rga_kunit_add_device(struct kunit *test, struct rk_rga_hw *hw);
+void rk_rga_kunit_add_line(struct kunit *test, struct rk_rga_hw *hw);
+bool rk_rga_kunit_line_masked(const struct rk_rga_hw *hw);
 struct rk_rga_job *rk_rga_kunit_bare_job(struct kunit *test);
 void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job);
 void rk_rga_kunit_uninstall(struct rk_rga_hw *hw);

@@ -216,8 +216,8 @@ static struct rk_rga_job *rk_rga_sched_take_next(struct rk_rga_hw *hw)
 	lockdep_assert_held(&hw->run_lock);
 	guard(spinlock_irqsave)(&hw->job_lock);
 
-	if (hw->removing || hw->suspended || hw->recovery_failed ||
-	    hw->active || list_empty(&hw->job_queue))
+	if (rk_rga_hw_gate_locked(hw) || hw->active ||
+	    list_empty(&hw->job_queue))
 		return NULL;
 
 	job = list_first_entry(&hw->job_queue, struct rk_rga_job, node);
@@ -278,15 +278,17 @@ static void rk_rga_sched_start_failed(struct rk_rga_hw *hw,
 static void rk_rga_sched_fail_queue_if_dead(struct rk_rga_hw *hw)
 {
 	unsigned long flags;
-	bool dead, failed;
+	bool dead;
+	int gate;
 
 	spin_lock_irqsave(&hw->job_lock, flags);
-	dead = !hw->removing && hw->recovery_failed;
-	failed = !hw->removing && hw->resume_failed;
+	gate = rk_rga_hw_gate_locked(hw);
+	dead = hw->recovery_failed;
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
-	if (dead || failed)
-		rk_rga_hw_abort_queued_jobs(hw, -EIO);
+	if (gate != -EIO)
+		return;
+	rk_rga_hw_abort_queued_jobs(hw, -EIO);
 	if (dead)
 		rk_rga_jobs_abort_stranded(hw->rga, -EIO);
 }
@@ -418,8 +420,8 @@ VISIBLE_IF_KUNIT int rk_rga_sched_queue_on_hw(struct rk_rga_job *job,
 	 * resume, not fail: rk_rga_sched_dispatch() leaves it queued.
 	 */
 	spin_lock_irqsave(&hw->job_lock, flags);
-	if (hw->removing || hw->resume_failed || hw->recovery_failed) {
-		ret = hw->removing ? -ENODEV : -EIO;
+	ret = rk_rga_hw_gate_locked(hw);
+	if (ret && ret != -EAGAIN) {
 		spin_unlock_irqrestore(&hw->job_lock, flags);
 		rk_rga_job_complete_queued(job, ret);
 		return ret;
@@ -488,17 +490,16 @@ void rk_rga_hw_fail_resume(struct rk_rga_hw *hw)
 int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result)
 {
 	struct rk_rga_job *active;
-	bool irq_disabled;
 	int reset_ret = 0;
 
-	irq_disabled = rk_rga_hw_disable_irq(hw);
+	disable_irq(hw->irq);
 	mutex_lock(&hw->run_lock);
 	active = rk_rga_run_claim(hw, RK_RGA_CLAIM_ABORT, NULL);
 	if (active) {
 		reset_ret = rk_rga_hw_reset_for_recovery(hw);
 		rk_rga_run_end(hw, active, !reset_ret);
 	}
-	rk_rga_hw_enable_irq(hw, irq_disabled);
+	enable_irq(hw->irq);
 	mutex_unlock(&hw->run_lock);
 
 	rk_rga_sched_run_done(hw, reset_ret ? NULL : active, result);
@@ -515,11 +516,10 @@ VISIBLE_IF_KUNIT int rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 	struct rk_rga_job *job, *tmp;
 	struct rk_rga_job *active;
 	unsigned long flags;
-	bool irq_disabled;
 	int reset_ret = 0;
 	LIST_HEAD(aborted);
 
-	irq_disabled = rk_rga_hw_disable_irq(hw);
+	disable_irq(hw->irq);
 	mutex_lock(&hw->run_lock);
 	active = rk_rga_run_claim(hw, RK_RGA_CLAIM_ABORT, session);
 	spin_lock_irqsave(&hw->job_lock, flags);
@@ -536,7 +536,7 @@ VISIBLE_IF_KUNIT int rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 		reset_ret = rk_rga_hw_reset_for_recovery(hw);
 		rk_rga_run_end(hw, active, !reset_ret);
 	}
-	rk_rga_hw_enable_irq(hw, irq_disabled);
+	enable_irq(hw->irq);
 	mutex_unlock(&hw->run_lock);
 
 	rk_rga_sched_run_done(hw, reset_ret ? NULL : active, result);

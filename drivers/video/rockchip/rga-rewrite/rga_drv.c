@@ -59,6 +59,7 @@ static int rk_rga_iommu_fault_handler(struct iommu_domain *domain,
 	return 0;
 }
 
+/* After the IOMMU has taken the hook once, at probe, this cannot fail. */
 static int rk_rga_hw_hook_faults(struct rk_rga_hw *hw)
 {
 	int ret;
@@ -307,8 +308,13 @@ static void rk_rga_hw_remove(struct platform_device *pdev)
 	rk_rga_hw_unhook_faults(hw);
 	cancel_delayed_work_sync(&hw->recover_work);
 	wait_event(hw->idle, rk_rga_hw_unreferenced(hw));
-	/* The fail-fast handler makes balancing safe before devres frees the IRQ. */
+	/*
+	 * The line may be shared with the IOMMU, so leave it as it was found.
+	 * The handler ignores what a dead core still raises.
+	 */
 	rk_rga_hw_restore_irq_depth(hw);
+	if (hw->recovery_failed)
+		enable_irq(hw->irq);
 	devm_free_irq(&pdev->dev, hw->irq, hw);
 	hw->irq_registered = false;
 	pm_runtime_disable(&pdev->dev);
@@ -328,6 +334,12 @@ static bool rk_rga_hw_suspend_busy(struct rk_rga_hw *hw)
 	return busy;
 }
 
+static void rk_rga_hw_set_suspended(struct rk_rga_hw *hw, bool suspended)
+{
+	guard(spinlock_irqsave)(&hw->job_lock);
+	hw->suspended = suspended;
+}
+
 static int rk_rga_hw_suspend(struct device *dev)
 {
 	struct rk_rga_hw *hw = dev_get_drvdata(dev);
@@ -341,7 +353,7 @@ static int rk_rga_hw_suspend(struct device *dev)
 	 * becomes runnable from here on parks on the queue: it either turns
 	 * a busy check below into -EBUSY or waits for resume.
 	 */
-	WRITE_ONCE(hw->suspended, true);
+	rk_rga_hw_set_suspended(hw, true);
 	if (rk_rga_hw_suspend_busy(hw)) {
 		ret = -EBUSY;
 		goto restore_admission;
@@ -365,23 +377,18 @@ static int rk_rga_hw_suspend(struct device *dev)
 	hw->suspend_irq_disabled = rk_rga_hw_disable_irq(hw);
 	ret = pm_runtime_force_suspend(dev);
 	if (ret) {
-		int register_ret;
-
 		rk_rga_hw_enable_irq(hw, hw->suspend_irq_disabled);
 		hw->suspend_irq_disabled = false;
-		register_ret = rk_rga_hw_hook_faults(hw);
-		if (!register_ret)
-			hw->suspend_fault_handler_unregistered = false;
-		else
-			rk_rga_hw_mark_recovery_failed(hw, register_ret);
+		rk_rga_hw_hook_faults(hw);
+		hw->suspend_fault_handler_unregistered = false;
 		goto restore_admission;
 	}
 
 	return 0;
 
 restore_admission:
-	WRITE_ONCE(hw->suspended, false);
-	/* Starts parked work; a core quarantined above fails it instead. */
+	rk_rga_hw_set_suspended(hw, false);
+	/* Starts what parked meanwhile. */
 	rk_rga_sched_dispatch(hw);
 	return ret;
 }
@@ -401,20 +408,15 @@ static int rk_rga_hw_resume(struct device *dev)
 		return ret;
 	}
 	if (hw->suspend_fault_handler_unregistered) {
-		ret = rk_rga_hw_hook_faults(hw);
-		if (ret) {
-			rk_rga_hw_mark_recovery_failed(hw, ret);
-			rk_rga_hw_fail_resume(hw);
-			return ret;
-		}
+		rk_rga_hw_hook_faults(hw);
 		hw->suspend_fault_handler_unregistered = false;
 	}
 	rk_rga_hw_enable_irq(hw, hw->suspend_irq_disabled);
 	hw->suspend_irq_disabled = false;
 	spin_lock_irqsave(&hw->job_lock, flags);
 	hw->resume_failed = false;
+	hw->suspended = false;
 	spin_unlock_irqrestore(&hw->job_lock, flags);
-	WRITE_ONCE(hw->suspended, false);
 	/* Starts the work that parked while the core slept. */
 	rk_rga_sched_dispatch(hw);
 

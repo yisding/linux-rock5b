@@ -6,8 +6,9 @@
  * registers only while that is not zero, so it goes up after the clocks are on
  * and down before they go off.
  *
- * A core whose reset fails may still be writing to memory.  It is marked with
- * recovery_failed and never used again.
+ * A core whose reset fails may still be writing to memory, and one whose MMU
+ * does not come back after a reset would write anywhere.  Such a core is dead:
+ * rk_rga_hw_mark_dead() sees to it that it is never used again.
  */
 
 #include "rga_drv.h"
@@ -109,9 +110,10 @@ int rk_rga_hw_reset_controls(struct rk_rga_hw *hw)
 	return reset_control_deassert(hw->resets);
 }
 
+/* For as long as a core sleeps or is shut down. */
 bool rk_rga_hw_disable_irq(struct rk_rga_hw *hw)
 {
-	if (!hw->irq_registered || READ_ONCE(hw->recovery_failed))
+	if (!hw->irq_registered)
 		return false;
 
 	atomic_inc(&hw->irq_disable_depth);
@@ -119,18 +121,9 @@ bool rk_rga_hw_disable_irq(struct rk_rga_hw *hw)
 	return true;
 }
 
-void rk_rga_hw_quarantine_irq(struct rk_rga_hw *hw)
-{
-	if (!hw->irq_registered)
-		return;
-
-	atomic_inc(&hw->irq_disable_depth);
-	disable_irq_nosync(hw->irq);
-}
-
 void rk_rga_hw_enable_irq(struct rk_rga_hw *hw, bool disabled)
 {
-	if (!disabled || READ_ONCE(hw->recovery_failed))
+	if (!disabled)
 		return;
 
 	atomic_dec(&hw->irq_disable_depth);
@@ -145,15 +138,31 @@ void rk_rga_hw_restore_irq_depth(struct rk_rga_hw *hw)
 	}
 }
 
-bool rk_rga_hw_accepting_jobs(const struct rk_rga_hw *hw)
+/*
+ * May a job start on @hw?  0: yes.  -EAGAIN: it is asleep, and jobs wait for it.
+ * Any other error: never, and that is what a job gets.
+ */
+int rk_rga_hw_gate_locked(const struct rk_rga_hw *hw)
 {
-	/*
-	 * A core suspended for system sleep is paused, not lost: it still
-	 * takes work, which rk_rga_sched_dispatch() holds queued until resume.
-	 */
-	return !READ_ONCE(hw->removing) &&
-	       !READ_ONCE(hw->resume_failed) &&
-	       !READ_ONCE(hw->recovery_failed);
+	lockdep_assert_held(&hw->job_lock);
+
+	if (hw->removing)
+		return -ENODEV;
+	if (hw->recovery_failed || hw->resume_failed)
+		return -EIO;
+
+	return hw->suspended ? -EAGAIN : 0;
+}
+
+/* May a job be queued?  A core that sleeps is paused, not lost. */
+bool rk_rga_hw_accepting_jobs(struct rk_rga_hw *hw)
+{
+	int gate;
+
+	guard(spinlock_irqsave)(&hw->job_lock);
+	gate = rk_rga_hw_gate_locked(hw);
+
+	return !gate || gate == -EAGAIN;
 }
 
 /*
@@ -184,20 +193,23 @@ VISIBLE_IF_KUNIT int rk_rga_hw_refresh_iommu(struct rk_rga_hw *hw)
 	return 0;
 }
 
-void rk_rga_hw_mark_recovery_failed(struct rk_rga_hw *hw, int error)
+/*
+ * Take @hw out of service for good.  Nobody is left to answer its interrupt, so
+ * the line stays masked, by a disable of its own that only remove takes back.
+ * It does not wait for the interrupt thread, which may be what calls this.
+ */
+static void rk_rga_hw_mark_dead(struct rk_rga_hw *hw, int error)
 {
 	unsigned long flags;
-	bool newly_failed = false;
+
+	lockdep_assert_held(&hw->run_lock);
+	if (hw->recovery_failed)
+		return;
 
 	spin_lock_irqsave(&hw->job_lock, flags);
-	if (!hw->recovery_failed) {
-		hw->recovery_failed = true;
-		newly_failed = true;
-	}
+	WRITE_ONCE(hw->recovery_failed, true);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
-
-	if (!newly_failed)
-		return;
+	disable_irq_nosync(hw->irq);
 
 	atomic_inc(&hw->rga->stats.recovery_failure_count);
 	dev_err(hw->dev,
@@ -221,14 +233,13 @@ VISIBLE_IF_KUNIT void rk_rga_hw_restore_iommu_after_reset(struct rk_rga_hw *hw)
 
 	dev_err(hw->dev, "%s IOMMU restore after recovery reset failed: %d\n",
 		hw->engine->name, ret);
-	rk_rga_hw_mark_recovery_failed(hw, ret);
+	rk_rga_hw_mark_dead(hw, ret);
 }
 
 /*
  * A nonzero return means the reset did not prove that the core's DMA stopped.
- * Zero means it did.  The core can still have been quarantined, when its MMU
- * could not be restored; dispatch and admission honour that through
- * recovery_failed, so callers treat the job itself as stopped either way.
+ * Zero means it did, although the core can be dead then, too, when its MMU could
+ * not be restored.  The gate keeps other jobs off it; the caller need not care.
  */
 int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw)
 {
@@ -259,7 +270,7 @@ int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw)
 	return 0;
 
 failed:
-	rk_rga_hw_mark_recovery_failed(hw, ret);
+	rk_rga_hw_mark_dead(hw, ret);
 
 	return ret;
 }

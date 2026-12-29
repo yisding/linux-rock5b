@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
 #include <kunit/platform_device.h>
+#include <linux/irq.h>
 
 /*
  * The engines that can run one task of a synthetic job, each as the mask of
@@ -478,6 +479,37 @@ void rk_rga_kunit_add_device(struct kunit *test, struct rk_rga_hw *hw)
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 							rk_rga_kunit_disable_pm,
 							hw->dev), 0);
+}
+
+static void rk_rga_kunit_free_line(void *data)
+{
+	struct rk_rga_hw *hw = data;
+
+	free_irq(hw->irq, hw);
+	irq_free_desc(hw->irq);
+}
+
+/* Give a core an interrupt line that nothing raises, to see if it is masked. */
+void rk_rga_kunit_add_line(struct kunit *test, struct rk_rga_hw *hw)
+{
+	int irq = irq_alloc_desc(NUMA_NO_NODE);
+
+	KUNIT_ASSERT_GT(test, irq, 0);
+	irq_set_chip_and_handler(irq, &dummy_irq_chip, handle_simple_irq);
+	hw->irq = irq;
+	if (request_threaded_irq(irq, rk_rga_irq_handler, rk_rga_irq_thread, 0,
+				 "rga-kunit", hw)) {
+		irq_free_desc(irq);
+		KUNIT_FAIL_AND_ABORT(test, "no interrupt line");
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							rk_rga_kunit_free_line,
+							hw), 0);
+}
+
+bool rk_rga_kunit_line_masked(const struct rk_rga_hw *hw)
+{
+	return irqd_irq_disabled(irq_get_irq_data(hw->irq));
 }
 
 /* A new job without tasks. */

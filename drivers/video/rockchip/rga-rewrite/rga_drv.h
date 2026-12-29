@@ -233,7 +233,7 @@ struct rk_rga_hw {
 	/* job_lock-held count of clock-live power holders; gates IRQ MMIO */
 	unsigned int regs_live_count;
 	bool irq_registered;
-	bool recovery_failed;
+	bool recovery_failed;		/* dead, see rk_rga_hw_mark_dead() */
 	bool removing;
 	bool suspended;
 	bool resume_failed;
@@ -447,11 +447,10 @@ int rk_rga_hw_power_on(struct rk_rga_hw *hw);
 void rk_rga_hw_power_off(struct rk_rga_hw *hw);
 int rk_rga_hw_reset_controls(struct rk_rga_hw *hw);
 bool rk_rga_hw_disable_irq(struct rk_rga_hw *hw);
-void rk_rga_hw_quarantine_irq(struct rk_rga_hw *hw);
 void rk_rga_hw_enable_irq(struct rk_rga_hw *hw, bool disabled);
 void rk_rga_hw_restore_irq_depth(struct rk_rga_hw *hw);
-bool rk_rga_hw_accepting_jobs(const struct rk_rga_hw *hw);
-void rk_rga_hw_mark_recovery_failed(struct rk_rga_hw *hw, int error);
+int rk_rga_hw_gate_locked(const struct rk_rga_hw *hw);
+bool rk_rga_hw_accepting_jobs(struct rk_rga_hw *hw);
 int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw);
 
 #if IS_ENABLED(CONFIG_KUNIT)

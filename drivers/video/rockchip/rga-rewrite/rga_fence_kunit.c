@@ -150,24 +150,20 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 static void
 rk_rga_incompatible_hw_pending_acquire_kunit(struct kunit *test)
 {
-	struct rk_rga_hw rga3 = {
-		.engine = &rk_rga3_engine,
-		.core_mask = BIT(0),
-	};
+	struct rk_rga_hw *rga3 = rk_rga_kunit_alloc_hw(test);
 	struct rk_rga_session *session;
 	struct rk_rga_import *import;
 	struct dma_fence *acquire_fence;
 	struct dma_fence *release_fence;
 	struct rk_rga_job *job;
 
-	INIT_LIST_HEAD(&rga3.node);
-
 	session = kzalloc_obj(*session, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, session);
 	KUNIT_ASSERT_NOT_NULL(test,
 			      rk_rga_kunit_session_init(test, session));
-	rga3.rga = session->rga;
-	list_add_tail(&rga3.node, &session->rga->hw_list);
+	rga3->rga = session->rga;
+	rga3->core_mask = BIT(0);
+	list_add_tail(&rga3->node, &session->rga->hw_list);
 	rk_rga_session_link(session);
 
 	job = kzalloc_obj(*job, GFP_KERNEL);
@@ -224,7 +220,7 @@ rk_rga_incompatible_hw_pending_acquire_kunit(struct kunit *test)
 	rk_rga_fence_signal(acquire_fence, 0);
 	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -ENODEV);
 
-	list_del_init(&rga3.node);
+	list_del_init(&rga3->node);
 	rk_rga_session_unlink(session);
 	rk_rga_job_put(job);
 	kunit_release_action(test, rk_rga_kunit_fence_put, acquire_fence);
