@@ -123,7 +123,7 @@ static void rk_rga_release_queued_job_kunit(struct kunit *test)
 
 	refcount_set(&hw->refs, 2);
 
-	job->run->hw = hw;
+	job->run.hw = hw;
 	rk_rga_job_get(job);
 	list_add_tail(&job->node, &hw->job_queue);
 	hw->queued_jobs = 1;

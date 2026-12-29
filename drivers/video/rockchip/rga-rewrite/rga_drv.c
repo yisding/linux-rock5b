@@ -146,7 +146,6 @@ VISIBLE_IF_KUNIT void rk_rga_hw_state_init(struct rk_rga_hw *hw)
 	mutex_init(&hw->run_lock);
 	INIT_DELAYED_WORK(&hw->timeout_work, rk_rga_hw_timeout_work);
 	INIT_WORK(&hw->iommu_fault_work, rk_rga_hw_iommu_fault_work);
-	INIT_LIST_HEAD(&hw->iommu_fault_events);
 	INIT_LIST_HEAD(&hw->job_queue);
 	INIT_LIST_HEAD(&hw->node);
 }
@@ -324,8 +323,7 @@ static bool rk_rga_hw_suspend_busy(struct rk_rga_hw *hw)
 
 	mutex_lock(&hw->run_lock);
 	spin_lock_irqsave(&hw->job_lock, flags);
-	busy = rk_rga_hw_active_job_locked(hw) || hw->queued_jobs ||
-	       hw->regs_live_count;
+	busy = hw->active || hw->queued_jobs || hw->regs_live_count;
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 	mutex_unlock(&hw->run_lock);
 
@@ -351,7 +349,7 @@ static int rk_rga_hw_suspend(struct device *dev)
 		goto restore_admission;
 	}
 
-	rk_rga_hw_cancel_timeout_sync(hw);
+	cancel_delayed_work_sync(&hw->timeout_work);
 	flush_work(&hw->iommu_fault_work);
 	if (hw->has_iommu) {
 		ret = rockchip_iommu_sync_fault_handler(hw->dev);

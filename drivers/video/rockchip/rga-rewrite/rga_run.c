@@ -3,11 +3,14 @@
  * One task on one core, from start to end.
  *
  * hw->run_lock serializes the start, the end and everything a run has mapped.
- * hw->job_lock protects the slot (active_ref) and what the hard interrupt
- * records.  Interrupt thread, deadline, IOMMU fault, session close and unbind
- * can all want to end the same run: whoever takes it out of the slot under
- * job_lock does, by rk_rga_run_end().  A reference names a run and its
- * generation, so one that comes late cannot mistake the next run for its own.
+ * hw->active is the slot: the job whose current task has the core.  To write it
+ * takes hw->run_lock and hw->job_lock, to read it either.  hw->job_lock also
+ * protects what the hard interrupt and the fault hook record in the run.
+ *
+ * Interrupt thread, deadline, IOMMU fault, session close and unbind can all
+ * want to end the same run: whoever takes its job out of the slot, by
+ * rk_rga_run_claim(), does, by rk_rga_run_end().  Everybody else sees a run
+ * only through the slot and under hw->job_lock, so it is never counted.
  *
  * Registers are behind hw->engine; no register name appears here.
  */
@@ -17,229 +20,48 @@
 
 #define RK_RGA_JOB_TIMEOUT_MS		1000
 
-struct rk_rga_fault_event {
-	struct list_head node;
-	struct rk_rga_run_ref ref;
-};
-
-static void rk_rga_run_init(struct rk_rga_run *run, struct rk_rga_job *job)
-{
-	INIT_LIST_HEAD(&run->job_link);
-	refcount_set(&run->refs, 1);
-	run->job = job;
-	run->hw = NULL;
-	run->generation = 0;
-	run->state = RK_RGA_RUN_UNINSTALLED;
-}
-
-void rk_rga_job_init_first_run(struct rk_rga_job *job)
-{
-	INIT_LIST_HEAD(&job->runs);
-	rk_rga_run_init(&job->first_run, job);
-	list_add_tail(&job->first_run.job_link, &job->runs);
-	WRITE_ONCE(job->run, &job->first_run);
-}
-
-struct rk_rga_run *rk_rga_run_alloc(struct rk_rga_job *job)
-{
-	struct rk_rga_run *run;
-
-	run = kzalloc(sizeof(*run), GFP_KERNEL);
-	if (!run)
-		return NULL;
-	rk_rga_run_init(run, job);
-	list_add_tail(&run->job_link, &job->runs);
-
-	return run;
-}
-
-VISIBLE_IF_KUNIT bool rk_rga_run_ref_empty(const struct rk_rga_run_ref *ref)
-{
-	return ref && !ref->run && !ref->generation;
-}
-
-static bool rk_rga_run_ref_valid(const struct rk_rga_run_ref *ref)
-{
-	return ref && ref->run && ref->generation && ref->run->job;
-}
-
-VISIBLE_IF_KUNIT bool rk_rga_run_ref_get(struct rk_rga_run_ref *ref,
-					 struct rk_rga_run *run)
+/*
+ * Take the active job off @hw if the event really concerns it.  An event that
+ * comes late finds the next job: no interrupt recorded, no fault, a deadline
+ * ahead.
+ */
+struct rk_rga_job *rk_rga_run_claim(struct rk_rga_hw *hw,
+				    enum rk_rga_claim why,
+				    const struct rk_rga_session *session)
 {
 	struct rk_rga_job *job;
-
-	if (!rk_rga_run_ref_empty(ref) || !run || !run->generation)
-		return false;
-	job = run->job;
-	if (!job || !refcount_inc_not_zero(&run->refs))
-		return false;
-	rk_rga_job_get(job);
-	ref->run = run;
-	ref->generation = run->generation;
-
-	return true;
-}
-
-VISIBLE_IF_KUNIT bool rk_rga_run_ref_clone(struct rk_rga_run_ref *dst,
-					   const struct rk_rga_run_ref *src)
-{
-	if (!rk_rga_run_ref_empty(dst) || !rk_rga_run_ref_valid(src) ||
-	    src->generation != src->run->generation ||
-	    !refcount_inc_not_zero(&src->run->refs))
-		return false;
-	rk_rga_job_get(src->run->job);
-	*dst = *src;
-
-	return true;
-}
-
-static bool rk_rga_run_ref_move(struct rk_rga_run_ref *dst,
-				struct rk_rga_run_ref *src)
-{
-	if (!rk_rga_run_ref_empty(dst) || !rk_rga_run_ref_valid(src))
-		return false;
-	*dst = *src;
-	memset(src, 0, sizeof(*src));
-
-	return true;
-}
-
-VISIBLE_IF_KUNIT bool rk_rga_run_ref_put(struct rk_rga_run_ref *ref)
-{
 	struct rk_rga_run *run;
-	struct rk_rga_job *job;
 
-	if (!rk_rga_run_ref_valid(ref))
-		return false;
-	run = ref->run;
-	job = run->job;
-	WARN_ON_ONCE(ref->generation != run->generation);
-	if (WARN_ON_ONCE(!refcount_dec_not_one(&run->refs)))
-		return false;
-	memset(ref, 0, sizeof(*ref));
-	rk_rga_job_put(job);
-
-	return true;
-}
-
-VISIBLE_IF_KUNIT bool rk_rga_run_retire(struct rk_rga_run *run)
-{
-	if (!run || run->state != RK_RGA_RUN_CLAIMED)
-		return false;
-	run->state = RK_RGA_RUN_RETIRED;
-
-	return true;
-}
-
-static struct rk_rga_run *
-rk_rga_hw_active_run_locked(const struct rk_rga_hw *hw)
-{
-	lockdep_assert_held(&hw->job_lock);
-
-	return hw->active_ref.run;
-}
-
-struct rk_rga_job *
-rk_rga_hw_active_job_locked(const struct rk_rga_hw *hw)
-{
-	struct rk_rga_run *run = rk_rga_hw_active_run_locked(hw);
-
-	return run ? run->job : NULL;
-}
-
-static u64 rk_rga_hw_active_generation_locked(const struct rk_rga_hw *hw)
-{
-	lockdep_assert_held(&hw->job_lock);
-
-	return hw->active_ref.generation;
-}
-
-bool rk_rga_hw_install_active_locked(struct rk_rga_hw *hw,
-				     struct rk_rga_run *run)
-{
 	lockdep_assert_held(&hw->run_lock);
-	lockdep_assert_held(&hw->job_lock);
+	guard(spinlock_irqsave)(&hw->job_lock);
 
-	if (WARN_ON_ONCE(!rk_rga_run_ref_empty(&hw->active_ref)) ||
-	    WARN_ON_ONCE(!run || run->state != RK_RGA_RUN_UNINSTALLED ||
-			 run != READ_ONCE(run->job->run)))
-		return false;
-	hw->activation_generation_seq++;
-	if (!hw->activation_generation_seq)
-		hw->activation_generation_seq++;
-	run->generation = hw->activation_generation_seq;
-	run->state = RK_RGA_RUN_SLOTTED;
-	if (WARN_ON_ONCE(!rk_rga_run_ref_get(&hw->active_ref, run))) {
-		run->generation = 0;
-		run->state = RK_RGA_RUN_UNINSTALLED;
-		return false;
+	job = hw->active;
+	if (!job)
+		return NULL;
+	run = &job->run;
+	switch (why) {
+	case RK_RGA_CLAIM_IRQ:
+		if (!run->irq_seen)
+			return NULL;
+		break;
+	case RK_RGA_CLAIM_RECOVER:
+		if (!run->fault_seen &&
+		    (run->irq_seen || time_before(jiffies, run->deadline)))
+			return NULL;
+		break;
+	case RK_RGA_CLAIM_ABORT:
+		if (session && job->session != session)
+			return NULL;
+		break;
 	}
+	hw->active = NULL;
 
-	return true;
+	return job;
 }
 
-struct rk_rga_run *rk_rga_hw_take_active_locked(struct rk_rga_hw *hw,
-						struct rk_rga_run_ref *claim)
+static void rk_rga_run_note_hw_time(struct rk_rga_hw *hw, struct rk_rga_job *job)
 {
-	struct rk_rga_run *run;
-
-	lockdep_assert_held(&hw->job_lock);
-
-	if (!claim || !rk_rga_run_ref_empty(claim) ||
-	    !rk_rga_run_ref_valid(&hw->active_ref))
-		return NULL;
-	run = hw->active_ref.run;
-	if (WARN_ON_ONCE(run->state != RK_RGA_RUN_SLOTTED &&
-			 run->state != RK_RGA_RUN_QUARANTINED) ||
-	    WARN_ON_ONCE(!rk_rga_run_ref_move(claim, &hw->active_ref)))
-		return NULL;
-	run->state = RK_RGA_RUN_CLAIMED;
-
-	return run;
-}
-
-struct rk_rga_run *rk_rga_hw_take_active_if_locked(struct rk_rga_hw *hw,
-						   struct rk_rga_run *match,
-						   struct rk_rga_run_ref *claim)
-{
-	lockdep_assert_held(&hw->job_lock);
-
-	if (hw->active_ref.run != match)
-		return NULL;
-
-	return rk_rga_hw_take_active_locked(hw, claim);
-}
-
-static bool rk_rga_hw_take_irq_ref(struct rk_rga_hw *hw,
-				   struct rk_rga_run_ref *ref)
-{
-	unsigned long flags;
-	bool taken;
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	taken = rk_rga_run_ref_valid(&hw->irq_ref) &&
-		rk_rga_run_ref_move(ref, &hw->irq_ref);
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-
-	return taken;
-}
-
-static void rk_rga_hw_drop_matching_irq_ref(struct rk_rga_hw *hw,
-					    const struct rk_rga_run *run)
-{
-	struct rk_rga_run_ref ref = {};
-	unsigned long flags;
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	if (hw->irq_ref.run == run && hw->irq_ref.generation == run->generation)
-		WARN_ON_ONCE(!rk_rga_run_ref_move(&ref, &hw->irq_ref));
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	if (rk_rga_run_ref_valid(&ref))
-		WARN_ON_ONCE(!rk_rga_run_ref_put(&ref));
-}
-
-static void rk_rga_run_note_hw_time(struct rk_rga_hw *hw, struct rk_rga_run *run)
-{
+	struct rk_rga_run *run = &job->run;
 	struct rk_rga_stats *stats = &hw->rga->stats;
 	u64 elapsed;
 
@@ -248,7 +70,7 @@ static void rk_rga_run_note_hw_time(struct rk_rga_hw *hw, struct rk_rga_run *run
 
 	elapsed = ktime_get_ns() - run->start_ns;
 	run->start_ns = 0;
-	run->job->total_hw_elapsed_ns += elapsed;
+	job->total_hw_elapsed_ns += elapsed;
 	atomic64_add(elapsed, &stats->hw_total_core_ns[hw->index]);
 	rk_rga_atomic64_max(&stats->hw_max_core_ns[hw->index], elapsed);
 }
@@ -280,37 +102,31 @@ static void rk_rga_run_free_cmd(struct rk_rga_hw *hw, struct rk_rga_run *run)
 }
 
 /*
- * Every run ends here, whoever took it out of the slot, and drops @claim.
- * @stopped: the engine can no longer write to memory.  If it is not, nothing
- * that the engine could still reach may go: the run returns to the slot with
- * all that it has, and a later claim tries again.
+ * Every run ends here, after its @job was claimed.  @stopped: the engine can no
+ * longer write to memory.  If it is not, nothing that the engine could still
+ * reach may go: the job returns to the slot with all that it has, and a later
+ * claim tries again.
  */
-void rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_run_ref *claim,
-		    bool stopped)
+void rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_job *job, bool stopped)
 {
-	struct rk_rga_run *run = claim->run;
-	unsigned long flags;
+	struct rk_rga_run *run = &job->run;
 
 	lockdep_assert_held(&hw->run_lock);
-	rk_rga_hw_drop_matching_irq_ref(hw, run);
-
 	if (!stopped) {
-		spin_lock_irqsave(&hw->job_lock, flags);
-		run->state = RK_RGA_RUN_QUARANTINED;
-		WARN_ON_ONCE(!rk_rga_run_ref_move(&hw->active_ref, claim));
-		spin_unlock_irqrestore(&hw->job_lock, flags);
+		guard(spinlock_irqsave)(&hw->job_lock);
+		/* What was seen has been dealt with, as far as it could be. */
+		run->irq_seen = false;
+		hw->active = job;
 		return;
 	}
 
-	rk_rga_run_note_hw_time(hw, run);
-	if (run->powered) {
-		rk_rga_run_unmap(hw, run);
-		rk_rga_run_free_cmd(hw, run);
-		rk_rga_hw_power_off(hw);
-		run->powered = false;
-	}
-	WARN_ON_ONCE(!rk_rga_run_retire(run));
-	WARN_ON_ONCE(!rk_rga_run_ref_put(claim));
+	rk_rga_run_note_hw_time(hw, job);
+	if (!run->powered)
+		return;
+	rk_rga_run_unmap(hw, run);
+	rk_rga_run_free_cmd(hw, run);
+	rk_rga_hw_power_off(hw);
+	run->powered = false;
 }
 
 /* Memory for the command words, zeroed.  The end of the run frees it. */
@@ -332,8 +148,7 @@ static int rk_rga_run_alloc_cmd(struct rk_rga_hw *hw, struct rk_rga_run *run)
 /*
  * The slot is filled well before the task starts, so an interrupt the core had
  * latched earlier can already be recorded against it.  Drop that record with
- * the latch: only an interrupt the task itself raises may retire it.  The IRQ
- * thread checks irq_seen for the same reason.
+ * the latch: only an interrupt the task itself raises may end it.
  */
 VISIBLE_IF_KUNIT void rk_rga_run_forget_irq(struct rk_rga_hw *hw,
 					    struct rk_rga_run *run)
@@ -347,82 +162,15 @@ VISIBLE_IF_KUNIT void rk_rga_run_forget_irq(struct rk_rga_hw *hw,
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 }
 
-static bool
-rk_rga_hw_take_timeout_ref(struct rk_rga_hw *hw, struct rk_rga_run_ref *ref)
+/* Watch @run, which is in the slot. */
+static void rk_rga_run_arm_deadline(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
-	unsigned long flags;
-	bool taken;
+	unsigned long timeout = msecs_to_jiffies(RK_RGA_JOB_TIMEOUT_MS);
 
-	/*
-	 * Cancelling does not wait for a worker that is already running, so an
-	 * expiry meant for the last task can get here after the next one armed
-	 * the timer.  The timer is armed under job_lock with its reference:
-	 * while it is pending, the reference belongs to that later expiry.
-	 */
-	spin_lock_irqsave(&hw->job_lock, flags);
-	taken = !delayed_work_pending(&hw->timeout_work) &&
-		rk_rga_run_ref_valid(&hw->timeout_ref) &&
-		rk_rga_run_ref_move(ref, &hw->timeout_ref);
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-
-	return taken;
-}
-
-void rk_rga_hw_cancel_timeout(struct rk_rga_hw *hw)
-{
-	struct rk_rga_run_ref ref = {};
-
-	cancel_delayed_work(&hw->timeout_work);
-	if (rk_rga_hw_take_timeout_ref(hw, &ref))
-		WARN_ON_ONCE(!rk_rga_run_ref_put(&ref));
-}
-
-void rk_rga_hw_cancel_timeout_sync(struct rk_rga_hw *hw)
-{
-	struct rk_rga_run_ref ref = {};
-
-	cancel_delayed_work_sync(&hw->timeout_work);
-	if (rk_rga_hw_take_timeout_ref(hw, &ref))
-		WARN_ON_ONCE(!rk_rga_run_ref_put(&ref));
-}
-
-VISIBLE_IF_KUNIT int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
-						struct rk_rga_run *run)
-{
-	struct rk_rga_run_ref old = {};
-	struct rk_rga_run_ref next = {};
-	unsigned long flags;
-	int ret = 0;
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	if (hw->active_ref.run != run ||
-	    hw->active_ref.generation != run->generation) {
-		ret = -ESTALE;
-	} else if (hw->timeout_ref.run != run ||
-		   hw->timeout_ref.generation != run->generation) {
-		if (!rk_rga_run_ref_clone(&next, &hw->active_ref)) {
-			ret = -EUCLEAN;
-		} else {
-			if (rk_rga_run_ref_valid(&hw->timeout_ref))
-				WARN_ON_ONCE(!rk_rga_run_ref_move(&old,
-								  &hw->timeout_ref));
-			WARN_ON_ONCE(!rk_rga_run_ref_move(&hw->timeout_ref,
-							  &next));
-		}
-	}
-	if (!ret)
-		mod_delayed_work(system_wq, &hw->timeout_work,
-				 msecs_to_jiffies(RK_RGA_JOB_TIMEOUT_MS));
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	if (rk_rga_run_ref_valid(&old))
-		WARN_ON_ONCE(!rk_rga_run_ref_put(&old));
-
-	return ret;
-}
-
-VISIBLE_IF_KUNIT int rk_rga_run_result(const struct rk_rga_run *run, int result)
-{
-	return run->iommu_fault_seen ? -EIO : result;
+	guard(spinlock_irqsave)(&hw->job_lock);
+	/* First, so that the work never runs ahead of it. */
+	run->deadline = jiffies + timeout;
+	mod_delayed_work(system_wq, &hw->timeout_work, timeout);
 }
 
 /* An interrupt while @run was in the core's slot; NULL if it was empty. */
@@ -495,21 +243,22 @@ VISIBLE_IF_KUNIT int rk_rga_run_finish_plan(struct rk_rga_run *run,
 VISIBLE_IF_KUNIT int rk_rga_run_go(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
 	const struct rk_rga_engine *engine = hw->engine;
-	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
 
 	run->start_ns = ktime_get_ns();
 	/* The deadline runs before the engine does: no start is unwatched. */
-	ret = rk_rga_hw_schedule_timeout(hw, run);
-	if (ret)
-		goto err;
+	rk_rga_run_arm_deadline(hw, run);
 	/* The engine fetches the command words as soon as start() rings. */
 	dma_wmb();
 	if (engine->pre_start) {
-		ret = engine->pre_start(hw);
-		if (ret)
-			goto err_cancel;
+		int ret = engine->pre_start(hw);
+
+		if (ret) {
+			cancel_delayed_work(&hw->timeout_work);
+			run->start_ns = 0;
+			return ret;
+		}
 	}
 	/* Last, so that only what this run raises can end it. */
 	rk_rga_run_forget_irq(hw, run);
@@ -518,13 +267,6 @@ VISIBLE_IF_KUNIT int rk_rga_run_go(struct rk_rga_hw *hw, struct rk_rga_run *run)
 	atomic_inc(&hw->rga->stats.started_core_count[hw->index]);
 
 	return 0;
-
-err_cancel:
-	rk_rga_hw_cancel_timeout(hw);
-err:
-	run->start_ns = 0;
-
-	return ret;
 }
 
 /* Power, mappings and command words: all that a run needs to go. */
@@ -566,26 +308,24 @@ static int rk_rga_run_prepare(struct rk_rga_hw *hw, struct rk_rga_run *run)
 	return 0;
 }
 
-/* Run the job in the slot.  If that fails, its run is over and it is yours. */
+/*
+ * Run @job, which dispatch has just put into the slot.  If that fails, the run
+ * is over and the job is the caller's again.
+ */
 int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 {
-	struct rk_rga_run *run = rk_rga_job_run(job);
-	struct rk_rga_run_ref claim = {};
-	unsigned long flags;
 	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
 
-	ret = rk_rga_run_prepare(hw, run);
+	ret = rk_rga_run_prepare(hw, &job->run);
 	if (!ret)
-		ret = rk_rga_run_go(hw, run);
-	if (!ret)
-		return 0;
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	rk_rga_hw_take_active_if_locked(hw, run, &claim);
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	rk_rga_run_end(hw, &claim, true);
+		ret = rk_rga_run_go(hw, &job->run);
+	if (ret) {
+		/* It is still there: to take it would have needed run_lock. */
+		rk_rga_run_claim(hw, RK_RGA_CLAIM_ABORT, NULL);
+		rk_rga_run_end(hw, job, true);
+	}
 
 	return ret;
 }
@@ -593,8 +333,7 @@ int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 irqreturn_t rk_rga_irq_handler(int irq, void *data)
 {
 	struct rk_rga_hw *hw = data;
-	struct rk_rga_run *run;
-	irqreturn_t ret = IRQ_NONE;
+	irqreturn_t ret;
 	unsigned long flags;
 
 	/* Teardown may briefly balance a quarantined IRQ before freeing it. */
@@ -612,19 +351,7 @@ irqreturn_t rk_rga_irq_handler(int irq, void *data)
 		spin_unlock_irqrestore(&hw->job_lock, flags);
 		return IRQ_NONE;
 	}
-	run = rk_rga_hw_active_run_locked(hw);
-	ret = rk_rga_hw_irq(hw, run);
-	if (ret == IRQ_WAKE_THREAD) {
-		if (rk_rga_run_ref_empty(&hw->irq_ref)) {
-			if (WARN_ON_ONCE(!rk_rga_run_ref_clone(&hw->irq_ref,
-							       &hw->active_ref)))
-				ret = IRQ_HANDLED;
-		} else if (WARN_ON_ONCE(hw->irq_ref.run != hw->active_ref.run ||
-			   hw->irq_ref.generation !=
-				hw->active_ref.generation)) {
-			ret = IRQ_HANDLED;
-		}
-	}
+	ret = rk_rga_hw_irq(hw, hw->active ? &hw->active->run : NULL);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 
 	if (ret == IRQ_WAKE_THREAD)
@@ -645,30 +372,23 @@ irqreturn_t rk_rga_irq_handler(int irq, void *data)
 static void rk_rga_hw_finish_job_locked(struct rk_rga_hw *hw,
 					struct rk_rga_job *job, int result)
 {
-	struct rk_rga_session *dispatch_session = NULL;
+	struct rk_rga_session *session = job->session;
 	bool requeued = false;
-	int advance_ret;
 
-	if (!result && job->current_task + 1 < job->task_count)
+	if (!result && job->current_task + 1 < job->task_count) {
 		rk_rga_job_release_hw(job);
-	advance_ret = rk_rga_job_advance_task(job, result);
-	if (advance_ret < 0)
-		result = advance_ret;
-	if (advance_ret > 0) {
-		dispatch_session = READ_ONCE(job->session);
-		if (dispatch_session &&
-		    rk_rga_session_begin_job_dispatch(dispatch_session)) {
-			requeued = true;
-		} else {
+		requeued = session && rk_rga_session_begin_job_dispatch(session);
+		if (requeued)
+			job->current_task++;
+		else
 			result = -EFAULT;
-		}
 	}
 
 	mutex_unlock(&hw->run_lock);
 
 	if (requeued) {
 		rk_rga_sched_queue_ref(job, false);
-		rk_rga_session_end_job_dispatch(dispatch_session);
+		rk_rga_session_end_job_dispatch(session);
 	} else {
 		rk_rga_job_complete_queued(job, result);
 	}
@@ -685,32 +405,22 @@ static void rk_rga_hw_finish_job_locked(struct rk_rga_hw *hw,
 irqreturn_t rk_rga_irq_thread(int irq, void *data)
 {
 	struct rk_rga_hw *hw = data;
-	struct rk_rga_run_ref claim = {};
-	struct rk_rga_run_ref trigger = {};
+	struct rk_rga_job *job;
 	struct rk_rga_run *run;
-	unsigned long flags;
 	int reset_ret = 0;
 	int result;
 
 	atomic_inc(&hw->rga->stats.irq_thread_count);
-	if (!rk_rga_hw_take_irq_ref(hw, &trigger))
-		return IRQ_HANDLED;
 	mutex_lock(&hw->run_lock);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	if (hw->active_ref.generation == trigger.generation &&
-	    trigger.run->irq_seen)
-		run = rk_rga_hw_take_active_if_locked(hw, trigger.run, &claim);
-	else
-		run = NULL;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	if (!run) {
+	job = rk_rga_run_claim(hw, RK_RGA_CLAIM_IRQ, NULL);
+	if (!job) {
 		mutex_unlock(&hw->run_lock);
-		WARN_ON_ONCE(!rk_rga_run_ref_put(&trigger));
 		return IRQ_HANDLED;
 	}
-	WARN_ON_ONCE(!rk_rga_run_ref_put(&trigger));
-	rk_rga_hw_cancel_timeout(hw);
-	result = rk_rga_run_result(run, run->irq.error);
+
+	run = &job->run;
+	cancel_delayed_work(&hw->timeout_work);
+	result = run->fault_seen ? -EIO : run->irq.error;
 	if (run->irq.error && hw->engine->report_error)
 		hw->engine->report_error(hw, &run->irq);
 	if (result) {
@@ -719,167 +429,73 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 		if (reset_ret)
 			rk_rga_hw_quarantine_irq(hw);
 	}
-	rk_rga_run_end(hw, &claim, !reset_ret);
+	rk_rga_run_end(hw, job, !reset_ret);
 	if (reset_ret) {
 		mutex_unlock(&hw->run_lock);
 		rk_rga_hw_abort_queued_jobs(hw, -EIO);
 		rk_rga_jobs_abort_stranded(hw->rga, -EIO);
 		return IRQ_HANDLED;
 	}
-	rk_rga_hw_finish_job_locked(hw, run->job, result);
+	rk_rga_hw_finish_job_locked(hw, job, result);
 
 	return IRQ_HANDLED;
 }
 
+/* In the hard interrupt of the IOMMU.  Without a job there is nothing to end. */
 bool rk_rga_hw_mark_iommu_fault(struct rk_rga_hw *hw)
 {
-	struct rk_rga_fault_event *event;
-	struct rk_rga_fault_event *pos;
-	struct rk_rga_run *run;
-	unsigned long flags;
-	bool marked = false;
+	guard(spinlock_irqsave)(&hw->job_lock);
+	if (!hw->active)
+		return false;
+	hw->active->run.fault_seen = true;
 
-	event = kzalloc(sizeof(*event), GFP_ATOMIC);
-	if (event)
-		INIT_LIST_HEAD(&event->node);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	if (rk_rga_run_ref_valid(&hw->active_ref)) {
-		run = hw->active_ref.run;
-		run->iommu_fault_seen = true;
-		run->iommu_fault_work_pending = true;
-		marked = true;
-		if (!event)
-			goto unlock;
-		list_for_each_entry(pos, &hw->iommu_fault_events, node) {
-			if (pos->ref.run == hw->active_ref.run &&
-			    pos->ref.generation == hw->active_ref.generation) {
-				goto unlock;
-			}
-		}
-		if (rk_rga_run_ref_clone(&event->ref, &hw->active_ref)) {
-			list_add_tail(&event->node, &hw->iommu_fault_events);
-			event = NULL;
-		}
-	}
-unlock:
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	kfree(event);
-
-	return marked;
+	return true;
 }
 
-VISIBLE_IF_KUNIT bool
-rk_rga_hw_iommu_fault_matches_locked(struct rk_rga_hw *hw,
-				     const struct rk_rga_run_ref *fault)
+/*
+ * End the run whose deadline has passed or whose IOMMU has reported a fault.
+ * Either way the engine is reset, because it may still be at work.
+ */
+static void rk_rga_hw_recover(struct rk_rga_hw *hw)
 {
-	lockdep_assert_held(&hw->job_lock);
-
-	return rk_rga_run_ref_valid(fault) &&
-	       hw->active_ref.run == fault->run &&
-	       hw->active_ref.generation == fault->generation;
-}
-
-VISIBLE_IF_KUNIT bool
-rk_rga_hw_take_iommu_fault_ref(struct rk_rga_hw *hw,
-			       struct rk_rga_run_ref *fault)
-{
-	struct rk_rga_fault_event *event = NULL;
-	struct rk_rga_run *run;
-	unsigned long flags;
-	bool taken = false;
-
-	spin_lock_irqsave(&hw->job_lock, flags);
-	if (!list_empty(&hw->iommu_fault_events)) {
-		event = list_first_entry(&hw->iommu_fault_events,
-					 struct rk_rga_fault_event, node);
-		list_del_init(&event->node);
-		taken = rk_rga_run_ref_move(fault, &event->ref);
-		if (taken)
-			fault->run->iommu_fault_work_pending = false;
-	} else {
-		/* The provider's atomic fault path may have failed allocation. */
-		run = rk_rga_hw_active_run_locked(hw);
-		if (run && run->iommu_fault_work_pending) {
-			taken = rk_rga_run_ref_get(fault, run);
-			if (taken)
-				fault->run->iommu_fault_work_pending = false;
-		}
-	}
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	kfree(event);
-
-	return taken;
-}
-
-static void
-rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
-			 const struct rk_rga_run_ref *trigger)
-{
-	struct rk_rga_run_ref claim = {};
-	struct rk_rga_run *run;
 	struct rk_rga_irq irq = {};
+	struct rk_rga_job *job;
 	unsigned long flags;
 	bool irq_disabled;
-	bool recover;
 	int reset_ret;
 	int result;
 
+	/* This waits for the interrupt thread, which takes run_lock. */
 	irq_disabled = rk_rga_hw_disable_irq(hw);
 	mutex_lock(&hw->run_lock);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	run = rk_rga_hw_active_run_locked(hw);
-	if (run && run->iommu_fault_seen)
-		iommu_fault = true;
-	if (iommu_fault)
-		recover = rk_rga_hw_iommu_fault_matches_locked(hw, trigger);
-	else
-		/*
-		 * A multi-task job is re-dispatched under the same pointer, so
-		 * match the exact activation this watchdog was armed for.
-		 * Without the generation test a worker that lost the race with
-		 * the completion IRQ would reset the job's *next* task.
-		 */
-		recover = rk_rga_run_ref_valid(trigger) &&
-			  run == trigger->run &&
-			  rk_rga_hw_active_generation_locked(hw) ==
-				trigger->generation &&
-			  !run->irq_seen;
-	if (!recover) {
-		spin_unlock_irqrestore(&hw->job_lock, flags);
+	job = rk_rga_run_claim(hw, RK_RGA_CLAIM_RECOVER, NULL);
+	if (!job) {
 		rk_rga_hw_enable_irq(hw, irq_disabled);
 		mutex_unlock(&hw->run_lock);
 		return;
 	}
 
+	spin_lock_irqsave(&hw->job_lock, flags);
 	hw->engine->read_irq(hw, &irq);
 	hw->engine->read_status(hw, &irq);
-
-	if (WARN_ON_ONCE(rk_rga_hw_take_active_locked(hw, &claim) != run)) {
-		spin_unlock_irqrestore(&hw->job_lock, flags);
-		rk_rga_hw_enable_irq(hw, irq_disabled);
-		mutex_unlock(&hw->run_lock);
-		return;
-	}
 	spin_unlock_irqrestore(&hw->job_lock, flags);
-	if (iommu_fault)
-		rk_rga_hw_cancel_timeout(hw);
 
-	if (iommu_fault) {
+	if (job->run.fault_seen) {
+		cancel_delayed_work(&hw->timeout_work);
 		result = -EIO;
 		dev_err(hw->dev, "job failed on IOMMU fault\n");
 	} else {
 		atomic_inc(&hw->rga->stats.timeout_count);
 		/*
-		 * If the blit finished while the watchdog held the IRQ line
-		 * masked, the latched completion was never delivered.  Report
-		 * what the hardware actually did; the recovery reset below
-		 * still clears the latch.
+		 * The task may have ended after all, with its interrupt held
+		 * back by the masked line.  Then report what the engine says;
+		 * the reset below clears the latch.
 		 */
 		result = irq.done ? irq.error : -EBUSY;
 	}
 
 	reset_ret = rk_rga_hw_reset_for_recovery(hw);
-	rk_rga_run_end(hw, &claim, !reset_ret);
+	rk_rga_run_end(hw, job, !reset_ret);
 	rk_rga_hw_enable_irq(hw, irq_disabled);
 	if (reset_ret) {
 		mutex_unlock(&hw->run_lock);
@@ -887,36 +503,17 @@ rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
 		rk_rga_jobs_abort_stranded(hw->rga, -EIO);
 		return;
 	}
-	/*
-	 * Completion moves after the unlock, matching the IRQ thread. The
-	 * shared tail has to advance a multi-task request rather than complete
-	 * it, and it must do that before dropping run_lock so the requeued job
-	 * cannot be dispatched underneath this function.
-	 */
-	rk_rga_hw_finish_job_locked(hw, run->job, result);
+	rk_rga_hw_finish_job_locked(hw, job, result);
 }
 
 void rk_rga_hw_timeout_work(struct work_struct *work)
 {
-	struct delayed_work *delayed = to_delayed_work(work);
-	struct rk_rga_hw *hw = container_of(delayed, struct rk_rga_hw,
-					    timeout_work);
-	struct rk_rga_run_ref timeout = {};
-
-	if (!rk_rga_hw_take_timeout_ref(hw, &timeout))
-		return;
-	rk_rga_hw_recover_active(hw, false, &timeout);
-	WARN_ON_ONCE(!rk_rga_run_ref_put(&timeout));
+	rk_rga_hw_recover(container_of(to_delayed_work(work), struct rk_rga_hw,
+				       timeout_work));
 }
 
 void rk_rga_hw_iommu_fault_work(struct work_struct *work)
 {
-	struct rk_rga_hw *hw =
-		container_of(work, struct rk_rga_hw, iommu_fault_work);
-	struct rk_rga_run_ref fault = {};
-
-	while (rk_rga_hw_take_iommu_fault_ref(hw, &fault)) {
-		rk_rga_hw_recover_active(hw, true, &fault);
-		WARN_ON_ONCE(!rk_rga_run_ref_put(&fault));
-	}
+	rk_rga_hw_recover(container_of(work, struct rk_rga_hw,
+				       iommu_fault_work));
 }

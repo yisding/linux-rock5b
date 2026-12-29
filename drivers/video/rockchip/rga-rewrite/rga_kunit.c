@@ -46,30 +46,14 @@ int rk_rga_kunit_engine(struct rk_rga_job *job)
 	return engines & RK_RGA_CORE_RGA3_MASK ?: engines;
 }
 
+/* Go to the next task, if @result allows it and there is one. */
 int rk_rga_kunit_advance_task(struct rk_rga_job *job, int result)
 {
-	struct rk_rga_run *run = job->run;
-	int ret;
+	if (result || job->current_task + 1 >= job->task_count)
+		return 0;
+	job->current_task++;
 
-	if (run->state == RK_RGA_RUN_UNINSTALLED)
-		run->state = RK_RGA_RUN_RETIRED;
-	ret = rk_rga_job_advance_task(job, result);
-	if (ret > 0)
-		job->run->cmd = run->cmd;
-
-	return ret;
-}
-
-/* Free the runs that advancing allocated for a job that never ran. */
-static void rk_rga_kunit_free_runs(void *data)
-{
-	struct rk_rga_job *job = data;
-	struct rk_rga_run *run, *tmp;
-
-	list_for_each_entry_safe(run, tmp, &job->runs, job_link) {
-		if (run != &job->first_run)
-			kfree(run);
-	}
+	return 1;
 }
 
 /* Give @job a task for each request.  They have no imports. */
@@ -99,11 +83,8 @@ struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 	rk_rga_job_init(job);
 	rk_rga_kunit_set_tasks(test, job, reqs, task_count);
 	job->import_count = import_count;
-	job->run->cmd = kunit_kzalloc(test, cmd_size, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job->run->cmd);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
-							rk_rga_kunit_free_runs,
-							job), 0);
+	job->run.cmd = kunit_kzalloc(test, cmd_size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, job->run.cmd);
 
 	return job;
 }
@@ -396,36 +377,114 @@ struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, hw);
 	rk_rga_hw_state_init(hw);
 	hw->engine = &rk_rga3_engine;
+	/* Masking this one does nothing.  Zero would be somebody's interrupt. */
+	hw->irq = IRQ_NOTCONNECTED;
 
 	return hw;
 }
 
-/* Put @run into the slot of @hw, as dispatch does. */
-void rk_rga_kunit_install(struct kunit *test, struct rk_rga_hw *hw,
-			  struct rk_rga_run *run)
+static void rk_rga_kunit_fake_read_irq(struct rk_rga_hw *hw,
+				       struct rk_rga_irq *irq)
 {
-	bool installed;
-
-	mutex_lock(&hw->run_lock);
-	spin_lock_irq(&hw->job_lock);
-	installed = rk_rga_hw_install_active_locked(hw, run);
-	spin_unlock_irq(&hw->job_lock);
-	mutex_unlock(&hw->run_lock);
-	KUNIT_ASSERT_TRUE(test, installed);
+	*irq = rk_rga_kunit_engine_of(hw)->irq;
 }
 
-/* The run of a new job without tasks, in the slot of @hw if there is one. */
-struct rk_rga_run *rk_rga_kunit_run(struct kunit *test, struct rk_rga_hw *hw)
+static void rk_rga_kunit_fake_read_status(struct rk_rga_hw *hw,
+					  struct rk_rga_irq *irq)
+{
+}
+
+static void rk_rga_kunit_fake_clear_irq(struct rk_rga_hw *hw)
+{
+}
+
+static int rk_rga_kunit_fake_soft_reset(struct rk_rga_hw *hw)
+{
+	rk_rga_kunit_engine_of(hw)->resets++;
+
+	return rk_rga_kunit_engine_of(hw)->reset_result;
+}
+
+/*
+ * A core whose engine is not hardware: what its interrupt register says and
+ * whether a reset stops it is up to the test.
+ */
+struct rk_rga_hw *rk_rga_kunit_fake_hw(struct kunit *test)
+{
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
+	struct rk_rga_kunit_engine *engine =
+		kunit_kzalloc(test, sizeof(*engine), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, engine);
+	engine->ops = (struct rk_rga_engine) {
+		.name = "fake",
+		.read_irq = rk_rga_kunit_fake_read_irq,
+		.read_status = rk_rga_kunit_fake_read_status,
+		.clear_irq = rk_rga_kunit_fake_clear_irq,
+		.soft_reset = rk_rga_kunit_fake_soft_reset,
+	};
+	hw->engine = &engine->ops;
+	hw->rga = rk_rga_kunit_alloc_service(test);
+	KUNIT_ASSERT_NOT_NULL(test, hw->rga);
+	/* Its registers can be read, although nobody powers it. */
+	hw->regs_live_count = 1;
+
+	return hw;
+}
+
+/* A new job without tasks. */
+struct rk_rga_job *rk_rga_kunit_bare_job(struct kunit *test)
 {
 	/* A job embeds work items, so it cannot live on the stack. */
 	struct rk_rga_job *job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, job);
 	rk_rga_job_init(job);
-	if (hw)
-		rk_rga_kunit_install(test, hw, job->run);
 
-	return job->run;
+	return job;
+}
+
+/*
+ * Put @job into the slot of @hw, as dispatch does, with references of its own
+ * on both.  The caller keeps his.
+ */
+void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job)
+{
+	memset(&job->run, 0, sizeof(job->run));
+	refcount_inc(&hw->refs);
+	job->run.hw = hw;
+	rk_rga_job_get(job);
+
+	mutex_lock(&hw->run_lock);
+	spin_lock_irq(&hw->job_lock);
+	hw->active = job;
+	spin_unlock_irq(&hw->job_lock);
+	mutex_unlock(&hw->run_lock);
+}
+
+/* Undo that, for a case that did not end the run. */
+void rk_rga_kunit_uninstall(struct rk_rga_hw *hw)
+{
+	struct rk_rga_job *job;
+
+	mutex_lock(&hw->run_lock);
+	job = rk_rga_run_claim(hw, RK_RGA_CLAIM_ABORT, NULL);
+	mutex_unlock(&hw->run_lock);
+	if (!job)
+		return;
+	rk_rga_job_release_hw(job);
+	rk_rga_job_put(job);
+}
+
+/* The run of a new job, in the slot of @hw if there is one. */
+struct rk_rga_run *rk_rga_kunit_run(struct kunit *test, struct rk_rga_hw *hw)
+{
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
+
+	if (hw)
+		rk_rga_kunit_install(hw, job);
+
+	return &job->run;
 }
 
 /* Turn an address task into one that names two imported buffers. */

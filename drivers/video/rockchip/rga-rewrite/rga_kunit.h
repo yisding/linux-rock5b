@@ -30,6 +30,20 @@ enum rk_rga_kunit_race_op {
 	RK_RGA_KUNIT_RACE_ABORT,
 };
 
+/* What hw->engine points to in a core of rk_rga_kunit_fake_hw(). */
+struct rk_rga_kunit_engine {
+	struct rk_rga_engine ops;
+	struct rk_rga_irq irq;	/* what its interrupt register says */
+	int reset_result;	/* 0: a reset stops it */
+	unsigned int resets;
+};
+
+static inline struct rk_rga_kunit_engine *
+rk_rga_kunit_engine_of(const struct rk_rga_hw *hw)
+{
+	return container_of(hw->engine, struct rk_rga_kunit_engine, ops);
+}
+
 struct rk_rga_kunit_race_thread {
 	struct completion *start;
 	struct completion done;
@@ -82,8 +96,10 @@ void rk_rga_kunit_img_10b_stride(struct rga_img_info_t *img);
 struct rga_req rk_rga_ffmpeg_bitblt_task(u32 src_format,
 					 u32 dst_format);
 struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test);
-void rk_rga_kunit_install(struct kunit *test, struct rk_rga_hw *hw,
-			  struct rk_rga_run *run);
+struct rk_rga_hw *rk_rga_kunit_fake_hw(struct kunit *test);
+struct rk_rga_job *rk_rga_kunit_bare_job(struct kunit *test);
+void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job);
+void rk_rga_kunit_uninstall(struct rk_rga_hw *hw);
 struct rk_rga_run *rk_rga_kunit_run(struct kunit *test, struct rk_rga_hw *hw);
 void rk_rga_kunit_use_handles(struct rga_req *task, u32 src, u32 dst);
 void rk_rga_kunit_add_imports(struct kunit *test,

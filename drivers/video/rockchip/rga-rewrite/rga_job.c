@@ -2,8 +2,8 @@
 /*
  * A job is one submitted request: its tasks, what they use, and its result.
  *
- * It is counted.  The session's list, the scheduler and every reference to one
- * of its runs hold it, and the last one frees all that it owns, sleeping.
+ * It is counted.  The session's list holds it, and so does the scheduler, from
+ * queueing until it completes.  The last one frees all that it owns, sleeping.
  * session->job_lock protects what a closing session has to see: its list, its
  * closing flag, how many jobs are on their way to a core, and which jobs still
  * wait for a fence.
@@ -14,31 +14,6 @@
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 #include "rga2_regs.h"
-
-VISIBLE_IF_KUNIT bool rk_rga_job_release_runs(struct rk_rga_job *job)
-{
-	struct rk_rga_run *run, *tmp;
-
-	list_for_each_entry(run, &job->runs, job_link) {
-		if (WARN_ON_ONCE(refcount_read(&run->refs) != 1 || run->hw ||
-				 run->mem.count || run->mem.rga2_mmu ||
-				 run->cmd || run->mem.on_device ||
-				 run->powered ||
-				 (run->state != RK_RGA_RUN_UNINSTALLED &&
-				  run->state != RK_RGA_RUN_RETIRED)))
-			return false;
-	}
-	WRITE_ONCE(job->run, NULL);
-	list_for_each_entry_safe(run, tmp, &job->runs, job_link) {
-		list_del_init(&run->job_link);
-		if (WARN_ON_ONCE(!refcount_dec_and_test(&run->refs)))
-			return false;
-		if (run != &job->first_run)
-			kfree(run);
-	}
-
-	return true;
-}
 
 VISIBLE_IF_KUNIT void rk_rga_job_free(struct rk_rga_job *job)
 {
@@ -56,8 +31,6 @@ VISIBLE_IF_KUNIT void rk_rga_job_free(struct rk_rga_job *job)
 	rk_rga_put_fence_array(job->acquires.fences, job->acquires.count);
 	kfree(job->acquires.waiters);
 	kfree(job->reqs);
-	if (WARN_ON_ONCE(!rk_rga_job_release_runs(job)))
-		return;
 	kfree(job);
 }
 
@@ -185,7 +158,6 @@ VISIBLE_IF_KUNIT void rk_rga_job_init(struct rk_rga_job *job)
 {
 	INIT_LIST_HEAD(&job->node);
 	INIT_LIST_HEAD(&job->session_node);
-	rk_rga_job_init_first_run(job);
 	INIT_WORK(&job->acquires.work, rk_rga_job_acquire_work);
 	job->acquires.job = job;
 	refcount_set(&job->refs, 1);
@@ -348,21 +320,16 @@ err_free_job:
 void rk_rga_job_complete(struct rk_rga_job *job, int result)
 {
 	struct rk_rga_service *rga = job->rga;
-	struct rk_rga_run *run = rk_rga_job_run(job);
-	struct rk_rga_hw *hw = rk_rga_job_hw(job);
 
 	rk_rga_job_record_hw_stats(job);
 	WRITE_ONCE(job->result, result);
 	/* Publish the result before waking synchronous waiters. */
 	smp_store_release(&job->done, true);
-	if (run)
-		run->hw = NULL;
 	rk_rga_fence_signal(job->release_fence, result);
 	wake_up_all(&job->wait);
 	if (rga)
 		atomic_inc(&rga->stats.completed_job_count);
-	if (hw)
-		rk_rga_hw_put(hw);
+	rk_rga_job_release_hw(job);
 	rk_rga_job_unlink_session(job);
 }
 
@@ -372,52 +339,11 @@ void rk_rga_job_complete_queued(struct rk_rga_job *job, int result)
 	rk_rga_job_put(job);
 }
 
-int rk_rga_job_replace_run(struct rk_rga_job *job)
-{
-	struct rk_rga_run *old = READ_ONCE(job->run);
-	struct rk_rga_run *successor;
-
-	if (!old || old->state != RK_RGA_RUN_RETIRED)
-		return -EUCLEAN;
-	successor = rk_rga_run_alloc(job);
-	if (!successor)
-		return -ENOMEM;
-	/*
-	 * A timeout, fault event or threaded IRQ can still hold the retired
-	 * run, so it stays on the job's list until the job is released.
-	 */
-	WRITE_ONCE(job->run, successor);
-
-	return 0;
-}
-
-int rk_rga_job_advance_task(struct rk_rga_job *job, int result)
-{
-	int ret;
-
-	if (result)
-		return 0;
-	if (job->current_task + 1 >= job->task_count)
-		return 0;
-
-	ret = rk_rga_job_replace_run(job);
-	if (ret)
-		return ret;
-	job->current_task++;
-
-	return 1;
-}
-
+/* The job no longer needs a core, or needs another one. */
 void rk_rga_job_release_hw(struct rk_rga_job *job)
 {
-	struct rk_rga_run *run = READ_ONCE(job->run);
-	struct rk_rga_hw *hw = rk_rga_job_hw(job);
-
-	if (!hw)
-		return;
-
-	run->hw = NULL;
-	rk_rga_hw_put(hw);
+	rk_rga_hw_put(job->run.hw);
+	job->run.hw = NULL;
 }
 
 static int rk_rga_job_wait(struct rk_rga_job *job)
