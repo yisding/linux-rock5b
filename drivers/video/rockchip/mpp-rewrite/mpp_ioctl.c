@@ -615,7 +615,7 @@ static const struct rk_mpp_command rk_mpp_commands[] = {
 	  .needs_client = true, .changes_session = true,
 	  .restart_unsafe = true },
 	{ MPP_CMD_TRANS_FD_TO_IOVA, rk_mpp_map_fds,
-	  .restart_unsafe = true },
+	  .needs_client = true, .restart_unsafe = true },
 	{ MPP_CMD_RELEASE_FD, rk_mpp_unmap_fds,
 	  .restart_unsafe = true },
 	{ MPP_CMD_SEND_CODEC_INFO, rk_mpp_send_codec_info,

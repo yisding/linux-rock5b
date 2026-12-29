@@ -392,67 +392,89 @@ VISIBLE_IF_KUNIT int rk_mpp_fd_array_count(const struct rk_mpp_request *req, u32
 	return 0;
 }
 
-int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
-			    const struct rk_mpp_request *req)
+static int rk_mpp_copy_fds(const struct rk_mpp_request *req, u32 *fds, u32 *count)
 {
-	struct rk_mpp_service *srv = session->srv;
-	struct rk_mpp_hw *map_hw = NULL;
-	struct device *map_dev;
-	u32 data[RK_MPP_MAX_REG_TRANS_NUM];
-	u64 state_seq;
-	u32 count;
-	u32 i;
-	int ret;
+	int ret = rk_mpp_fd_array_count(req, count);
 
-	mutex_lock(&session->explicit_map_lock);
-	mutex_lock(&session->lock);
-	if (!session->initialized) {
-		ret = -EINVAL;
-		goto unlock_session;
-	}
-	state_seq = session->state_seq;
-	mutex_unlock(&session->lock);
-	ret = rk_mpp_fd_array_count(req, &count);
 	if (ret)
-		goto unlock_explicit_map;
+		return ret;
 
-	memset(data, 0, sizeof(data));
-	if (copy_from_user(data, req->data, req->size)) {
-		ret = -EINVAL;
-		goto unlock_explicit_map;
-	}
+	return copy_from_user(fds, req->data, req->size) ? -EINVAL : 0;
+}
 
-	map_dev = rk_mpp_session_get_explicit_map_dev(session);
-	map_hw = rk_mpp_hw_get_first(srv, session->client_type, map_dev);
-	put_device(map_dev);
-	if (!map_hw) {
-		ret = -ENODEV;
-		goto unlock_explicit_map;
-	}
+/* Replace each file descriptor in @data by the address of its buffer on @hw. */
+static int rk_mpp_session_map_fds(struct rk_mpp_session *session,
+				  struct rk_mpp_hw *hw, u64 state_seq,
+				  u32 *data, u32 count)
+{
+	u32 i;
 
 	for (i = 0; i < count; i++) {
 		struct rk_mpp_import *import;
 
-		import = rk_mpp_import_fd(session, data[i], map_hw, state_seq);
-		if (IS_ERR(import)) {
-			ret = PTR_ERR(import);
-			ret = ret == -ECANCELED ? ret : -EINVAL;
-			goto put_map_hw;
-		}
+		import = rk_mpp_import_fd(session, data[i], hw, state_seq);
+		if (IS_ERR(import))
+			return PTR_ERR(import) == -ECANCELED ? -ECANCELED :
+							       -EINVAL;
 		data[i] = lower_32_bits(import->iova);
+		/* The session keeps the buffer mapped. */
 		rk_mpp_import_put(import);
 	}
 
-	/* Usability of the CCU/DMA state must be sampled under hw_lock. */
-	mutex_lock(&srv->hw_lock);
-	if (map_hw->match->type != session->client_type ||
-	    !rk_mpp_hw_serving_locked(srv, map_hw)) {
-		mutex_unlock(&srv->hw_lock);
-		ret = -ENODEV;
-		goto put_map_hw;
-	}
-	mutex_unlock(&srv->hw_lock);
+	return 0;
+}
 
+/* From here on, the session needs a core that can use the addresses of @hw. */
+static int rk_mpp_session_set_explicit_map_dev(struct rk_mpp_session *session,
+					       struct rk_mpp_hw *hw,
+					       u64 state_seq)
+{
+	guard(mutex)(&session->lock);
+	if (session->state_seq != state_seq)
+		return -ECANCELED;
+	if (!session->explicit_map_dev)
+		session->explicit_map_dev = get_device(hw->dev);
+
+	return session->explicit_map_dev == hw->dev ? 0 : -ENODEV;
+}
+
+/* Usability of the CCU/DMA state must be sampled under hw_lock. */
+static int rk_mpp_hw_check_serving(struct rk_mpp_service *srv,
+				   struct rk_mpp_hw *hw)
+{
+	guard(mutex)(&srv->hw_lock);
+
+	return rk_mpp_hw_serving_locked(srv, hw) ? 0 : -ENODEV;
+}
+
+int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
+			    const struct rk_mpp_request *req)
+{
+	u32 data[RK_MPP_MAX_REG_TRANS_NUM];
+	struct device *map_dev;
+	struct rk_mpp_hw *hw;
+	u64 state_seq;
+	u32 count;
+	int ret;
+
+	guard(mutex)(&session->explicit_map_lock);
+	mutex_lock(&session->lock);
+	state_seq = session->state_seq;
+	mutex_unlock(&session->lock);
+
+	ret = rk_mpp_copy_fds(req, data, &count);
+	if (ret)
+		return ret;
+
+	map_dev = rk_mpp_session_get_explicit_map_dev(session);
+	hw = rk_mpp_hw_get_first(session->srv, session->client_type, map_dev);
+	put_device(map_dev);
+	if (!hw)
+		return -ENODEV;
+
+	ret = rk_mpp_session_map_fds(session, hw, state_seq, data, count);
+	if (!ret)
+		ret = rk_mpp_hw_check_serving(session->srv, hw);
 	/*
 	 * Publish the translated IOVAs with no driver-global lock held.  A
 	 * user page fault here is unbounded (uffd-wp, a FUSE-backed mapping, a
@@ -461,59 +483,34 @@ int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
 	 * explicit_map_lock is still held, so a racing RELEASE_FD cannot
 	 * unmap an IOVA before it is returned.
 	 */
-	if (copy_to_user(req->data, data, req->size)) {
+	if (!ret && copy_to_user(req->data, data, req->size))
 		ret = -EINVAL;
-		goto put_map_hw;
-	}
-
-	mutex_lock(&session->lock);
-	if (session->state_seq != state_seq) {
-		ret = -ECANCELED;
-	} else if (session->explicit_map_dev &&
-		   session->explicit_map_dev != map_hw->dev) {
-		ret = -ENODEV;
-	} else {
-		if (!session->explicit_map_dev)
-			session->explicit_map_dev = get_device(map_hw->dev);
-		ret = 0;
-	}
-	mutex_unlock(&session->lock);
-
-put_map_hw:
-	rk_mpp_hw_put(map_hw);
-unlock_explicit_map:
-	mutex_unlock(&session->explicit_map_lock);
+	if (!ret)
+		ret = rk_mpp_session_set_explicit_map_dev(session, hw,
+							  state_seq);
+	rk_mpp_hw_put(hw);
 
 	return ret;
-
-unlock_session:
-	mutex_unlock(&session->lock);
-	goto unlock_explicit_map;
 }
 
 int rk_mpp_release_fds(struct rk_mpp_session *session,
 		       const struct rk_mpp_request *req)
 {
-	u32 data[RK_MPP_MAX_REG_TRANS_NUM];
+	u32 fds[RK_MPP_MAX_REG_TRANS_NUM];
 	u32 count;
 	u32 i;
 	int ret;
 
-	ret = rk_mpp_fd_array_count(req, &count);
+	ret = rk_mpp_copy_fds(req, fds, &count);
 	if (ret)
 		return ret;
 
-	memset(data, 0, sizeof(data));
-	if (copy_from_user(data, req->data, req->size))
-		return -EINVAL;
-
-	mutex_lock(&session->explicit_map_lock);
+	guard(mutex)(&session->explicit_map_lock);
 	for (i = 0; i < count; i++) {
-		ret = rk_mpp_release_fd_locked(session, data[i]);
+		ret = rk_mpp_release_fd_locked(session, fds[i]);
 		if (ret)
-			break;
+			return ret;
 	}
-	mutex_unlock(&session->explicit_map_lock);
 
-	return ret;
+	return 0;
 }
