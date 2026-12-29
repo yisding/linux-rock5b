@@ -37,6 +37,7 @@ struct rk_rga_kunit_engine {
 	int start_result;
 	int reset_result;	/* 0: a reset stops it */
 	unsigned int starts;
+	unsigned int start_refs;	/* on its core at the last start */
 	unsigned int resets;
 };
 
@@ -101,9 +102,15 @@ struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test);
 struct rk_rga_hw *rk_rga_kunit_fake_hw(struct kunit *test);
 void rk_rga_kunit_add_device(struct kunit *test, struct rk_rga_hw *hw);
 void rk_rga_kunit_add_line(struct kunit *test, struct rk_rga_hw *hw);
+void rk_rga_kunit_bind(struct kunit *test, struct rk_rga_hw *hw);
 bool rk_rga_kunit_line_masked(const struct rk_rga_hw *hw);
 struct rk_rga_job *rk_rga_kunit_bare_job(struct kunit *test);
+struct rk_rga_job *
+rk_rga_kunit_startable_job(struct kunit *test, struct rk_rga_session *session,
+			   u32 count, u32 core_mask);
+void rk_rga_kunit_interrupt(struct kunit *test, struct rk_rga_hw *hw);
 void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job);
+void rk_rga_kunit_park(struct rk_rga_hw *hw, struct rk_rga_job *job);
 void rk_rga_kunit_uninstall(struct rk_rga_hw *hw);
 struct rk_rga_run *rk_rga_kunit_run(struct kunit *test, struct rk_rga_hw *hw);
 void rk_rga_kunit_use_handles(struct rga_req *task, u32 src, u32 dst);

@@ -82,6 +82,7 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 					&file);
 	KUNIT_ASSERT_EQ(test, ret, 0L);
 	hw = rk_rga_kunit_alloc_hw(test);
+	rk_rga_kunit_bind(test, hw);
 
 	rk_rga_kunit_add_imports(test, session, 81, &src_import,
 				 82, &dst_import);
@@ -92,6 +93,7 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 	hw->engine = &rk_rga3_engine;
 	hw->core_mask = BIT(0);
 	list_add_tail(&hw->node, &session->rga->hw_list);
+	session->rga->hw_count = 1;
 	rk_rga_session_link(session);
 
 	rk_rga_kunit_use_handles(&task, 81, 82);
@@ -117,8 +119,7 @@ static void rk_rga_last_hw_remove_pending_acquire_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, release_fence);
 	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), 0);
 
-	list_del_init(&hw->node);
-	rk_rga_jobs_abort_stranded(session->rga, -ENODEV);
+	rk_rga_hw_remove(to_platform_device(hw->dev));
 	KUNIT_EXPECT_GT(test,
 			dma_fence_wait_timeout(release_fence, false,
 					       msecs_to_jiffies(1000)),
@@ -151,6 +152,7 @@ static void
 rk_rga_incompatible_hw_pending_acquire_kunit(struct kunit *test)
 {
 	struct rk_rga_hw *rga3 = rk_rga_kunit_alloc_hw(test);
+	struct rk_rga_hw *rga2 = rk_rga_kunit_alloc_hw(test);
 	struct rk_rga_session *session;
 	struct rk_rga_import *import;
 	struct dma_fence *acquire_fence;
@@ -164,6 +166,9 @@ rk_rga_incompatible_hw_pending_acquire_kunit(struct kunit *test)
 	rga3->rga = session->rga;
 	rga3->core_mask = BIT(0);
 	list_add_tail(&rga3->node, &session->rga->hw_list);
+	rga2->rga = session->rga;
+	rga2->core_mask = BIT(2);
+	list_add_tail(&rga2->node, &session->rga->hw_list);
 	rk_rga_session_link(session);
 
 	job = kzalloc_obj(*job, GFP_KERNEL);
@@ -208,19 +213,21 @@ rk_rga_incompatible_hw_pending_acquire_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dma_fence_get_status(release_fence), 0);
 
 	/* An RGA3 remains, but the RGA2/core2-only job cannot use it. */
-	rk_rga_jobs_abort_stranded(session->rga, -ENODEV);
+	rga2->recovery_failed = true;
+	rk_rga_sched_dispatch(rga2);
 	flush_work(&job->acquires.work);
 
 	KUNIT_EXPECT_TRUE(test, job->done);
-	KUNIT_EXPECT_EQ(test, job->result, -ENODEV);
-	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -ENODEV);
+	KUNIT_EXPECT_EQ(test, job->result, -EIO);
+	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -EIO);
 	KUNIT_EXPECT_TRUE(test, list_empty(&session->jobs));
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 
 	rk_rga_fence_signal(acquire_fence, 0);
-	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dma_fence_get_status(release_fence), -EIO);
 
 	list_del_init(&rga3->node);
+	list_del_init(&rga2->node);
 	rk_rga_session_unlink(session);
 	rk_rga_job_put(job);
 	kunit_release_action(test, rk_rga_kunit_fence_put, acquire_fence);

@@ -560,10 +560,13 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 
 	job->rga = hw->rga;
 	engine->reset_result = -ETIMEDOUT;
+	engine->irq.error = -EFAULT;
 	rk_rga_kunit_install(hw, job);
 
-	rk_rga_hw_note_fault(hw);
-	flush_delayed_work(&hw->recover_work);
+	/* The thread may be woken once more, but there is nothing new. */
+	KUNIT_EXPECT_EQ(test, rk_rga_irq_handler(0, hw), IRQ_WAKE_THREAD);
+	rk_rga_irq_thread(0, hw);
+	rk_rga_irq_thread(0, hw);
 	KUNIT_EXPECT_EQ(test, engine->resets, 1U);
 	KUNIT_EXPECT_TRUE(test, hw->recovery_failed);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, job);
@@ -571,7 +574,7 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, job->done);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
 
-	/* The next fault tries again. */
+	/* A fault tries again. */
 	engine->reset_result = 0;
 	rk_rga_hw_note_fault(hw);
 	flush_delayed_work(&hw->recover_work);
@@ -588,6 +591,7 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 {
 	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
 	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
+	struct rk_rga_job *queued = rk_rga_kunit_bare_job(test);
 	struct rk_rga_run *run = &job->run;
 
 	job->rga = hw->rga;
@@ -597,7 +601,17 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	run->mem.count = 1;
 	run->mem.on_device = true;
 
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_abort_session_jobs(hw, job->session,
+							   -ECANCELED),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_PTR_EQ(test, hw->active, job);
+
+	/* A queued job touches no engine, so it does not have to wait. */
+	hw->removing = true;
+	rk_rga_kunit_park(hw, queued);
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_abort_jobs(hw, -ENODEV), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, queued->done);
+	KUNIT_EXPECT_EQ(test, queued->result, -ENODEV);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, job);
 	KUNIT_EXPECT_EQ(test, run->mem.count, 1U);
 	KUNIT_EXPECT_TRUE(test, run->mem.on_device);
@@ -620,6 +634,8 @@ static void rk_rga_late_events_kunit(struct kunit *test)
 	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
 	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 
+	rk_rga_kunit_add_line(test, hw);
+
 	/* A fault without a job is nobody's. */
 	rk_rga_hw_note_fault(hw);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->recover_work));
@@ -629,6 +645,7 @@ static void rk_rga_late_events_kunit(struct kunit *test)
 	rk_rga_hw_recover_work(&hw->recover_work.work);
 	KUNIT_EXPECT_EQ(test, rk_rga_irq_thread(0, hw), IRQ_HANDLED);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, job);
+	KUNIT_EXPECT_FALSE(test, rk_rga_kunit_line_masked(hw));
 
 	/* Nor may an interrupt that was latched before the task was started. */
 	job->run.irq_seen = true;

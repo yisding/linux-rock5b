@@ -341,7 +341,7 @@ static void rk_rga_hw_stop(struct rk_rga_hw *hw, int result)
 	}
 }
 
-static void rk_rga_hw_remove(struct platform_device *pdev)
+VISIBLE_IF_KUNIT void rk_rga_hw_remove(struct platform_device *pdev)
 {
 	struct rk_rga_hw *hw = platform_get_drvdata(pdev);
 
@@ -463,7 +463,7 @@ VISIBLE_IF_KUNIT int rk_rga_hw_resume(struct device *dev)
 	return ret;
 }
 
-static void rk_rga_hw_shutdown(struct platform_device *pdev)
+VISIBLE_IF_KUNIT void rk_rga_hw_shutdown(struct platform_device *pdev)
 {
 	struct rk_rga_hw *hw = platform_get_drvdata(pdev);
 

@@ -404,6 +404,7 @@ static void rk_rga_kunit_fake_start(struct rk_rga_hw *hw,
 				    const struct rk_rga_run *run)
 {
 	rk_rga_kunit_engine_of(hw)->starts++;
+	rk_rga_kunit_engine_of(hw)->start_refs = refcount_read(&hw->refs);
 }
 
 static int rk_rga_kunit_fake_validate(const struct rga_req *task,
@@ -489,7 +490,10 @@ static void rk_rga_kunit_free_line(void *data)
 	irq_free_desc(hw->irq);
 }
 
-/* Give a core an interrupt line that nothing raises, to see if it is masked. */
+/*
+ * Give a core an interrupt line that nothing raises, to see if it is masked.
+ * Another core can share it.
+ */
 void rk_rga_kunit_add_line(struct kunit *test, struct rk_rga_hw *hw)
 {
 	int irq = irq_alloc_desc(NUMA_NO_NODE);
@@ -497,14 +501,33 @@ void rk_rga_kunit_add_line(struct kunit *test, struct rk_rga_hw *hw)
 	KUNIT_ASSERT_GT(test, irq, 0);
 	irq_set_chip_and_handler(irq, &dummy_irq_chip, handle_simple_irq);
 	hw->irq = irq;
-	if (request_threaded_irq(irq, rk_rga_irq_handler, rk_rga_irq_thread, 0,
-				 "rga-kunit", hw)) {
+	if (request_threaded_irq(irq, rk_rga_irq_handler, rk_rga_irq_thread,
+				 IRQF_SHARED, "rga-kunit", hw)) {
 		irq_free_desc(irq);
 		KUNIT_FAIL_AND_ABORT(test, "no interrupt line");
 	}
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 							rk_rga_kunit_free_line,
 							hw), 0);
+}
+
+/*
+ * Let the callbacks of the platform driver run on a core.  Another one is on
+ * its line, as an IOMMU is on that of RGA3.
+ */
+void rk_rga_kunit_bind(struct kunit *test, struct rk_rga_hw *hw)
+{
+	struct rk_rga_hw *peer = rk_rga_kunit_fake_hw(test);
+	int ret;
+
+	rk_rga_kunit_add_line(test, peer);
+	hw->irq = peer->irq;
+	rk_rga_kunit_add_device(test, hw);
+	dev_set_drvdata(hw->dev, hw);
+	ret = devm_request_threaded_irq(hw->dev, hw->irq, rk_rga_irq_handler,
+					rk_rga_irq_thread, IRQF_SHARED,
+					"rga-kunit", hw);
+	KUNIT_ASSERT_EQ(test, ret, 0);
 }
 
 bool rk_rga_kunit_line_masked(const struct rk_rga_hw *hw)
@@ -522,6 +545,33 @@ struct rk_rga_job *rk_rga_kunit_bare_job(struct kunit *test)
 	rk_rga_job_init(job);
 
 	return job;
+}
+
+/* A job of @count tasks, for a fake core that can start it. */
+struct rk_rga_job *
+rk_rga_kunit_startable_job(struct kunit *test, struct rk_rga_session *session,
+			   u32 count, u32 core_mask)
+{
+	struct rga_req *reqs = kunit_kcalloc(test, count, sizeof(*reqs),
+					     GFP_KERNEL);
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
+
+	KUNIT_ASSERT_NOT_NULL(test, reqs);
+	rk_rga_kunit_set_tasks(test, job, reqs, count);
+	for (u32 i = 0; i < count; i++)
+		job->tasks[i].core_mask = core_mask;
+	job->rga = session->rga;
+	KUNIT_ASSERT_EQ(test, rk_rga_session_track_job(session, job), 0);
+
+	return job;
+}
+
+/* The engine of @hw is done with its task. */
+void rk_rga_kunit_interrupt(struct kunit *test, struct rk_rga_hw *hw)
+{
+	rk_rga_kunit_engine_of(hw)->irq.done = true;
+	KUNIT_ASSERT_EQ(test, rk_rga_irq_handler(0, hw), IRQ_WAKE_THREAD);
+	rk_rga_irq_thread(0, hw);
 }
 
 /*
@@ -542,7 +592,17 @@ void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job)
 	mutex_unlock(&hw->run_lock);
 }
 
-/* Undo that, for a case that did not end the run. */
+/* Put @job into the queue of @hw in the same way, without starting anything. */
+void rk_rga_kunit_park(struct rk_rga_hw *hw, struct rk_rga_job *job)
+{
+	refcount_inc(&hw->refs);
+	job->run.hw = hw;
+	rk_rga_job_get(job);
+	list_add_tail(&job->node, &hw->job_queue);
+	hw->queued_jobs++;
+}
+
+/* Undo rk_rga_kunit_install(), for a case that did not end the run. */
 void rk_rga_kunit_uninstall(struct rk_rga_hw *hw)
 {
 	struct rk_rga_job *job;

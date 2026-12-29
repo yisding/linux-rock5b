@@ -462,6 +462,8 @@ int rk_rga_hw_read_version(struct rk_rga_hw *hw, u32 *raw_version);
 void rk_rga_hw_state_init(struct rk_rga_hw *hw);
 int rk_rga_hw_suspend(struct device *dev);
 int rk_rga_hw_resume(struct device *dev);
+void rk_rga_hw_remove(struct platform_device *pdev);
+void rk_rga_hw_shutdown(struct platform_device *pdev);
 
 /* rga_ioctl.c */
 void rk_rga_session_init(struct rk_rga_session *session,
