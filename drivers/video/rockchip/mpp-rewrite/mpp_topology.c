@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * The list of cores: references, which cores may take jobs, choosing one, finding
- * a core's coordinator, and barring a core whose recovery failed.
+ * a core's coordinator, and marking a core that must not get jobs any more.
  *
  * Locking: hw_lock protects the list, the online flag and the support mask.
- * Does not: start or stop a core.
+ * Does not: touch the hardware, or end a job.
  */
 
 #include <kunit/visibility.h>
@@ -40,21 +40,25 @@ bool rk_mpp_hw_depends_on(const struct rk_mpp_hw *core, const struct rk_mpp_hw *
 			      rk_mpp_hw_same_ccu(core, hw));
 }
 
-static bool rk_mpp_hw_ccu_online_locked(struct rk_mpp_service *srv,
-					struct rk_mpp_hw *core)
+/* The coordinator of @core, if it can be used now. */
+static struct rk_mpp_hw *rk_mpp_hw_find_ccu_locked(struct rk_mpp_service *srv,
+						   struct rk_mpp_hw *core)
 {
 	struct rk_mpp_hw *hw;
 
-	if (!core->ccu_node)
-		return true;
-
+	lockdep_assert_held(&srv->hw_lock);
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
-		if (hw->dev->of_node == core->ccu_node &&
-		    rk_mpp_hw_usable(hw))
-			return true;
+		if (hw->dev->of_node == core->ccu_node && rk_mpp_hw_usable(hw))
+			return hw;
 	}
 
-	return false;
+	return NULL;
+}
+
+static bool rk_mpp_hw_ccu_online_locked(struct rk_mpp_service *srv,
+					struct rk_mpp_hw *core)
+{
+	return !core->ccu_node || rk_mpp_hw_find_ccu_locked(srv, core);
 }
 
 /* Can the engine that @hw is a part of work with the cores online now? */
@@ -84,34 +88,22 @@ rk_mpp_job_hw_available_locked(struct rk_mpp_service *srv,
 bool rk_mpp_hw_ccu_online(struct rk_mpp_service *srv,
 			  struct rk_mpp_hw *core)
 {
-	bool online;
-
-	mutex_lock(&srv->hw_lock);
-	online = rk_mpp_hw_ccu_online_locked(srv, core);
-	mutex_unlock(&srv->hw_lock);
-
-	return online;
+	guard(mutex)(&srv->hw_lock);
+	return rk_mpp_hw_ccu_online_locked(srv, core);
 }
 
+/* The caller has to give the coordinator back with rk_mpp_hw_put(). */
 struct rk_mpp_hw *rk_mpp_hw_get_ccu_for_core(struct rk_mpp_service *srv,
 					     struct rk_mpp_hw *core)
 {
-	struct rk_mpp_hw *hw;
-	struct rk_mpp_hw *ccu = NULL;
+	struct rk_mpp_hw *ccu;
 
 	if (!core->ccu_node)
 		return NULL;
 
-	mutex_lock(&srv->hw_lock);
-	list_for_each_entry(hw, &srv->hw_list, admit.link) {
-		if (hw->dev->of_node == core->ccu_node &&
-		    rk_mpp_hw_usable(hw)) {
-			refcount_inc(&hw->admit.refs);
-			ccu = hw;
-			break;
-		}
-	}
-	mutex_unlock(&srv->hw_lock);
+	guard(mutex)(&srv->hw_lock);
+	ccu = rk_mpp_hw_find_ccu_locked(srv, core);
+	rk_mpp_hw_get(ccu);
 
 	return ccu;
 }
@@ -135,13 +127,8 @@ void rk_mpp_refresh_hw_support_locked(struct rk_mpp_service *srv)
 
 u32 rk_mpp_get_hw_support(struct rk_mpp_service *srv)
 {
-	u32 support;
-
-	mutex_lock(&srv->hw_lock);
-	support = srv->hw_support;
-	mutex_unlock(&srv->hw_lock);
-
-	return support;
+	guard(mutex)(&srv->hw_lock);
+	return srv->hw_support;
 }
 
 void rk_mpp_hw_get(struct rk_mpp_hw *hw)
@@ -162,38 +149,24 @@ static u32 rk_mpp_hw_load(struct rk_mpp_hw *hw)
 	       atomic_read(&hw->admit.queued);
 }
 
-static u32 rk_mpp_hw_core_distance(const struct rk_mpp_hw *hw, u32 start)
+/* How many other cores are due before @hw?  Equally busy ones take turns. */
+static u32 rk_mpp_hw_turn(const struct rk_mpp_hw *hw, u32 next_id)
 {
-	u32 core_id;
-
-	if (hw->core_id < 0 || hw->core_id >= RK_MPP_CORE_COUNTER_COUNT)
-		return U32_MAX;
-
-	core_id = hw->core_id;
-	return (core_id + RK_MPP_CORE_COUNTER_COUNT -
-		(start % RK_MPP_CORE_COUNTER_COUNT)) %
-	       RK_MPP_CORE_COUNTER_COUNT;
-}
-
-static bool rk_mpp_hw_tie_better(struct rk_mpp_hw *selected,
-				 struct rk_mpp_hw *candidate, u32 start)
-{
-	if (!selected)
-		return true;
-
-	return rk_mpp_hw_core_distance(candidate, start) <
-	       rk_mpp_hw_core_distance(selected, start);
+	return (hw->core_id + RK_MPP_CORE_COUNTER_COUNT -
+		next_id % RK_MPP_CORE_COUNTER_COUNT) % RK_MPP_CORE_COUNTER_COUNT;
 }
 
 /* The least loaded core of @client_type. */
 struct rk_mpp_hw *
 rk_mpp_hw_get_idlest(struct rk_mpp_service *srv, u32 client_type)
 {
+	struct rk_mpp_hw *best = NULL;
 	struct rk_mpp_hw *hw;
-	struct rk_mpp_hw *selected = NULL;
-	u32 selected_load = U32_MAX;
+	u32 best_load = 0;
+	u32 next_id;
 
-	mutex_lock(&srv->hw_lock);
+	guard(mutex)(&srv->hw_lock);
+	next_id = srv->core_select_seq;
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		u32 load;
 
@@ -202,22 +175,19 @@ rk_mpp_hw_get_idlest(struct rk_mpp_service *srv, u32 client_type)
 			continue;
 
 		load = rk_mpp_hw_load(hw);
-		if (!selected || load < selected_load ||
-		    (load == selected_load &&
-		     rk_mpp_hw_tie_better(selected, hw, srv->core_select_seq))) {
-			selected = hw;
-			selected_load = load;
+		if (!best || load < best_load ||
+		    (load == best_load &&
+		     rk_mpp_hw_turn(hw, next_id) < rk_mpp_hw_turn(best, next_id))) {
+			best = hw;
+			best_load = load;
 		}
 	}
-	if (selected) {
-		refcount_inc(&selected->admit.refs);
-		if (selected->core_id >= 0 &&
-		    selected->core_id < RK_MPP_CORE_COUNTER_COUNT)
-			srv->core_select_seq = selected->core_id + 1;
+	if (best) {
+		rk_mpp_hw_get(best);
+		srv->core_select_seq = best->core_id + 1;
 	}
-	mutex_unlock(&srv->hw_lock);
 
-	return selected;
+	return best;
 }
 
 /* The first core of @client_type, or the one that is @dev. */
@@ -226,21 +196,18 @@ rk_mpp_hw_get_first(struct rk_mpp_service *srv, u32 client_type,
 		    struct device *dev)
 {
 	struct rk_mpp_hw *hw;
-	struct rk_mpp_hw *selected = NULL;
 
-	mutex_lock(&srv->hw_lock);
+	guard(mutex)(&srv->hw_lock);
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (hw->match->type != client_type || (dev && hw->dev != dev) ||
 		    !rk_mpp_hw_serving_locked(srv, hw))
 			continue;
 
-		refcount_inc(&hw->admit.refs);
-		selected = hw;
-		break;
+		rk_mpp_hw_get(hw);
+		return hw;
 	}
-	mutex_unlock(&srv->hw_lock);
 
-	return selected;
+	return NULL;
 }
 
 u32 rk_mpp_get_hw_id(struct rk_mpp_service *srv, u32 client_type)
@@ -253,33 +220,31 @@ u32 rk_mpp_get_hw_id(struct rk_mpp_service *srv, u32 client_type)
 	return hw_id;
 }
 
+/*
+ * A number for a new core of the kind @match, below RK_MPP_CORE_COUNTER_COUNT:
+ * @alias_id if the device tree has one, else the first free number.
+ */
 int rk_mpp_alloc_core_id_locked(struct rk_mpp_service *srv,
 				const struct rk_mpp_hw_match *match,
 				int alias_id)
 {
+	DECLARE_BITMAP(used, RK_MPP_CORE_COUNTER_COUNT) = {};
 	struct rk_mpp_hw *hw;
-	bool used[RK_MPP_CORE_COUNTER_COUNT] = {};
-	int id;
+	unsigned int id;
 
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
-		if (hw->match->type == match->type && hw->core_id >= 0 &&
-		    hw->core_id < RK_MPP_CORE_COUNTER_COUNT)
-			used[hw->core_id] = true;
+		if (hw->match->type == match->type)
+			__set_bit(hw->core_id, used);
 	}
 
-	if (alias_id >= 0) {
-		if (alias_id >= RK_MPP_CORE_COUNTER_COUNT)
-			return -ERANGE;
+	if (alias_id >= RK_MPP_CORE_COUNTER_COUNT)
+		return -ERANGE;
+	if (alias_id >= 0)
+		return test_bit(alias_id, used) ? -EEXIST : alias_id;
 
-		return used[alias_id] ? -EEXIST : alias_id;
-	}
+	id = find_first_zero_bit(used, RK_MPP_CORE_COUNTER_COUNT);
 
-	for (id = 0; id < RK_MPP_CORE_COUNTER_COUNT; id++) {
-		if (!used[id])
-			return id;
-	}
-
-	return -ENOSPC;
+	return id < RK_MPP_CORE_COUNTER_COUNT ? id : -ENOSPC;
 }
 
 int

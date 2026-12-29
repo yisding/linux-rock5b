@@ -546,7 +546,7 @@ static int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 	    !rk_mpp_rkvdec2_ccu_regs_ready(ccu))
 		return -EOPNOTSUPP;
 
-	ret = rk_mpp_rkvdec2_ccu_core_mask(hw->srv, ccu, hw, &cores);
+	ret = rk_mpp_rkvdec2_ccu_core_mask(hw, &cores);
 	if (ret)
 		return ret;
 	ret = rk_mpp_rkvdec2_acquire_ccu_power(job);

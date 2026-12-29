@@ -95,6 +95,7 @@ static void rk_mpp_job_hw_available_kunit(struct kunit *test)
 	ccu->admit.online = true;
 	list_add_tail(&core->admit.link, &srv->hw_list);
 
+	guard(mutex)(&srv->hw_lock);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_hw_available_locked(srv, job));
 	core->admit.failed = true;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));

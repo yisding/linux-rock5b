@@ -354,42 +354,28 @@ static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_hw *hw,
 	 * mpi_dec_h265 alone passes on a fresh boot). So every job holds all of
 	 * them until rk_mpp_rkvdec2_release().
 	 */
-	ret = rk_mpp_rkvdec2_ccu_core_mask(srv, ccu, hw, &ccu_cores);
+	ret = rk_mpp_rkvdec2_ccu_core_mask(hw, &ccu_cores);
 	if (ret)
 		return ret;
 
 	return rk_mpp_core_hold_acquire(job, ccu_cores);
 }
 
-int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_service *srv,
-				 struct rk_mpp_hw *ccu,
-				 struct rk_mpp_hw *core,
-				 u32 *mask)
+/* All cores that work under the coordinator of @core now, as core_mask bits. */
+int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_hw *core, u32 *mask)
 {
+	struct rk_mpp_service *srv = core->srv;
 	struct rk_mpp_hw *hw;
-	u32 core_mask = 0;
-	int ret = 0;
 
-	if (!srv || !ccu || !ccu->dev || !core || !mask)
-		return -EINVAL;
-
-	mutex_lock(&srv->hw_lock);
-	if (!rk_mpp_hw_group_ready_locked(core)) {
-		ret = -EXDEV;
-		goto unlock;
-	}
+	*mask = 0;
+	guard(mutex)(&srv->hw_lock);
+	if (!rk_mpp_hw_group_ready_locked(core))
+		return -EXDEV;
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
-		if (rk_mpp_hw_usable(hw) &&
-		    hw->ccu_node == ccu->dev->of_node)
-			core_mask |= hw->core_mask;
+		if (rk_mpp_hw_usable(hw) && hw->ccu_node == core->ccu_node)
+			*mask |= hw->core_mask;
 	}
 
-unlock:
-	mutex_unlock(&srv->hw_lock);
-	if (ret)
-		return ret;
-
-	*mask = core_mask;
 	return 0;
 }
 

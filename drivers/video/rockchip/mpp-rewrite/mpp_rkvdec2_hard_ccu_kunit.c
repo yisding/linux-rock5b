@@ -571,12 +571,12 @@ static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
 	list_add_tail(&core1->admit.link, &srv->hw_list);
 
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_rkvdec2_ccu_core_mask(srv, ccu, core0, &mask), 0);
+			rk_mpp_rkvdec2_ccu_core_mask(core0, &mask), 0);
 	KUNIT_EXPECT_EQ(test, mask, 0x00030003U);
 
 	core1->admit.online = false;
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_rkvdec2_ccu_core_mask(srv, ccu, core0, &mask), 0);
+			rk_mpp_rkvdec2_ccu_core_mask(core0, &mask), 0);
 	KUNIT_EXPECT_EQ(test, mask, 0x00010001U);
 
 	core1->admit.online = true;
@@ -585,7 +585,7 @@ static void rk_mpp_rkvdec2_ccu_descriptor_core_mask_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, core1->iommu.domain);
 	rk_mpp_kunit_set_hard_ccu(core0);
 	KUNIT_EXPECT_EQ(test,
-			rk_mpp_rkvdec2_ccu_core_mask(srv, ccu, core0, &mask),
+			rk_mpp_rkvdec2_ccu_core_mask(core0, &mask),
 			-EXDEV);
 }
 

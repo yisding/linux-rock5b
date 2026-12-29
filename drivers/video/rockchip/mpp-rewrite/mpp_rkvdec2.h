@@ -51,10 +51,7 @@ void rk_mpp_rkvdec2_configure_cache(struct rk_mpp_hw *hw);
 bool
 rk_mpp_rkvdec2_link_regs_ready(struct rk_mpp_hw *hw,
 			       const struct rk_mpp_rkvdec2_link_info *info);
-int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_service *srv,
-				 struct rk_mpp_hw *ccu,
-				 struct rk_mpp_hw *core,
-				 u32 *mask);
+int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_hw *core, u32 *mask);
 int rk_mpp_rkvdec2_may_start(const struct rk_mpp_hw *hw,
 			     const struct rk_mpp_job *job);
 int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw);
