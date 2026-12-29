@@ -315,7 +315,7 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&claim));
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 
-	rk_mpp_job_resources(group_job)->rkvdec_ccu = ccu;
+	group_job->rkvdec2.ccu = ccu;
 	spin_lock_irqsave(&hw->slot->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, group_job);
 	spin_unlock_irqrestore(&hw->slot->lock, flags);
@@ -343,7 +343,7 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, rk_mpp_activation_claim_put(&group_claim));
 	KUNIT_EXPECT_EQ(test, refcount_read(&group_job->refs), 1);
 
-	rk_mpp_job_resources(quarantined_job)->rkvdec_ccu = ccu;
+	quarantined_job->rkvdec2.ccu = ccu;
 	spin_lock_irqsave(&hw->slot->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, quarantined_job);
 	spin_unlock_irqrestore(&hw->slot->lock, flags);
@@ -578,7 +578,7 @@ static void rk_mpp_activation_observed_terminal_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&decoder_job->refs), 1);
 
 	ccu_job->client_type = RK_MPP_DEVICE_RKVDEC;
-	rk_mpp_job_resources(ccu_job)->rkvdec_ccu = ccu;
+	ccu_job->rkvdec2.ccu = ccu;
 	ccu_job->activation->selected_hw = hw;
 	spin_lock_irqsave(&hw->slot->lock, flags);
 	generation = rk_mpp_hw_install_active_locked(hw, ccu_job);

@@ -133,8 +133,8 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 	regs[RK_MPP_RKVENC_PIC_BASE_WORDS + 3] = 0x80003000;
 	regs[RK_MPP_RKVENC_FMT_WORD] = RK_MPP_RKVENC_ENC_PIC_STND;
 	regs[RK_MPP_RKVENC_DCHS_WORD] = RK_MPP_RKVENC_DCHS_RXE;
-	rk_mpp_job_resources(job)->rkvenc_dchs_value = RK_MPP_RKVENC_DCHS_TXE;
-	rk_mpp_job_resources(job)->rkvenc_dchs_override_valid = true;
+	job->rkvenc2.dchs_value = RK_MPP_RKVENC_DCHS_TXE;
+	job->rkvenc2.dchs_override_valid = true;
 
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_job_write_regs(job, image,
@@ -167,7 +167,7 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 			rk_mpp_kunit_hw_word(hw, 0,
 					     RK_MPP_RKVENC_OSD_BASE_WORDS + 19),
 			stale);
-	rk_mpp_job_resources(job)->rkvenc_dchs_override_valid = false;
+	job->rkvenc2.dchs_override_valid = false;
 
 	/* AV1: a block no span programs is left alone altogether. */
 	job->client_type = RK_MPP_DEVICE_AV1DEC;

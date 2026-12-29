@@ -195,8 +195,6 @@ static int rk_mpp_job_write_owned_word(struct rk_mpp_job *job, u32 index,
 				       void *ctx)
 {
 	const struct rk_mpp_owned_write *owned = ctx;
-	struct rk_mpp_activation_resources *resources =
-		rk_mpp_job_resources(job);
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 	const struct rk_mpp_request req = {
 		.offset = index * sizeof(u32),
@@ -229,8 +227,8 @@ static int rk_mpp_job_write_owned_word(struct rk_mpp_job *job, u32 index,
 		value = region->regs[region_offset / sizeof(u32)];
 	if (job->client_type == RK_MPP_DEVICE_RKVENC &&
 	    index == RK_MPP_RKVENC_DCHS_WORD &&
-	    resources->rkvenc_dchs_override_valid)
-		value = resources->rkvenc_dchs_value;
+	    job->rkvenc2.dchs_override_valid)
+		value = job->rkvenc2.dchs_value;
 
 	writel_relaxed(value, hw->regs[region_index] + region_offset);
 
@@ -332,8 +330,6 @@ int rk_mpp_job_write_regs(
 		for (offset = req->offset; offset < end; offset += sizeof(u32)) {
 			u32 local = region_offset + offset - req->offset;
 			u32 value = region->regs[local / sizeof(u32)];
-			struct rk_mpp_activation_resources *resources =
-				rk_mpp_job_resources(job);
 
 			/*
 			 * AV1 AFBC control is derived from the validated VCD
@@ -346,8 +342,8 @@ int rk_mpp_job_write_regs(
 			if (job->client_type == RK_MPP_DEVICE_RKVENC &&
 			    region_index == 0 &&
 			    local / sizeof(u32) == RK_MPP_RKVENC_DCHS_WORD &&
-			    resources->rkvenc_dchs_override_valid)
-				value = resources->rkvenc_dchs_value;
+			    job->rkvenc2.dchs_override_valid)
+				value = job->rkvenc2.dchs_value;
 			if (offset == start_offset) {
 				*start_value = value;
 				continue;

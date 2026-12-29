@@ -131,8 +131,8 @@ static void rk_mpp_rkvenc_slice_fifo_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 	hw->regs[0] = (void __iomem *)regs;
 	hw->reg_size[0] = RK_MPP_RKVENC_SLICE_LEN_BASE + sizeof(u32);
-	last_job->rkvenc_slice_mode = true;
-	last_job->rkvenc_slice_done = false;
+	last_job->rkvenc2.slice_mode = true;
+	last_job->rkvenc2.slice_done = false;
 	value = RK_MPP_RKVENC_INT_SLICE_DONE;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_rkvenc2_read_slice_len(hw, last_job,
 							       &value));

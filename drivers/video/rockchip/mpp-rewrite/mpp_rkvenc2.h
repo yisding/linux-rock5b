@@ -4,6 +4,35 @@
 
 #include "mpp.h"
 
+#define RK_MPP_RKVENC_MAX_SLICE_FIFO	256
+
+/**
+ * struct rk_mpp_rkvenc2_job - what an encoder job needs besides its registers
+ * @slice_mode: userspace wants to hear about every slice
+ * @slice_done: the last slice is in @slice_fifo
+ * @slice_carry: length of the slices that @slice_fifo had no room for
+ * @slice_lock: guards @slice_done, @slice_carry and @slice_fifo
+ * @slice_fifo: lengths of finished slices
+ * @bs_overflow: the output buffer was too small; under the core's run_lock
+ * @dchs_active: the job has a channel between the two encoder cores, and an
+ *		 entry in srv->rkvenc_dchs that points to it
+ * @dchs_core_id: index of that entry
+ * @dchs_override_valid: @dchs_value replaces what userspace put in the register
+ * @dchs_value: the value of the channel register
+ */
+struct rk_mpp_rkvenc2_job {
+	bool slice_mode;
+	bool slice_done;
+	u32 slice_carry;
+	spinlock_t slice_lock;
+	DECLARE_KFIFO(slice_fifo, u32, RK_MPP_RKVENC_MAX_SLICE_FIFO);
+	bool bs_overflow;
+	bool dchs_active;
+	u32 dchs_core_id;
+	bool dchs_override_valid;
+	u32 dchs_value;
+};
+
 extern const struct rk_mpp_hw_match rk_mpp_rkvenc2_core;
 extern const struct rk_mpp_hw_match rk_mpp_rkvenc2_ccu;
 

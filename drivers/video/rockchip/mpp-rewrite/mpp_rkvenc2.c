@@ -129,8 +129,8 @@ rk_mpp_job_rkvenc_fixup_slice_flush(struct rk_mpp_job *job)
 
 static void rk_mpp_rkvenc2_prepare(struct rk_mpp_job *job)
 {
-	job->rkvenc_slice_mode = rk_mpp_job_rkvenc_slice_mode(job);
-	if (job->rkvenc_slice_mode)
+	job->rkvenc2.slice_mode = rk_mpp_job_rkvenc_slice_mode(job);
+	if (job->rkvenc2.slice_mode)
 		rk_mpp_job_rkvenc_fixup_slice_flush(job);
 }
 
@@ -369,20 +369,20 @@ VISIBLE_IF_KUNIT void rk_mpp_job_push_rkvenc_slice(struct rk_mpp_job *job, u32 v
 	unsigned long flags;
 	bool last;
 
-	spin_lock_irqsave(&job->rkvenc_slice_lock, flags);
-	last = (value & RK_MPP_RKVENC_SLICE_LAST) && !job->rkvenc_slice_done;
-	value = (value & ~RK_MPP_RKVENC_SLICE_LAST) + job->rkvenc_slice_carry;
-	if (last || kfifo_avail(&job->rkvenc_slice_fifo) > 1) {
-		job->rkvenc_slice_carry = 0;
+	spin_lock_irqsave(&job->rkvenc2.slice_lock, flags);
+	last = (value & RK_MPP_RKVENC_SLICE_LAST) && !job->rkvenc2.slice_done;
+	value = (value & ~RK_MPP_RKVENC_SLICE_LAST) + job->rkvenc2.slice_carry;
+	if (last || kfifo_avail(&job->rkvenc2.slice_fifo) > 1) {
+		job->rkvenc2.slice_carry = 0;
 		if (last) {
-			job->rkvenc_slice_done = true;
+			job->rkvenc2.slice_done = true;
 			value |= RK_MPP_RKVENC_SLICE_LAST;
 		}
-		kfifo_in(&job->rkvenc_slice_fifo, &value, 1);
+		kfifo_in(&job->rkvenc2.slice_fifo, &value, 1);
 	} else {
-		job->rkvenc_slice_carry = value;
+		job->rkvenc2.slice_carry = value;
 	}
-	spin_unlock_irqrestore(&job->rkvenc_slice_lock, flags);
+	spin_unlock_irqrestore(&job->rkvenc2.slice_lock, flags);
 }
 
 VISIBLE_IF_KUNIT bool rk_mpp_rkvenc2_read_slice_len(struct rk_mpp_hw *hw,
@@ -395,7 +395,7 @@ VISIBLE_IF_KUNIT bool rk_mpp_rkvenc2_read_slice_len(struct rk_mpp_hw *hw,
 	bool queued = false;
 	u32 i;
 
-	if (!job->rkvenc_slice_mode)
+	if (!job->rkvenc2.slice_mode)
 		return false;
 
 	sli_num = readl_relaxed(hw->regs[0] + RK_MPP_RKVENC_SLICE_NUM_BASE) &
@@ -530,7 +530,7 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 		slice_ready = rk_mpp_rkvenc2_read_slice_len(hw, job, &irq_status);
 	if (irq_status & RK_MPP_RKVENC_INT_BS_OVERFLOW) {
 		rk_mpp_rkvenc2_handle_bs_overflow(hw, job);
-		job->rkvenc_bs_overflow = true;
+		job->rkvenc2.bs_overflow = true;
 	}
 	if (slice_ready)
 		rk_mpp_session_poll_notify(job->session);
@@ -546,7 +546,7 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 	 * head of this bitstream is gone.  It usually has an interrupt of its
 	 * own; report it with the one that ends the frame.
 	 */
-	if (job->rkvenc_bs_overflow)
+	if (job->rkvenc2.bs_overflow)
 		irq_status |= RK_MPP_RKVENC_INT_BS_OVERFLOW;
 
 	job = rk_mpp_hw_take_irq_job(hw, NULL, &fault_pending, &claim);

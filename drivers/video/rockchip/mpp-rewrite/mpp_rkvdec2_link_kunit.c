@@ -93,7 +93,7 @@ static void rk_mpp_rkvdec2_fill_link_table_kunit(struct kunit *test)
 	result->regions[0].reg_words = image->reg_words;
 	result->regions[0].reg_bytes = image->reg_words * sizeof(*readback);
 	job->reg_result = *result;
-	rk_mpp_job_resources(job)->rkvdec_link_vaddr = table;
+	job->rkvdec2.hard.desc = table;
 
 	for (i = 0; i < image->reg_words; i++)
 		regs[i] = 0xa5000000 | i;
@@ -148,7 +148,7 @@ static void rk_mpp_rkvdec2_fill_link_table_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readback[RK_MPP_RKVDEC_LINK_STATUS_WORD],
 			0x2222U);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_rkvdec2_ccu_job_error(job, info));
-	rk_mpp_job_resources(job)->rkvdec_ccu_started = true;
+	job->rkvdec2.hard.started = true;
 	readback[RK_MPP_RKVDEC_LINK_STATUS_WORD] = info->err_mask;
 	KUNIT_EXPECT_TRUE(test, rk_mpp_rkvdec2_ccu_job_error(job, info));
 

@@ -126,62 +126,6 @@ struct rk_mpp_activation_claim_token {
 };
 
 /*
- * One refcounted hold over the member-core power references selected for an
- * RKVDEC CCU chain.  A job owns one reference to the lease; when that job
- * leaves a nonempty coordinator chain, ownership moves to the next listed
- * job without changing the physical power references.  The final owner drops
- * every power and hardware reference exactly once.
- *
- * The coordinator's per-job power reference remains separate: every job that
- * publishes a descriptor owns that reference until its own teardown, while
- * this lease covers only the member cores that must remain powered for the
- * lifetime of the shared chain.
- */
-struct rk_mpp_cluster_power_lease {
-	refcount_t power_lease_refs;
-	struct rk_mpp_cluster *power_lease_cluster;
-	u32 power_lease_core_count;
-	struct rk_mpp_hw *power_lease_cores[];
-};
-
-/*
- * Every backend lease whose lifetime is bounded by one hardware attempt.
- * The logical register image and imports remain job-owned because a retry
- * consumes the same immutable request.  Publication moves this whole record
- * from a hard-CCU predecessor to its successor under the retry transaction;
- * terminal drain clears it before the activation's storage is released.
- *
- * rkvdec_ccu_node deliberately remains in struct rk_mpp_job: the coordinator
- * list stores the stable logical job identity while the listed bit below says
- * which exact activation owns that membership.
- */
-struct rk_mpp_activation_resources {
-	struct rk_mpp_hw *rkvdec_ccu;
-	u32 rkvdec_stream_addr;
-	void *rkvdec_link_vaddr;
-	dma_addr_t rkvdec_link_iova;
-	u32 rkvdec_link_index;
-	u32 rkvdec_ccu_core_work;
-	u32 rkvdec_ccu_cfg_addr;
-	u32 rkvdec_ccu_link_mode;
-	u32 rkvdec_ccu_ctrl;
-	u32 rkvdec_ccu_work;
-	u32 rkvdec_ccu_cfg_done;
-	u32 rkvenc_dchs_core_id;
-	u32 rkvenc_dchs_value;
-	struct rk_mpp_cluster_power_lease *rkvdec_ccu_power_lease;
-	bool rkvdec_link_active;
-	bool rkvdec_ccu_listed;
-	bool rkvdec_ccu_desc_valid;
-	bool rkvdec_ccu_powered;
-	bool rkvdec_ccu_started;
-	bool rkvenc_dchs_active;
-	bool rkvenc_dchs_override_valid;
-	u64 hw_start_ns;
-	u64 hw_elapsed_ns;
-};
-
-/*
  * Attempt identity owned by one admitted job. The list/base reference keeps
  * storage alive, while every dereference-capable external owner carries a
  * typed activation reference paired with a containing-job reference. The
@@ -205,7 +149,6 @@ struct rk_mpp_activation {
 	unsigned long watchdog_deadline;
 	bool watchdog_deadline_valid;
 	struct rk_mpp_activation_closure closure;
-	struct rk_mpp_activation_resources resources;
 };
 
 #endif /* __MPP_ACTIVATION_H__ */

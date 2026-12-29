@@ -374,7 +374,7 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	ccu->admit.online = true;
 
 	rk_mpp_hw_get(ccu);
-	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
+	job->rkvdec2.ccu = ccu;
 	initial = job->activation;
 	initial->selected_hw = hw;
 	rk_mpp_hw_get(hw);
@@ -445,7 +445,7 @@ out_unlock:
 	KUNIT_EXPECT_PTR_EQ(test, initial->selected_hw, hw);
 
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->admit.refs), 2);
-	rk_mpp_job_resources(job)->rkvdec_ccu = NULL;
+	job->rkvdec2.ccu = NULL;
 	rk_mpp_hw_put(ccu);
 	KUNIT_EXPECT_EQ(test, refcount_read(&ccu->admit.refs), 1);
 

@@ -99,11 +99,11 @@ static void rk_mpp_rkvenc2_dchs_remap_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_rkvenc2_dchs_patch_kunit_locked(producer), 0);
 	producer_patched =
-		rk_mpp_job_resources(producer)->rkvenc_dchs_value;
+		producer->rkvenc2.dchs_value;
 	KUNIT_EXPECT_EQ(test,
 			producer->reg_image.regs[RK_MPP_RKVENC_DCHS_WORD],
 			producer_low);
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_resources(producer)->rkvenc_dchs_active);
+	KUNIT_EXPECT_TRUE(test, producer->rkvenc2.dchs_active);
 	KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[0].job, producer);
 	KUNIT_EXPECT_EQ(test, srv->rkvenc_dchs[0].txid_orig, 2U);
 	KUNIT_EXPECT_EQ(test, producer_patched & RK_MPP_RKVENC_DCHS_TXE,
@@ -120,11 +120,11 @@ static void rk_mpp_rkvenc2_dchs_remap_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_rkvenc2_dchs_patch_kunit_locked(unrelated), 0);
 	unrelated_patched =
-		rk_mpp_job_resources(unrelated)->rkvenc_dchs_value;
+		unrelated->rkvenc2.dchs_value;
 	KUNIT_EXPECT_EQ(test,
 			unrelated->reg_image.regs[RK_MPP_RKVENC_DCHS_WORD],
 			unrelated_low);
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_resources(unrelated)->rkvenc_dchs_active);
+	KUNIT_EXPECT_TRUE(test, unrelated->rkvenc2.dchs_active);
 	KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[2].job, unrelated);
 	KUNIT_EXPECT_EQ(test, unrelated_patched & RK_MPP_RKVENC_DCHS_RXE,
 			0U);
@@ -133,7 +133,7 @@ static void rk_mpp_rkvenc2_dchs_remap_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, unrelated_patched & RK_MPP_RKVENC_DCHS_RXID_MASK,
 			0U);
 	rk_mpp_rkvenc2_dchs_release_kunit_locked(unrelated);
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_resources(unrelated)->rkvenc_dchs_active);
+	KUNIT_EXPECT_FALSE(test, unrelated->rkvenc2.dchs_active);
 	KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[2].job, NULL);
 
 	consumer_low = (3 << RK_MPP_RKVENC_DCHS_TXID_SHIFT) |
@@ -143,11 +143,11 @@ static void rk_mpp_rkvenc2_dchs_remap_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_rkvenc2_dchs_patch_kunit_locked(consumer), 0);
 	consumer_patched =
-		rk_mpp_job_resources(consumer)->rkvenc_dchs_value;
+		consumer->rkvenc2.dchs_value;
 	KUNIT_EXPECT_EQ(test,
 			consumer->reg_image.regs[RK_MPP_RKVENC_DCHS_WORD],
 			consumer_low);
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_resources(consumer)->rkvenc_dchs_active);
+	KUNIT_EXPECT_TRUE(test, consumer->rkvenc2.dchs_active);
 	KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[1].job, consumer);
 	KUNIT_EXPECT_EQ(test, consumer_patched & RK_MPP_RKVENC_DCHS_RXE,
 			(u32)RK_MPP_RKVENC_DCHS_RXE);
@@ -157,11 +157,11 @@ static void rk_mpp_rkvenc2_dchs_remap_kunit(struct kunit *test)
 			0U << RK_MPP_RKVENC_DCHS_RXID_SHIFT);
 
 	rk_mpp_rkvenc2_dchs_release_kunit_locked(consumer);
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_resources(consumer)->rkvenc_dchs_active);
+	KUNIT_EXPECT_FALSE(test, consumer->rkvenc2.dchs_active);
 	KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[1].job, NULL);
 
 	rk_mpp_rkvenc2_dchs_release_kunit_locked(producer);
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_resources(producer)->rkvenc_dchs_active);
+	KUNIT_EXPECT_FALSE(test, producer->rkvenc2.dchs_active);
 	KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[0].job, NULL);
 }
 
@@ -209,13 +209,13 @@ static void rk_mpp_rkvenc2_dchs_independent_cores_kunit(struct kunit *test)
 		KUNIT_ASSERT_EQ(test,
 				rk_mpp_rkvenc2_dchs_patch_kunit_locked(jobs[i]),
 				0);
-		patched = rk_mpp_job_resources(jobs[i])->rkvenc_dchs_value;
+		patched = jobs[i]->rkvenc2.dchs_value;
 		KUNIT_EXPECT_EQ(test,
 			jobs[i]->reg_image.regs[
 				RK_MPP_RKVENC_DCHS_WORD],
 			i << RK_MPP_RKVENC_DCHS_TXID_SHIFT);
 
-		KUNIT_EXPECT_TRUE(test, rk_mpp_job_resources(jobs[i])->rkvenc_dchs_active);
+		KUNIT_EXPECT_TRUE(test, jobs[i]->rkvenc2.dchs_active);
 		KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[i].job, jobs[i]);
 		KUNIT_EXPECT_EQ(test,
 				patched & RK_MPP_RKVENC_DCHS_TXID_MASK,
@@ -230,19 +230,19 @@ static void rk_mpp_rkvenc2_dchs_independent_cores_kunit(struct kunit *test)
 
 	rk_mpp_rkvenc2_dchs_release_kunit_locked(jobs[0]);
 	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_job_resources(jobs[0])->rkvenc_dchs_active);
+			   jobs[0]->rkvenc2.dchs_active);
 	KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[0].job, NULL);
 	srv->rkvenc_dchs[1].val |= RK_MPP_RKVENC_DCHS_RXE;
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_rkvenc2_dchs_patch_kunit_locked(jobs[0]),
 			-ENOSPC);
 	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_job_resources(jobs[0])->rkvenc_dchs_active);
+			   jobs[0]->rkvenc2.dchs_active);
 	KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[0].job, NULL);
 
 	for (i = 1; i < ARRAY_SIZE(jobs); i++) {
 		rk_mpp_rkvenc2_dchs_release_kunit_locked(jobs[i]);
-		KUNIT_EXPECT_FALSE(test, rk_mpp_job_resources(jobs[i])->rkvenc_dchs_active);
+		KUNIT_EXPECT_FALSE(test, jobs[i]->rkvenc2.dchs_active);
 		KUNIT_EXPECT_PTR_EQ(test, srv->rkvenc_dchs[i].job, NULL);
 	}
 }

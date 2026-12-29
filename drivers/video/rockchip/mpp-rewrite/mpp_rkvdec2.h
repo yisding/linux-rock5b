@@ -3,6 +3,7 @@
 #define __MPP_RKVDEC2_H__
 
 #include "mpp.h"
+#include "mpp_rkvdec2_hard_ccu.h"
 #include "mpp_rkvdec2_link.h"
 
 #define RK_MPP_RKVDEC_CCU_MODE_SOFT	1
@@ -10,6 +11,41 @@
 /* For a device tree that does not say. */
 #define RK_MPP_RKVDEC_CCU_MODE_DEFAULT	RK_MPP_RKVDEC_CCU_MODE_SOFT
 #define RK_MPP_CCU_STOP_TIMEOUT_US	1000
+
+/**
+ * struct rk_mpp_cluster_power_lease - keeps all cores of a decoder powered
+ * @refs: reference count.  One job at a time holds the lease; when that job
+ *	  leaves the chain, the next one in it takes over.
+ * @cluster: the cores and their coordinator
+ * @core_count: how many cores
+ * @cores: them.  The lease holds one power reference and one device reference
+ *	   on each.
+ *
+ * The coordinator's own power is not part of it: every job holds that for
+ * itself.
+ */
+struct rk_mpp_cluster_power_lease {
+	refcount_t refs;
+	struct rk_mpp_cluster *cluster;
+	u32 core_count;
+	struct rk_mpp_hw *cores[];
+};
+
+/**
+ * struct rk_mpp_rkvdec2_job - what a decoder job needs besides its registers
+ * @ccu: the coordinator, if the core has one; holds a reference
+ * @ccu_powered: the job holds a power reference on @ccu
+ * @power_lease: power for the other cores, or NULL
+ * @stream_addr: address of the bitstream, to tell how much was decoded
+ * @hard: only under hard CCU
+ */
+struct rk_mpp_rkvdec2_job {
+	struct rk_mpp_hw *ccu;
+	bool ccu_powered;
+	struct rk_mpp_cluster_power_lease *power_lease;
+	u32 stream_addr;
+	struct rk_mpp_hard_ccu_job hard;
+};
 
 extern const struct rk_mpp_hw_match rk_mpp_rkvdec2_core;
 extern const struct rk_mpp_hw_match rk_mpp_rkvdec2_ccu;

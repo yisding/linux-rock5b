@@ -250,14 +250,14 @@ rk_mpp_count_core_ns(atomic64_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
 void rk_mpp_job_note_hw_done(struct rk_mpp_job *job)
 {
 	u64 elapsed;
-	u64 start = rk_mpp_job_resources(job)->hw_start_ns;
+	u64 start = job->hw_start_ns;
 
 	if (!start)
 		return;
 
 	elapsed = ktime_get_ns() - start;
-	rk_mpp_job_resources(job)->hw_elapsed_ns += elapsed;
-	rk_mpp_job_resources(job)->hw_start_ns = 0;
+	job->hw_elapsed_ns += elapsed;
+	job->hw_start_ns = 0;
 	rk_mpp_count_core_ns(job->session->srv->counters.hw_total_core_ns,
 			     rk_mpp_job_hw(job), elapsed, false);
 	rk_mpp_count_core_ns(job->session->srv->counters.hw_max_core_ns,
@@ -266,14 +266,14 @@ void rk_mpp_job_note_hw_done(struct rk_mpp_job *job)
 
 void rk_mpp_job_record_hw_stats(struct rk_mpp_job *job)
 {
-	u64 elapsed = rk_mpp_job_resources(job)->hw_elapsed_ns;
+	u64 elapsed = job->hw_elapsed_ns;
 
 	if (!elapsed)
 		return;
 
 	atomic64_add(elapsed, &job->session->srv->counters.hw_total_ns);
 	rk_mpp_atomic64_max(&job->session->srv->counters.hw_max_ns, elapsed);
-	rk_mpp_job_resources(job)->hw_elapsed_ns = 0;
+	job->hw_elapsed_ns = 0;
 }
 
 void rk_mpp_count_scheduled_core(struct rk_mpp_job *job)
@@ -297,7 +297,7 @@ void rk_mpp_count_started_core(struct rk_mpp_job *job)
 	struct rk_mpp_service *srv = job->session->srv;
 
 	rk_mpp_job_note_hw_done(job);
-	rk_mpp_job_resources(job)->hw_start_ns = ktime_get_ns();
+	job->hw_start_ns = ktime_get_ns();
 	atomic_inc(&srv->counters.started_job_count);
 	rk_mpp_count_core(srv->counters.started_core_count, rk_mpp_job_hw(job));
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_STARTED, 0, 0,

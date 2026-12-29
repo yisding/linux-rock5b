@@ -30,6 +30,41 @@ struct rk_mpp_hard_ccu_hw {
 	u32 node_count;
 };
 
+/**
+ * struct rk_mpp_hard_ccu_job - what hard CCU keeps for a job
+ * @node: in the chain of the coordinator; under the chain's lock like @listed
+ * @listed: @node is in the chain
+ * @has_desc: the job has a descriptor
+ * @desc_valid: the descriptor is complete
+ * @started: the hardware may be working on it
+ * @desc_index: number of the descriptor in the core's pool
+ * @desc: the descriptor
+ * @desc_iova: where the hardware sees it
+ * @core_work: the cores that may run the job.  This and the rest go to the
+ *	       coordinator's registers when the job is started.
+ * @cfg_addr: address of the first descriptor
+ * @link_mode: how to add it to the chain
+ * @ctrl: control register
+ * @work: work register
+ * @cfg_done: value that starts it
+ */
+struct rk_mpp_hard_ccu_job {
+	struct list_head node;
+	bool listed;
+	bool has_desc;
+	bool desc_valid;
+	bool started;
+	u32 desc_index;
+	void *desc;
+	dma_addr_t desc_iova;
+	u32 core_work;
+	u32 cfg_addr;
+	u32 link_mode;
+	u32 ctrl;
+	u32 work;
+	u32 cfg_done;
+};
+
 struct rk_mpp_rkvdec2_stop_core {
 	struct rk_mpp_hw *hw;
 	int bus_ret;

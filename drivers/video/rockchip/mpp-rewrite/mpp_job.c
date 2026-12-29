@@ -160,6 +160,14 @@ VISIBLE_IF_KUNIT void rk_mpp_job_release_activation_storage(struct rk_mpp_job *j
 	}
 }
 
+/* Does a chain, a descriptor pool or the channel table still point to @job? */
+static bool rk_mpp_job_is_referenced(const struct rk_mpp_job *job)
+{
+	return job->rkvenc2.dchs_active ||
+	       job->rkvdec2.ccu || job->rkvdec2.power_lease ||
+	       job->rkvdec2.hard.listed || job->rkvdec2.hard.has_desc;
+}
+
 static void rk_mpp_job_release(struct rk_mpp_job *job)
 {
 	u32 i;
@@ -167,6 +175,8 @@ static void rk_mpp_job_release(struct rk_mpp_job *job)
 	if (WARN_ON_ONCE(!rk_mpp_job_activation_storage_released(job)))
 		return;
 	if (WARN_ON_ONCE(!rk_mpp_job_activation_hardware_released(job)))
+		return;
+	if (WARN_ON_ONCE(rk_mpp_job_is_referenced(job)))
 		return;
 
 	for (i = 0; i < job->req_cnt; i++)
@@ -198,13 +208,13 @@ void rk_mpp_job_init(struct rk_mpp_job *job,
 	/* Zero is a valid register index, so "none" cannot be the kzalloc value. */
 	job->reg_image.fail_index = -1;
 	refcount_set(&job->refs, 1);
-	spin_lock_init(&job->rkvenc_slice_lock);
-	INIT_KFIFO(job->rkvenc_slice_fifo);
+	spin_lock_init(&job->rkvenc2.slice_lock);
+	INIT_KFIFO(job->rkvenc2.slice_fifo);
 	INIT_LIST_HEAD(&job->link);
 	INIT_LIST_HEAD(&job->session_link);
 	INIT_LIST_HEAD(&job->sched_link);
 	INIT_LIST_HEAD(&job->abort_link);
-	INIT_LIST_HEAD(&job->rkvdec_ccu_node);
+	INIT_LIST_HEAD(&job->rkvdec2.hard.node);
 }
 
 static void rk_mpp_job_publish_outcome_locked(struct rk_mpp_job *job,
@@ -299,7 +309,6 @@ rk_mpp_activation_drain_resources(struct rk_mpp_activation *activation)
 	hw = activation->selected_hw;
 	if (hw && hw->ops->release)
 		hw->ops->release(job);
-	memset(&activation->resources, 0, sizeof(activation->resources));
 	activation->resource_state = RK_MPP_ACTIVATION_RESOURCES_DRAINED;
 
 	return true;
@@ -320,7 +329,7 @@ bool rk_mpp_job_complete(struct rk_mpp_job *job, int result)
 	int final_result;
 
 	rk_mpp_job_note_hw_done(job);
-	hw_elapsed_ns = rk_mpp_job_resources(job)->hw_elapsed_ns;
+	hw_elapsed_ns = job->hw_elapsed_ns;
 	rk_mpp_job_record_hw_stats(job);
 	if (WARN_ON_ONCE(!rk_mpp_activation_finalize_result(job, result,
 							    &final_result)))

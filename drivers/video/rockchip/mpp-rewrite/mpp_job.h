@@ -4,7 +4,10 @@
 
 #include "mpp.h"
 #include "mpp_activation.h"
+#include "mpp_av1.h"
 #include "mpp_image.h"
+#include "mpp_rkvdec2.h"
+#include "mpp_rkvenc2.h"
 
 /**
  * enum rk_mpp_job_state - what userspace can see of a job; under session->lock
@@ -32,7 +35,6 @@ struct rk_mpp_job_req {
  *		that list owns the reference of the queue, so it must stay empty
  *		afterwards.
  * @abort_link: list of whoever aborts the job.  Not @sched_link: see there.
- * @rkvdec_ccu_node: in the chain of a coordinator (hard CCU)
  * @activations: every attempt to run the job; more than one after a resend
  * @session: the session it belongs to; holds a reference
  * @first_activation: the first attempt, so that it needs no allocation
@@ -49,21 +51,20 @@ struct rk_mpp_job_req {
  * @result: 0 or an errno, valid in state RK_MPP_JOB_DONE; under session->lock
  * @poll_irq: the poll is MPP_CMD_POLL_HW_IRQ
  * @canceled: must not start any more
- * @rkvenc_slice_mode: userspace wants to hear about every slice
- * @rkvenc_slice_done: the last slice is in the fifo
- * @rkvenc_slice_carry: length of the slices that the fifo had no room for
- * @rkvenc_bs_overflow: the output buffer was too small; under run_lock
- * @av1_afbc_enabled: the job uses the compressor behind the decoder
  * @session_initialized: the session had a client type when the job was built
  * @queued_ns: when it was queued
- * @rkvenc_slice_lock: guards the slice members
- * @rkvenc_slice_fifo: lengths of finished slices
+ * @hw_start_ns: when it started; 0 while it is not on a core
+ * @hw_elapsed_ns: how long earlier attempts took together
  * @poll_req: the poll message
  * @trans_table: session->trans_table when the job was built
  * @trans_count: how many of its registers are used
  * @codec_info: session->codec_info when the job was built
  * @reg_image: the registers.  Only read once the job is queued.
  * @reg_result: what was read back
+ * @rkvenc2: only for the encoder, like the next two for their cores.  The
+ *	     others stay zero.
+ * @rkvdec2: only for the decoder
+ * @av1: only for the AV1 decoder
  * @reqs: the messages
  */
 struct rk_mpp_job {
@@ -71,7 +72,6 @@ struct rk_mpp_job {
 	struct list_head session_link;
 	struct list_head sched_link;
 	struct list_head abort_link;
-	struct list_head rkvdec_ccu_node;
 	struct list_head activations;
 	struct rk_mpp_session *session;
 	struct rk_mpp_activation first_activation;
@@ -88,21 +88,19 @@ struct rk_mpp_job {
 	int result;
 	bool poll_irq;
 	bool canceled;
-	bool rkvenc_slice_mode;
-	bool rkvenc_slice_done;
-	u32 rkvenc_slice_carry;
-	bool rkvenc_bs_overflow;
-	bool av1_afbc_enabled;
 	bool session_initialized;
 	u64 queued_ns;
-	spinlock_t rkvenc_slice_lock;
-	DECLARE_KFIFO(rkvenc_slice_fifo, u32, RK_MPP_RKVENC_MAX_SLICE_FIFO);
+	u64 hw_start_ns;
+	u64 hw_elapsed_ns;
 	struct rk_mpp_request poll_req;
 	u16 trans_table[RK_MPP_MAX_REG_TRANS_NUM];
 	u32 trans_count;
 	u64 codec_info[RK_MPP_CODEC_INFO_MAX];
 	struct rk_mpp_reg_image reg_image;
 	struct rk_mpp_reg_result reg_result;
+	struct rk_mpp_rkvenc2_job rkvenc2;
+	struct rk_mpp_rkvdec2_job rkvdec2;
+	struct rk_mpp_av1_job av1;
 	struct rk_mpp_job_req reqs[RK_MPP_MAX_MSG_NUM];
 };
 
@@ -110,15 +108,6 @@ struct rk_mpp_job {
 static inline struct rk_mpp_hw *rk_mpp_job_hw(const struct rk_mpp_job *job)
 {
 	return READ_ONCE(READ_ONCE(job->activation)->selected_hw);
-}
-
-static __always_inline struct rk_mpp_activation_resources *
-rk_mpp_job_resources(const struct rk_mpp_job *job)
-{
-	struct rk_mpp_activation *activation =
-		READ_ONCE(job->activation);
-
-	return &activation->resources;
 }
 
 int rk_mpp_job_alloc_result(struct rk_mpp_job *job);

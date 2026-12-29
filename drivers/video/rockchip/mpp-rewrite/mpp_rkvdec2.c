@@ -72,22 +72,20 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_ccu_timeout_threshold(u32 width, u32 height,
 
 u32 rk_mpp_cluster_power_lease_core_count(const struct rk_mpp_job *job)
 {
-	struct rk_mpp_cluster_power_lease *lease =
-		READ_ONCE(rk_mpp_job_resources(job)->rkvdec_ccu_power_lease);
+	struct rk_mpp_cluster_power_lease *lease = READ_ONCE(job->rkvdec2.power_lease);
 
-	return lease ? lease->power_lease_core_count : 0;
+	return lease ? lease->core_count : 0;
 }
 
 struct rk_mpp_hw *
 rk_mpp_cluster_power_lease_core(const struct rk_mpp_job *job, u32 index)
 {
-	struct rk_mpp_cluster_power_lease *lease =
-		READ_ONCE(rk_mpp_job_resources(job)->rkvdec_ccu_power_lease);
+	struct rk_mpp_cluster_power_lease *lease = READ_ONCE(job->rkvdec2.power_lease);
 
-	if (WARN_ON_ONCE(!lease || index >= lease->power_lease_core_count))
+	if (WARN_ON_ONCE(!lease || index >= lease->core_count))
 		return NULL;
 
-	return lease->power_lease_cores[index];
+	return lease->cores[index];
 }
 
 int rk_mpp_rkvdec2_acquire_ccu_power(struct rk_mpp_job *job,
@@ -98,13 +96,13 @@ int rk_mpp_rkvdec2_acquire_ccu_power(struct rk_mpp_job *job,
 
 	if (acquired_now)
 		*acquired_now = false;
-	if (rk_mpp_job_resources(job)->rkvdec_ccu_powered)
+	if (job->rkvdec2.ccu_powered)
 		return 0;
 
 	ret = rk_mpp_hw_power_on(ccu);
 	if (ret)
 		return ret;
-	rk_mpp_job_resources(job)->rkvdec_ccu_powered = true;
+	job->rkvdec2.ccu_powered = true;
 	if (acquired_now)
 		*acquired_now = true;
 
@@ -114,11 +112,11 @@ int rk_mpp_rkvdec2_acquire_ccu_power(struct rk_mpp_job *job,
 void rk_mpp_rkvdec2_release_ccu_power(struct rk_mpp_job *job,
 				      struct rk_mpp_hw *ccu)
 {
-	if (!rk_mpp_job_resources(job)->rkvdec_ccu_powered)
+	if (!job->rkvdec2.ccu_powered)
 		return;
 	if (ccu)
 		rk_mpp_hw_power_off(ccu);
-	rk_mpp_job_resources(job)->rkvdec_ccu_powered = false;
+	job->rkvdec2.ccu_powered = false;
 }
 
 static void
@@ -126,11 +124,11 @@ rk_mpp_cluster_power_lease_put(struct rk_mpp_cluster_power_lease *lease)
 {
 	u32 i;
 
-	if (!lease || !refcount_dec_and_test(&lease->power_lease_refs))
+	if (!lease || !refcount_dec_and_test(&lease->refs))
 		return;
 
-	for (i = 0; i < lease->power_lease_core_count; i++) {
-		struct rk_mpp_hw *hw = lease->power_lease_cores[i];
+	for (i = 0; i < lease->core_count; i++) {
+		struct rk_mpp_hw *hw = lease->cores[i];
 
 		rk_mpp_hw_power_off(hw);
 		rk_mpp_hw_put(hw);
@@ -142,7 +140,7 @@ void rk_mpp_cluster_power_lease_release(struct rk_mpp_job *job)
 {
 	struct rk_mpp_cluster_power_lease *lease;
 
-	lease = xchg(&rk_mpp_job_resources(job)->rkvdec_ccu_power_lease, NULL);
+	lease = xchg(&job->rkvdec2.power_lease, NULL);
 	rk_mpp_cluster_power_lease_put(lease);
 }
 
@@ -154,16 +152,16 @@ rk_mpp_cluster_power_lease_move(struct rk_mpp_job *from,
 
 	if (!from || !to || from == to)
 		return false;
-	lease = READ_ONCE(rk_mpp_job_resources(from)->rkvdec_ccu_power_lease);
-	if (!lease || READ_ONCE(rk_mpp_job_resources(to)->rkvdec_ccu_power_lease))
+	lease = READ_ONCE(from->rkvdec2.power_lease);
+	if (!lease || READ_ONCE(to->rkvdec2.power_lease))
 		return false;
 
-	if (WARN_ON_ONCE(!refcount_inc_not_zero(&lease->power_lease_refs)))
+	if (WARN_ON_ONCE(!refcount_inc_not_zero(&lease->refs)))
 		return false;
 
-	WRITE_ONCE(rk_mpp_job_resources(to)->rkvdec_ccu_power_lease, lease);
-	WRITE_ONCE(rk_mpp_job_resources(from)->rkvdec_ccu_power_lease, NULL);
-	refcount_dec(&lease->power_lease_refs);
+	WRITE_ONCE(to->rkvdec2.power_lease, lease);
+	WRITE_ONCE(from->rkvdec2.power_lease, NULL);
+	refcount_dec(&lease->refs);
 
 	return true;
 }
@@ -175,7 +173,7 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 	struct rk_mpp_hw *cores[RK_MPP_RKVDEC_MAX_CCU_CORES];
 	struct rk_mpp_service *srv = job->session->srv;
 	struct rk_mpp_hw *core = rk_mpp_job_hw(job);
-	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
+	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
 	struct rk_mpp_cluster *cluster;
 	struct rk_mpp_hw *hw;
 	u32 count = 0;
@@ -184,7 +182,7 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 
 	if (!srv || !ccu || !ccu->dev)
 		return 0;
-	if (READ_ONCE(rk_mpp_job_resources(job)->rkvdec_ccu_power_lease))
+	if (READ_ONCE(job->rkvdec2.power_lease))
 		return 0;
 
 	cluster = READ_ONCE(ccu->admit.cluster);
@@ -213,13 +211,13 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 	if (!count)
 		return 0;
 
-	lease = kzalloc(struct_size(lease, power_lease_cores, count), GFP_KERNEL);
+	lease = kzalloc(struct_size(lease, cores, count), GFP_KERNEL);
 	if (!lease) {
 		ret = -ENOMEM;
 		goto err_put;
 	}
-	refcount_set(&lease->power_lease_refs, 1);
-	lease->power_lease_cluster = cluster;
+	refcount_set(&lease->refs, 1);
+	lease->cluster = cluster;
 
 	/*
 	 * Hold a chain-owned power reference for every work-mask core, including
@@ -230,20 +228,20 @@ int rk_mpp_cluster_power_lease_acquire(struct rk_mpp_job *job,
 		ret = rk_mpp_hw_power_on(cores[i]);
 		if (ret)
 			goto err_power_off;
-		lease->power_lease_cores[i] = cores[i];
-		lease->power_lease_core_count++;
+		lease->cores[i] = cores[i];
+		lease->core_count++;
 	}
-	WRITE_ONCE(rk_mpp_job_resources(job)->rkvdec_ccu_power_lease, lease);
+	WRITE_ONCE(job->rkvdec2.power_lease, lease);
 
 	return 0;
 
 err_power_off:
-	i = lease->power_lease_core_count;
+	i = lease->core_count;
 	while (i--) {
-		rk_mpp_hw_power_off(lease->power_lease_cores[i]);
-		rk_mpp_hw_put(lease->power_lease_cores[i]);
+		rk_mpp_hw_power_off(lease->cores[i]);
+		rk_mpp_hw_put(lease->cores[i]);
 	}
-	for (i = lease->power_lease_core_count; i < count; i++)
+	for (i = lease->core_count; i < count; i++)
 		rk_mpp_hw_put(cores[i]);
 	kfree(lease);
 	return ret;
@@ -297,7 +295,7 @@ VISIBLE_IF_KUNIT int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job)
 	const struct rk_mpp_rkvdec2_link_info *link_info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
-	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
+	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
 	struct rk_mpp_cluster *cluster;
 	void __iomem *ccu_regs;
 	void __iomem *link;
@@ -349,7 +347,7 @@ VISIBLE_IF_KUNIT int rk_mpp_cluster_arm_soft_ccu(struct rk_mpp_job *job)
 static int rk_mpp_rkvdec2_soft_ccu_announce(struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
-	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
+	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
 
 	lockdep_assert_held(&hw->run_lock);
 	lockdep_assert_held(&ccu->run_lock);
@@ -374,7 +372,7 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_publish_and_start_core(struct rk_mpp_job *jo
 	int ret;
 
 	rk_mpp_hw_assert_powered(hw);
-	if (rk_mpp_job_resources(job)->rkvdec_ccu) {
+	if (job->rkvdec2.ccu) {
 		ret = rk_mpp_rkvdec2_soft_ccu_announce(job);
 		if (ret)
 			return ret;
@@ -394,13 +392,13 @@ static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_job *job)
 	if (!hw->ccu_node)
 		return 0;
 
-	if (!rk_mpp_job_resources(job)->rkvdec_ccu) {
-		rk_mpp_job_resources(job)->rkvdec_ccu =
+	if (!job->rkvdec2.ccu) {
+		job->rkvdec2.ccu =
 			rk_mpp_hw_get_ccu_for_core(job->session->srv, hw);
-		if (!rk_mpp_job_resources(job)->rkvdec_ccu)
+		if (!job->rkvdec2.ccu)
 			return -ENODEV;
 	}
-	ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
+	ccu = job->rkvdec2.ccu;
 	ret = rk_mpp_rkvdec2_acquire_ccu_power(job, ccu, NULL);
 	if (ret)
 		return ret;
@@ -484,7 +482,7 @@ VISIBLE_IF_KUNIT int
 rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 		    struct rk_mpp_cluster_recovery_result *result)
 {
-	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
+	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
 	u32 core_mask;
 	int ret;
 
@@ -634,9 +632,9 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_decoded_length(u32 dec_get, u32 stream_addr)
  */
 void rk_mpp_rkvdec2_release(struct rk_mpp_job *job)
 {
-	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
+	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
 
-	rk_mpp_job_resources(job)->rkvdec_ccu = NULL;
+	job->rkvdec2.ccu = NULL;
 	rk_mpp_rkvdec2_release_ccu_power(job, ccu);
 	rk_mpp_cluster_power_lease_release(job);
 	rk_mpp_hw_put(ccu);
@@ -665,7 +663,7 @@ int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job)
 	hard_ccu = !!hw->group_ops;
 
 	if (image->reg_words > RK_MPP_RKVDEC_RLC_WORD)
-		rk_mpp_job_resources(job)->rkvdec_stream_addr =
+		job->rkvdec2.stream_addr =
 			image->regs[RK_MPP_RKVDEC_RLC_WORD];
 
 	if (hard_ccu) {
@@ -691,7 +689,7 @@ int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job)
 		 * never observe a hard job without the serialization target.
 		 */
 		rk_mpp_hw_get(ccu);
-		rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
+		job->rkvdec2.ccu = ccu;
 	}
 	ret = rk_mpp_hw_begin_active_job(hw, job, &generation);
 	if (ret)
@@ -726,7 +724,7 @@ int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job)
 	ret = rk_mpp_rkvdec2_acquire_soft_ccu(job);
 	if (ret)
 		goto err_power_off;
-	soft_ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
+	soft_ccu = job->rkvdec2.ccu;
 
 	/*
 	 * BSP contract (rkvdec2_soft_ccu_enqueue): coordinator arming, core
@@ -923,7 +921,7 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 	if (!ret &&
 	    job->reg_result.regions[0].reg_words > RK_MPP_RKVDEC_RLC_WORD) {
 		u32 dec_get = readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_RLC_BASE);
-		u32 stream_addr = rk_mpp_job_resources(job)->rkvdec_stream_addr;
+		u32 stream_addr = job->rkvdec2.stream_addr;
 		u32 dec_length;
 
 		dec_length = rk_mpp_rkvdec2_decoded_length(dec_get, stream_addr);

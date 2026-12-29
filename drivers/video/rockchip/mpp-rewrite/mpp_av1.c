@@ -166,7 +166,7 @@ static int rk_mpp_av1_submit(struct rk_mpp_job *job)
 	ret = rk_mpp_av1_build_afbc_config(job, image, &config);
 	if (ret)
 		return ret;
-	job->av1_afbc_enabled = config.enabled;
+	job->av1.afbc_enabled = config.enabled;
 	hw = rk_mpp_job_get_hw(job);
 	if (!hw)
 		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
@@ -354,7 +354,7 @@ static irqreturn_t rk_mpp_av1_thread(struct rk_mpp_hw *hw)
 	mutex_lock(&hw->run_lock);
 	job = rk_mpp_hw_peek_irq_job(hw, &irq_status,
 				     &generation, &fault_pending);
-	if (job && job->av1_afbc_enabled &&
+	if (job && job->av1.afbc_enabled &&
 	    !(irq_status & RK_MPP_AV1_ERR_MASK))
 		rk_mpp_av1_observe_afbc_at_vcd(hw, generation);
 	job = rk_mpp_hw_take_irq_job(hw, &irq_status, &fault_pending, &claim);

@@ -101,7 +101,7 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
 	job = rk_mpp_kunit_alloc_job(test, NULL, hw);
 	hw->core_mask = 0x00030000;
-	rk_mpp_job_resources(job)->rkvdec_ccu = ccu;
+	job->rkvdec2.ccu = ccu;
 	cluster->coordinator = ccu;
 	hw->admit.cluster = cluster;
 	ccu->admit.cluster = cluster;

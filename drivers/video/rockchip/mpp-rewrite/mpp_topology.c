@@ -60,7 +60,7 @@ int rk_mpp_cluster_validate_job(const struct rk_mpp_cluster *cluster,
 
 	if (!job || !rk_mpp_job_hw(job))
 		return -EINVAL;
-	ret = rk_mpp_cluster_validate_ccu(cluster, rk_mpp_job_resources(job)->rkvdec_ccu);
+	ret = rk_mpp_cluster_validate_ccu(cluster, job->rkvdec2.ccu);
 	if (ret)
 		return ret;
 	if (READ_ONCE(rk_mpp_job_hw(job)->admit.cluster) != cluster)

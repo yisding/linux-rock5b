@@ -110,8 +110,8 @@ int rk_mpp_rkvenc2_dchs_patch(struct rk_mpp_job *job)
 		return 0;
 
 	low = image->regs[RK_MPP_RKVENC_DCHS_WORD] | RK_MPP_RKVENC_DCHS_TXE;
-	rk_mpp_job_resources(job)->rkvenc_dchs_value = low;
-	rk_mpp_job_resources(job)->rkvenc_dchs_override_valid = true;
+	job->rkvenc2.dchs_value = low;
+	job->rkvenc2.dchs_override_valid = true;
 
 	if (!hw->ccu_node)
 		return 0;
@@ -200,9 +200,9 @@ int rk_mpp_rkvenc2_dchs_patch(struct rk_mpp_job *job)
 	entry->job = job;
 	entry->val = ((u64)job->session->id << 32) | patched;
 	entry->txid_orig = txid_orig;
-	rk_mpp_job_resources(job)->rkvenc_dchs_core_id = core_id;
-	rk_mpp_job_resources(job)->rkvenc_dchs_active = true;
-	rk_mpp_job_resources(job)->rkvenc_dchs_value = patched;
+	job->rkvenc2.dchs_core_id = core_id;
+	job->rkvenc2.dchs_active = true;
+	job->rkvenc2.dchs_value = patched;
 
 	spin_unlock_irqrestore(&srv->rkvenc_dchs_lock, flags);
 
@@ -213,20 +213,20 @@ void rk_mpp_rkvenc2_dchs_release(struct rk_mpp_job *job)
 {
 	struct rk_mpp_service *srv = job->session->srv;
 	unsigned long flags;
-	u32 core_id = rk_mpp_job_resources(job)->rkvenc_dchs_core_id;
+	u32 core_id = job->rkvenc2.dchs_core_id;
 
-	if (rk_mpp_job_resources(job)->rkvenc_dchs_active)
+	if (job->rkvenc2.dchs_active)
 		lockdep_assert_held(&srv->rkvenc_dchs_lifecycle_lock);
 
 	spin_lock_irqsave(&srv->rkvenc_dchs_lock, flags);
-	if (rk_mpp_job_resources(job)->rkvenc_dchs_active) {
+	if (job->rkvenc2.dchs_active) {
 		if (core_id < RK_MPP_RKVENC_MAX_DCHS_CORES &&
 		    srv->rkvenc_dchs[core_id].job == job)
 			memset(&srv->rkvenc_dchs[core_id], 0,
 			       sizeof(srv->rkvenc_dchs[core_id]));
-		rk_mpp_job_resources(job)->rkvenc_dchs_active = false;
+		job->rkvenc2.dchs_active = false;
 	}
-	rk_mpp_job_resources(job)->rkvenc_dchs_override_valid = false;
-	rk_mpp_job_resources(job)->rkvenc_dchs_value = 0;
+	job->rkvenc2.dchs_override_valid = false;
+	job->rkvenc2.dchs_value = 0;
 	spin_unlock_irqrestore(&srv->rkvenc_dchs_lock, flags);
 }

@@ -186,7 +186,7 @@ int rk_mpp_rkvdec2_read_ccu_link_table(struct rk_mpp_job *job,
 				       u32 fallback_irq_status)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
-	const u32 *table = rk_mpp_job_resources(job)->rkvdec_link_vaddr;
+	const u32 *table = job->rkvdec2.hard.desc;
 	u32 irq_status;
 
 	irq_status =

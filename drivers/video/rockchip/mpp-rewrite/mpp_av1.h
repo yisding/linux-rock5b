@@ -4,6 +4,14 @@
 
 #include "mpp.h"
 
+/**
+ * struct rk_mpp_av1_job - what an AV1 job needs besides its registers
+ * @afbc_enabled: the picture goes through the AFBC compressor
+ */
+struct rk_mpp_av1_job {
+	bool afbc_enabled;
+};
+
 extern const struct rk_mpp_hw_match rk_mpp_av1_core;
 
 #if IS_ENABLED(CONFIG_KUNIT)

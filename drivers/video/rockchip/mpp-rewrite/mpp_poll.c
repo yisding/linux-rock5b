@@ -68,9 +68,9 @@ bool rk_mpp_job_rkvenc_slice_ready(struct rk_mpp_job *job)
 	unsigned long flags;
 	bool ready;
 
-	spin_lock_irqsave(&job->rkvenc_slice_lock, flags);
-	ready = !kfifo_is_empty(&job->rkvenc_slice_fifo);
-	spin_unlock_irqrestore(&job->rkvenc_slice_lock, flags);
+	spin_lock_irqsave(&job->rkvenc2.slice_lock, flags);
+	ready = !kfifo_is_empty(&job->rkvenc2.slice_fifo);
+	spin_unlock_irqrestore(&job->rkvenc2.slice_lock, flags);
 
 	return ready;
 }
@@ -80,9 +80,9 @@ bool rk_mpp_job_rkvenc_slice_done(struct rk_mpp_job *job)
 	unsigned long flags;
 	bool done;
 
-	spin_lock_irqsave(&job->rkvenc_slice_lock, flags);
-	done = job->rkvenc_slice_done;
-	spin_unlock_irqrestore(&job->rkvenc_slice_lock, flags);
+	spin_lock_irqsave(&job->rkvenc2.slice_lock, flags);
+	done = job->rkvenc2.slice_done;
+	spin_unlock_irqrestore(&job->rkvenc2.slice_lock, flags);
 
 	return done;
 }
@@ -92,7 +92,7 @@ bool rk_mpp_job_rkvenc_slice_done(struct rk_mpp_job *job)
  * last slice has already been queued (the stream is complete), or -EAGAIN when
  * more slices are still expected.  The stream-complete decision must be made
  * under the same lock as the emptiness observation: a caller that saw the fifo
- * empty and then checked rkvenc_slice_done separately would race with the IRQ
+ * empty and then checked slice_done separately would race with the IRQ
  * pushing the remaining slices in between, and conclude the stream ended while
  * undelivered records sit in the fifo.
  *
@@ -106,16 +106,16 @@ VISIBLE_IF_KUNIT int rk_mpp_job_take_rkvenc_slice(struct rk_mpp_job *job, u32 *v
 	int ret = -EAGAIN;
 	u32 head;
 
-	spin_lock_irqsave(&job->rkvenc_slice_lock, flags);
-	if (hold_last && kfifo_peek(&job->rkvenc_slice_fifo, &head) &&
+	spin_lock_irqsave(&job->rkvenc2.slice_lock, flags);
+	if (hold_last && kfifo_peek(&job->rkvenc2.slice_fifo, &head) &&
 	    (head & RK_MPP_RKVENC_SLICE_LAST)) {
 		ret = -EAGAIN;
-	} else if (kfifo_out(&job->rkvenc_slice_fifo, value, 1) == 1) {
+	} else if (kfifo_out(&job->rkvenc2.slice_fifo, value, 1) == 1) {
 		ret = 0;
-	} else if (job->rkvenc_slice_done) {
+	} else if (job->rkvenc2.slice_done) {
 		ret = -ENODATA;
 	}
-	spin_unlock_irqrestore(&job->rkvenc_slice_lock, flags);
+	spin_unlock_irqrestore(&job->rkvenc2.slice_lock, flags);
 
 	return ret;
 }
@@ -246,7 +246,7 @@ int rk_mpp_session_poll_irq(struct rk_mpp_session *session,
 		if (!job)
 			return -EIO;
 
-		if (!job->rkvenc_slice_mode) {
+		if (!job->rkvenc2.slice_mode) {
 			rk_mpp_job_put(job);
 			return rk_mpp_session_poll_job(session, flags);
 		}

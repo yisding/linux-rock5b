@@ -55,7 +55,7 @@ static void rk_mpp_session_poll_nonblock_pending_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 
 	/* Empty-buffer nonblocking slice poll deliberately drains and discards. */
-	job->rkvenc_slice_mode = true;
+	job->rkvenc2.slice_mode = true;
 	rk_mpp_job_push_rkvenc_slice(job, 0x1234);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_session_poll_irq(&session, &req,
@@ -97,7 +97,7 @@ static void rk_mpp_session_poll_irq_nonblock_last_kunit(struct kunit *test)
 
 	job->state = RK_MPP_JOB_ACTIVE;
 	job->result = -EINPROGRESS;
-	job->rkvenc_slice_mode = true;
+	job->rkvenc2.slice_mode = true;
 	refcount_set(&job->refs, 2);
 	list_add_tail(&job->session_link, &session.active_jobs);
 
