@@ -63,8 +63,6 @@ int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_service *srv,
 				 struct rk_mpp_hw *core,
 				 u32 *mask);
 int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw);
-void rk_mpp_rkvdec2_read_perf_sel(struct rk_mpp_job *job,
-				  const struct rk_mpp_request *req);
 
 /* The hooks that soft and hard CCU have in common. */
 void rk_mpp_rkvdec2_prepare(struct rk_mpp_job *job);

@@ -12,7 +12,6 @@
 #include "mpp_job.h"
 #include "mpp_power.h"
 #include "mpp_regio.h"
-#include "mpp_rkvdec2.h"
 #include "mpp_rkvdec2_regs.h"
 #include "mpp_rkvenc2_regs.h"
 
@@ -294,6 +293,33 @@ int rk_mpp_job_write_regs(struct rk_mpp_job *job,
 	return rk_mpp_job_write_owned_regs(job, &owned);
 }
 
+/* The decoder shows three of its performance counters at a time. */
+static void rk_mpp_job_read_perf_sel(struct rk_mpp_job *job,
+				     const struct rk_mpp_span *span)
+{
+	void __iomem *regs = rk_mpp_job_hw(job)->regs[0];
+	u32 *values = job->reg_result.rkvdec_perf_sel;
+	u32 start = span->offset / sizeof(u32);
+	u32 end = start + span->req->size / sizeof(u32);
+	u32 i;
+
+	for (i = start; i < end; i += 3) {
+		u32 sel0 = i;
+		u32 sel1 = i + 1 < end ? i + 1 : 0;
+		u32 sel2 = i + 2 < end ? i + 2 : 0;
+
+		writel_relaxed(RK_MPP_RKVDEC_SET_PERF_SEL(sel0, sel1, sel2),
+			       regs + RK_MPP_RKVDEC_PERF_SEL_BASE);
+		values[sel0] = readl_relaxed(regs + RK_MPP_RKVDEC_SEL_VAL0_BASE);
+		if (sel1)
+			values[sel1] = readl_relaxed(regs +
+						     RK_MPP_RKVDEC_SEL_VAL1_BASE);
+		if (sel2)
+			values[sel2] = readl_relaxed(regs +
+						     RK_MPP_RKVDEC_SEL_VAL2_BASE);
+	}
+}
+
 int rk_mpp_job_read_regs(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
@@ -309,7 +335,7 @@ int rk_mpp_job_read_regs(struct rk_mpp_job *job)
 		if (!values || WARN_ON_ONCE(!rk_mpp_hw_has_span(hw, span)))
 			return -EINVAL;
 		if (span->region == RK_MPP_PERF_REGION) {
-			rk_mpp_rkvdec2_read_perf_sel(job, span->req);
+			rk_mpp_job_read_perf_sel(job, span);
 			continue;
 		}
 

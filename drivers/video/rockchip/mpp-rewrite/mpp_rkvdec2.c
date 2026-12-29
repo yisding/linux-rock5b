@@ -484,35 +484,6 @@ int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw)
 	return ret;
 }
 
-void rk_mpp_rkvdec2_read_perf_sel(struct rk_mpp_job *job,
-				  const struct rk_mpp_request *req)
-{
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
-	u32 *values = job->reg_result.rkvdec_perf_sel;
-	u32 start = (req->offset - RK_MPP_RKVDEC_PERF_SEL_OFFSET) / sizeof(u32);
-	u32 end = start + req->size / sizeof(u32);
-	u32 i;
-
-	for (i = start; i < end; i += 3) {
-		u32 sel0 = i;
-		u32 sel1 = i + 1 < end ? i + 1 : 0;
-		u32 sel2 = i + 2 < end ? i + 2 : 0;
-		u32 val = RK_MPP_RKVDEC_SET_PERF_SEL(sel0, sel1, sel2);
-
-		writel_relaxed(val, hw->regs[0] + RK_MPP_RKVDEC_PERF_SEL_BASE);
-		values[sel0] =
-			readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_SEL_VAL0_BASE);
-		if (sel1)
-			values[sel1] =
-				readl_relaxed(hw->regs[0] +
-					      RK_MPP_RKVDEC_SEL_VAL1_BASE);
-		if (sel2)
-			values[sel2] =
-				readl_relaxed(hw->regs[0] +
-					      RK_MPP_RKVDEC_SEL_VAL2_BASE);
-	}
-}
-
 /*
  * What the coordinator needs in every register image: which session the frame
  * belongs to, and a timeout of its own instead of the core's.
