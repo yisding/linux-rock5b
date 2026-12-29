@@ -95,8 +95,9 @@ static void rk_mpp_scheduler_session_start_order_kunit(struct kunit *test)
 	 * hardware holds job2 back where it needs rows of job1.
 	 */
 	spin_lock_irqsave(&busy_hw->lock, flags);
-	claimed = rk_mpp_hw_claim_active_locked(busy_hw, active->current_activation,
-						0, RK_MPP_TRANSITION_START_FAILURE,
+	claimed = rk_mpp_hw_claim_active_locked(busy_hw,
+						active->current_activation, 0,
+						RK_MPP_END_START_FAILURE,
 						&active_claim);
 	spin_unlock_irqrestore(&busy_hw->lock, flags);
 	KUNIT_ASSERT_PTR_EQ(test, claimed, active->current_activation);

@@ -29,9 +29,8 @@ void rk_mpp_session_put(struct rk_mpp_session *session)
 		kfree(session);
 }
 
-void
-rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
-			  enum rk_mpp_activation_transition_reason reason)
+void rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
+			       enum rk_mpp_end_reason reason)
 {
 	struct rk_mpp_job *job, *tmp;
 	bool noted;
@@ -47,8 +46,8 @@ rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
 		 * DONE.  A job caught in between is already beyond cancelling.
 		 */
 		if (job->state != RK_MPP_JOB_DONE &&
-		    !rk_mpp_job_outcome_finalized_locked(job)) {
-			noted = rk_mpp_job_note_terminal_reason_locked(job, reason, -ECANCELED);
+		    !rk_mpp_job_result_fixed_locked(job)) {
+			noted = rk_mpp_job_note_end_locked(job, reason, -ECANCELED);
 			WARN_ON_ONCE(!noted);
 		}
 	}
@@ -112,7 +111,7 @@ int rk_mpp_release(struct inode *inode, struct file *filp)
 	if (!session)
 		return 0;
 
-	rk_mpp_session_abort_jobs(session, RK_MPP_TRANSITION_SESSION_CLOSE);
+	rk_mpp_session_abort_jobs(session, RK_MPP_END_SESSION_CLOSE);
 	rk_mpp_session_release_imports(session);
 	rk_mpp_session_put(session);
 	filp->private_data = NULL;

@@ -57,19 +57,19 @@ int rk_mpp_job_alloc_result(struct rk_mpp_job *job)
 }
 
 bool
-rk_mpp_transition_yields_to_fault(enum rk_mpp_activation_transition_reason reason)
+rk_mpp_transition_yields_to_fault(enum rk_mpp_end_reason reason)
 {
-	return reason == RK_MPP_TRANSITION_IRQ ||
-	       reason == RK_MPP_TRANSITION_CCU_DONE ||
-	       reason == RK_MPP_TRANSITION_TIMEOUT;
+	return reason == RK_MPP_END_IRQ ||
+	       reason == RK_MPP_END_CCU_DONE ||
+	       reason == RK_MPP_END_TIMEOUT;
 }
 
 static bool
-rk_mpp_transition_reason_valid(enum rk_mpp_activation_transition_reason reason)
+rk_mpp_transition_reason_valid(enum rk_mpp_end_reason reason)
 {
-	return reason > RK_MPP_TRANSITION_NONE &&
-	       reason < RK_MPP_TRANSITION_COUNT &&
-	       reason != RK_MPP_TRANSITION_RETRY_REPLACED;
+	return reason > RK_MPP_END_NONE &&
+	       reason < RK_MPP_END_COUNT &&
+	       reason != RK_MPP_END_RETRY_REPLACED;
 }
 
 /*
@@ -80,28 +80,27 @@ rk_mpp_transition_reason_valid(enum rk_mpp_activation_transition_reason reason)
  * exactly the same result.
  */
 static unsigned int
-rk_mpp_transition_priority(enum rk_mpp_activation_transition_reason reason,
-			   int result)
+rk_mpp_transition_priority(enum rk_mpp_end_reason reason, int result)
 {
 	switch (reason) {
-	case RK_MPP_TRANSITION_IOMMU_FAULT:
+	case RK_MPP_END_IOMMU_FAULT:
 		return 900;
-	case RK_MPP_TRANSITION_TIMEOUT:
+	case RK_MPP_END_TIMEOUT:
 		return 800;
-	case RK_MPP_TRANSITION_IRQ:
-	case RK_MPP_TRANSITION_CCU_DONE:
+	case RK_MPP_END_IRQ:
+	case RK_MPP_END_CCU_DONE:
 		return result ? 700 : 100;
-	case RK_MPP_TRANSITION_CCU_DEPENDENT_ABORT:
+	case RK_MPP_END_CCU_DEPENDENT_ABORT:
 		return 650;
-	case RK_MPP_TRANSITION_REMOVE:
+	case RK_MPP_END_REMOVE:
 		return 600;
-	case RK_MPP_TRANSITION_SHUTDOWN:
+	case RK_MPP_END_SHUTDOWN:
 		return 590;
-	case RK_MPP_TRANSITION_SESSION_CLOSE:
+	case RK_MPP_END_SESSION_CLOSE:
 		return 500;
-	case RK_MPP_TRANSITION_SESSION_RESET:
+	case RK_MPP_END_SESSION_RESET:
 		return 490;
-	case RK_MPP_TRANSITION_START_FAILURE:
+	case RK_MPP_END_START_FAILURE:
 		return 400;
 	default:
 		return 0;
@@ -110,10 +109,9 @@ rk_mpp_transition_priority(enum rk_mpp_activation_transition_reason reason,
 
 VISIBLE_IF_KUNIT bool
 rk_mpp_activation_note_reason(struct rk_mpp_activation *activation,
-			      enum rk_mpp_activation_transition_reason reason,
-			      int result)
+			      enum rk_mpp_end_reason reason, int result)
 {
-	enum rk_mpp_activation_transition_reason winner =
+	enum rk_mpp_end_reason winner =
 		activation->outcome_reason;
 	int previous = activation->outcome_result;
 	unsigned int old_priority;
@@ -232,10 +230,8 @@ static void rk_mpp_job_publish_outcome(struct rk_mpp_job *job, int result)
 	mutex_unlock(&session->lock);
 }
 
-bool
-rk_mpp_job_note_terminal_reason_locked(struct rk_mpp_job *job,
-				       enum rk_mpp_activation_transition_reason reason,
-				       int result)
+bool rk_mpp_job_note_end_locked(struct rk_mpp_job *job,
+				enum rk_mpp_end_reason reason, int result)
 {
 	struct rk_mpp_activation *activation =
 		READ_ONCE(job->current_activation);
@@ -253,7 +249,7 @@ rk_mpp_job_note_terminal_reason_locked(struct rk_mpp_job *job,
  * and not yet DONE.  It then has nothing left to cancel and accepts no
  * further terminal reason.
  */
-bool rk_mpp_job_outcome_finalized_locked(struct rk_mpp_job *job)
+bool rk_mpp_job_result_fixed_locked(struct rk_mpp_job *job)
 {
 	struct rk_mpp_activation *activation =
 		READ_ONCE(job->current_activation);
@@ -271,7 +267,7 @@ rk_mpp_activation_finalize_result(struct rk_mpp_job *job, int result,
 	struct rk_mpp_activation *activation =
 		READ_ONCE(job->current_activation);
 	struct rk_mpp_session *session = job->session;
-	enum rk_mpp_activation_transition_reason reason;
+	enum rk_mpp_end_reason reason;
 	bool finalized = false;
 
 	if (!activation || activation->job != job || !final_result)
@@ -280,8 +276,8 @@ rk_mpp_activation_finalize_result(struct rk_mpp_job *job, int result,
 	if (activation->outcome_finalized)
 		goto unlock;
 	reason = rk_mpp_transition_reason_valid(activation->transition_reason) ?
-		 activation->transition_reason : RK_MPP_TRANSITION_START_FAILURE;
-	if (!rk_mpp_job_note_terminal_reason_locked(job, reason, result))
+		 activation->transition_reason : RK_MPP_END_START_FAILURE;
+	if (!rk_mpp_job_note_end_locked(job, reason, result))
 		goto unlock;
 	activation->outcome_finalized = true;
 	*final_result = activation->outcome_result;

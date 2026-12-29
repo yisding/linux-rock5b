@@ -73,7 +73,7 @@ int
 rk_mpp_hw_abort_ccu_dependents(struct rk_mpp_hw *ccu,
 			       const struct rk_mpp_cluster_recovery_result *group,
 			       int result,
-			       enum rk_mpp_activation_transition_reason reason);
+			       enum rk_mpp_end_reason reason);
 void
 rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
 				      struct rk_mpp_hw *skip, int result,

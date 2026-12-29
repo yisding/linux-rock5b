@@ -6,9 +6,8 @@
 
 void rk_mpp_session_get(struct rk_mpp_session *session);
 void rk_mpp_session_put(struct rk_mpp_session *session);
-void
-rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
-			  enum rk_mpp_activation_transition_reason reason);
+void rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
+			       enum rk_mpp_end_reason reason);
 int rk_mpp_open(struct inode *inode, struct file *filp);
 int rk_mpp_release(struct inode *inode, struct file *filp);
 

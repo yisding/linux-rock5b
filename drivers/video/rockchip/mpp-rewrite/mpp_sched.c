@@ -28,7 +28,7 @@ rk_mpp_activation_selectable_locked(struct rk_mpp_job *job,
 	       activation == READ_ONCE(job->current_activation) &&
 	       activation->job == job && !list_empty(&activation->job_link) &&
 	       activation->slot_state == RK_MPP_ACTIVATION_UNINSTALLED &&
-	       activation->transition_reason == RK_MPP_TRANSITION_NONE &&
+	       activation->transition_reason == RK_MPP_END_NONE &&
 	       !activation->generation && !activation->watchdog_deadline &&
 	       !activation->watchdog_deadline_valid &&
 	       rk_mpp_activation_closure_pristine(activation);
@@ -205,7 +205,7 @@ bool rk_mpp_job_dequeue(struct rk_mpp_job *job)
 
 static void rk_mpp_hw_abort_queued_matching(struct rk_mpp_hw *target,
 					    bool ccu_dependents, int result,
-					    enum rk_mpp_activation_transition_reason reason)
+					    enum rk_mpp_end_reason reason)
 {
 	struct rk_mpp_service *srv = target->srv;
 	struct rk_mpp_job *job, *tmp;
@@ -233,24 +233,21 @@ static void rk_mpp_hw_abort_queued_matching(struct rk_mpp_hw *target,
 	list_for_each_entry_safe(job, tmp, &aborted, abort_link) {
 		list_del_init(&job->abort_link);
 		mutex_lock(&job->session->lock);
-		WARN_ON_ONCE(!rk_mpp_job_note_terminal_reason_locked(job, reason,
-								     result));
+		WARN_ON_ONCE(!rk_mpp_job_note_end_locked(job, reason, result));
 		mutex_unlock(&job->session->lock);
 		rk_mpp_job_complete(job, result);
 		rk_mpp_job_put(job);
 	}
 }
 
-void
-rk_mpp_hw_abort_queued(struct rk_mpp_hw *hw, int result,
-		       enum rk_mpp_activation_transition_reason reason)
+void rk_mpp_hw_abort_queued(struct rk_mpp_hw *hw, int result,
+			    enum rk_mpp_end_reason reason)
 {
 	rk_mpp_hw_abort_queued_matching(hw, false, result, reason);
 }
 
-void
-rk_mpp_hw_abort_ccu_queued(struct rk_mpp_hw *ccu, int result,
-			   enum rk_mpp_activation_transition_reason reason)
+void rk_mpp_hw_abort_ccu_queued(struct rk_mpp_hw *ccu, int result,
+				enum rk_mpp_end_reason reason)
 {
 	rk_mpp_hw_abort_queued_matching(ccu, true, result, reason);
 }

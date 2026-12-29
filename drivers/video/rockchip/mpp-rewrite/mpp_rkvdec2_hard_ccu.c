@@ -66,11 +66,9 @@ rk_mpp_activation_free_unpublished(struct rk_mpp_activation *activation)
 	if (!activation)
 		return;
 	if (WARN_ON_ONCE(!list_empty(&activation->job_link) ||
-			 activation->selected_hw ||
-			 activation->slot_state !=
-				 RK_MPP_ACTIVATION_UNINSTALLED ||
-			 activation->transition_reason !=
-				 RK_MPP_TRANSITION_NONE ||
+			 activation->selected_hw || activation->slot_state !=
+			 RK_MPP_ACTIVATION_UNINSTALLED ||
+			 activation->transition_reason != RK_MPP_END_NONE ||
 			 !rk_mpp_activation_closure_pristine(activation) ||
 			 !rk_mpp_activation_refs_released(activation)))
 		return;
@@ -110,7 +108,7 @@ static int rk_mpp_cluster_publish_register_leases(struct rk_mpp_job *job)
 			ret = -ENODEV;
 			goto err_invalidate;
 		}
-		ret = rk_mpp_hw_publish_register_lease(hw, 0);
+		ret = rk_mpp_hw_open_window(hw, 0);
 		if (ret)
 			goto err_invalidate;
 	}
@@ -122,7 +120,7 @@ err_invalidate:
 		struct rk_mpp_hw *hw =
 			rk_mpp_cluster_power_lease_core(job, i);
 
-		rk_mpp_hw_invalidate_register_lease(hw, 0);
+		rk_mpp_hw_close_window(hw, 0);
 	}
 
 	return ret;
@@ -657,7 +655,7 @@ rk_mpp_cluster_publish_ccu_job(struct rk_mpp_cluster *cluster,
 	ret = rk_mpp_cluster_add_ccu_job(cluster, job);
 	if (ret)
 		return ret;
-	rk_mpp_hw_schedule_timeout(job->current_activation->selected_hw);
+	rk_mpp_hw_arm_watchdog(job->current_activation->selected_hw);
 	rk_mpp_rkvdec2_write_ccu_doorbell(job, regs);
 
 	return 0;
@@ -769,7 +767,7 @@ rk_mpp_hw_active_retry_matches_locked(struct rk_mpp_hw *hw,
 	       old->generation == hw->active_ref.generation &&
 	       old->job == job && old->selected_hw == hw && old->generation &&
 	       old->slot_state == RK_MPP_ACTIVATION_SLOTTED &&
-	       old->transition_reason == RK_MPP_TRANSITION_NONE;
+	       old->transition_reason == RK_MPP_END_NONE;
 }
 
 VISIBLE_IF_KUNIT bool rk_mpp_hw_active_retry_ready(struct rk_mpp_hw *hw,
@@ -820,16 +818,14 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 	if (!rk_mpp_hw_active_retry_matches_locked(hw, job, old) ||
 	    !successor || successor->job != job || !group || !token ||
 	    !rk_mpp_activation_ref_empty(&token->ref) || !group->quiesced ||
-	    !group->reusable ||
-	    successor->selected_hw ||
-	    !list_empty(&successor->job_link) ||
-	    successor->slot_state != RK_MPP_ACTIVATION_UNINSTALLED ||
-	    old->resource_state != RK_MPP_ACTIVATION_RESOURCES_OWNED ||
-	    successor->resource_state !=
-		    RK_MPP_ACTIVATION_RESOURCES_PRISTINE ||
+	    !group->reusable || successor->selected_hw ||
+	    !list_empty(&successor->job_link) || successor->slot_state !=
+	    RK_MPP_ACTIVATION_UNINSTALLED || old->resource_state !=
+	    RK_MPP_ACTIVATION_RESOURCES_OWNED || successor->resource_state !=
+	    RK_MPP_ACTIVATION_RESOURCES_PRISTINE ||
 	    memchr_inv(&successor->resources, 0,
 		       sizeof(successor->resources)) ||
-	    successor->transition_reason != RK_MPP_TRANSITION_NONE ||
+	    successor->transition_reason != RK_MPP_END_NONE ||
 	    successor->generation || successor->watchdog_deadline ||
 	    successor->watchdog_deadline_valid ||
 	    !rk_mpp_activation_closure_pristine(old) ||
@@ -860,7 +856,7 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 	memset(&old->resources, 0, sizeof(old->resources));
 	old->resource_state = RK_MPP_ACTIVATION_RESOURCES_HANDED_OFF;
 	successor->resource_state = RK_MPP_ACTIVATION_RESOURCES_OWNED;
-	old->transition_reason = RK_MPP_TRANSITION_RETRY_REPLACED;
+	old->transition_reason = RK_MPP_END_RETRY_REPLACED;
 	list_add_tail(&successor->job_link, &job->activations);
 	WRITE_ONCE(job->current_activation, successor);
 	rk_mpp_hw_clear_irq_record_locked(hw);
@@ -874,7 +870,7 @@ rollback_successor_ref:
 rollback_install:
 	successor->slot_state = RK_MPP_ACTIVATION_UNINSTALLED;
 	successor->resource_state = RK_MPP_ACTIVATION_RESOURCES_PRISTINE;
-	successor->transition_reason = RK_MPP_TRANSITION_NONE;
+	successor->transition_reason = RK_MPP_END_NONE;
 	successor->generation = 0;
 	successor->watchdog_deadline = 0;
 	successor->watchdog_deadline_valid = false;
@@ -905,15 +901,14 @@ rk_mpp_activation_finish_retry_locked(struct rk_mpp_hw *hw,
 
 	lockdep_assert_held(&hw->lock);
 	if (!job || !core || !rk_mpp_activation_ref_valid(&token->ref) ||
-	    old->generation != token->ref.generation ||
-	    old->selected_hw != hw || list_empty(&old->job_link) ||
-	    old == READ_ONCE(job->current_activation) ||
-	    old == rk_mpp_hw_active_activation_locked(hw) ||
-	    old->slot_state != RK_MPP_ACTIVATION_SUPERSEDED ||
-	    old->transition_reason != RK_MPP_TRANSITION_RETRY_REPLACED ||
-	    old->closure.state != RK_MPP_ACTIVATION_CLOSURE_PENDING ||
-	    !old->closure.group.valid || old->closure.group.status ||
-	    !old->closure.group.result.quiesced ||
+	    old->generation != token->ref.generation || old->selected_hw !=
+	    hw || list_empty(&old->job_link) || old ==
+	    READ_ONCE(job->current_activation) || old ==
+	    rk_mpp_hw_active_activation_locked(hw) || old->slot_state !=
+	    RK_MPP_ACTIVATION_SUPERSEDED || old->transition_reason !=
+	    RK_MPP_END_RETRY_REPLACED || old->closure.state !=
+	    RK_MPP_ACTIVATION_CLOSURE_PENDING || !old->closure.group.valid ||
+	    old->closure.group.status || !old->closure.group.result.quiesced ||
 	    !old->closure.group.result.reusable || old->closure.core.valid)
 		return false;
 
@@ -955,13 +950,13 @@ rk_mpp_activation_retry_quarantine(struct rk_mpp_hw *hw,
 		activation->closure.core.valid = true;
 	}
 	rk_mpp_activation_quarantine_locked(srv, &token->ref,
-					    RK_MPP_TRANSITION_RETRY_REPLACED);
+					    RK_MPP_END_RETRY_REPLACED);
 	spin_unlock_irqrestore(&hw->lock, flags);
 	mutex_unlock(&srv->quarantine_lock);
 
-	rk_mpp_hw_handle_reset_failure(hw, error);
+	rk_mpp_hw_fail(hw, error);
 	if (ccu && ccu != hw)
-		rk_mpp_hw_handle_reset_failure(ccu, error);
+		rk_mpp_hw_fail(ccu, error);
 
 	return true;
 }
@@ -1309,7 +1304,7 @@ static int rk_mpp_rkvdec2_restart_ccu_job(struct rk_mpp_job *job)
 		goto out_unlock;
 	}
 
-	rk_mpp_hw_cancel_timeout(hw);
+	rk_mpp_hw_disarm_watchdog(hw);
 	ret = rk_mpp_cluster_start_ccu_job(job);
 
 out_unlock:
@@ -1362,7 +1357,7 @@ rk_mpp_rkvdec2_prepare_ccu_retry_job(struct rk_mpp_job *job,
 		goto out_unlock;
 	}
 
-	rk_mpp_hw_cancel_timeout(hw);
+	rk_mpp_hw_disarm_watchdog(hw);
 	ret = rk_mpp_hw_stop_and_recover(hw, job, &recovery);
 	if (!rk_mpp_activation_finish_retry(hw, &token, ret, &recovery)) {
 		ret = ret ?: -EUCLEAN;
@@ -1482,7 +1477,7 @@ u32 rk_mpp_rkvdec2_drain_ccu_done_jobs(struct rk_mpp_hw *ccu)
 			break;
 		}
 
-		rk_mpp_hw_cancel_timeout(hw);
+		rk_mpp_hw_disarm_watchdog(hw);
 		link_vaddr = rk_mpp_job_resources(job)->rkvdec_link_vaddr;
 		completed_status = rk_mpp_rkvdec2_link_table_irq_status(link_info,
 									link_vaddr, irq_status);
@@ -1714,9 +1709,9 @@ rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
 	for (i = 0; i < request->count; i++) {
 		struct rk_mpp_hw *hw = request->cores[i].hw;
 
-		rk_mpp_hw_invalidate_register_lease(hw, result->epoch);
+		rk_mpp_hw_close_window(hw, result->epoch);
 	}
-	rk_mpp_hw_invalidate_register_lease(ccu, result->epoch);
+	rk_mpp_hw_close_window(ccu, result->epoch);
 	for (i = 0; i < request->count; i++) {
 		struct rk_mpp_rkvdec2_stop_core *core = &request->cores[i];
 		struct rk_mpp_hw *hw = core->hw;
@@ -1965,9 +1960,9 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 			struct rk_mpp_hw *hw = cores[i].hw;
 
 			if (!READ_ONCE(hw->terminally_stopped))
-				rk_mpp_hw_handle_reset_failure(hw, group_reset_ret);
+				rk_mpp_hw_fail(hw, group_reset_ret);
 		}
-		rk_mpp_hw_handle_reset_failure(ccu, group_reset_ret);
+		rk_mpp_hw_fail(ccu, group_reset_ret);
 		terminal = true;
 	} else {
 		ccu_assert_ret = reset_result.ccu_assert_ret;
@@ -1992,7 +1987,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 				cores[i].bus_ret ?: -EOPNOTSUPP;
 			if (!result->reset_error)
 				result->reset_error = error;
-			rk_mpp_hw_handle_reset_failure(hw, error);
+			rk_mpp_hw_fail(hw, error);
 			terminal = true;
 			reset_failed = true;
 		}
@@ -2003,7 +1998,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 			work_ret ?: status_ret ?: -EOPNOTSUPP;
 		if (!result->reset_error)
 			result->reset_error = error;
-		rk_mpp_hw_handle_reset_failure(ccu, error);
+		rk_mpp_hw_fail(ccu, error);
 		terminal = true;
 		reset_failed = true;
 	}
@@ -2016,7 +2011,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 			error = ret;
 			if (!result->reset_error)
 				result->reset_error = ret;
-			rk_mpp_hw_handle_reset_failure(hw, ret);
+			rk_mpp_hw_fail(hw, ret);
 			terminal = true;
 			reset_failed = true;
 		}
@@ -2025,7 +2020,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 		error = ccu_deassert_ret;
 		if (!result->reset_error)
 			result->reset_error = ccu_deassert_ret;
-		rk_mpp_hw_handle_reset_failure(ccu, ccu_deassert_ret);
+		rk_mpp_hw_fail(ccu, ccu_deassert_ret);
 		terminal = true;
 		reset_failed = true;
 	}
@@ -2042,8 +2037,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 			result->refresh_error = refresh_ret;
 			error = refresh_ret;
 			if (refresh_failed_hw)
-				rk_mpp_hw_handle_reset_failure(refresh_failed_hw,
-							       refresh_ret);
+				rk_mpp_hw_fail(refresh_failed_hw, refresh_ret);
 			terminal = true;
 		}
 	}
@@ -2058,7 +2052,7 @@ rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu,
 		 * shared genpd can turn off when it has no IOMMU of its own.
 		 */
 		if (!READ_ONCE(ccu->recovery_failed))
-			rk_mpp_hw_handle_reset_failure(ccu, error);
+			rk_mpp_hw_fail(ccu, error);
 		for (i = 0; i < count; i++) {
 			ret = rk_mpp_hw_terminal_isolate(cores[i].hw);
 			if (ret && !terminal_ret)
@@ -2140,7 +2134,7 @@ int
 rk_mpp_hw_abort_ccu_dependents(struct rk_mpp_hw *ccu,
 			       const struct rk_mpp_cluster_recovery_result *group,
 			       int result,
-			       enum rk_mpp_activation_transition_reason reason)
+			       enum rk_mpp_end_reason reason)
 {
 	struct rk_mpp_hw *deps[RK_MPP_CORE_COUNTER_COUNT];
 	u32 count;
@@ -2172,8 +2166,8 @@ rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
 				      struct rk_mpp_hw *skip, int result,
 				      const struct rk_mpp_cluster_recovery_result *group)
 {
-	const enum rk_mpp_activation_transition_reason reason =
-		RK_MPP_TRANSITION_CCU_DEPENDENT_ABORT;
+	const enum rk_mpp_end_reason reason =
+		RK_MPP_END_CCU_DEPENDENT_ABORT;
 	struct rk_mpp_hw *deps[RK_MPP_CORE_COUNTER_COUNT];
 	u32 count;
 	u32 i;
@@ -2394,7 +2388,7 @@ int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw)
 	struct rk_mpp_hw *ccu = NULL;
 	int ret = 0;
 
-	if (rk_mpp_hw_is_cluster_coordinator(hw)) {
+	if (rk_mpp_hw_is_coordinator(hw)) {
 		ccu = hw;
 		rk_mpp_hw_get(ccu);
 	} else if (rk_mpp_rkvdec2_hard_ccu_enabled(hw)) {
@@ -2412,12 +2406,12 @@ int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw)
 		if (!ret)
 			ret = rk_mpp_hw_abort_ccu_dependents(ccu, &group,
 							     -ESHUTDOWN,
-							     RK_MPP_TRANSITION_SHUTDOWN);
+							     RK_MPP_END_SHUTDOWN);
 		/* @hw is offline, so it is not among those dependents. */
 		if (!ret && ccu != hw)
 			ret = rk_mpp_hw_abort_active_recovery_locked(hw, ccu,
 								     -ESHUTDOWN,
-								     RK_MPP_TRANSITION_SHUTDOWN,
+								     RK_MPP_END_SHUTDOWN,
 								     &group);
 	}
 	mutex_unlock(&ccu->ccu_recovery_lock);

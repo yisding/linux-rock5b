@@ -848,11 +848,11 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, installed, 0ULL);
 	KUNIT_EXPECT_EQ(test, hw->activation_generation_seq, 7ULL);
 	job1->current_activation->slot_state = RK_MPP_ACTIVATION_CLAIMED;
-	job1->current_activation->transition_reason = RK_MPP_TRANSITION_IRQ;
+	job1->current_activation->transition_reason = RK_MPP_END_IRQ;
 	released = rk_mpp_activation_storage_released(job1->current_activation);
 	KUNIT_EXPECT_FALSE(test, released);
 	job1->current_activation->slot_state = RK_MPP_ACTIVATION_UNINSTALLED;
-	job1->current_activation->transition_reason = RK_MPP_TRANSITION_NONE;
+	job1->current_activation->transition_reason = RK_MPP_END_NONE;
 	memset(&job1->current_activation->closure, 0,
 	       sizeof(job1->current_activation->closure));
 
@@ -867,8 +867,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 			(enum rk_mpp_activation_slot_state)
 			RK_MPP_ACTIVATION_SLOTTED);
 	KUNIT_EXPECT_EQ(test, initial->transition_reason,
-			(enum rk_mpp_activation_transition_reason)
-			RK_MPP_TRANSITION_NONE);
+			(enum rk_mpp_end_reason) RK_MPP_END_NONE);
 	KUNIT_EXPECT_PTR_EQ(test, initial->selected_hw, hw);
 	KUNIT_EXPECT_TRUE(test, initial->watchdog_deadline_valid);
 	KUNIT_EXPECT_EQ(test, hw->irq_status, 0x1234U);
@@ -918,8 +917,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, successor->resources.rkvdec_stream_addr,
 			0x12345678U);
 	KUNIT_EXPECT_EQ(test, initial->transition_reason,
-			(enum rk_mpp_activation_transition_reason)
-			RK_MPP_TRANSITION_RETRY_REPLACED);
+			(enum rk_mpp_end_reason) RK_MPP_END_RETRY_REPLACED);
 	KUNIT_EXPECT_EQ(test, initial->closure.state,
 			(enum rk_mpp_activation_closure_state)
 			RK_MPP_ACTIVATION_CLOSURE_PENDING);
@@ -937,8 +935,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 			(enum rk_mpp_activation_slot_state)
 			RK_MPP_ACTIVATION_SLOTTED);
 	KUNIT_EXPECT_EQ(test, successor->transition_reason,
-			(enum rk_mpp_activation_transition_reason)
-			RK_MPP_TRANSITION_NONE);
+			(enum rk_mpp_end_reason) RK_MPP_END_NONE);
 	KUNIT_EXPECT_PTR_EQ(test, successor->selected_hw, hw);
 	KUNIT_EXPECT_EQ(test, hw->activation_generation_seq, 8ULL);
 	KUNIT_EXPECT_EQ(test, successor->watchdog_deadline, 0UL);
@@ -1026,7 +1023,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 	claimed =
 		rk_mpp_hw_claim_active_locked(hw, successor2,
 					      successor2->generation,
-					      RK_MPP_TRANSITION_START_FAILURE,
+					      RK_MPP_END_START_FAILURE,
 					      &cleanup_claim);
 	spin_unlock_irqrestore(&hw->lock, flags);
 	KUNIT_ASSERT_PTR_EQ(test, claimed, successor2);
@@ -1045,8 +1042,7 @@ static void rk_mpp_hw_prepare_active_retry_kunit(struct kunit *test)
 			(enum rk_mpp_activation_slot_state)
 			RK_MPP_ACTIVATION_SUPERSEDED);
 	KUNIT_EXPECT_EQ(test, successor->transition_reason,
-			(enum rk_mpp_activation_transition_reason)
-			RK_MPP_TRANSITION_RETRY_REPLACED);
+			(enum rk_mpp_end_reason) RK_MPP_END_RETRY_REPLACED);
 	KUNIT_EXPECT_EQ(test, successor->closure.state,
 			(enum rk_mpp_activation_closure_state)
 			RK_MPP_ACTIVATION_CLOSURE_RETIRED);
@@ -1242,7 +1238,7 @@ static void rk_mpp_hw_abort_ccu_dependents_kunit(struct kunit *test)
 
 	mutex_lock(&ccu->ccu_recovery_lock);
 	ret = rk_mpp_hw_abort_ccu_dependents(ccu, NULL, -ENODEV,
-					     RK_MPP_TRANSITION_REMOVE);
+					     RK_MPP_END_REMOVE);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	mutex_unlock(&ccu->ccu_recovery_lock);
 	flush_work(&srv->sched_work);

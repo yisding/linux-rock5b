@@ -23,7 +23,7 @@
  * coordinator chain rather than to the physical core that raises the IRQ.
  */
 static void
-rk_mpp_hw_invalidate_register_lease_locked(struct rk_mpp_hw *hw, u64 epoch)
+rk_mpp_hw_close_window_locked(struct rk_mpp_hw *hw, u64 epoch)
 {
 	lockdep_assert_held(&hw->regs_lock);
 
@@ -34,18 +34,17 @@ rk_mpp_hw_invalidate_register_lease_locked(struct rk_mpp_hw *hw, u64 epoch)
 	hw->register_lease_generation = 0;
 }
 
-void rk_mpp_hw_invalidate_register_lease(struct rk_mpp_hw *hw,
-					 u64 epoch)
+void rk_mpp_hw_close_window(struct rk_mpp_hw *hw, u64 epoch)
 {
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&hw->regs_lock, flags);
-	rk_mpp_hw_invalidate_register_lease_locked(hw, epoch);
+	rk_mpp_hw_close_window_locked(hw, epoch);
 	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
 }
 
 int
-rk_mpp_hw_publish_register_lease_locked(struct rk_mpp_hw *hw, u64 generation)
+rk_mpp_hw_open_window_locked(struct rk_mpp_hw *hw, u64 generation)
 {
 	lockdep_assert_held(&hw->regs_lock);
 
@@ -60,13 +59,13 @@ rk_mpp_hw_publish_register_lease_locked(struct rk_mpp_hw *hw, u64 generation)
 }
 
 int
-rk_mpp_hw_publish_register_lease(struct rk_mpp_hw *hw, u64 generation)
+rk_mpp_hw_open_window(struct rk_mpp_hw *hw, u64 generation)
 {
 	unsigned long flags;
 	int ret;
 
 	raw_spin_lock_irqsave(&hw->regs_lock, flags);
-	ret = rk_mpp_hw_publish_register_lease_locked(hw, generation);
+	ret = rk_mpp_hw_open_window_locked(hw, generation);
 	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
 
 	return ret;
@@ -312,7 +311,7 @@ int rk_mpp_hw_power_on(struct rk_mpp_hw *hw)
 
 	ret = rk_mpp_reset_domain_power_deassert(hw);
 	if (ret) {
-		rk_mpp_hw_handle_reset_failure(hw, ret);
+		rk_mpp_hw_fail(hw, ret);
 		goto err_pm_put;
 	}
 
@@ -353,7 +352,7 @@ void rk_mpp_hw_power_off(struct rk_mpp_hw *hw)
 	else
 		hw->regs_live_count--;
 	if (!hw->regs_live_count)
-		rk_mpp_hw_invalidate_register_lease_locked(hw, hw->register_reset_epoch);
+		rk_mpp_hw_close_window_locked(hw, hw->register_reset_epoch);
 	raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
 
 	clk_bulk_disable_unprepare(hw->num_clks, hw->clks);
@@ -395,7 +394,7 @@ bool rk_mpp_hw_terminal_drain_power(struct rk_mpp_hw *hw)
 		else
 			hw->regs_live_count--;
 		if (!hw->regs_live_count)
-			rk_mpp_hw_invalidate_register_lease_locked(hw, hw->register_reset_epoch);
+			rk_mpp_hw_close_window_locked(hw, hw->register_reset_epoch);
 		raw_spin_unlock_irqrestore(&hw->regs_lock, flags);
 		clk_bulk_disable_unprepare(hw->num_clks, hw->clks);
 		ret = pm_runtime_put_sync_suspend(hw->dev);

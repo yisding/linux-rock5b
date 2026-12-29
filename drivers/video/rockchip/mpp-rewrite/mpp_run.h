@@ -66,10 +66,9 @@ rk_mpp_activation_finish_observed_terminal(struct rk_mpp_hw *hw,
 					   u32 hw_status,
 					   bool bus_idle_checked,
 					   int bus_idle_status);
-void
-rk_mpp_activation_quarantine_locked(struct rk_mpp_service *srv,
-				    struct rk_mpp_activation_ref *ref,
-				    enum rk_mpp_activation_transition_reason reason);
+void rk_mpp_activation_quarantine_locked(struct rk_mpp_service *srv,
+					 struct rk_mpp_activation_ref *ref,
+					 enum rk_mpp_end_reason reason);
 bool
 rk_mpp_activation_claim_quarantine(struct rk_mpp_hw *hw,
 				   struct rk_mpp_hw *ccu,
@@ -89,9 +88,8 @@ rk_mpp_hw_restore_or_quarantine(struct rk_mpp_hw *hw,
 				int group_status,
 				const struct rk_mpp_cluster_recovery_result *group);
 bool rk_mpp_hw_has_quarantined_activation(struct rk_mpp_hw *hw);
-bool rk_mpp_hw_clear_active_job(struct rk_mpp_hw *hw,
-				struct rk_mpp_job *job,
-				enum rk_mpp_activation_transition_reason reason,
+bool rk_mpp_hw_clear_active_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+				enum rk_mpp_end_reason reason,
 				struct rk_mpp_activation_claim_token *token);
 struct rk_mpp_job *
 rk_mpp_hw_take_irq_job(struct rk_mpp_hw *hw, u32 *irq_status,
@@ -104,8 +102,8 @@ bool rk_mpp_hw_take_active_if(struct rk_mpp_hw *hw,
 			      struct rk_mpp_job *match,
 			      u32 *irq_status,
 			      struct rk_mpp_activation_claim_token *token);
-void rk_mpp_hw_cancel_timeout(struct rk_mpp_hw *hw);
-void rk_mpp_hw_cancel_timeout_sync(struct rk_mpp_hw *hw);
+void rk_mpp_hw_disarm_watchdog(struct rk_mpp_hw *hw);
+void rk_mpp_hw_disarm_watchdog_sync(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw);
 bool
 rk_mpp_hw_active_job_is(struct rk_mpp_hw *hw, const struct rk_mpp_job *match);
@@ -113,21 +111,18 @@ struct rk_mpp_hw *
 rk_mpp_hw_get_active_ccu_if(struct rk_mpp_hw *hw,
 			    const struct rk_mpp_activation *match,
 			    u64 generation);
-bool
-rk_mpp_hw_abort_job(struct rk_mpp_job *job,
-		    enum rk_mpp_activation_transition_reason reason,
-		    int result, bool queue_owner);
-void rk_mpp_hw_schedule_timeout(struct rk_mpp_hw *hw);
+bool rk_mpp_hw_abort_job(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
+			 int result, bool queue_owner);
+void rk_mpp_hw_arm_watchdog(struct rk_mpp_hw *hw);
 void rk_mpp_hw_timeout_work(struct work_struct *work);
 void rk_mpp_hw_iommu_fault_work(struct work_struct *work);
-int
-rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,
-		       enum rk_mpp_activation_transition_reason reason);
+int rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,
+			   enum rk_mpp_end_reason reason);
 int
 rk_mpp_hw_abort_active_recovery_locked(struct rk_mpp_hw *hw,
 				       struct rk_mpp_hw *ccu,
 				       int result,
-				       enum rk_mpp_activation_transition_reason reason,
+				       enum rk_mpp_end_reason reason,
 				       const struct rk_mpp_cluster_recovery_result *group);
 
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -137,21 +132,18 @@ u64 rk_mpp_hw_install_active_locked(struct rk_mpp_hw *hw,
 				    struct rk_mpp_job *job);
 struct rk_mpp_activation *
 rk_mpp_hw_claim_active_locked(struct rk_mpp_hw *hw,
-			      struct rk_mpp_activation *match,
-			      u64 generation,
-			      enum rk_mpp_activation_transition_reason reason,
+			      struct rk_mpp_activation *match, u64 generation,
+			      enum rk_mpp_end_reason reason,
 			      struct rk_mpp_activation_claim_token *token);
 bool rk_mpp_hw_restore_active_locked(struct rk_mpp_hw *hw,
 				     struct rk_mpp_activation_claim_token *token);
-bool
-rk_mpp_hw_abort_defers_to_frame(const struct rk_mpp_hw *hw,
-				enum rk_mpp_activation_transition_reason reason);
+bool rk_mpp_hw_abort_defers_to_frame(const struct rk_mpp_hw *hw,
+				     enum rk_mpp_end_reason reason);
 bool
 rk_mpp_activation_ref_clone(struct rk_mpp_activation_ref *dst,
 			    const struct rk_mpp_activation_ref *src);
 struct rk_mpp_job *
-rk_mpp_hw_take_active_job(struct rk_mpp_hw *hw,
-			  enum rk_mpp_activation_transition_reason reason,
+rk_mpp_hw_take_active_job(struct rk_mpp_hw *hw, enum rk_mpp_end_reason reason,
 			  struct rk_mpp_activation_claim_token *token);
 bool
 rk_mpp_hw_take_active_if_generation(struct rk_mpp_hw *hw,

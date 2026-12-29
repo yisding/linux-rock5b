@@ -9,9 +9,8 @@
 #include "mpp_topology.h"
 
 static int
-rk_mpp_kunit_outcome(struct kunit *test,
-		     enum rk_mpp_activation_transition_reason a, int result_a,
-		     enum rk_mpp_activation_transition_reason b, int result_b)
+rk_mpp_kunit_outcome(struct kunit *test, enum rk_mpp_end_reason a, int result_a,
+		     enum rk_mpp_end_reason b, int result_b)
 {
 	struct rk_mpp_activation activation;
 
@@ -26,17 +25,17 @@ rk_mpp_kunit_outcome(struct kunit *test,
 
 static void rk_mpp_activation_reason_arbitration_kunit(struct kunit *test)
 {
-	static const enum rk_mpp_activation_transition_reason reasons[] = {
-		RK_MPP_TRANSITION_START_FAILURE,
-		RK_MPP_TRANSITION_IRQ,
-		RK_MPP_TRANSITION_CCU_DONE,
-		RK_MPP_TRANSITION_TIMEOUT,
-		RK_MPP_TRANSITION_IOMMU_FAULT,
-		RK_MPP_TRANSITION_SESSION_RESET,
-		RK_MPP_TRANSITION_SESSION_CLOSE,
-		RK_MPP_TRANSITION_REMOVE,
-		RK_MPP_TRANSITION_SHUTDOWN,
-		RK_MPP_TRANSITION_CCU_DEPENDENT_ABORT,
+	static const enum rk_mpp_end_reason reasons[] = {
+		RK_MPP_END_START_FAILURE,
+		RK_MPP_END_IRQ,
+		RK_MPP_END_CCU_DONE,
+		RK_MPP_END_TIMEOUT,
+		RK_MPP_END_IOMMU_FAULT,
+		RK_MPP_END_SESSION_RESET,
+		RK_MPP_END_SESSION_CLOSE,
+		RK_MPP_END_REMOVE,
+		RK_MPP_END_SHUTDOWN,
+		RK_MPP_END_CCU_DEPENDENT_ABORT,
 	};
 	static const int results[] = {
 		-ENODEV, -EIO, -EIO, -ETIMEDOUT, -EIO,
@@ -60,21 +59,17 @@ static void rk_mpp_activation_reason_arbitration_kunit(struct kunit *test)
 	}
 
 	/* A clean completion loses to cancellation, a failed one does not. */
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_kunit_outcome(test, RK_MPP_TRANSITION_IRQ, 0,
-					     RK_MPP_TRANSITION_SESSION_CLOSE,
-					     -ECANCELED), -ECANCELED);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_kunit_outcome(test, RK_MPP_TRANSITION_IRQ, -EIO,
-					     RK_MPP_TRANSITION_SESSION_CLOSE,
-					     -ECANCELED), -EIO);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_outcome(test, RK_MPP_END_IRQ, 0,
+						   RK_MPP_END_SESSION_CLOSE,
+						   -ECANCELED), -ECANCELED);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_outcome(test, RK_MPP_END_IRQ, -EIO,
+						   RK_MPP_END_SESSION_CLOSE,
+						   -ECANCELED), -EIO);
 	/* One reason reported twice keeps its error. */
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_kunit_outcome(test, RK_MPP_TRANSITION_IRQ, 0,
-					     RK_MPP_TRANSITION_IRQ, -EIO), -EIO);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_kunit_outcome(test, RK_MPP_TRANSITION_IRQ, -EIO,
-					     RK_MPP_TRANSITION_IRQ, 0), -EIO);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_outcome(test, RK_MPP_END_IRQ, 0,
+						   RK_MPP_END_IRQ, -EIO), -EIO);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_outcome(test, RK_MPP_END_IRQ, -EIO,
+						   RK_MPP_END_IRQ, 0), -EIO);
 }
 
 static void
@@ -120,7 +115,7 @@ rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 	released = rk_mpp_activation_release_selected_hw(terminal);
 	KUNIT_EXPECT_FALSE(test, released);
 	terminal->slot_state = RK_MPP_ACTIVATION_CLAIMED;
-	terminal->transition_reason = RK_MPP_TRANSITION_IRQ;
+	terminal->transition_reason = RK_MPP_END_IRQ;
 	released = rk_mpp_activation_release_selected_hw(terminal);
 	KUNIT_EXPECT_FALSE(test, released);
 	terminal->slot_state = RK_MPP_ACTIVATION_QUARANTINED;
@@ -131,7 +126,7 @@ rk_mpp_activation_selected_hw_release_kunit(struct kunit *test)
 	memset(&terminal->closure, 0, sizeof(terminal->closure));
 	terminal->slot_state = RK_MPP_ACTIVATION_RETIRED;
 	terminal->transition_reason =
-		RK_MPP_TRANSITION_START_FAILURE;
+		RK_MPP_END_START_FAILURE;
 	terminal->closure.observation.kind =
 		RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED;
 	terminal->closure.observation.valid = true;

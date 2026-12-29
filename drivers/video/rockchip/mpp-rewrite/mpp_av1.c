@@ -56,7 +56,7 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_publish_and_start(struct rk_mpp_hw *hw, u64 gene
 	lockdep_assert_held(&hw->run_lock);
 
 	if (!afbc_enabled) {
-		ret = rk_mpp_hw_publish_register_lease(hw, generation);
+		ret = rk_mpp_hw_open_window(hw, generation);
 		if (ret)
 			return ret;
 		/* Publish every decoder register before the START doorbell. */
@@ -90,7 +90,7 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_publish_and_start(struct rk_mpp_hw *hw, u64 gene
 	hw->av1_afbc_status_generation = 0;
 	hw->av1_start_ns = ktime_get_mono_fast_ns();
 	WRITE_ONCE(hw->aux_irqs_active, true);
-	ret = rk_mpp_hw_publish_register_lease_locked(hw, generation);
+	ret = rk_mpp_hw_open_window_locked(hw, generation);
 	if (ret) {
 		WRITE_ONCE(hw->aux_irqs_active, false);
 		hw->av1_afbc_armed_generation = 0;
@@ -118,11 +118,11 @@ rk_mpp_av1_activation_publish_and_start(struct rk_mpp_job *job,
 	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
-	rk_mpp_hw_schedule_timeout(hw);
+	rk_mpp_hw_arm_watchdog(hw);
 	ret = rk_mpp_av1_publish_and_start(hw, generation, afbc_enabled,
 					   start_value);
 	if (ret)
-		rk_mpp_hw_cancel_timeout(hw);
+		rk_mpp_hw_disarm_watchdog(hw);
 
 	return ret;
 }
@@ -252,13 +252,13 @@ err_power_off:
 	if (iommu_reserved)
 		vsi_iommu_release_dma(hw->dev);
 	if (active_owned)
-		rk_mpp_hw_cancel_timeout(hw);
+		rk_mpp_hw_disarm_watchdog(hw);
 	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);
 	rk_mpp_hw_synchronize_hardirq(hw);
 	if (start_failed_untrusted && active_owned) {
 		stop_ret = rk_mpp_hw_stop_and_recover(hw, job, &recovery);
 		if (stop_ret) {
-			rk_mpp_hw_handle_reset_failure(hw, stop_ret);
+			rk_mpp_hw_fail(hw, stop_ret);
 			/*
 			 * Submission retains the failed active slot. Report acceptance
 			 * so the scheduler does not complete it and drop the selected
@@ -272,9 +272,10 @@ err_power_off:
 	}
 	if (active_owned) {
 		cleared = rk_mpp_hw_clear_active_job(hw, job,
-						     RK_MPP_TRANSITION_START_FAILURE, &claim);
+						     RK_MPP_END_START_FAILURE,
+						     &claim);
 		if (WARN_ON_ONCE(!cleared)) {
-			rk_mpp_hw_handle_reset_failure(hw, -EUCLEAN);
+			rk_mpp_hw_fail(hw, -EUCLEAN);
 			rk_mpp_hw_enable_irq(hw, irq_disabled);
 			mutex_unlock(&hw->run_lock);
 			rk_mpp_hw_put(hw);
@@ -383,7 +384,7 @@ static irqreturn_t rk_mpp_av1_thread(struct rk_mpp_hw *hw)
 		return IRQ_HANDLED;
 	}
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, 0, irq_status, 0);
-	rk_mpp_hw_cancel_timeout(hw);
+	rk_mpp_hw_disarm_watchdog(hw);
 
 	rk_mpp_av1_clear_cache(hw);
 	if (!rk_mpp_av1_required_word(job, &job->reg_image,

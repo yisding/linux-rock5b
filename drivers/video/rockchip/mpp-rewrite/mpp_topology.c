@@ -16,7 +16,7 @@
 #include "mpp_sched.h"
 #include "mpp_topology.h"
 
-bool rk_mpp_hw_is_cluster_coordinator(const struct rk_mpp_hw *hw)
+bool rk_mpp_hw_is_coordinator(const struct rk_mpp_hw *hw)
 {
 	return hw && hw->match && hw->match->type == RK_MPP_DEVICE_BUTT;
 }
@@ -28,7 +28,7 @@ rk_mpp_hw_cluster_identity(const struct rk_mpp_hw *hw)
 		return NULL;
 	if (hw->ccu_node)
 		return hw->ccu_node;
-	if (rk_mpp_hw_is_cluster_coordinator(hw) && hw->dev)
+	if (rk_mpp_hw_is_coordinator(hw) && hw->dev)
 		return hw->dev->of_node;
 
 	return NULL;
@@ -107,7 +107,7 @@ static void rk_mpp_cluster_rebuild_locked(struct rk_mpp_cluster *cluster)
 
 	list_for_each_entry(member, &cluster->members, cluster_link) {
 		cluster->member_count++;
-		if (rk_mpp_hw_is_cluster_coordinator(member)) {
+		if (rk_mpp_hw_is_coordinator(member)) {
 			/*
 			 * A replacement may attach while the old coordinator is
 			 * draining after leaving hw_list. The newest attachment is
@@ -145,7 +145,7 @@ rk_mpp_cluster_register_member_locked(struct rk_mpp_cluster *cluster,
 				      struct rk_mpp_hw *hw)
 {
 	struct device_node *identity = rk_mpp_hw_cluster_identity(hw);
-	bool coordinator = rk_mpp_hw_is_cluster_coordinator(hw);
+	bool coordinator = rk_mpp_hw_is_coordinator(hw);
 
 	lockdep_assert_held(&hw->srv->hw_lock);
 	if (!identity || identity != cluster->node || !hw->reset_domain)
@@ -307,7 +307,7 @@ static bool rk_mpp_hw_ccu_online_locked(struct rk_mpp_service *srv,
 bool rk_mpp_hw_serving_locked(struct rk_mpp_service *srv,
 			      struct rk_mpp_hw *hw)
 {
-	return rk_mpp_hw_usable(hw) && !rk_mpp_hw_is_cluster_coordinator(hw) &&
+	return rk_mpp_hw_usable(hw) && !rk_mpp_hw_is_coordinator(hw) &&
 	       rk_mpp_hw_ccu_online_locked(srv, hw) &&
 	       rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, hw);
 }
@@ -542,14 +542,14 @@ rk_mpp_validate_core_mask_locked(struct rk_mpp_service *srv,
 	return 0;
 }
 
-void rk_mpp_hw_handle_reset_failure(struct rk_mpp_hw *hw, int error)
+void rk_mpp_hw_fail(struct rk_mpp_hw *hw, int error)
 {
 	struct rk_mpp_service *srv = hw->srv;
 	struct rk_mpp_hw *dependent;
 	bool ccu_failure;
 	bool newly_failed = false;
 
-	ccu_failure = rk_mpp_hw_is_cluster_coordinator(hw);
+	ccu_failure = rk_mpp_hw_is_coordinator(hw);
 	mutex_lock(&srv->hw_lock);
 	/*
 	 * Removal drops the object from hw_list before it attempts the final
@@ -584,8 +584,7 @@ void rk_mpp_hw_handle_reset_failure(struct rk_mpp_hw *hw, int error)
 		hw->match->name, hw->core_id, error);
 	if (ccu_failure)
 		rk_mpp_hw_abort_ccu_queued(hw, -EIO,
-					   RK_MPP_TRANSITION_CCU_DEPENDENT_ABORT);
+					   RK_MPP_END_CCU_DEPENDENT_ABORT);
 	else
-		rk_mpp_hw_abort_queued(hw, -EIO,
-				       RK_MPP_TRANSITION_START_FAILURE);
+		rk_mpp_hw_abort_queued(hw, -EIO, RK_MPP_END_START_FAILURE);
 }

@@ -222,7 +222,7 @@ int rk_mpp_reset_domain_deassert(struct rk_mpp_hw *hw)
 
 /*
  * Complete single-target operations. Failure handling remains outside the
- * domain mutex because rk_mpp_hw_handle_reset_failure() takes srv->hw_lock.
+ * domain mutex because rk_mpp_hw_fail() takes srv->hw_lock.
  */
 int rk_mpp_reset_domain_power_deassert(struct rk_mpp_hw *hw)
 {
@@ -256,7 +256,7 @@ rk_mpp_reset_domain_recovery_pulse(struct rk_mpp_hw *hw, u64 *epoch)
 	domain = hw->reset_domain;
 	if (epoch)
 		*epoch = domain->reset_domain_epoch;
-	rk_mpp_hw_invalidate_register_lease(hw, domain->reset_domain_epoch);
+	rk_mpp_hw_close_window(hw, domain->reset_domain_epoch);
 	atomic_inc(&hw->reset_pulse_active);
 	ret = rk_mpp_reset_domain_assert(hw);
 	if (ret)
@@ -359,7 +359,7 @@ rk_mpp_hw_reset_active(struct rk_mpp_hw *hw,
 
 	result->reset_error = ret;
 	dev_err_ratelimited(hw->dev, "hardware reset failed: %d\n", ret);
-	rk_mpp_hw_handle_reset_failure(hw, ret);
+	rk_mpp_hw_fail(hw, ret);
 	return ret;
 }
 
@@ -388,7 +388,7 @@ rk_mpp_hw_stop_active(struct rk_mpp_hw *hw,
 	if (!hw->resets) {
 		ret = -EOPNOTSUPP;
 		result->reset_error = ret;
-		rk_mpp_hw_handle_reset_failure(hw, ret);
+		rk_mpp_hw_fail(hw, ret);
 		isolate_ret = rk_mpp_hw_terminal_isolate(hw);
 		result->isolation_error = isolate_ret;
 		if (!isolate_ret)
@@ -407,7 +407,7 @@ rk_mpp_hw_stop_active(struct rk_mpp_hw *hw,
 		 * such a proof.
 		 */
 		atomic_inc(&hw->srv->av1_reset_idle_unproven_count);
-		rk_mpp_hw_handle_reset_failure(hw, -EOPNOTSUPP);
+		rk_mpp_hw_fail(hw, -EOPNOTSUPP);
 		isolate_ret = rk_mpp_hw_terminal_isolate(hw);
 		result->isolation_error = isolate_ret;
 		if (!isolate_ret)
@@ -452,7 +452,7 @@ rk_mpp_hw_finish_recovery(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	}
 
 	result->refresh_error = ret;
-	rk_mpp_hw_handle_reset_failure(hw, ret);
+	rk_mpp_hw_fail(hw, ret);
 	isolate_ret = rk_mpp_hw_terminal_isolate(hw);
 	result->isolation_error = isolate_ret;
 	if (!isolate_ret)

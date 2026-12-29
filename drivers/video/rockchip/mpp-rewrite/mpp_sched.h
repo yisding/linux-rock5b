@@ -7,12 +7,10 @@
 int rk_mpp_job_select_hw(struct rk_mpp_job *job);
 int rk_mpp_job_submit(struct rk_mpp_job *job);
 bool rk_mpp_job_dequeue(struct rk_mpp_job *job);
-void
-rk_mpp_hw_abort_queued(struct rk_mpp_hw *hw, int result,
-		       enum rk_mpp_activation_transition_reason reason);
-void
-rk_mpp_hw_abort_ccu_queued(struct rk_mpp_hw *ccu, int result,
-			   enum rk_mpp_activation_transition_reason reason);
+void rk_mpp_hw_abort_queued(struct rk_mpp_hw *hw, int result,
+			    enum rk_mpp_end_reason reason);
+void rk_mpp_hw_abort_ccu_queued(struct rk_mpp_hw *ccu, int result,
+				enum rk_mpp_end_reason reason);
 void rk_mpp_scheduler_work(struct work_struct *work);
 
 #if IS_ENABLED(CONFIG_KUNIT)

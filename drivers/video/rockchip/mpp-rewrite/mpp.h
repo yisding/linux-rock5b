@@ -169,20 +169,20 @@ enum rk_mpp_activation_terminal_observation {
 	RK_MPP_ACTIVATION_OBSERVATION_COUNT,
 };
 
-enum rk_mpp_activation_transition_reason {
-	RK_MPP_TRANSITION_NONE,
-	RK_MPP_TRANSITION_START_FAILURE,
-	RK_MPP_TRANSITION_IRQ,
-	RK_MPP_TRANSITION_CCU_DONE,
-	RK_MPP_TRANSITION_TIMEOUT,
-	RK_MPP_TRANSITION_IOMMU_FAULT,
-	RK_MPP_TRANSITION_SESSION_RESET,
-	RK_MPP_TRANSITION_SESSION_CLOSE,
-	RK_MPP_TRANSITION_REMOVE,
-	RK_MPP_TRANSITION_SHUTDOWN,
-	RK_MPP_TRANSITION_CCU_DEPENDENT_ABORT,
-	RK_MPP_TRANSITION_RETRY_REPLACED,
-	RK_MPP_TRANSITION_COUNT,
+enum rk_mpp_end_reason {
+	RK_MPP_END_NONE,
+	RK_MPP_END_START_FAILURE,
+	RK_MPP_END_IRQ,
+	RK_MPP_END_CCU_DONE,
+	RK_MPP_END_TIMEOUT,
+	RK_MPP_END_IOMMU_FAULT,
+	RK_MPP_END_SESSION_RESET,
+	RK_MPP_END_SESSION_CLOSE,
+	RK_MPP_END_REMOVE,
+	RK_MPP_END_SHUTDOWN,
+	RK_MPP_END_CCU_DEPENDENT_ABORT,
+	RK_MPP_END_RETRY_REPLACED,
+	RK_MPP_END_COUNT,
 };
 
 enum rk_mpp_iommu_provider {
@@ -382,7 +382,7 @@ struct rk_mpp_activation_ref {
  */
 struct rk_mpp_activation_claim_token {
 	struct rk_mpp_activation_ref ref;
-	enum rk_mpp_activation_transition_reason reason;
+	enum rk_mpp_end_reason reason;
 };
 
 /*
@@ -478,9 +478,9 @@ struct rk_mpp_activation {
 	struct rk_mpp_hw *selected_hw;
 	enum rk_mpp_activation_slot_state slot_state;
 	enum rk_mpp_activation_resource_state resource_state;
-	enum rk_mpp_activation_transition_reason transition_reason;
+	enum rk_mpp_end_reason transition_reason;
 	/* The strongest reason reported so far; written under session->lock. */
-	enum rk_mpp_activation_transition_reason outcome_reason;
+	enum rk_mpp_end_reason outcome_reason;
 	int outcome_result;
 	bool outcome_finalized;
 	u64 generation;

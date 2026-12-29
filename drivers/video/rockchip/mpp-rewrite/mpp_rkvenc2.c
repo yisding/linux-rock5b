@@ -173,10 +173,10 @@ static int rk_mpp_rkvenc2_publish_and_start(struct rk_mpp_job *job,
 	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
-	rk_mpp_hw_schedule_timeout(hw);
-	ret = rk_mpp_hw_publish_register_lease(hw, generation);
+	rk_mpp_hw_arm_watchdog(hw);
+	ret = rk_mpp_hw_open_window(hw, generation);
 	if (ret) {
-		rk_mpp_hw_cancel_timeout(hw);
+		rk_mpp_hw_disarm_watchdog(hw);
 		return ret;
 	}
 	/* Publish the register image and watchdog generation before START. */
@@ -314,9 +314,9 @@ err_power_off:
 	rk_mpp_hw_synchronize_hardirq(hw);
 	rk_mpp_hw_power_off(hw);
 	cleared = rk_mpp_hw_clear_active_job(hw, job,
-					     RK_MPP_TRANSITION_START_FAILURE, &claim);
+					     RK_MPP_END_START_FAILURE, &claim);
 	if (WARN_ON_ONCE(!cleared)) {
-		rk_mpp_hw_handle_reset_failure(hw, -EUCLEAN);
+		rk_mpp_hw_fail(hw, -EUCLEAN);
 		ret = 0;
 	} else {
 		finished = rk_mpp_activation_finish_observed_terminal(hw, NULL,
@@ -343,9 +343,9 @@ err_clear_active:
 	irq_disabled = rk_mpp_hw_disable_irq_nosync(hw);
 	rk_mpp_hw_synchronize_hardirq(hw);
 	cleared = rk_mpp_hw_clear_active_job(hw, job,
-					     RK_MPP_TRANSITION_START_FAILURE, &claim);
+					     RK_MPP_END_START_FAILURE, &claim);
 	if (WARN_ON_ONCE(!cleared)) {
-		rk_mpp_hw_handle_reset_failure(hw, -EUCLEAN);
+		rk_mpp_hw_fail(hw, -EUCLEAN);
 		ret = 0;
 	} else {
 		finished = rk_mpp_activation_finish_observed_terminal(hw, NULL,
@@ -575,7 +575,7 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 		return IRQ_HANDLED;
 	}
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, 0, irq_status, 0);
-	rk_mpp_hw_cancel_timeout(hw);
+	rk_mpp_hw_disarm_watchdog(hw);
 
 	ret = rk_mpp_job_read_regs(job);
 	if (!ret)

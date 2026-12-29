@@ -638,8 +638,7 @@ VISIBLE_IF_KUNIT int rk_mpp_process_request(struct rk_mpp_session *session,
 		if (!rk_mpp_session_initialized(session))
 			return -EINVAL;
 		rk_mpp_batch_cancel_session_jobs(batch, session);
-		rk_mpp_session_abort_jobs(session,
-					  RK_MPP_TRANSITION_SESSION_RESET);
+		rk_mpp_session_abort_jobs(session, RK_MPP_END_SESSION_RESET);
 		rk_mpp_session_release_imports(session);
 		return 0;
 	case MPP_CMD_TRANS_FD_TO_IOVA:

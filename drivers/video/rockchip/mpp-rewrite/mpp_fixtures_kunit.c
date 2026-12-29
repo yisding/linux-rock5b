@@ -357,7 +357,7 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	claimed =
 		rk_mpp_hw_claim_active_locked(hw, successor,
 					      successor->generation,
-					      RK_MPP_TRANSITION_START_FAILURE,
+					      RK_MPP_END_START_FAILURE,
 					      &cleanup_claim);
 	spin_unlock_irqrestore(&hw->lock, flags);
 	KUNIT_EXPECT_PTR_EQ(test, claimed, successor);

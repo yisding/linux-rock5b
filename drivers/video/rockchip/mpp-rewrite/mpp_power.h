@@ -4,12 +4,11 @@
 
 #include "mpp.h"
 
-void rk_mpp_hw_invalidate_register_lease(struct rk_mpp_hw *hw,
-					 u64 epoch);
+void rk_mpp_hw_close_window(struct rk_mpp_hw *hw, u64 epoch);
 int
-rk_mpp_hw_publish_register_lease_locked(struct rk_mpp_hw *hw, u64 generation);
+rk_mpp_hw_open_window_locked(struct rk_mpp_hw *hw, u64 generation);
 int
-rk_mpp_hw_publish_register_lease(struct rk_mpp_hw *hw, u64 generation);
+rk_mpp_hw_open_window(struct rk_mpp_hw *hw, u64 generation);
 bool
 rk_mpp_hw_irq_register_lease_snapshot_locked(struct rk_mpp_hw *hw,
 					     struct rk_mpp_irq_register_lease *lease);

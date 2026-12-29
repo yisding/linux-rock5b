@@ -200,7 +200,7 @@ static int rk_mpp_hw_alloc_rcb(struct rk_mpp_hw *hw)
 	size_t size;
 	int ret;
 
-	if (rk_mpp_hw_is_cluster_coordinator(hw))
+	if (rk_mpp_hw_is_coordinator(hw))
 		return 0;
 
 	ret = device_property_read_u32_array(dev, "rockchip,rcb-iova",
@@ -241,7 +241,7 @@ static int rk_mpp_hw_read_id(struct rk_mpp_hw *hw)
 {
 	int ret;
 
-	if (rk_mpp_hw_is_cluster_coordinator(hw) || !hw->regs[0])
+	if (rk_mpp_hw_is_coordinator(hw) || !hw->regs[0])
 		return 0;
 
 	ret = rk_mpp_hw_power_on(hw);
@@ -515,7 +515,7 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 	mutex_unlock(&rk_mpp_srv.hw_lock);
 
 	/* Only a hard-CCU chain can hold this core's work in another core's job. */
-	if (!rk_mpp_hw_is_cluster_coordinator(hw) && hw->ccu_node &&
+	if (!rk_mpp_hw_is_coordinator(hw) && hw->ccu_node &&
 	    rk_mpp_rkvdec2_hard_ccu_enabled(hw)) {
 		/*
 		 * An active job pins its exact coordinator even after that CCU
@@ -544,13 +544,13 @@ retry_stop:
 		if (!stop_ret)
 			stop_ret = rk_mpp_hw_abort_ccu_dependents(ccu,
 								  &ccu_recovery, -ENODEV,
-								  RK_MPP_TRANSITION_REMOVE);
+								  RK_MPP_END_REMOVE);
 		if (stop_ret) {
 			dma_unquiesced = true;
-			rk_mpp_hw_handle_reset_failure(hw, stop_ret);
+			rk_mpp_hw_fail(hw, stop_ret);
 		}
 		mutex_unlock(&ccu->ccu_recovery_lock);
-	} else if (rk_mpp_hw_is_cluster_coordinator(hw)) {
+	} else if (rk_mpp_hw_is_coordinator(hw)) {
 		bool chain;
 
 		/*
@@ -566,15 +566,15 @@ retry_stop:
 			stop_ret = rk_mpp_hw_abort_ccu_dependents(hw,
 								  chain ? &ccu_recovery :
 								  NULL, -ENODEV,
-								  RK_MPP_TRANSITION_REMOVE);
+								  RK_MPP_END_REMOVE);
 		if (stop_ret)
 			dma_unquiesced = true;
 		mutex_unlock(&hw->ccu_recovery_lock);
 	}
-	rk_mpp_hw_abort_queued(hw, -ENODEV, RK_MPP_TRANSITION_REMOVE);
+	rk_mpp_hw_abort_queued(hw, -ENODEV, RK_MPP_END_REMOVE);
 	if (!dma_unquiesced) {
 		stop_ret = rk_mpp_hw_abort_active(hw, -ENODEV,
-						  RK_MPP_TRANSITION_REMOVE);
+						  RK_MPP_END_REMOVE);
 		if (stop_ret)
 			dma_unquiesced = true;
 	}
@@ -583,7 +583,7 @@ retry_stop:
 	 * abort_active()'s initial cancellation but before its job is taken.
 	 * With online already false, no new submit can pass after this drain.
 	 */
-	rk_mpp_hw_cancel_timeout_sync(hw);
+	rk_mpp_hw_disarm_watchdog_sync(hw);
 	if (rk_mpp_hw_has_quarantined_activation(hw)) {
 		dma_unquiesced = true;
 		if (!stop_ret)
@@ -674,7 +674,7 @@ static int rk_mpp_hw_suspend(struct device *dev)
 		goto restore_online;
 	}
 
-	rk_mpp_hw_cancel_timeout_sync(hw);
+	rk_mpp_hw_disarm_watchdog_sync(hw);
 	flush_work(&hw->iommu_fault_work);
 	if (hw->iommu_provider == RK_MPP_IOMMU_VSI) {
 		ret = vsi_iommu_prepare_dma(hw->dev);
@@ -710,7 +710,7 @@ static int rk_mpp_hw_suspend(struct device *dev)
 
 	ret = rk_mpp_iommu_unregister_fault_handler(hw, true);
 	if (ret) {
-		rk_mpp_hw_handle_reset_failure(hw, ret);
+		rk_mpp_hw_fail(hw, ret);
 		goto restore_online;
 	}
 	hw->suspend_fault_handler_unregistered = true;
@@ -725,7 +725,7 @@ static int rk_mpp_hw_suspend(struct device *dev)
 		if (!register_ret)
 			hw->suspend_fault_handler_unregistered = false;
 		else
-			rk_mpp_hw_handle_reset_failure(hw, register_ret);
+			rk_mpp_hw_fail(hw, register_ret);
 		goto restore_online;
 	}
 
@@ -754,7 +754,7 @@ static int rk_mpp_hw_resume(struct device *dev)
 	if (hw->suspend_fault_handler_unregistered) {
 		ret = rk_mpp_iommu_register_fault_handler(hw);
 		if (ret) {
-			rk_mpp_hw_handle_reset_failure(hw, ret);
+			rk_mpp_hw_fail(hw, ret);
 			return ret;
 		}
 		hw->suspend_fault_handler_unregistered = false;
@@ -781,8 +781,7 @@ static void rk_mpp_hw_shutdown(struct platform_device *pdev)
 		return;
 
 	rk_mpp_hw_set_suspend_online(hw, false);
-	rk_mpp_hw_abort_queued(hw, -ESHUTDOWN,
-			       RK_MPP_TRANSITION_SHUTDOWN);
+	rk_mpp_hw_abort_queued(hw, -ESHUTDOWN, RK_MPP_END_SHUTDOWN);
 retry_stop:
 	/*
 	 * A failed coordinator stop leaves its jobs in their slots.  Do not let
@@ -791,8 +790,8 @@ retry_stop:
 	stop_ret = rk_mpp_hw_shutdown_hard_ccu(hw);
 	if (!stop_ret)
 		stop_ret = rk_mpp_hw_abort_active(hw, -ESHUTDOWN,
-						  RK_MPP_TRANSITION_SHUTDOWN);
-	rk_mpp_hw_cancel_timeout_sync(hw);
+						  RK_MPP_END_SHUTDOWN);
+	rk_mpp_hw_disarm_watchdog_sync(hw);
 	if (rk_mpp_hw_has_quarantined_activation(hw)) {
 		dev_crit(hw->dev,
 			 "shutdown retaining quarantined DMA ownership until reboot\n");

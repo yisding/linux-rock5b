@@ -4,7 +4,7 @@
 
 #include "mpp.h"
 
-bool rk_mpp_hw_is_cluster_coordinator(const struct rk_mpp_hw *hw);
+bool rk_mpp_hw_is_coordinator(const struct rk_mpp_hw *hw);
 int rk_mpp_cluster_validate_ccu(const struct rk_mpp_cluster *cluster,
 				const struct rk_mpp_hw *ccu);
 int rk_mpp_cluster_validate_job(const struct rk_mpp_cluster *cluster,
@@ -44,7 +44,7 @@ rk_mpp_validate_core_mask_locked(struct rk_mpp_service *srv,
 				 const struct rk_mpp_hw_match *match,
 				 const struct device_node *ccu_node,
 				 u32 core_mask);
-void rk_mpp_hw_handle_reset_failure(struct rk_mpp_hw *hw, int error);
+void rk_mpp_hw_fail(struct rk_mpp_hw *hw, int error);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 void rk_mpp_cluster_init(struct rk_mpp_cluster *cluster,

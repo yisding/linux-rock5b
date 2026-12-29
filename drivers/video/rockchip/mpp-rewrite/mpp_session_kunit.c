@@ -64,8 +64,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	refcount_set(&active->refs, 2);
 	list_add_tail(&active->session_link, &session.active_jobs);
 
-	rk_mpp_session_abort_jobs(&session,
-				  RK_MPP_TRANSITION_SESSION_RESET);
+	rk_mpp_session_abort_jobs(&session, RK_MPP_END_SESSION_RESET);
 
 	KUNIT_EXPECT_TRUE(test, list_empty(&session.active_jobs));
 	KUNIT_EXPECT_EQ(test, session.active_job_count, 0U);
@@ -388,7 +387,7 @@ static void rk_mpp_file_release_public_cleanup_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_ACTIVE);
 	KUNIT_EXPECT_NE(test, active->current_activation->outcome_reason,
-			RK_MPP_TRANSITION_SESSION_CLOSE);
+			RK_MPP_END_SESSION_CLOSE);
 
 	/* Drop the session reference the kunit-owned job stood in for. */
 	rk_mpp_session_put(session);

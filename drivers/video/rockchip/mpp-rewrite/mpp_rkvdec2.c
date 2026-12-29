@@ -391,9 +391,9 @@ rk_mpp_cluster_publish_soft_ccu_job(struct rk_mpp_job *job, u64 generation,
 	rk_mpp_hw_assert_powered(hw);
 	writel_relaxed(hw->core_mask,
 		       ccu->regs[0] + RK_MPP_RKVDEC_CCU_CORE_STA_BASE);
-	rk_mpp_hw_schedule_timeout(hw);
-	if (rk_mpp_hw_publish_register_lease(hw, generation)) {
-		rk_mpp_hw_cancel_timeout(hw);
+	rk_mpp_hw_arm_watchdog(hw);
+	if (rk_mpp_hw_open_window(hw, generation)) {
+		rk_mpp_hw_disarm_watchdog(hw);
 		return -ENODEV;
 	}
 	/* Publish the register image and watchdog generation before START. */
@@ -416,9 +416,9 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_publish_and_start_core(struct rk_mpp_job *jo
 							   start_value);
 
 	rk_mpp_hw_assert_powered(hw);
-	rk_mpp_hw_schedule_timeout(hw);
-	if (rk_mpp_hw_publish_register_lease(hw, generation)) {
-		rk_mpp_hw_cancel_timeout(hw);
+	rk_mpp_hw_arm_watchdog(hw);
+	if (rk_mpp_hw_open_window(hw, generation)) {
+		rk_mpp_hw_disarm_watchdog(hw);
 		return -ENODEV;
 	}
 	/* Publish the register image and watchdog generation before START. */
@@ -829,9 +829,9 @@ err_power_off:
 	rk_mpp_hw_power_off(hw);
 err_clear_active:
 	cleared = rk_mpp_hw_clear_active_job(hw, job,
-					     RK_MPP_TRANSITION_START_FAILURE, &claim);
+					     RK_MPP_END_START_FAILURE, &claim);
 	if (WARN_ON_ONCE(!cleared)) {
-		rk_mpp_hw_handle_reset_failure(hw, -EUCLEAN);
+		rk_mpp_hw_fail(hw, -EUCLEAN);
 		ret = 0;
 		goto err_retain_active;
 	}
@@ -955,7 +955,7 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 		return IRQ_HANDLED;
 	}
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, 0, irq_status, 0);
-	rk_mpp_hw_cancel_timeout(hw);
+	rk_mpp_hw_disarm_watchdog(hw);
 	ret = rk_mpp_job_read_regs(job);
 	if (!ret)
 		ret = rk_mpp_job_store_result_word(job,

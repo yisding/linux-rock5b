@@ -100,8 +100,8 @@ rk_mpp_activation_storage_init(struct rk_mpp_activation *activation,
 	activation->selected_hw = NULL;
 	activation->slot_state = RK_MPP_ACTIVATION_UNINSTALLED;
 	activation->resource_state = RK_MPP_ACTIVATION_RESOURCES_PRISTINE;
-	activation->transition_reason = RK_MPP_TRANSITION_NONE;
-	activation->outcome_reason = RK_MPP_TRANSITION_NONE;
+	activation->transition_reason = RK_MPP_END_NONE;
+	activation->outcome_reason = RK_MPP_END_NONE;
 	activation->outcome_result = 0;
 	activation->outcome_finalized = false;
 	activation->generation = 0;
@@ -141,12 +141,12 @@ rk_mpp_activation_observation_matches(const struct rk_mpp_activation *activation
 	switch (activation->closure.observation.kind) {
 	case RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED:
 		return activation->transition_reason ==
-			       RK_MPP_TRANSITION_START_FAILURE &&
+			       RK_MPP_END_START_FAILURE &&
 		       !activation->closure.observation.hw_status &&
 		       !activation->closure.observation.bus_idle_status &&
 		       !activation->closure.observation.bus_idle_checked;
 	case RK_MPP_ACTIVATION_OBSERVATION_IRQ_ACCEPTED:
-		if (activation->transition_reason != RK_MPP_TRANSITION_IRQ ||
+		if (activation->transition_reason != RK_MPP_END_IRQ ||
 		    !activation->closure.observation.hw_status || !job)
 			return false;
 		if (job->client_type == RK_MPP_DEVICE_RKVDEC)
@@ -157,7 +157,7 @@ rk_mpp_activation_observation_matches(const struct rk_mpp_activation *activation
 		       !activation->closure.observation.bus_idle_status;
 	case RK_MPP_ACTIVATION_OBSERVATION_CCU_DONE_ACCEPTED:
 		return activation->transition_reason ==
-			       RK_MPP_TRANSITION_CCU_DONE &&
+			       RK_MPP_END_CCU_DONE &&
 		       activation->closure.observation.hw_status && job &&
 		       job->client_type == RK_MPP_DEVICE_RKVDEC &&
 		       (activation->closure.observation.bus_idle_checked ||
@@ -182,11 +182,11 @@ static bool
 rk_mpp_activation_retirement_released(const struct rk_mpp_activation *activation)
 {
 	if (activation->slot_state == RK_MPP_ACTIVATION_UNINSTALLED)
-		return activation->transition_reason == RK_MPP_TRANSITION_NONE &&
+		return activation->transition_reason == RK_MPP_END_NONE &&
 		       rk_mpp_activation_closure_pristine(activation);
 	if (activation->slot_state == RK_MPP_ACTIVATION_SUPERSEDED)
 		return activation->transition_reason ==
-			       RK_MPP_TRANSITION_RETRY_REPLACED &&
+			       RK_MPP_END_RETRY_REPLACED &&
 		       activation->closure.state ==
 			       RK_MPP_ACTIVATION_CLOSURE_RETIRED &&
 		       rk_mpp_activation_observation_pristine(activation) &&
@@ -195,8 +195,8 @@ rk_mpp_activation_retirement_released(const struct rk_mpp_activation *activation
 		       activation->closure.group.result.quiesced &&
 		       activation->closure.core.valid;
 	if (activation->slot_state != RK_MPP_ACTIVATION_RETIRED ||
-	    activation->transition_reason <= RK_MPP_TRANSITION_NONE ||
-	    activation->transition_reason >= RK_MPP_TRANSITION_RETRY_REPLACED ||
+	    activation->transition_reason <= RK_MPP_END_NONE ||
+	    activation->transition_reason >= RK_MPP_END_RETRY_REPLACED ||
 	    activation->closure.state != RK_MPP_ACTIVATION_CLOSURE_RETIRED)
 		return false;
 	if (activation->closure.observation.valid)
@@ -277,12 +277,11 @@ rk_mpp_activation_install_locked(struct rk_mpp_hw *hw,
 	u64 generation;
 
 	lockdep_assert_held(&hw->lock);
-	if (!activation || !activation->job ||
-	    activation->selected_hw != hw ||
+	if (!activation || !activation->job || activation->selected_hw != hw ||
 	    activation->slot_state != RK_MPP_ACTIVATION_UNINSTALLED ||
 	    activation->resource_state !=
-		    RK_MPP_ACTIVATION_RESOURCES_PRISTINE ||
-	    activation->transition_reason != RK_MPP_TRANSITION_NONE ||
+	    RK_MPP_ACTIVATION_RESOURCES_PRISTINE ||
+	    activation->transition_reason != RK_MPP_END_NONE ||
 	    activation->generation || activation->watchdog_deadline ||
 	    activation->watchdog_deadline_valid ||
 	    !rk_mpp_activation_closure_pristine(activation))
@@ -291,7 +290,7 @@ rk_mpp_activation_install_locked(struct rk_mpp_hw *hw,
 	generation = rk_mpp_hw_advance_active_generation_locked(hw);
 	activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
 	activation->resource_state = RK_MPP_ACTIVATION_RESOURCES_OWNED;
-	activation->transition_reason = RK_MPP_TRANSITION_NONE;
+	activation->transition_reason = RK_MPP_END_NONE;
 	activation->generation = generation;
 	activation->watchdog_deadline = 0;
 	activation->watchdog_deadline_valid = false;
@@ -318,7 +317,7 @@ VISIBLE_IF_KUNIT u64 rk_mpp_hw_install_active_locked(struct rk_mpp_hw *hw,
 		activation->slot_state = RK_MPP_ACTIVATION_UNINSTALLED;
 		activation->resource_state =
 			RK_MPP_ACTIVATION_RESOURCES_PRISTINE;
-		activation->transition_reason = RK_MPP_TRANSITION_NONE;
+		activation->transition_reason = RK_MPP_END_NONE;
 		activation->generation = 0;
 		activation->watchdog_deadline = 0;
 		activation->watchdog_deadline_valid = false;
@@ -330,9 +329,8 @@ VISIBLE_IF_KUNIT u64 rk_mpp_hw_install_active_locked(struct rk_mpp_hw *hw,
 
 VISIBLE_IF_KUNIT struct rk_mpp_activation *
 rk_mpp_hw_claim_active_locked(struct rk_mpp_hw *hw,
-			      struct rk_mpp_activation *match,
-			      u64 generation,
-			      enum rk_mpp_activation_transition_reason reason,
+			      struct rk_mpp_activation *match, u64 generation,
+			      enum rk_mpp_end_reason reason,
 			      struct rk_mpp_activation_claim_token *token)
 {
 	struct rk_mpp_activation *activation;
@@ -340,9 +338,8 @@ rk_mpp_hw_claim_active_locked(struct rk_mpp_hw *hw,
 	lockdep_assert_held(&hw->lock);
 	if (!token || !rk_mpp_activation_ref_empty(&token->ref) || token->reason)
 		return NULL;
-	if (reason <= RK_MPP_TRANSITION_NONE ||
-	    reason >= RK_MPP_TRANSITION_COUNT ||
-	    reason == RK_MPP_TRANSITION_RETRY_REPLACED)
+	if (reason <= RK_MPP_END_NONE || reason >= RK_MPP_END_COUNT || reason ==
+	    RK_MPP_END_RETRY_REPLACED)
 		return NULL;
 
 	activation = hw->active_ref.activation;
@@ -354,11 +351,9 @@ rk_mpp_hw_claim_active_locked(struct rk_mpp_hw *hw,
 	    (hw->iommu_fault_pending &&
 	     rk_mpp_transition_yields_to_fault(reason)))
 		return NULL;
-	if (WARN_ON_ONCE(activation->slot_state !=
-			 RK_MPP_ACTIVATION_SLOTTED ||
+	if (WARN_ON_ONCE(activation->slot_state != RK_MPP_ACTIVATION_SLOTTED ||
 			 activation->outcome_finalized ||
-			 activation->transition_reason !=
-			 RK_MPP_TRANSITION_NONE))
+			 activation->transition_reason != RK_MPP_END_NONE))
 		return NULL;
 
 	if (!rk_mpp_activation_ref_move(&token->ref, &hw->active_ref))
@@ -391,14 +386,14 @@ VISIBLE_IF_KUNIT bool rk_mpp_hw_restore_active_locked(struct rk_mpp_hw *hw,
 			 RK_MPP_ACTIVATION_CLAIMED ||
 			 activation->transition_reason != token->reason ||
 			 activation->generation != token->ref.generation ||
-			 token->reason == RK_MPP_TRANSITION_NONE))
+			 token->reason == RK_MPP_END_NONE))
 		return false;
 
 	if (!rk_mpp_activation_ref_move(&hw->active_ref, &token->ref))
 		return false;
 	activation->slot_state = RK_MPP_ACTIVATION_SLOTTED;
-	activation->transition_reason = RK_MPP_TRANSITION_NONE;
-	token->reason = RK_MPP_TRANSITION_NONE;
+	activation->transition_reason = RK_MPP_END_NONE;
+	token->reason = RK_MPP_END_NONE;
 
 	return true;
 }
@@ -417,10 +412,10 @@ VISIBLE_IF_KUNIT bool rk_mpp_hw_restore_active_locked(struct rk_mpp_hw *hw,
  */
 VISIBLE_IF_KUNIT bool
 rk_mpp_hw_abort_defers_to_frame(const struct rk_mpp_hw *hw,
-				enum rk_mpp_activation_transition_reason reason)
+				enum rk_mpp_end_reason reason)
 {
-	if (reason != RK_MPP_TRANSITION_SESSION_CLOSE &&
-	    reason != RK_MPP_TRANSITION_SESSION_RESET)
+	if (reason != RK_MPP_END_SESSION_CLOSE &&
+	    reason != RK_MPP_END_SESSION_RESET)
 		return false;
 
 	return rk_mpp_hw_usable(hw);
@@ -570,7 +565,7 @@ rk_mpp_activation_selected_hw_releasable_locked(struct rk_mpp_activation *activa
 	if (activation == selected_activation) {
 		if (activation->slot_state == RK_MPP_ACTIVATION_UNINSTALLED)
 			return activation->transition_reason ==
-				       RK_MPP_TRANSITION_NONE &&
+				       RK_MPP_END_NONE &&
 			       !activation->generation &&
 			       !activation->watchdog_deadline &&
 			       !activation->watchdog_deadline_valid &&
@@ -584,7 +579,7 @@ rk_mpp_activation_selected_hw_releasable_locked(struct rk_mpp_activation *activa
 	    !selected_activation || selected_activation->job != job ||
 	    list_empty(&selected_activation->job_link) ||
 	    selected_activation->slot_state != RK_MPP_ACTIVATION_SLOTTED ||
-	    selected_activation->transition_reason != RK_MPP_TRANSITION_NONE ||
+	    selected_activation->transition_reason != RK_MPP_END_NONE ||
 	    selected_activation->generation <= activation->generation ||
 	    !selected_activation->selected_hw)
 		return false;
@@ -724,7 +719,7 @@ rk_mpp_activation_claim_put(struct rk_mpp_activation_claim_token *token)
 
 	if (!rk_mpp_activation_ref_put(&token->ref))
 		return false;
-	token->reason = RK_MPP_TRANSITION_NONE;
+	token->reason = RK_MPP_END_NONE;
 
 	return true;
 }
@@ -851,12 +846,12 @@ rk_mpp_activation_finish_observed_terminal_locked(struct rk_mpp_hw *hw,
 
 	switch (observation) {
 	case RK_MPP_ACTIVATION_OBSERVATION_NOT_PUBLISHED:
-		if (token->reason != RK_MPP_TRANSITION_START_FAILURE || ccu ||
+		if (token->reason != RK_MPP_END_START_FAILURE || ccu ||
 		    hw_status || bus_idle_checked || bus_idle_status)
 			return false;
 		break;
 	case RK_MPP_ACTIVATION_OBSERVATION_IRQ_ACCEPTED:
-		if (token->reason != RK_MPP_TRANSITION_IRQ || ccu || !hw_status)
+		if (token->reason != RK_MPP_END_IRQ || ccu || !hw_status)
 			return false;
 		if (job->client_type == RK_MPP_DEVICE_RKVDEC) {
 			if (!bus_idle_checked && bus_idle_status != -EOPNOTSUPP)
@@ -866,7 +861,7 @@ rk_mpp_activation_finish_observed_terminal_locked(struct rk_mpp_hw *hw,
 		}
 		break;
 	case RK_MPP_ACTIVATION_OBSERVATION_CCU_DONE_ACCEPTED:
-		if (token->reason != RK_MPP_TRANSITION_CCU_DONE || !hw_status ||
+		if (token->reason != RK_MPP_END_CCU_DONE || !hw_status ||
 		    !ccu || rk_mpp_job_resources(job)->rkvdec_ccu != ccu ||
 		    READ_ONCE(hw->cluster) != READ_ONCE(ccu->cluster) ||
 		    (!bus_idle_checked && bus_idle_status != -EOPNOTSUPP))
@@ -918,10 +913,9 @@ rk_mpp_activation_finish_observed_terminal(struct rk_mpp_hw *hw,
  * the caller's reference and nothing drops it: the job, its imports and its
  * core stay retained until reboot.
  */
-void
-rk_mpp_activation_quarantine_locked(struct rk_mpp_service *srv,
-				    struct rk_mpp_activation_ref *ref,
-				    enum rk_mpp_activation_transition_reason reason)
+void rk_mpp_activation_quarantine_locked(struct rk_mpp_service *srv,
+					 struct rk_mpp_activation_ref *ref,
+					 enum rk_mpp_end_reason reason)
 {
 	struct rk_mpp_activation *activation = ref->activation;
 
@@ -958,8 +952,8 @@ rk_mpp_activation_claim_quarantine(struct rk_mpp_hw *hw,
 
 	lockdep_assert_held(&hw->run_lock);
 	if (!token || !rk_mpp_activation_ref_valid(&token->ref) ||
-	    token->reason <= RK_MPP_TRANSITION_NONE ||
-	    token->reason >= RK_MPP_TRANSITION_RETRY_REPLACED)
+	    token->reason <= RK_MPP_END_NONE ||
+	    token->reason >= RK_MPP_END_RETRY_REPLACED)
 		return false;
 	activation = token->ref.activation;
 	job = activation->job;
@@ -997,13 +991,13 @@ rk_mpp_activation_claim_quarantine(struct rk_mpp_hw *hw,
 		}
 	}
 	rk_mpp_activation_quarantine_locked(srv, &token->ref, token->reason);
-	token->reason = RK_MPP_TRANSITION_NONE;
+	token->reason = RK_MPP_END_NONE;
 	spin_unlock_irqrestore(&hw->lock, flags);
 	mutex_unlock(&srv->quarantine_lock);
 
-	rk_mpp_hw_handle_reset_failure(hw, error);
+	rk_mpp_hw_fail(hw, error);
 	if (owned_ccu && owned_ccu != hw)
-		rk_mpp_hw_handle_reset_failure(owned_ccu, error);
+		rk_mpp_hw_fail(owned_ccu, error);
 
 	return true;
 }
@@ -1080,9 +1074,8 @@ bool rk_mpp_hw_has_quarantined_activation(struct rk_mpp_hw *hw)
 	return found;
 }
 
-bool rk_mpp_hw_clear_active_job(struct rk_mpp_hw *hw,
-				struct rk_mpp_job *job,
-				enum rk_mpp_activation_transition_reason reason,
+bool rk_mpp_hw_clear_active_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+				enum rk_mpp_end_reason reason,
 				struct rk_mpp_activation_claim_token *token)
 {
 	struct rk_mpp_activation *activation;
@@ -1101,14 +1094,13 @@ bool rk_mpp_hw_clear_active_job(struct rk_mpp_hw *hw,
 	spin_unlock_irqrestore(&hw->lock, flags);
 
 	if (cleared)
-		rk_mpp_hw_cancel_timeout(hw);
+		rk_mpp_hw_disarm_watchdog(hw);
 
 	return cleared;
 }
 
 VISIBLE_IF_KUNIT struct rk_mpp_job *
-rk_mpp_hw_take_active_job(struct rk_mpp_hw *hw,
-			  enum rk_mpp_activation_transition_reason reason,
+rk_mpp_hw_take_active_job(struct rk_mpp_hw *hw, enum rk_mpp_end_reason reason,
 			  struct rk_mpp_activation_claim_token *token)
 {
 	struct rk_mpp_activation *activation;
@@ -1142,7 +1134,7 @@ rk_mpp_hw_take_irq_job(struct rk_mpp_hw *hw, u32 *irq_status,
 			*irq_status = lease_current ? hw->irq_status : 0;
 		if (lease_current)
 			activation = rk_mpp_hw_claim_active_locked(hw, NULL, 0,
-								   RK_MPP_TRANSITION_IRQ,
+								   RK_MPP_END_IRQ,
 								   token);
 		rk_mpp_hw_clear_irq_record_locked(hw);
 	}
@@ -1192,7 +1184,7 @@ bool rk_mpp_hw_take_active_if(struct rk_mpp_hw *hw,
 
 	spin_lock_irqsave(&hw->lock, flags);
 	if (rk_mpp_hw_claim_active_locked(hw, match->current_activation, 0,
-					  RK_MPP_TRANSITION_CCU_DONE, token)) {
+					  RK_MPP_END_CCU_DONE, token)) {
 		if (irq_status)
 			*irq_status = hw->irq_status;
 		rk_mpp_hw_clear_irq_record_locked(hw);
@@ -1216,8 +1208,7 @@ rk_mpp_hw_take_active_if_generation(struct rk_mpp_hw *hw,
 	activation = rk_mpp_activation_ref_valid(match) ?
 		rk_mpp_hw_claim_active_locked(hw, match->activation,
 					      match->generation,
-					      RK_MPP_TRANSITION_TIMEOUT,
-					      token) : NULL;
+					      RK_MPP_END_TIMEOUT, token) : NULL;
 	if (activation) {
 		rk_mpp_hw_clear_irq_record_locked(hw);
 		taken = true;
@@ -1244,7 +1235,7 @@ rk_mpp_hw_take_timeout_ref(struct rk_mpp_hw *hw,
 	return taken;
 }
 
-void rk_mpp_hw_cancel_timeout(struct rk_mpp_hw *hw)
+void rk_mpp_hw_disarm_watchdog(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_activation_ref ref = {};
 
@@ -1253,7 +1244,7 @@ void rk_mpp_hw_cancel_timeout(struct rk_mpp_hw *hw)
 		WARN_ON_ONCE(!rk_mpp_activation_ref_put(&ref));
 }
 
-void rk_mpp_hw_cancel_timeout_sync(struct rk_mpp_hw *hw)
+void rk_mpp_hw_disarm_watchdog_sync(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_activation_ref ref = {};
 
@@ -1301,7 +1292,7 @@ rk_mpp_hw_take_iommu_fault_job(struct rk_mpp_hw *hw, bool *consumed,
 	hw->iommu_fault_generation = 0;
 	if (generation)
 		activation = rk_mpp_hw_claim_active_locked(hw, NULL, generation,
-							   RK_MPP_TRANSITION_IOMMU_FAULT,
+							   RK_MPP_END_IOMMU_FAULT,
 							   token);
 	if (activation)
 		rk_mpp_hw_clear_irq_record_locked(hw);
@@ -1398,10 +1389,8 @@ rk_mpp_hw_get_active_ccu_for_job(struct rk_mpp_hw *hw,
  * that other owner: completing it here too would finalize it twice and drain
  * an activation the owner is still using.
  */
-bool
-rk_mpp_hw_abort_job(struct rk_mpp_job *job,
-		    enum rk_mpp_activation_transition_reason reason,
-		    int result, bool queue_owner)
+bool rk_mpp_hw_abort_job(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
+			 int result, bool queue_owner)
 {
 	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
 	struct rk_mpp_cluster_recovery_result ccu_recovery = {
@@ -1441,7 +1430,7 @@ rk_mpp_hw_abort_job(struct rk_mpp_job *job,
 				   READ_ONCE(job->state) == RK_MPP_JOB_DONE,
 				   msecs_to_jiffies(RK_MPP_ABORT_FRAME_WAIT_MS));
 
-	rk_mpp_hw_cancel_timeout_sync(hw);
+	rk_mpp_hw_disarm_watchdog_sync(hw);
 	irq_disabled = rk_mpp_hw_disable_irq(hw);
 	rk_mpp_hw_synchronize_hardirq(hw);
 	ccu = rk_mpp_hw_get_active_ccu_for_job(hw, job);
@@ -1462,7 +1451,7 @@ rk_mpp_hw_abort_job(struct rk_mpp_job *job,
 		 * software timeout is silently gone for the rest of its life.
 		 * This is a no-op when the core has no active job.
 		 */
-		rk_mpp_hw_schedule_timeout(hw);
+		rk_mpp_hw_arm_watchdog(hw);
 	}
 	hard_ccu_abort = active_owned && ccu && rk_mpp_job_resources(job)->rkvdec_ccu_started &&
 			 rk_mpp_job_resources(job)->rkvdec_ccu == ccu;
@@ -1557,7 +1546,7 @@ out_unlock_core:
 	return dispatch_retired;
 }
 
-void rk_mpp_hw_schedule_timeout(struct rk_mpp_hw *hw)
+void rk_mpp_hw_arm_watchdog(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_activation_ref replacement = {};
 	struct rk_mpp_activation_ref old = {};
@@ -1700,7 +1689,7 @@ rk_mpp_hw_recover_active(struct rk_mpp_hw *hw, bool iommu_fault,
 		return;
 	}
 	if (iommu_fault)
-		rk_mpp_hw_cancel_timeout(hw);
+		rk_mpp_hw_disarm_watchdog(hw);
 	dchs_lock = rk_mpp_rkvenc2_dchs_lifecycle_lock(job);
 	hard_ccu_recovery = ccu && rk_mpp_job_resources(job)->rkvdec_ccu_started &&
 			    rk_mpp_job_resources(job)->rkvdec_ccu == ccu;
@@ -1718,7 +1707,7 @@ rk_mpp_hw_recover_active(struct rk_mpp_hw *hw, bool iommu_fault,
 							0, NULL,
 							ccu_stop_ret,
 							&ccu_recovery);
-			rk_mpp_hw_handle_reset_failure(ccu, ccu_stop_ret);
+			rk_mpp_hw_fail(ccu, ccu_stop_ret);
 			rk_mpp_hw_enable_irq(hw, irq_disabled);
 			mutex_unlock(&hw->run_lock);
 			mutex_unlock(&ccu->ccu_recovery_lock);
@@ -1767,7 +1756,7 @@ rk_mpp_hw_recover_active(struct rk_mpp_hw *hw, bool iommu_fault,
 		rk_mpp_hw_restore_or_quarantine(hw, NULL, &claim, iommu_fault,
 						reset_ret, reset_ret, &recovery,
 						0, NULL);
-		rk_mpp_hw_handle_reset_failure(hw, reset_ret);
+		rk_mpp_hw_fail(hw, reset_ret);
 		rk_mpp_rkvenc2_dchs_lifecycle_unlock(dchs_lock);
 		rk_mpp_hw_enable_irq(hw, irq_disabled);
 		mutex_unlock(&hw->run_lock);
@@ -1862,7 +1851,7 @@ void rk_mpp_hw_timeout_work(struct work_struct *work)
 		rk_mpp_hw_recover_active(hw, false, &ref);
 	WARN_ON_ONCE(!rk_mpp_activation_ref_put(&ref));
 	if (early)
-		rk_mpp_hw_schedule_timeout(hw);
+		rk_mpp_hw_arm_watchdog(hw);
 }
 
 void rk_mpp_hw_iommu_fault_work(struct work_struct *work)
@@ -1873,9 +1862,8 @@ void rk_mpp_hw_iommu_fault_work(struct work_struct *work)
 	rk_mpp_hw_recover_active(hw, true, NULL);
 }
 
-int
-rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,
-		       enum rk_mpp_activation_transition_reason reason)
+int rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,
+			   enum rk_mpp_end_reason reason)
 {
 	struct rk_mpp_activation_claim_token claim = {};
 	struct rk_mpp_job *job;
@@ -1884,7 +1872,7 @@ rk_mpp_hw_abort_active(struct rk_mpp_hw *hw, int result,
 	bool irq_disabled;
 	int stop_ret;
 
-	rk_mpp_hw_cancel_timeout_sync(hw);
+	rk_mpp_hw_disarm_watchdog_sync(hw);
 	irq_disabled = rk_mpp_hw_disable_irq(hw);
 	rk_mpp_hw_synchronize_hardirq(hw);
 
@@ -1934,7 +1922,7 @@ int
 rk_mpp_hw_abort_active_recovery_locked(struct rk_mpp_hw *hw,
 				       struct rk_mpp_hw *ccu,
 				       int result,
-				       enum rk_mpp_activation_transition_reason reason,
+				       enum rk_mpp_end_reason reason,
 				       const struct rk_mpp_cluster_recovery_result *group)
 {
 	struct rk_mpp_activation_claim_token claim = {};
@@ -1949,7 +1937,7 @@ rk_mpp_hw_abort_active_recovery_locked(struct rk_mpp_hw *hw,
 	 * removal has no coordinator-level DMA stop proof. Each dependent must
 	 * therefore stop or isolate independently before its job is released.
 	 */
-	rk_mpp_hw_cancel_timeout(hw);
+	rk_mpp_hw_disarm_watchdog(hw);
 	/*
 	 * The coordinator recovery lock is held. A synchronous disable could
 	 * wait forever for a hard-CCU thread blocked on the same mutex.

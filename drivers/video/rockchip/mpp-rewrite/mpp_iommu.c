@@ -186,7 +186,7 @@ static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
 	 * domain is attached; their timeout/removal paths can then finish them.
 	 */
 	list_for_each_entry(member, &dma_group->members, dma_group_link)
-		rk_mpp_hw_handle_reset_failure(member, error);
+		rk_mpp_hw_fail(member, error);
 
 	ret = iommu_attach_group(dma_group->isolate_domain,
 				 dma_group->group);
