@@ -249,43 +249,15 @@ static int rk_mpp_hw_read_id(struct rk_mpp_hw *hw)
 	return 0;
 }
 
-static int rk_mpp_hw_probe(struct platform_device *pdev)
+/* What the device tree says about @hw. */
+static int rk_mpp_hw_read_dt(struct rk_mpp_hw *hw)
 {
-	const struct rk_mpp_hw_match *match;
-	struct rk_mpp_service *srv = rk_mpp_service();
-	struct rk_mpp_hw *hw;
-	struct device *dev = &pdev->dev;
-	int alias_id;
-	char ccu_mode[16] = "";
-	bool group_ready;
+	const struct rk_mpp_hw_match *match = hw->match;
+	struct device *dev = hw->dev;
 	int ret;
-	int i;
 
-	match = of_device_get_match_data(dev);
-	if (!match)
-		return -ENODEV;
-
-	hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
-	if (!hw)
-		return -ENOMEM;
-
-	hw->dev = dev;
-	hw->srv = srv;
-	hw->match = match;
 	hw->power.genpd_attached = !IS_ERR_OR_NULL(dev->pm_domain) &&
-			     of_property_present(dev->of_node,
-						 "power-domains");
-	hw->irq.line = -1;
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
-	if (ret)
-		return ret;
-	rk_mpp_hw_state_init(hw, match->type == RK_MPP_DEVICE_BUTT);
-	if (match->ops)
-		hw->ops = match->ops;
-	ret = rk_mpp_hw_alloc_slot(hw);
-	if (ret)
-		return ret;
-
+				   of_property_present(dev->of_node, "power-domains");
 	hw->ccu_node = of_parse_phandle(dev->of_node, "rockchip,ccu", 0);
 	if (hw->ccu_node) {
 		ret = devm_add_action_or_reset(dev, rk_mpp_of_node_put,
@@ -313,22 +285,28 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENODEV,
 				     "%s references a disabled CCU\n",
 				     match->name);
+
 	hw->iommu.node = of_parse_phandle(dev->of_node, "iommus", 0);
-	if (hw->iommu.node) {
-		ret = devm_add_action_or_reset(dev, rk_mpp_of_node_put,
-					       hw->iommu.node);
-		if (ret)
-			return ret;
-	}
+	if (!hw->iommu.node)
+		return 0;
+
+	return devm_add_action_or_reset(dev, rk_mpp_of_node_put, hw->iommu.node);
+}
+
+static int rk_mpp_hw_map_regs(struct rk_mpp_hw *hw)
+{
+	struct platform_device *pdev = to_platform_device(hw->dev);
+	const struct rk_mpp_hw_match *match = hw->match;
+	struct resource *res;
+	int ret;
+	int i;
 
 	for (i = 0; i < RK_MPP_MAX_HW_REGS; i++) {
-		struct resource *res;
-
 		res = platform_get_resource(pdev, IORESOURCE_MEM, i);
 		if (!res)
 			break;
 
-		hw->regs[i] = devm_ioremap_resource(dev, res);
+		hw->regs[i] = devm_ioremap_resource(hw->dev, res);
 		if (IS_ERR(hw->regs[i]))
 			return PTR_ERR(hw->regs[i]);
 
@@ -344,50 +322,56 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 						hw->num_regs,
 						hw->reg_size[0]);
 	if (ret)
-		return dev_err_probe(dev, ret,
+		return dev_err_probe(hw->dev, ret,
 				     "%s register window is missing or too small\n",
 				     match->name);
 
-	ret = platform_get_irq_optional(pdev, 0);
+	return 0;
+}
+
+static int rk_mpp_hw_get_irq_clocks_and_resets(struct rk_mpp_hw *hw)
+{
+	struct device *dev = hw->dev;
+	int ret;
+
+	ret = platform_get_irq_optional(to_platform_device(dev), 0);
 	if (ret < 0 && ret != -ENXIO)
 		return ret;
-	if (ret >= 0)
-		hw->irq.line = ret;
+	hw->irq.line = ret < 0 ? -1 : ret;
 
-	ret = rk_mpp_validate_clock_count(match->requires_clocks,
+	ret = rk_mpp_validate_clock_count(hw->match->requires_clocks,
 					  devm_clk_bulk_get_all(dev, &hw->power.clks));
 	if (ret < 0)
 		return ret;
 	hw->power.num_clks = ret;
-
 	ret = rk_mpp_hw_read_clk_rates(hw);
 	if (ret)
 		return ret;
 
 	hw->power.resets = devm_reset_control_array_get_optional_exclusive(dev);
-	if (IS_ERR(hw->power.resets))
-		return PTR_ERR(hw->power.resets);
 
-	ret = rk_mpp_hw_alloc_rcb(hw);
+	return PTR_ERR_OR_ZERO(hw->power.resets);
+}
+
+static int rk_mpp_hw_enable_pm_and_read_id(struct rk_mpp_hw *hw)
+{
+	int ret;
+
+	pm_runtime_set_autosuspend_delay(hw->dev, 200);
+	pm_runtime_use_autosuspend(hw->dev);
+	pm_runtime_enable(hw->dev);
+	ret = devm_add_action_or_reset(hw->dev, rk_mpp_hw_pm_disable, hw->dev);
 	if (ret)
 		return ret;
 
-	if (hw->ops->init) {
-		ret = hw->ops->init(hw);
-		if (ret)
-			return ret;
-	}
+	return rk_mpp_hw_read_id(hw);
+}
 
-	pm_runtime_set_autosuspend_delay(dev, 200);
-	pm_runtime_use_autosuspend(dev);
-	pm_runtime_enable(dev);
-	ret = devm_add_action_or_reset(dev, rk_mpp_hw_pm_disable, dev);
-	if (ret)
-		return ret;
-
-	ret = rk_mpp_hw_read_id(hw);
-	if (ret)
-		return ret;
+static int rk_mpp_hw_request_irqs(struct rk_mpp_hw *hw)
+{
+	struct device *dev = hw->dev;
+	int ret;
+	u32 i;
 
 	if (hw->ops->irq) {
 		if (hw->irq.line < 0)
@@ -402,16 +386,12 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 		hw->irq.registered = true;
 	}
 
-	if (match->aux_irq_count > RK_MPP_MAX_AUX_IRQS)
-		return -E2BIG;
-	hw->irq.aux_count = match->aux_irq_count;
+	hw->irq.aux_count = hw->match->aux_irq_count;
 	for (i = 0; i < hw->irq.aux_count; i++) {
+		const struct rk_mpp_aux_irq_desc *desc = &hw->match->aux_irqs[i];
 		struct rk_mpp_aux_irq *aux = &hw->irq.aux[i];
-		const struct rk_mpp_aux_irq_desc *desc = &match->aux_irqs[i];
 
-		if (!desc->name || !desc->handler)
-			return -EINVAL;
-		aux->irq = platform_get_irq(pdev, desc->index);
+		aux->irq = platform_get_irq(to_platform_device(dev), desc->index);
 		if (aux->irq < 0)
 			return aux->irq;
 		aux->hw = hw;
@@ -423,59 +403,148 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 		aux->registered = true;
 	}
 
+	return 0;
+}
+
+/* Until this has worked, the IOMMU driver may still call back for @hw. */
+static void rk_mpp_hw_unregister_fault_handler(struct rk_mpp_hw *hw)
+{
+	unsigned int tries = 0;
+
+	while (rk_mpp_iommu_unregister_fault_handler(hw)) {
+		if (!(tries++ % 10))
+			dev_crit(hw->dev,
+				 "retrying until IOMMU callback ownership is released\n");
+		msleep(1000);
+	}
+}
+
+static int rk_mpp_hw_attach_iommu(struct rk_mpp_hw *hw)
+{
+	int ret;
+
 	ret = rk_mpp_iommu_register_fault_handler(hw);
 	if (ret)
 		return ret;
-
 	ret = rk_mpp_dma_group_register(hw);
 	if (ret)
-		goto err_unregister_fault_handler;
+		rk_mpp_hw_unregister_fault_handler(hw);
 
-	mutex_lock(&srv->hw_lock);
+	return ret;
+}
+
+/* Give @hw its number.  From here on it gets jobs. */
+static int rk_mpp_hw_publish(struct rk_mpp_hw *hw)
+{
+	const struct rk_mpp_hw_match *match = hw->match;
+	struct rk_mpp_service *srv = hw->srv;
+	int alias_id = -ENODEV;
+	bool group_ready;
+	int ret;
+
 	if (match->alias)
-		alias_id = of_alias_get_id(dev->of_node, match->alias);
-	else
-		alias_id = -ENODEV;
+		alias_id = of_alias_get_id(hw->dev->of_node, match->alias);
+
+	guard(mutex)(&srv->hw_lock);
 	ret = rk_mpp_alloc_core_id_locked(srv, match, alias_id);
 	if (ret < 0)
-		goto err_unlock_identity;
+		return ret;
 	hw->core_id = ret;
 	ret = rk_mpp_validate_core_mask_locked(srv, match, hw->ccu_node,
 					       hw->core_mask);
 	if (ret)
-		goto err_unlock_identity;
+		return ret;
+
 	hw->admit.online = true;
 	list_add_tail(&hw->admit.link, &srv->hw_list);
 	group_ready = rk_mpp_hw_group_ready_locked(hw);
 	rk_mpp_refresh_hw_support_locked(srv);
-	mutex_unlock(&srv->hw_lock);
 	if (!group_ready)
-		dev_err(dev,
+		dev_err(hw->dev,
 			"hard-CCU decoder cores do not share one DMA/IOMMU domain; hardware support disabled\n");
 
+	return 0;
+}
+
+/* What a core has before anything is known about its registers. */
+static struct rk_mpp_hw *rk_mpp_hw_alloc(struct device *dev)
+{
+	const struct rk_mpp_hw_match *match = of_device_get_match_data(dev);
+	struct rk_mpp_hw *hw;
+	int ret;
+
+	if (!match)
+		return ERR_PTR(-ENODEV);
+	hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
+	if (!hw)
+		return ERR_PTR(-ENOMEM);
+
+	hw->dev = dev;
+	hw->srv = rk_mpp_service();
+	hw->match = match;
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ERR_PTR(ret);
+	rk_mpp_hw_state_init(hw, match->type == RK_MPP_DEVICE_BUTT);
+	if (match->ops)
+		hw->ops = match->ops;
+	ret = rk_mpp_hw_alloc_slot(hw);
+
+	return ret ? ERR_PTR(ret) : hw;
+}
+
+static int rk_mpp_hw_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	char ccu_mode[16] = "";
+	struct rk_mpp_hw *hw;
+	int ret;
+
+	hw = rk_mpp_hw_alloc(dev);
+	if (IS_ERR(hw))
+		return PTR_ERR(hw);
 	platform_set_drvdata(pdev, hw);
+
+	ret = rk_mpp_hw_read_dt(hw);
+	if (ret)
+		return ret;
+	ret = rk_mpp_hw_map_regs(hw);
+	if (ret)
+		return ret;
+	ret = rk_mpp_hw_get_irq_clocks_and_resets(hw);
+	if (ret)
+		return ret;
+	ret = rk_mpp_hw_alloc_rcb(hw);
+	if (ret)
+		return ret;
+	ret = hw->ops->init ? hw->ops->init(hw) : 0;
+	if (ret)
+		return ret;
+	ret = rk_mpp_hw_enable_pm_and_read_id(hw);
+	if (ret)
+		return ret;
+	ret = rk_mpp_hw_request_irqs(hw);
+	if (ret)
+		return ret;
+	ret = rk_mpp_hw_attach_iommu(hw);
+	if (ret)
+		return ret;
+	ret = rk_mpp_hw_publish(hw);
+	if (ret) {
+		rk_mpp_dma_group_unregister(hw);
+		rk_mpp_hw_unregister_fault_handler(hw);
+		return dev_err_probe(dev, ret,
+				     "duplicate, invalid, or exhausted core identity\n");
+	}
 
 	if (hw->ccu_mode)
 		snprintf(ccu_mode, sizeof(ccu_mode), " %s-ccu", hw->ccu_mode);
 	dev_info(dev, "bound %s core %d hw_id %#x irq %d regs %d clocks %d%s%s\n",
-		 match->name, hw->core_id, hw->hw_id, hw->irq.line,
+		 hw->match->name, hw->core_id, hw->hw_id, hw->irq.line,
 		 hw->num_regs, hw->power.num_clks,
 		 hw->ccu_node ? " ccu-gated" : "", ccu_mode);
 
 	return 0;
-
-err_unlock_identity:
-	mutex_unlock(&srv->hw_lock);
-	rk_mpp_dma_group_unregister(hw);
-err_unregister_fault_handler:
-	while (rk_mpp_iommu_unregister_fault_handler(hw)) {
-		dev_crit(dev,
-			 "probe unwind blocked until IOMMU callback ownership is released\n");
-		msleep(1000);
-	}
-
-	return dev_err_probe(dev, ret,
-			     "duplicate, invalid, or exhausted core identity\n");
 }
 
 /* End the jobs of the cores below the coordinator @ccu, the queued ones too. */
@@ -567,12 +636,7 @@ retry_stop:
 		msleep(1000);
 		goto retry_stop;
 	}
-	while (rk_mpp_iommu_unregister_fault_handler(hw)) {
-		if (!(stop_attempt++ % 10))
-			dev_crit(hw->dev,
-				 "unbind retrying until IOMMU callback ownership is released\n");
-		msleep(1000);
-	}
+	rk_mpp_hw_unregister_fault_handler(hw);
 	rk_mpp_hw_put(hw);
 	wait_for_completion(&hw->admit.released);
 	if (hw->irq.registered) {
@@ -617,9 +681,6 @@ static int rk_mpp_hw_suspend(struct device *dev)
 {
 	struct rk_mpp_hw *hw = dev_get_drvdata(dev);
 	int ret;
-
-	if (!hw)
-		return 0;
 
 	hw->sleep.was_online = READ_ONCE(hw->admit.online);
 	rk_mpp_hw_set_suspend_online(hw, false);
@@ -689,9 +750,6 @@ static int rk_mpp_hw_resume(struct device *dev)
 	struct rk_mpp_hw *hw = dev_get_drvdata(dev);
 	int ret;
 
-	if (!hw)
-		return 0;
-
 	ret = pm_runtime_force_resume(dev);
 	if (ret)
 		return ret;
@@ -722,9 +780,6 @@ static void rk_mpp_hw_shutdown(struct platform_device *pdev)
 	unsigned int stop_attempt = 0;
 	int stop_ret;
 
-	if (!hw)
-		return;
-
 	rk_mpp_hw_set_suspend_online(hw, false);
 	rk_mpp_hw_abort_queued(hw, end.result, end.reason);
 retry_stop:
@@ -739,12 +794,7 @@ retry_stop:
 	}
 
 	rk_mpp_hw_pause_irq(hw);
-	while (rk_mpp_iommu_unregister_fault_handler(hw)) {
-		if (!(stop_attempt++ % 10))
-			dev_crit(hw->dev,
-				 "shutdown retrying until IOMMU callback ownership is released\n");
-		msleep(1000);
-	}
+	rk_mpp_hw_unregister_fault_handler(hw);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(rk_mpp_hw_pm_ops,

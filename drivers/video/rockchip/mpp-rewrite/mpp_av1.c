@@ -30,6 +30,7 @@ static const struct rk_mpp_aux_irq_desc rk_mpp_av1_aux_irqs[] = {
 		.handler = rk_mpp_av1_afbc_irq,
 	},
 };
+static_assert(ARRAY_SIZE(rk_mpp_av1_aux_irqs) <= RK_MPP_MAX_AUX_IRQS);
 
 static const u16 rk_mpp_av1_vcd_regs[] = {
 	65, 67, 69, 71, 73, 75, 77, 79, 81, 83, 85, 87, 89, 91,

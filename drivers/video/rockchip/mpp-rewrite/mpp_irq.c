@@ -100,8 +100,6 @@ irqreturn_t rk_mpp_hw_aux_irq(int irq, void *data)
 	if (!READ_ONCE(hw->irq.aux_active) ||
 	    unlikely(READ_ONCE(hw->admit.failed)))
 		return IRQ_HANDLED;
-	if (!aux->desc || !aux->desc->handler)
-		return IRQ_NONE;
 
 	guard(raw_spinlock_irqsave)(&hw->io.lock);
 	if (!rk_mpp_hw_window_current_locked(hw))
