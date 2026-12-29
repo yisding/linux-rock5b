@@ -216,8 +216,7 @@ int rk_mpp_av1_build_afbc_config(struct rk_mpp_job *job)
 	return 0;
 }
 
-bool
-rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw)
+bool rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw)
 {
 	void __iomem *afbc = hw->regs[2];
 	struct rk_mpp_service *srv = hw->srv;

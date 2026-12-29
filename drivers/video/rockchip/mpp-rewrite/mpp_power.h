@@ -57,10 +57,8 @@ struct rk_mpp_hw_power {
 };
 
 void rk_mpp_hw_close_window(struct rk_mpp_hw *hw);
-int
-rk_mpp_hw_open_window_locked(struct rk_mpp_hw *hw, u64 generation);
-int
-rk_mpp_hw_open_window(struct rk_mpp_hw *hw, u64 generation);
+int rk_mpp_hw_open_window_locked(struct rk_mpp_hw *hw, u64 generation);
+int rk_mpp_hw_open_window(struct rk_mpp_hw *hw, u64 generation);
 bool rk_mpp_hw_window_current_locked(struct rk_mpp_hw *hw);
 u32 rk_mpp_hw_take_irq_status(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_powered(const struct rk_mpp_hw *hw);

@@ -223,8 +223,7 @@ VISIBLE_IF_KUNIT u32 rk_mpp_hard_ccu_frame_status(const struct rk_mpp_job *job)
 }
 
 /* Leave out what is done, so that the chain can be started again. */
-VISIBLE_IF_KUNIT void
-rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu)
+VISIBLE_IF_KUNIT void rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;

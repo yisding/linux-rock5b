@@ -37,8 +37,7 @@ void rk_mpp_hw_close_window(struct rk_mpp_hw *hw)
  * This leaves the interrupt status alone: a hard-CCU core is opened again while
  * the status of an earlier frame may still wait for its thread.
  */
-int
-rk_mpp_hw_open_window_locked(struct rk_mpp_hw *hw, u64 generation)
+int rk_mpp_hw_open_window_locked(struct rk_mpp_hw *hw, u64 generation)
 {
 	lockdep_assert_held(&hw->io.lock);
 	if (!hw->io.count)
@@ -50,8 +49,7 @@ rk_mpp_hw_open_window_locked(struct rk_mpp_hw *hw, u64 generation)
 	return 0;
 }
 
-int
-rk_mpp_hw_open_window(struct rk_mpp_hw *hw, u64 generation)
+int rk_mpp_hw_open_window(struct rk_mpp_hw *hw, u64 generation)
 {
 	guard(raw_spinlock_irqsave)(&hw->io.lock);
 	return rk_mpp_hw_open_window_locked(hw, generation);

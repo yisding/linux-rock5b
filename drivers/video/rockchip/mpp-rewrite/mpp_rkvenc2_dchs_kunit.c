@@ -23,8 +23,7 @@ static int rk_mpp_rkvenc2_dchs_patch_kunit_locked(struct rk_mpp_job *job)
 	return ret;
 }
 
-static void
-rk_mpp_rkvenc2_dchs_release_kunit_locked(struct rk_mpp_job *job)
+static void rk_mpp_rkvenc2_dchs_release_kunit_locked(struct rk_mpp_job *job)
 {
 	struct rk_mpp_service *srv = job->session->srv;
 
