@@ -442,13 +442,17 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl(struct file *file, unsigned int cmd, unsigned
 
 static int rk_rga_open(struct inode *inode, struct file *file)
 {
+	/* misc_open() leaves the miscdevice here. */
+	struct rk_rga_service *rga = container_of(file->private_data,
+						  struct rk_rga_service,
+						  miscdev);
 	struct rk_rga_session *session;
 
 	session = kzalloc(sizeof(*session), GFP_KERNEL);
 	if (!session)
 		return -ENOMEM;
 
-	rk_rga_session_init(session, &rk_rga);
+	rk_rga_session_init(session, rga);
 	rk_rga_session_link(session);
 	file->private_data = session;
 

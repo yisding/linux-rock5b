@@ -404,7 +404,6 @@ struct rk_rga_task_exec *
 rk_rga_hw_take_active_if_locked(struct rk_rga_hw *hw,
 				struct rk_rga_task_exec *match,
 				struct rk_rga_task_exec_ref *claim);
-extern struct rk_rga_service rk_rga;
 void rk_rga_job_record_hw_stats(struct rk_rga_job *job);
 void rk_rga_fence_signal(struct dma_fence *fence, int result);
 int rk_rga_fence_create_fd(struct dma_fence *fence,

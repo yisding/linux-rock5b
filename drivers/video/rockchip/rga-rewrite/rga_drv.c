@@ -19,7 +19,8 @@
 
 #define RK_RGA_REWRITE_VERSION		"rk3588-rga-rewrite-0.1"
 
-struct rk_rga_service rk_rga;
+/* One /dev/rga, however many cores the board has. */
+static struct rk_rga_service rk_rga;
 
 VISIBLE_IF_KUNIT void rk_rga_service_state_init(struct rk_rga_service *rga)
 {
@@ -623,15 +624,10 @@ static void __exit rk_rga_exit(void)
 }
 
 module_init(rk_rga_init);
-
 module_exit(rk_rga_exit);
 
 MODULE_IMPORT_NS("DMA_BUF");
-
 MODULE_DESCRIPTION("Minimal Rockchip RGA compatibility rewrite");
-
 MODULE_AUTHOR("Yi Ding <yi.s.ding@gmail.com>");
-
 MODULE_LICENSE("GPL");
-
 MODULE_VERSION(RK_RGA_REWRITE_VERSION);
