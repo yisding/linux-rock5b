@@ -1560,6 +1560,28 @@ static void rk_mpp_hard_ccu_leave_kunit(struct kunit *test)
 	atomic_dec(&cores[1]->admit.queued);
 }
 
+/* A coordinator that was probed for soft CCU has no chain that a core can use. */
+static void rk_mpp_hard_ccu_soft_coordinator_kunit(struct kunit *test)
+{
+	const struct rk_mpp_end end = {
+		.reason = RK_MPP_END_REMOVE, .result = -ENODEV,
+	};
+	struct rk_mpp_kunit_chain *chain = rk_mpp_kunit_alloc_chain(test);
+	struct rk_mpp_hw *hw = chain->cores[0];
+	struct rk_mpp_hw *ccu = chain->ccu;
+	struct rk_mpp_job *job;
+
+	ccu->hard = NULL;
+	ccu->group_ops = NULL;
+	job = rk_mpp_kunit_alloc_job(test, chain->session, hw);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_start_job(hw, job), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_irq_thread(0, hw), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, hw->group_ops->leave(hw, &end), 0);
+	KUNIT_EXPECT_EQ(test, refcount_read(&ccu->admit.refs), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+}
+
 static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE(rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit),
 	KUNIT_CASE(rk_mpp_rkvdec2_link_table_ownership_kunit),
@@ -1580,6 +1602,7 @@ static struct kunit_case rk_mpp_rkvdec2_hard_ccu_test_cases[] = {
 	KUNIT_CASE_PARAM(rk_mpp_hard_ccu_end_kunit, rk_mpp_kunit_chain_gen_params),
 	KUNIT_CASE(rk_mpp_hard_ccu_wiped_status_kunit),
 	KUNIT_CASE(rk_mpp_hard_ccu_leave_kunit),
+	KUNIT_CASE(rk_mpp_hard_ccu_soft_coordinator_kunit),
 	{}
 };
 

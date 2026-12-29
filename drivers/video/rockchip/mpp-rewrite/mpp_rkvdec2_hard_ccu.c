@@ -1136,7 +1136,7 @@ static u32 rk_mpp_rkvdec2_drain_ccu_done_jobs(struct rk_mpp_hw *ccu)
  * Lock the chain that @hw works for.  A job that is on a core keeps its
  * coordinator, also when that is offline already.
  *
- * Return: the coordinator, or NULL if there is none
+ * Return: the coordinator, or NULL if there is none that works like this
  */
 static struct rk_mpp_hw *rk_mpp_hard_ccu_lock(struct rk_mpp_hw *hw)
 {
@@ -1149,8 +1149,14 @@ static struct rk_mpp_hw *rk_mpp_hard_ccu_lock(struct rk_mpp_hw *hw)
 		ccu = rk_mpp_hw_get_active_ccu(hw) ?:
 		      rk_mpp_hw_get_ccu_for_core(hw->srv, hw);
 	}
-	if (ccu)
-		mutex_lock(&ccu->hard->chain_lock);
+	if (!ccu)
+		return NULL;
+	/* Each device reads the mode when it is probed, and it can change. */
+	if (!ccu->hard) {
+		rk_mpp_hw_put(ccu);
+		return NULL;
+	}
+	mutex_lock(&ccu->hard->chain_lock);
 
 	return ccu;
 }
