@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
+#include <linux/sched/signal.h>
 
 static void rk_rga_release_pending_acquire_job_kunit(struct kunit *test)
 {
@@ -204,10 +205,124 @@ static void rk_rga_request_gauss_kunit(struct kunit *test)
 				  42, dst_import);
 }
 
+static int rk_rga_kunit_lowest_free_fd(void)
+{
+	int fd = get_unused_fd_flags(O_CLOEXEC);
+
+	put_unused_fd(fd);
+
+	return fd;
+}
+
+struct rk_rga_kunit_submit {
+	bool async;
+	bool bad_task, no_core, no_fd, bad_user;
+	bool waits;		/* for a fence that signals later */
+	int fence;		/* the error of one that has signalled */
+	int start;		/* what starting the engine returns */
+	int ret, result;	/* of the call and of the job */
+};
+
+static void rk_rga_kunit_try_submit(struct kunit *test,
+				    const struct rk_rga_kunit_submit *c)
+{
+	struct rga_req task =
+		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
+					  RK_RGA_FORMAT_RGBA_8888);
+	struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
+	struct dma_fence *acquire = rk_rga_kunit_alloc_fence(test);
+	__s32 __user *user = rk_rga_kunit_user_buffer(test, sizeof(*user));
+	unsigned long *fds = &current->signal->rlim[RLIMIT_NOFILE].rlim_cur;
+	unsigned long max_fds = *fds;
+	int free_fd = rk_rga_kunit_lowest_free_fd();
+	int fd;
+
+	KUNIT_ASSERT_NOT_NULL(test, acquire);
+	KUNIT_ASSERT_NOT_NULL(test, user);
+	rk_rga_kunit_add_device(test, hw);
+	hw->core_mask = BIT(0);
+	hw->removing = c->no_core;
+	list_add_tail(&hw->node, &hw->rga->hw_list);
+	rk_rga_kunit_engine_of(hw)->start_result = c->start;
+
+	task.uvhds_mode = c->bad_task;
+	rk_rga_kunit_set_tasks(test, job, &task, 1);
+	job->sync_mode = c->async ? RGA_BLIT_ASYNC : RGA_BLIT_SYNC;
+	job->acquire.fences = &acquire;
+	job->acquire.count = c->waits || c->fence;
+	if (c->fence)
+		rk_rga_fence_signal(acquire, c->fence);
+
+	if (c->no_fd)
+		*fds = 0;
+	KUNIT_EXPECT_EQ(test,
+			rk_rga_job_submit(rk_rga_kunit_session(hw), job,
+					  c->bad_user ?
+					  (void __user *)TASK_SIZE : user),
+			c->ret);
+	*fds = max_fds;
+	if (c->waits)
+		rk_rga_fence_signal(acquire, 0);
+	flush_work(&job->acquire.work);
+	if (hw->active)
+		rk_rga_kunit_interrupt(test, hw);
+
+	rk_rga_kunit_expect_ended(test, job, c->result);
+	KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.completed_job_count),
+			1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.unsupported_count),
+			c->bad_task);
+	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
+
+	if (c->async && !c->ret) {
+		KUNIT_EXPECT_EQ(test, get_user(fd, user), 0);
+		KUNIT_EXPECT_PTR_EQ(test, rk_rga_kunit_get_fence(test, fd),
+				    job->release_fence);
+		close_fd(fd);
+	}
+	/* Nobody else has got one. */
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_lowest_free_fd(), free_fd);
+	dma_fence_put(job->release_fence);
+}
+
+/* However far a submit gets, its job ends once, and only success is a fence. */
+static void rk_rga_submit_results_kunit(struct kunit *test)
+{
+	static const struct rk_rga_kunit_submit cases[] = {
+		{ .start = -ETIMEDOUT, .ret = -ETIMEDOUT, .result = -ETIMEDOUT },
+		{ .fence = -EIO, .ret = -EIO, .result = -EIO },
+		{ .bad_task = true, .ret = -EOPNOTSUPP, .result = -EOPNOTSUPP },
+		{ .no_core = true, .ret = -ENODEV, .result = -ENODEV },
+		{ .async = true },
+		{ .async = true, .waits = true },
+		{ .async = true, .start = -ETIMEDOUT, .result = -ETIMEDOUT },
+		{ .async = true, .fence = -EIO, .ret = -EIO, .result = -EIO },
+		{ .async = true, .bad_task = true,
+		  .ret = -EOPNOTSUPP, .result = -EOPNOTSUPP },
+		/* The caller hears of it from the release fence. */
+		{ .async = true, .bad_task = true, .waits = true,
+		  .result = -ENODEV },
+		{ .async = true, .no_core = true,
+		  .ret = -ENODEV, .result = -ENODEV },
+		{ .async = true, .no_fd = true,
+		  .ret = -EMFILE, .result = -EMFILE },
+		/* It is too late to take the job back. */
+		{ .async = true, .bad_user = true, .ret = -EFAULT },
+	};
+
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		rk_rga_kunit_try_submit(test, &cases[i]);
+		if (test->status == KUNIT_FAILURE)
+			KUNIT_FAIL_AND_ABORT(test, "in case %u", i);
+	}
+}
+
 static struct kunit_case rk_rga_job_test_cases[] = {
 	KUNIT_CASE(rk_rga_release_pending_acquire_job_kunit),
 	KUNIT_CASE(rk_rga_release_queued_job_kunit),
 	KUNIT_CASE(rk_rga_request_gauss_kunit),
+	KUNIT_CASE(rk_rga_submit_results_kunit),
 	{ }
 };
 
