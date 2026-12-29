@@ -236,6 +236,8 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_cluster_add_ccu_job(cluster, job1), 0);
 	KUNIT_EXPECT_TRUE(test, job0->rkvdec2.hard.listed);
 	KUNIT_EXPECT_TRUE(test, job1->rkvdec2.hard.listed);
+	scoped_guard(mutex, &ccu->ccu_recovery_lock)
+		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_has_ccu_chain(ccu));
 	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0x2000U);
 	KUNIT_EXPECT_EQ(test, table1[info->next_word], 0U);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_cluster_first_done_job(cluster, ccu),
@@ -266,6 +268,12 @@ static void rk_mpp_rkvdec2_ccu_running_list_kunit(struct kunit *test)
 			  rk_mpp_cluster_remove_ccu_job(cluster, job0, ccu));
 	KUNIT_EXPECT_FALSE(test, job0->rkvdec2.hard.listed);
 	KUNIT_EXPECT_TRUE(test, list_empty(&ccu->hard->jobs));
+
+	guard(mutex)(&ccu->ccu_recovery_lock);
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_has_ccu_chain(ccu));
+	/* An encoder's coordinator is in a cluster too, but cannot chain. */
+	ccu->hard = NULL;
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_has_ccu_chain(ccu));
 }
 
 static void rk_mpp_rkvdec2_ccu_job_done_kunit(struct kunit *test)
