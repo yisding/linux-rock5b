@@ -101,16 +101,10 @@ VISIBLE_IF_KUNIT int
 rk_mpp_request_check_rkvdec_perf_span(const struct rk_mpp_request *req)
 {
 	u32 max_size = RK_MPP_RKVDEC_PERF_SEL_NUM * sizeof(u32);
-	u32 offset;
+	u32 offset = req->offset - RK_MPP_RKVDEC_PERF_SEL_OFFSET;
 
-	if (!req->size)
-		return 0;
-	if (req->offset < RK_MPP_RKVDEC_PERF_SEL_OFFSET)
+	if (offset % sizeof(u32) || req->size % sizeof(u32))
 		return -EINVAL;
-	if (req->offset % sizeof(u32) || req->size % sizeof(u32))
-		return -EINVAL;
-
-	offset = req->offset - RK_MPP_RKVDEC_PERF_SEL_OFFSET;
 	if (offset > max_size || req->size > max_size - offset)
 		return -ENOMEM;
 

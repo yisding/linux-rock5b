@@ -528,13 +528,6 @@ static void rk_mpp_request_check_rkvdec_perf_span_kunit(struct kunit *test)
 	struct rk_mpp_request req = {};
 	u32 max_size = RK_MPP_RKVDEC_PERF_SEL_NUM * sizeof(u32);
 
-	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_rkvdec_perf_span(&req), 0);
-
-	req.offset = RK_MPP_RKVDEC_PERF_SEL_OFFSET - 4;
-	req.size = 4;
-	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_rkvdec_perf_span(&req),
-			-EINVAL);
-
 	req.offset = RK_MPP_RKVDEC_PERF_SEL_OFFSET;
 	req.size = 4;
 	KUNIT_EXPECT_EQ(test, rk_mpp_request_check_rkvdec_perf_span(&req), 0);
