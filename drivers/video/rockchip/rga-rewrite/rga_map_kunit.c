@@ -431,6 +431,55 @@ static void rk_rga_map_unwind_user_kunit(struct kunit *test)
 		rk_rga_kunit_map_unwind(test, &steps[i]);
 }
 
+/* Two DMA-BUFs of a task with some memory in common would be a hidden overlap. */
+static void rk_rga_map_shared_memory_kunit(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		dma_addr_t page;	/* the first one of the destination */
+		int ret;
+	} cases[] = {
+		{ "nothing", RK_RGA_KUNIT_DST, 0 },
+		{ "first plane", RK_RGA_KUNIT_SRC, -EOPNOTSUPP },
+		{ "second plane", RK_RGA_KUNIT_SRC + 2 * PAGE_SIZE, -EOPNOTSUPP },
+		{ "next to it", RK_RGA_KUNIT_SRC + 4 * PAGE_SIZE, 0 },
+	};
+	struct rk_rga_kunit_buf buf[] = {
+		{ { RK_RGA_KUNIT_SRC, RK_RGA_KUNIT_SRC + PAGE_SIZE } },
+		{ { RK_RGA_KUNIT_SRC + 2 * PAGE_SIZE,
+		    RK_RGA_KUNIT_SRC + 3 * PAGE_SIZE } },
+		{},
+	};
+	struct rk_rga_hw *hw = rk_rga_kunit_map_hw(test, &rk_rga3_engine);
+	struct rk_rga_import *imports[ARRAY_SIZE(buf)];
+
+	for (u32 i = 0; i < ARRAY_SIZE(imports); i++)
+		imports[i] = rk_rga_kunit_import_buf(test, hw->rga, &buf[i]);
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct rga_req req = {
+			.render_mode = RK_RGA_RENDER_BITBLT,
+			.src = rk_rga_kunit_img(0, RK_RGA_FORMAT_YCBCR_420_SP,
+						128, 32),
+			.dst = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888,
+						128, 16),
+		};
+		struct rk_rga_run *run = rk_rga_kunit_map_run(test, hw, &req,
+							      imports[0],
+							      imports[2]);
+
+		rk_rga_run_task(run)->planes[RK_RGA_IMAGE_SRC][1] = imports[1];
+		buf[2].page[0] = cases[i].page;
+		buf[2].page[1] = cases[i].page + PAGE_SIZE;
+		mutex_lock(&hw->run_lock);
+		KUNIT_EXPECT_EQ_MSG(test, rk_rga_run_map(hw, run), cases[i].ret,
+				    "%s", cases[i].name);
+		rk_rga_run_unmap(hw, run);
+		mutex_unlock(&hw->run_lock);
+	}
+	for (u32 i = 0; i < ARRAY_SIZE(imports); i++)
+		rk_rga_import_put(imports[i]);
+}
+
 /*
  * What the engine writes reaches the user.  What the CPU wrote meanwhile into
  * the same cache lines, before the buffer and in a part of it that the engine
@@ -499,6 +548,7 @@ static struct kunit_case rk_rga_map_test_cases[] = {
 	KUNIT_CASE(rk_rga_task_dma_dir_kunit),
 	KUNIT_CASE(rk_rga_map_unwind_dmabuf_kunit),
 	KUNIT_CASE(rk_rga_map_unwind_user_kunit),
+	KUNIT_CASE(rk_rga_map_shared_memory_kunit),
 	KUNIT_CASE(rk_rga_user_memory_kunit),
 	{ }
 };
