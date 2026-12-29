@@ -79,6 +79,7 @@ static void rk_rga2_img_base_align_kunit(struct kunit *test)
 		{ RK_RGA_FORMAT_RGB_888, true, 0x400003, 0, 0 },
 		{ RK_RGA_FORMAT_RGB_565, false, 0x400001, 0, -EINVAL },
 		{ RK_RGA_FORMAT_YCBCR_400, true, 0x400001, 0, 0 },
+		{ RK_RGA_FORMAT_RGBA_5551, true, 0x400001, 0, -EINVAL },
 		{ RK_RGA_FORMAT_YCBCR_420_SP, true, 0x400002, 0x401402, 0 },
 		{ RK_RGA_FORMAT_YCBCR_420_SP, true, 0x400001, 0x401401, -EINVAL },
 		{ RK_RGA_FORMAT_YCBCR_420_P, true, 0x400001, 0x401401, 0 },
@@ -214,6 +215,148 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 			-EOPNOTSUPP);
 }
 
+static noinline_for_stack int
+rk_rga2_kunit_verdict(const struct rga_req *task)
+{
+	struct rk_rga2_bitblt_profile profile;
+
+	return rk_rga2_validate_bitblt(task, &profile);
+}
+
+/* What RGA2 says to @task with one field changed. */
+#define RK_RGA2_KUNIT_WITH(test, task, change, verdict) do {		\
+	struct rga_req changed = (task);				\
+									\
+	changed.change;							\
+	KUNIT_EXPECT_EQ_MSG(test, rk_rga2_kunit_verdict(&changed),	\
+			    verdict, "%s", #change);			\
+} while (0)
+
+/* What each feature refuses, one step away from a task that is fine. */
+static void rk_rga2_feature_limits_kunit(struct kunit *test)
+{
+	const struct rga_req copy = {
+		.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
+					128, 64),
+		.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
+					128, 64),
+		.fg_global_alpha = 0xff,
+		.bg_global_alpha = 0xff,
+	};
+	struct rga_req task = copy;
+
+	task.dst = task.src;
+	task.mosaic_info.enable = 1;
+	RK_RGA2_KUNIT_WITH(test, task, mosaic_info.mode = 4, 0);
+	RK_RGA2_KUNIT_WITH(test, task, feature.global_alpha_en = 1, -EOPNOTSUPP);
+
+	task = copy;
+	task.alpha_rop_flag = BIT(0) | BIT(1);
+	task.alpha_rop_mode = 0x1;
+	RK_RGA2_KUNIT_WITH(test, task, rop_code = RK_RGA_ROP_AND, 0);
+	task.rop_code = RK_RGA_ROP_AND;
+	RK_RGA2_KUNIT_WITH(test, task, feature.global_alpha_en = 1, -EOPNOTSUPP);
+
+	task = copy;
+	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAGS_BLEND |
+			      RK_RGA2_ALPHA_FLAG_REAL_COLOR;
+	task.alpha_rop_mode = 0x11;
+	task.PD_mode = RK_RGA_ALPHA_BLEND_SRC;
+	task.feature.global_alpha_en = 1;
+	task.src_trans_mode = 0x1e;
+	RK_RGA2_KUNIT_WITH(test, task, color_key_max = 1, 0);
+	task.color_key_max = 1;
+	RK_RGA2_KUNIT_WITH(test, task, bg_global_alpha = 0xfe, -EOPNOTSUPP);
+	RK_RGA2_KUNIT_WITH(test, task, rop_code = RK_RGA_ROP_AND, -EOPNOTSUPP);
+	RK_RGA2_KUNIT_WITH(test, task, dst.format = RK_RGA_FORMAT_RGB_888,
+			   -EOPNOTSUPP);
+
+	task = copy;
+	task.alpha_rop_flag = BIT(8);
+	RK_RGA2_KUNIT_WITH(test, task, gr_color.gr_y_b = -255, 0);
+	RK_RGA2_KUNIT_WITH(test, task, gr_color.gr_y_b = -256, -EINVAL);
+	RK_RGA2_KUNIT_WITH(test, task, interp.verti = RK_RGA2_INTERP_LINEAR,
+			   -EOPNOTSUPP);
+}
+
+/* The same for the two features that need a pattern. */
+static void rk_rga2_pattern_limits_kunit(struct kunit *test)
+{
+	struct rga_req task = {
+		.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
+					128, 64),
+		.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
+					128, 64),
+		.pat = rk_rga_kunit_img(0x30000000, RK_RGA_FORMAT_ARGB_5551,
+					128, 64),
+		.bsfilter_flag = 1,
+		.alpha_rop_flag = RK_RGA2_ALPHA_FLAGS_BLEND |
+				  RK_RGA2_ALPHA_FLAG_REAL_COLOR,
+		.alpha_rop_mode = 0x1,
+		.PD_mode = RK_RGA_ALPHA_BLEND_DST_OVER,
+		.fg_global_alpha = 0xff,
+		.bg_global_alpha = 0xff,
+	};
+
+	RK_RGA2_KUNIT_WITH(test, task, rgba5551_alpha.flags = 1, 0);
+	task.rgba5551_alpha.flags = 1;
+	RK_RGA2_KUNIT_WITH(test, task, pat.rd_mode = RK_RGA_TILE_MODE,
+			   -EOPNOTSUPP);
+	RK_RGA2_KUNIT_WITH(test, task, dst.yrgb_addr = task.src.yrgb_addr,
+			   -EOPNOTSUPP);
+
+	task.rgba5551_alpha.flags = 0;
+	task.dst = task.src;
+	task.pat = rk_rga_kunit_img(0x30000000, RK_RGA_FORMAT_RGBA_8888,
+				    128, 64);
+	task.pat.vir_h = 128;
+	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAGS_BLEND;
+	task.feature.global_alpha_en = 1;
+	task.osd_info.enable = 1;
+	task.osd_info.mode_ctrl.block_num = 1;
+	RK_RGA2_KUNIT_WITH(test, task, osd_info.mode_ctrl.block_fix_width = 2048,
+			   0);
+	RK_RGA2_KUNIT_WITH(test, task, osd_info.mode_ctrl.block_fix_width = 2050,
+			   -EINVAL);
+	task.osd_info.mode_ctrl.block_fix_width = 2;
+	RK_RGA2_KUNIT_WITH(test, task, pat.y_offset = 2, -EOPNOTSUPP);
+}
+
+static void rk_rga2_bitblt_limits_kunit(struct kunit *test)
+{
+	struct rga_req task = {
+		.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_YUYV_422,
+					128, 4100),
+		.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
+					128, 4100),
+	};
+
+	/* A wide or high destination is for RGA3, a source of that size fits. */
+	RK_RGA2_KUNIT_WITH(test, task, dst.act_h = 4096, 0);
+	RK_RGA2_KUNIT_WITH(test, task, dst.act_h = 4097, -EOPNOTSUPP);
+	task.dst.act_h = 4096;
+	RK_RGA2_KUNIT_WITH(test, task, src.act_w = 127, -EINVAL);
+	RK_RGA2_KUNIT_WITH(test, task, interp.verti = RK_RGA2_INTERP_AVERAGE, 0);
+	RK_RGA2_KUNIT_WITH(test, task, interp.verti = RK_RGA2_INTERP_AVERAGE + 1,
+			   -EOPNOTSUPP);
+
+	task.full_csc.flag = RK_RGA_FULL_CSC_ENABLE;
+	task.feature.full_csc_clip_en = 1;
+	RK_RGA2_KUNIT_WITH(test, task, full_csc_clip.uv.min = 0xff, 0);
+	RK_RGA2_KUNIT_WITH(test, task, full_csc_clip.uv.min = 0x100, -EINVAL);
+
+	task.full_csc.flag = 0;
+	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
+				    128, 64);
+	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_Y4, 128, 64);
+	RK_RGA2_KUNIT_WITH(test, task, dither_mode = 1, 0);
+	RK_RGA2_KUNIT_WITH(test, task, dither_mode = 2, -EOPNOTSUPP);
+	RK_RGA2_KUNIT_WITH(test, task, dst.act_h = 32, -EOPNOTSUPP);
+	/* Rows are whole words. */
+	RK_RGA2_KUNIT_WITH(test, task, dst.vir_w = 136, 0);
+	RK_RGA2_KUNIT_WITH(test, task, dst.vir_w = 132, -EINVAL);
+}
+
 static void rk_rga2_plan_axis_kunit(struct kunit *test)
 {
 	const u8 linear = RK_RGA2_INTERP_LINEAR;
@@ -230,6 +373,11 @@ static void rk_rga2_plan_axis_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, axis.bilinear);
 	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(1360, 80, 0, &axis),
 			-EOPNOTSUPP);
+	/* The usual step is one more than the quotient, but not past the end. */
+	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(4096, 512, 0, &axis), 0);
+	KUNIT_EXPECT_EQ(test, axis.factor, 512U * 65536 / 4096 + 1);
+	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(8192, 512, 0, &axis), 0);
+	KUNIT_EXPECT_EQ(test, axis.factor, 512U * 65536 / 8191);
 
 	/* Upwards the filter makes no difference. */
 	KUNIT_EXPECT_EQ(test, rk_rga2_plan_axis(80, 1280, linear, &axis), 0);
@@ -291,6 +439,15 @@ static void rk_rga2_plan_scaler_kunit(struct kunit *test)
 	task.interp.verti = RK_RGA2_INTERP_AVERAGE;
 	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
 	KUNIT_EXPECT_FALSE(test, profile.y.bilinear);
+	/* The line is that of the window before the turn. */
+	task.interp.verti = RK_RGA2_INTERP_BICUBIC;
+	task.rotate_mode = 1;
+	task.sina = 65536;
+	swap(task.dst.vir_w, task.dst.vir_h);
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
+	KUNIT_EXPECT_TRUE(test, profile.y.bilinear);
+	task.rotate_mode = 0;
+	task.sina = 0;
 
 	/* 4:4:4 semiplanar needs the scaler even for a copy, not for a turn. */
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_YCBCR_444_SP,
@@ -300,6 +457,14 @@ static void rk_rga2_plan_scaler_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
 	KUNIT_EXPECT_EQ(test, profile.x.mode, RK_RGA2_SCALE_FORCE_TILE);
 	KUNIT_EXPECT_EQ(test, profile.y.mode, RK_RGA2_SCALE_FORCE_TILE);
+	swap(task.src.format, task.dst.format);
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
+	KUNIT_EXPECT_EQ(test, profile.x.mode, RK_RGA2_SCALE_FORCE_TILE);
+	KUNIT_EXPECT_EQ(test, profile.y.mode, RK_RGA2_SCALE_FORCE_TILE);
+	task.dst.act_h = 64;
+	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
+	KUNIT_EXPECT_EQ(test, profile.x.mode, RK_RGA2_SCALE_BYPASS);
+	task.dst.act_h = 128;
 	task.rotate_mode = 1;
 	task.sina = 65536;
 	KUNIT_EXPECT_EQ(test, rk_rga2_validate_bitblt(&task, &profile), 0);
@@ -320,6 +485,7 @@ static void rk_rga2_format_table_kunit(struct kunit *test)
 	static const struct rk_rga2_format_case cases[] = {
 		{ RK_RGA_FORMAT_ABGR_8888, 0x0, 0x0, "ra", "ra" },
 		{ RK_RGA_FORMAT_RGBA_5551, -1, 0x5, "", "" },
+		{ RK_RGA_FORMAT_BGRA_5551, -1, 0x5, "", "r" },
 		{ RK_RGA_FORMAT_BGRA_4444, -1, 0x6, "", "r" },
 		{ RK_RGA_FORMAT_ARGB_5551, 0x5, 0x5, "", "a" },
 		{ RK_RGA_FORMAT_ABGR_4444, 0x6, 0x6, "r", "ra" },
@@ -331,10 +497,13 @@ static void rk_rga2_format_table_kunit(struct kunit *test)
 		{ RK_RGA_FORMAT_VYUY_420, -1, 0xd, "", "" },
 		{ RK_RGA_FORMAT_YCBCR_420_P, 0xb, 0xb, "", "u" },
 		{ RK_RGA_FORMAT_YCRCB_420_P, 0xb, 0xb, "u", "" },
+		{ RK_RGA_FORMAT_YCRCB_422_SP, 0x8, 0x8, "u", "u" },
+		{ RK_RGA_FORMAT_YCBCR_422_P, 0x9, 0x9, "", "" },
 		{ RK_RGA_FORMAT_YCRCB_422_P, 0x9, 0x9, "u", "u" },
 		{ RK_RGA_FORMAT_YCRCB_420_SP_10B, 0xa, -1, "u", "" },
 		{ RK_RGA_FORMAT_YCBCR_400, 0x8, 0x8, "", "" },
 		{ RK_RGA_FORMAT_Y4, -1, 0x8, "", "" },
+		{ RK_RGA_FORMAT_Y8, -1, 0x8, "", "" },
 		{ RK_RGA_FORMAT_A8, -1, -1, "", "" },
 		{ RK_RGA_FORMAT_BPP8, -1, -1, "", "" },
 		{ 0x17, -1, -1, "", "" },
@@ -381,6 +550,9 @@ static struct kunit_case rk_rga_rga2_validate_test_cases[] = {
 	KUNIT_CASE(rk_rga2_img_base_align_kunit),
 	KUNIT_CASE(rk_rga2_compact_10bit_profile_kunit),
 	KUNIT_CASE(rk_rga2_565_dither_feature_flags_kunit),
+	KUNIT_CASE(rk_rga2_feature_limits_kunit),
+	KUNIT_CASE(rk_rga2_pattern_limits_kunit),
+	KUNIT_CASE(rk_rga2_bitblt_limits_kunit),
 	KUNIT_CASE(rk_rga2_plan_axis_kunit),
 	KUNIT_CASE(rk_rga2_plan_scaler_kunit),
 	{ }

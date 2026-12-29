@@ -29,6 +29,8 @@ static void rk_rga2_dst_corner_kunit(struct kunit *test)
 		{ RK_RGA_FORMAT_YCBCR_420_SP, 1, 0, -65536,
 		  { Y + 16 + 31 * 128 + 63, U + 16 + 15 * 128 + 63,
 		    V + 16 + 15 * 128 + 63 } },
+		{ RK_RGA_FORMAT_YCBCR_422_SP, 3, 0, 0,
+		  { Y + 16 + 31 * 128, U + 16 + 31 * 128, V + 16 + 31 * 128 } },
 		/* One changes its planes in the registers, one by a swap bit. */
 		{ RK_RGA_FORMAT_YCBCR_420_P, 3, 0, 0,
 		  { Y + 16 + 31 * 128, U + 8 + 15 * 64, V + 8 + 15 * 64 } },
@@ -119,6 +121,22 @@ static void rk_rga2_fill_yuv_emit_kunit(struct kunit *test)
 			expected_dst_info);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_SRC_FG_COLOR_OFFSET / 4],
 			task.fg_color);
+
+	task.yuv2rgb_mode |= BIT(4);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4],
+			expected_dst_info | RK_RGA2_DST_CSC_CLIP);
+	/* The low bits are for reading YUV, which a fill does not. */
+	task.yuv2rgb_mode |= BIT(0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), -EOPNOTSUPP);
+	task.yuv2rgb_mode = 2 << 2;
+	/* A fill has one mode, and blends with nothing. */
+	task.color_fill_mode = 1;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), -EOPNOTSUPP);
+	task.color_fill_mode = 0;
+	task.PD_mode = RK_RGA_ALPHA_BLEND_SRC;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), -EOPNOTSUPP);
+	task.PD_mode = 0;
 
 	task.dst.x_offset = 1;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), -EINVAL);
@@ -396,6 +414,25 @@ static void rk_rga2_rop_emit_kunit(struct kunit *test)
 			RK_RGA2_SRC_MIR_MODE,
 			0U);
 
+	task.endian_mode = BIT(1);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA2_MASK);
+	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA2_ALPHA_CTRL0_OFFSET / 4] &
+			  RK_RGA2_ALPHA_ROP_ENDIAN);
+	KUNIT_EXPECT_FALSE(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4] &
+			   RK_RGA2_DST_DITHER_DOWN_EN);
+	task.endian_mode = 0;
+
+	/* librga dithers every 565 destination, a ROP's too. */
+	task.src.format = RK_RGA_FORMAT_RGB_565;
+	task.dst.format = RK_RGA_FORMAT_RGB_565;
+	task.alpha_rop_flag |= RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA2_MASK);
+	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4] &
+			  RK_RGA2_DST_DITHER_DOWN_EN);
+	task.src.format = RK_RGA_FORMAT_RGBA_8888;
+	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
+	task.alpha_rop_flag &= ~RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+
 	task.rop_code = 0x12;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 
@@ -494,6 +531,8 @@ static void rk_rga2_colorkey_emit_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA2_MASK);
 
+	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA2_MODE_CTRL_OFFSET / 4] &
+			  RK_RGA2_MODE_ALPHA_ZERO_KEY);
 	src_info = cmd[RK_RGA2_SRC_INFO_OFFSET / 4];
 	expected_trans =
 		FIELD_PREP(RK_RGA2_SRC_TRANS_MODE, task.src_trans_mode) |
@@ -559,6 +598,12 @@ static void rk_rga2_gauss_emit_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_GAUSS_COE_OFFSET / 4], weights);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_ALPHA_CTRL0_OFFSET / 4],
 			FIELD_PREP(RK_RGA2_ALPHA_SRC_GLOBAL, 0xfe));
+
+	/* Without a global alpha the picture stays opaque. */
+	task.feature.global_alpha_en = false;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA2_MASK);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_ALPHA_CTRL0_OFFSET / 4],
+			FIELD_PREP(RK_RGA2_ALPHA_SRC_GLOBAL, 0xff));
 
 	task.dst.act_w = 640;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
@@ -807,10 +852,16 @@ static void rk_rga2_osd_emit_kunit(struct kunit *test)
 	task.osd_info.bpp2_info.color0.value = 0xff336699;
 	task.osd_info.bpp2_info.color1.value = 0x80123456;
 	expected_ctrl1 |= FIELD_PREP(RK_RGA2_OSD_CTRL1_COLOR_MODE, 1);
+	/* Invert only luma now. */
+	task.osd_info.mode_ctrl.invert_enable = 0x2;
+	expected_ctrl1 &= ~RK_RGA2_OSD_CTRL1_INVERT_C;
+	task.pat.format = RK_RGA_FORMAT_ABGR_8888;
 
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA2_MASK);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_OSD_CTRL1_OFFSET / 4],
 			expected_ctrl1);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4],
+			RK_RGA2_DST_SRC1_RB_SWAP | RK_RGA2_DST_SRC1_ALPHA_SWAP);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_OSD_COLOR0_OFFSET / 4],
 			0x336699U);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_OSD_COLOR1_OFFSET / 4],
@@ -930,6 +981,9 @@ static void rk_rga2_update_palette_emit_kunit(struct kunit *test)
 
 	task.palette_mode = 3;
 	task.pat.act_w = 8;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), -EOPNOTSUPP);
+	task.pat.act_w = 16;
+	task.pat.act_h = 8;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), -EOPNOTSUPP);
 }
 
@@ -1354,6 +1408,15 @@ static void rk_rga2_src_crop_emit_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_SRC_ACT_INFO_OFFSET / 4],
 			((u32)task.src.act_w - 1) |
 			(((u32)task.src.act_h - 1) << 16));
+
+	/* Four compact 10-bit samples are five bytes, chroma too. */
+	task.src.format = RK_RGA_FORMAT_YCBCR_420_SP_10B;
+	rk_rga_kunit_img_10b_stride(&task.src); /* 1920 px -> 2400 bytes */
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_SRC_BASE0_OFFSET / 4],
+			lower_32_bits(task.src.yrgb_addr + 8 * 2400 + 20));
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_SRC_BASE1_OFFSET / 4],
+			lower_32_bits(task.src.uv_addr + 4 * 2400 + 20));
 }
 
 static void rk_rga2_display_xrgb_rotate_kunit(struct kunit *test)
