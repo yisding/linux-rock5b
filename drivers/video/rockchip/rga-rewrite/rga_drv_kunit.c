@@ -163,12 +163,8 @@ static void rk_rga_resume_failed_then_good_kunit(struct kunit *test)
 static void rk_rga_sleep_keeps_jobs_kunit(struct kunit *test)
 {
 	struct rk_rga_hw *hw = rk_rga_kunit_sleeper(test);
-	struct rk_rga_session *session;
+	struct rk_rga_session *session = rk_rga_kunit_session(hw);
 	struct rk_rga_job *job;
-
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
-	rk_rga_session_init(session, hw->rga);
 
 	/* A job that parked during the attempt refuses it, and starts. */
 	job = rk_rga_kunit_startable_job(test, session, 1, 0);
@@ -190,8 +186,7 @@ static void rk_rga_sleep_keeps_jobs_kunit(struct kunit *test)
 	rk_rga_kunit_suspend_result = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_suspend(hw->dev), 0);
 	job = rk_rga_kunit_startable_job(test, session, 1, 0);
-	refcount_inc(&hw->refs);
-	KUNIT_EXPECT_EQ(test, rk_rga_sched_queue_on_hw(job, hw, true), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_queue_on(hw, job), 0);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, NULL);
 	KUNIT_EXPECT_EQ(test, rk_rga_hw_resume(hw->dev), 0);
 	KUNIT_ASSERT_PTR_EQ(test, hw->active, job);

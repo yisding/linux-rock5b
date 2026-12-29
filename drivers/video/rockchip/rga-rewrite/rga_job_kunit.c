@@ -124,7 +124,6 @@ static void rk_rga_release_queued_job_kunit(struct kunit *test)
 	refcount_set(&hw->refs, 2);
 
 	job->run.hw = hw;
-	rk_rga_job_get(job);
 	list_add_tail(&job->node, &hw->job_queue);
 	hw->queued_jobs = 1;
 
@@ -239,8 +238,6 @@ static void rk_rga_session_dispatch_close_handoff_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			rk_rga_session_track_job(&worker_session, job), 0);
 
-	/* Model the shared reference owned by queued acquire work. */
-	rk_rga_job_get(job);
 	rk_rga_session_mark_closing(&worker_session);
 	rk_rga_job_acquire_work(&job->acquires.work);
 

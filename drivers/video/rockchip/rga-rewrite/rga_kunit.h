@@ -78,6 +78,7 @@ struct rga_req rk_rga_fill_task(u32 core);
 void rk_rga_kunit_sync_cleanup(void *data);
 struct rk_rga_service *
 rk_rga_kunit_alloc_service(struct kunit *test);
+struct rk_rga_session *rk_rga_kunit_session(struct rk_rga_hw *hw);
 struct rk_rga_service *
 rk_rga_kunit_session_init(struct kunit *test,
 			   struct rk_rga_session *session);
@@ -105,6 +106,7 @@ void rk_rga_kunit_add_line(struct kunit *test, struct rk_rga_hw *hw);
 void rk_rga_kunit_bind(struct kunit *test, struct rk_rga_hw *hw);
 bool rk_rga_kunit_line_masked(const struct rk_rga_hw *hw);
 struct rk_rga_job *rk_rga_kunit_bare_job(struct kunit *test);
+struct rk_rga_job *rk_rga_kunit_fenced_job(struct kunit *test);
 struct rk_rga_job *
 rk_rga_kunit_startable_job(struct kunit *test, struct rk_rga_session *session,
 			   u32 count, u32 core_mask);
@@ -112,6 +114,9 @@ void rk_rga_kunit_interrupt(struct kunit *test, struct rk_rga_hw *hw);
 void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job);
 void rk_rga_kunit_park(struct rk_rga_hw *hw, struct rk_rga_job *job);
 void rk_rga_kunit_uninstall(struct rk_rga_hw *hw);
+int rk_rga_kunit_queue_on(struct rk_rga_hw *hw, struct rk_rga_job *job);
+void rk_rga_kunit_expect_ended(struct kunit *test, struct rk_rga_job *job,
+			       int result);
 struct rk_rga_run *rk_rga_kunit_run(struct kunit *test, struct rk_rga_hw *hw);
 void rk_rga_kunit_use_handles(struct rga_req *task, u32 src, u32 dst);
 void rk_rga_kunit_add_imports(struct kunit *test,

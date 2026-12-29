@@ -389,7 +389,6 @@ rk_rga_job_create(struct rk_rga_session *session,
 		  const struct rga_user_request *request, struct rga_req *reqs,
 		  bool consume);
 void rk_rga_job_complete(struct rk_rga_job *job, int result);
-void rk_rga_job_complete_queued(struct rk_rga_job *job, int result);
 void rk_rga_job_release_hw(struct rk_rga_job *job);
 int rk_rga_job_submit(struct rk_rga_session *session,
 		      struct rk_rga_job *job, __s32 __user *release_fd);
@@ -425,7 +424,6 @@ int rk_rga_job_validate_tasks(struct rk_rga_job *job);
 void rk_rga_sched_dispatch(struct rk_rga_hw *hw);
 void rk_rga_sched_run_done(struct rk_rga_hw *hw, struct rk_rga_job *job,
 			   int result);
-int rk_rga_sched_queue_ref(struct rk_rga_job *job, bool take_ref);
 int rk_rga_sched_queue(struct rk_rga_job *job);
 void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result);
 int rk_rga_hw_abort_jobs(struct rk_rga_hw *hw, int result);
@@ -516,8 +514,7 @@ rk_rga_job_publish_armed_acquire_callbacks(struct rk_rga_job *job);
 int rk_rga_job_arm_acquire_callbacks(struct rk_rga_job *job);
 
 /* rga_sched.c */
-int rk_rga_sched_queue_on_hw(struct rk_rga_job *job, struct rk_rga_hw *hw,
-			     bool take_ref);
+int rk_rga_sched_queue_on_hw(struct rk_rga_job *job, struct rk_rga_hw *hw);
 struct rk_rga_hw *
 rk_rga_find_best_hw(struct list_head *hw_list, u32 core_mask, u32 rr_start);
 int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,

@@ -176,6 +176,11 @@ struct rga_req rk_rga_fill_task(u32 core)
 
 static DEFINE_SPINLOCK(rk_rga_kunit_fence_lock);
 
+struct rk_rga_kunit_service {
+	struct rk_rga_service rga;
+	struct rk_rga_session session;
+};
+
 void rk_rga_kunit_sync_cleanup(void *data)
 {
 	struct rk_rga_kunit_sync_cleanup *cleanup = data;
@@ -193,14 +198,21 @@ void rk_rga_kunit_sync_cleanup(void *data)
 struct rk_rga_service *
 rk_rga_kunit_alloc_service(struct kunit *test)
 {
-	struct rk_rga_service *rga;
+	struct rk_rga_kunit_service *service;
 
-	rga = kunit_kzalloc(test, sizeof(*rga), GFP_KERNEL);
-	if (!rga)
+	service = kunit_kzalloc(test, sizeof(*service), GFP_KERNEL);
+	if (!service)
 		return NULL;
-	rk_rga_service_state_init(rga);
+	rk_rga_service_state_init(&service->rga);
+	rk_rga_session_init(&service->session, &service->rga);
 
-	return rga;
+	return &service->rga;
+}
+
+/* The session of the jobs on @hw that did not bring one. */
+struct rk_rga_session *rk_rga_kunit_session(struct rk_rga_hw *hw)
+{
+	return &container_of(hw->rga, struct rk_rga_kunit_service, rga)->session;
 }
 
 struct rk_rga_service *
@@ -378,6 +390,8 @@ struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, hw);
 	rk_rga_hw_state_init(hw);
+	hw->rga = rk_rga_kunit_alloc_service(test);
+	KUNIT_ASSERT_NOT_NULL(test, hw->rga);
 	hw->engine = &rk_rga3_engine;
 	/* Masking this one does nothing.  Zero would be somebody's interrupt. */
 	hw->irq = IRQ_NOTCONNECTED;
@@ -453,8 +467,6 @@ struct rk_rga_hw *rk_rga_kunit_fake_hw(struct kunit *test)
 		.soft_reset = rk_rga_kunit_fake_soft_reset,
 	};
 	hw->engine = &engine->ops;
-	hw->rga = rk_rga_kunit_alloc_service(test);
-	KUNIT_ASSERT_NOT_NULL(test, hw->rga);
 	/* Its registers can be read, although nobody powers it. */
 	hw->regs_live_count = 1;
 
@@ -547,6 +559,17 @@ struct rk_rga_job *rk_rga_kunit_bare_job(struct kunit *test)
 	return job;
 }
 
+/* The same with a release fence, which the case puts and not the job. */
+struct rk_rga_job *rk_rga_kunit_fenced_job(struct kunit *test)
+{
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
+
+	job->release_fence = rk_rga_kunit_alloc_fence(test);
+	KUNIT_ASSERT_NOT_NULL(test, job->release_fence);
+
+	return job;
+}
+
 /* A job of @count tasks, for a fake core that can start it. */
 struct rk_rga_job *
 rk_rga_kunit_startable_job(struct kunit *test, struct rk_rga_session *session,
@@ -560,7 +583,6 @@ rk_rga_kunit_startable_job(struct kunit *test, struct rk_rga_session *session,
 	rk_rga_kunit_set_tasks(test, job, reqs, count);
 	for (u32 i = 0; i < count; i++)
 		job->tasks[i].core_mask = core_mask;
-	job->rga = session->rga;
 	KUNIT_ASSERT_EQ(test, rk_rga_session_track_job(session, job), 0);
 
 	return job;
@@ -575,15 +597,37 @@ void rk_rga_kunit_interrupt(struct kunit *test, struct rk_rga_hw *hw)
 }
 
 /*
- * Put @job into the slot of @hw, as dispatch does, with references of its own
- * on both.  The caller keeps his.
+ * Submit @job without a session to the one of the core's service.  The caller
+ * keeps the reference he created it with.
  */
-void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job)
+static void rk_rga_kunit_track(struct rk_rga_hw *hw, struct rk_rga_job *job)
 {
+	if (!job->session)
+		WARN_ON(rk_rga_session_track_job(rk_rga_kunit_session(hw), job));
+}
+
+/* Queue @job on a core that is not in the list. */
+int rk_rga_kunit_queue_on(struct rk_rga_hw *hw, struct rk_rga_job *job)
+{
+	rk_rga_kunit_track(hw, job);
+	refcount_inc(&hw->refs);
+
+	return rk_rga_sched_queue_on_hw(job, hw);
+}
+
+/* Let @job have @hw, as after queueing. */
+static void rk_rga_kunit_give(struct rk_rga_hw *hw, struct rk_rga_job *job)
+{
+	rk_rga_kunit_track(hw, job);
 	memset(&job->run, 0, sizeof(job->run));
 	refcount_inc(&hw->refs);
 	job->run.hw = hw;
-	rk_rga_job_get(job);
+}
+
+/* Put @job into the slot of @hw, as dispatch does. */
+void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job)
+{
+	rk_rga_kunit_give(hw, job);
 
 	mutex_lock(&hw->run_lock);
 	spin_lock_irq(&hw->job_lock);
@@ -595,14 +639,12 @@ void rk_rga_kunit_install(struct rk_rga_hw *hw, struct rk_rga_job *job)
 /* Put @job into the queue of @hw in the same way, without starting anything. */
 void rk_rga_kunit_park(struct rk_rga_hw *hw, struct rk_rga_job *job)
 {
-	refcount_inc(&hw->refs);
-	job->run.hw = hw;
-	rk_rga_job_get(job);
+	rk_rga_kunit_give(hw, job);
 	list_add_tail(&job->node, &hw->job_queue);
 	hw->queued_jobs++;
 }
 
-/* Undo rk_rga_kunit_install(), for a case that did not end the run. */
+/* End a job in the slot that the case did not end. */
 void rk_rga_kunit_uninstall(struct rk_rga_hw *hw)
 {
 	struct rk_rga_job *job;
@@ -610,10 +652,23 @@ void rk_rga_kunit_uninstall(struct rk_rga_hw *hw)
 	mutex_lock(&hw->run_lock);
 	job = rk_rga_run_claim(hw, RK_RGA_CLAIM_ABORT, NULL);
 	mutex_unlock(&hw->run_lock);
-	if (!job)
-		return;
-	rk_rga_job_release_hw(job);
-	rk_rga_job_put(job);
+	if (job)
+		rk_rga_job_complete(job, -ECANCELED);
+}
+
+/* @job ended with @result, and is no longer part of anything. */
+void rk_rga_kunit_expect_ended(struct kunit *test, struct rk_rga_job *job,
+			       int result)
+{
+	KUNIT_EXPECT_TRUE(test, job->done);
+	KUNIT_EXPECT_EQ(test, job->result, result);
+	KUNIT_EXPECT_PTR_EQ(test, rk_rga_job_hw(job), NULL);
+	KUNIT_EXPECT_TRUE(test, list_empty(&job->node));
+	KUNIT_EXPECT_TRUE(test, list_empty(&job->session_node));
+	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
+	if (job->release_fence)
+		KUNIT_EXPECT_EQ(test, dma_fence_get_status(job->release_fence),
+				result ?: 1);
 }
 
 /* The run of a new job, in the slot of @hw if there is one. */

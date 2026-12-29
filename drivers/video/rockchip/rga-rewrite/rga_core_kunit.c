@@ -65,7 +65,6 @@ static void rk_rga_dead_core_line_masked_kunit(struct kunit *test)
 			hw->has_iommu = true;
 			engine->reset_result = stopped ? 0 : -ETIMEDOUT;
 			engine->irq.error = -EFAULT;
-			job->rga = hw->rga;
 			rk_rga_kunit_install(hw, job);
 
 			switch (why) {

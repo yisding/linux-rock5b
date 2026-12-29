@@ -68,8 +68,6 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 		int ret;
 
 		KUNIT_ASSERT_NOT_NULL(test, regs);
-		hw->rga = rk_rga_kunit_alloc_service(test);
-		KUNIT_ASSERT_NOT_NULL(test, hw->rga);
 		ret = kunit_add_action_or_reset(test,
 						rk_rga_kunit_cancel_delayed_work,
 						&hw->recover_work);
@@ -183,12 +181,9 @@ static void rk_rga_hw_irq_kunit(struct kunit *test)
 	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
 	u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
 	struct rk_rga_run *run = rk_rga_kunit_run(test, NULL);
-	struct rk_rga_service *rga;
+	struct rk_rga_service *rga = hw->rga;
 
 	KUNIT_ASSERT_NOT_NULL(test, regs);
-	rga = rk_rga_kunit_alloc_service(test);
-	KUNIT_ASSERT_NOT_NULL(test, rga);
-	hw->rga = rga;
 	hw->regs = (void __iomem *)regs;
 
 	/* A DONE that follows an error does not undo it. */
@@ -243,11 +238,7 @@ static void rk_rga_report_error_kunit(struct kunit *test)
 		.parse_status = RK_RGA2_PARSE_SRC1_ODD_VIOLATION,
 		.error = -EACCES,
 	};
-	struct rk_rga_service *rga;
-
-	rga = rk_rga_kunit_alloc_service(test);
-	KUNIT_ASSERT_NOT_NULL(test, rga);
-	hw->rga = rga;
+	struct rk_rga_service *rga = hw->rga;
 
 	rk_rga2_engine.report_error(hw, &irq);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rga->stats.rga2_config_error_count),
@@ -283,8 +274,6 @@ static void rk_rga_kunit_end_run(struct kunit *test,
 	bool config_error;
 
 	KUNIT_ASSERT_NOT_NULL(test, regs);
-	hw->rga = rk_rga_kunit_alloc_service(test);
-	KUNIT_ASSERT_NOT_NULL(test, hw->rga);
 	stats = &hw->rga->stats;
 	hw->engine = engine;
 	hw->index = 1;
@@ -293,7 +282,6 @@ static void rk_rga_kunit_end_run(struct kunit *test,
 	/* Without this RGA3's reset would time out. */
 	regs[RK_RGA3_RO_SRST / 4] = RK_RGA3_RO_SRST_RST_DONE;
 
-	job->rga = hw->rga;
 	rk_rga_kunit_install(hw, job);
 	job->run.start_ns = 1;
 	job->run.deadline = jiffies;
@@ -510,7 +498,6 @@ static void rk_rga_deadline_races_irq_kunit(struct kunit *test)
 	race = kunit_kzalloc(test, sizeof(*race), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, race);
 	race->hw = hw;
-	job->rga = hw->rga;
 	rk_rga_kunit_engine_of(hw)->irq.done = true;
 
 	thread = kthread_run(rk_rga_kunit_deadline_thread, race,
@@ -559,7 +546,6 @@ static void rk_rga_reset_failure_retains_active_kunit(struct kunit *test)
 	struct rk_rga_job *queued = rk_rga_kunit_bare_job(test);
 	struct rk_rga_kunit_engine *engine = rk_rga_kunit_engine_of(hw);
 
-	job->rga = hw->rga;
 	engine->reset_result = -ETIMEDOUT;
 	engine->irq.error = -EFAULT;
 	rk_rga_kunit_install(hw, job);
@@ -601,7 +587,6 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	struct rk_rga_job *queued = rk_rga_kunit_bare_job(test);
 	struct rk_rga_run *run = &job->run;
 
-	job->rga = hw->rga;
 	rk_rga_kunit_engine_of(hw)->reset_result = -ETIMEDOUT;
 	rk_rga_kunit_install(hw, job);
 	run->powered = true;
@@ -682,7 +667,6 @@ static void rk_rga_fault_before_start_kunit(struct kunit *test)
 	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 	struct rk_rga_kunit_engine *engine = rk_rga_kunit_engine_of(hw);
 
-	job->rga = hw->rga;
 	rk_rga_kunit_install(hw, job);
 	mutex_lock(&hw->run_lock);
 	job->run.fault_seen = true;

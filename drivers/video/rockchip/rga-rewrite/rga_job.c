@@ -2,8 +2,10 @@
 /*
  * A job is one submitted request: its tasks, what they use, and its result.
  *
- * It is counted.  The session's list holds it, and so does the scheduler, from
- * queueing until it completes.  The last one frees all that it owns, sleeping.
+ * It has two references: one of who created it, and from tracking to completion
+ * one of who has to complete it.  That one goes along from the wait for fences
+ * to a queue, into the slot of a core and to the next task's queue.  The last
+ * reference frees all that the job owns, sleeping.
  * session->job_lock protects what a closing session has to see: its list, its
  * closing flag, how many jobs are on their way to a core, and which jobs still
  * wait for a fence.
@@ -47,27 +49,23 @@ void rk_rga_job_put(struct rk_rga_job *job)
 		rk_rga_job_free(job);
 }
 
+/*
+ * Put @job on the list of its session.  From here on it has to be completed, and
+ * its new reference is for that.
+ */
 VISIBLE_IF_KUNIT int rk_rga_session_track_job(struct rk_rga_session *session,
 					      struct rk_rga_job *job)
 {
-	unsigned long flags;
-	int ret = 0;
+	guard(spinlock_irqsave)(&session->job_lock);
+	if (session->closing)
+		return -ESHUTDOWN;
 
+	job->session = session;
+	job->rga = session->rga;
+	list_add_tail(&job->session_node, &session->jobs);
 	rk_rga_job_get(job);
-	spin_lock_irqsave(&session->job_lock, flags);
-	if (session->closing) {
-		ret = -ESHUTDOWN;
-	} else {
-		job->session = session;
-		job->rga = session->rga;
-		list_add_tail(&job->session_node, &session->jobs);
-	}
-	spin_unlock_irqrestore(&session->job_lock, flags);
 
-	if (ret)
-		rk_rga_job_put(job);
-
-	return ret;
+	return 0;
 }
 
 bool rk_rga_session_begin_job_dispatch(struct rk_rga_session *session)
@@ -127,31 +125,20 @@ bool rk_rga_session_dispatches_idle(struct rk_rga_session *session)
 static void rk_rga_job_unlink_session(struct rk_rga_job *job)
 {
 	struct rk_rga_session *session = job->session;
-	unsigned long flags;
-	bool linked = false;
 
 	if (!session)
 		return;
 
-	spin_lock_irqsave(&session->job_lock, flags);
-	if (job->session == session) {
-		list_del_init(&job->session_node);
-		job->session = NULL;
-		linked = true;
-		/*
-		 * Wake under job_lock.  rk_rga_release() frees the session as
-		 * soon as rk_rga_session_jobs_empty() observes the empty list,
-		 * and wait_event() evaluates that predicate before it ever
-		 * touches job_wait, so a wake issued after the unlock can land
-		 * on freed memory.  rk_rga_job_put() must stay outside the
-		 * lock because rk_rga_job_free() can sleep.
-		 */
-		wake_up_all(&session->job_wait);
-	}
-	spin_unlock_irqrestore(&session->job_lock, flags);
-
-	if (linked)
-		rk_rga_job_put(job);
+	guard(spinlock_irqsave)(&session->job_lock);
+	list_del_init(&job->session_node);
+	job->session = NULL;
+	/*
+	 * Wake under job_lock.  rk_rga_release() frees the session as soon as
+	 * rk_rga_session_jobs_empty() observes the empty list, and wait_event()
+	 * evaluates that predicate before it ever touches job_wait, so a wake
+	 * issued after the unlock can land on freed memory.
+	 */
+	wake_up_all(&session->job_wait);
 }
 
 VISIBLE_IF_KUNIT void rk_rga_job_init(struct rk_rga_job *job)
@@ -317,6 +304,10 @@ err_free_job:
 	return ERR_PTR(ret);
 }
 
+/*
+ * Every tracked job ends here, once.  Takes the caller's reference, so @job can
+ * be gone afterwards.
+ */
 void rk_rga_job_complete(struct rk_rga_job *job, int result)
 {
 	struct rk_rga_service *rga = job->rga;
@@ -331,11 +322,6 @@ void rk_rga_job_complete(struct rk_rga_job *job, int result)
 		atomic_inc(&rga->stats.completed_job_count);
 	rk_rga_job_release_hw(job);
 	rk_rga_job_unlink_session(job);
-}
-
-void rk_rga_job_complete_queued(struct rk_rga_job *job, int result)
-{
-	rk_rga_job_complete(job, result);
 	rk_rga_job_put(job);
 }
 

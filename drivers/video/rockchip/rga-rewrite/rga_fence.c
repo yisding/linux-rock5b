@@ -455,19 +455,19 @@ void rk_rga_job_acquire_work(struct work_struct *work)
 		rk_rga_sched_queue(job);
 	if (dispatching)
 		rk_rga_session_end_job_dispatch(session);
-
-	rk_rga_job_put(job);
 }
 
-/* Like rk_rga_sched_queue(), a failure completes the job. */
+/*
+ * Like rk_rga_sched_queue(), this takes the caller's reference, and a failure
+ * completes the job.  The caller needs another one: the job may be complete
+ * before the last look at it.
+ */
 int rk_rga_job_queue_after_acquires(struct rk_rga_job *job)
 {
 	int ret;
 
-	rk_rga_job_get(job);
 	ret = rk_rga_job_arm_acquire_callbacks(job);
 	if (ret) {
-		rk_rga_job_put(job);
 		rk_rga_job_complete(job, ret);
 		return ret;
 	}

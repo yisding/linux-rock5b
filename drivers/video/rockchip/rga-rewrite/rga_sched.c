@@ -2,11 +2,13 @@
 /*
  * Which cores can run a task, which one gets it, and the queue of each core.
  *
- * hw->job_lock protects a queue, which holds a reference on each of its jobs.
- * Only rk_rga_sched_dispatch() moves a job, with that reference, from the queue
- * into the core's slot, and it starts it before it drops hw->run_lock.  It runs
- * whenever that could have become possible: after queueing, after a run or its
- * abort, after resume.
+ * hw->job_lock protects a queue.  Only rk_rga_sched_dispatch() moves a job from
+ * the queue into the core's slot, and it starts it before it drops hw->run_lock.
+ * It runs whenever that could have become possible: after queueing, after a run
+ * or its abort, after resume.
+ *
+ * Whoever queues a job gives its reference away.  It goes along with the job and
+ * comes back out of the slot with rk_rga_run_claim().
  *
  * It does not touch registers; that is behind rga_run.c.
  */
@@ -37,8 +39,7 @@ u32 rk_rga_available_core_mask(struct rk_rga_service *rga)
 }
 
 VISIBLE_IF_KUNIT int rk_rga_sched_queue_on_hw(struct rk_rga_job *job,
-					      struct rk_rga_hw *hw,
-					      bool take_ref);
+					      struct rk_rga_hw *hw);
 
 static u32 rk_rga_hw_load(struct rk_rga_hw *hw)
 {
@@ -248,7 +249,7 @@ static bool rk_rga_sched_reroute(struct rk_rga_hw *hw, struct rk_rga_job *job)
 				    job->current_task, -EIO, 0, -EIO);
 		atomic_inc(&hw->rga->stats.dmabuf_rga2_reroute_count);
 		rk_rga_job_release_hw(job);
-		rk_rga_sched_queue_on_hw(job, other, false);
+		rk_rga_sched_queue_on_hw(job, other);
 	}
 	rk_rga_session_end_job_dispatch(session);
 
@@ -266,7 +267,7 @@ static void rk_rga_sched_start_failed(struct rk_rga_hw *hw,
 
 	rk_rga_debug_record(hw->rga, RK_RGA_DEBUG_JOB_FAIL, job,
 			    job->current_task, error, 0, 0);
-	rk_rga_job_complete_queued(job, error);
+	rk_rga_job_complete(job, error);
 }
 
 /*
@@ -322,7 +323,7 @@ static bool rk_rga_sched_queue_next_task(struct rk_rga_job *job)
 		return false;
 
 	job->current_task++;
-	rk_rga_sched_queue_ref(job, false);
+	rk_rga_sched_queue(job);
 	rk_rga_session_end_job_dispatch(session);
 
 	return true;
@@ -330,8 +331,8 @@ static bool rk_rga_sched_queue_next_task(struct rk_rga_job *job)
 
 /*
  * What follows every run: the job goes on to its next task or is complete, and
- * the core to its next job.  @job is what ended, with the scheduler's reference,
- * or NULL if its engine could not be stopped.
+ * the core to its next job.  @job is what came out of the slot, or NULL if its
+ * engine could not be stopped.
  */
 void rk_rga_sched_run_done(struct rk_rga_hw *hw, struct rk_rga_job *job,
 			   int result)
@@ -343,7 +344,7 @@ void rk_rga_sched_run_done(struct rk_rga_hw *hw, struct rk_rga_job *job,
 		more = false;
 	}
 	if (job && !more)
-		rk_rga_job_complete_queued(job, result);
+		rk_rga_job_complete(job, result);
 
 	rk_rga_sched_dispatch(hw);
 }
@@ -384,23 +385,25 @@ queued:
 	hw->queued_jobs++;
 }
 
-int rk_rga_sched_queue_ref(struct rk_rga_job *job, bool take_ref)
+/*
+ * Queue @job on the best core for its current task.  A failure completes it, and
+ * so may another context as soon as it is queued.
+ */
+int rk_rga_sched_queue(struct rk_rga_job *job)
 {
 	struct rk_rga_hw *hw = rk_rga_hw_get_for_job(job);
 
 	if (!hw) {
 		rk_rga_job_complete(job, -ENODEV);
-		if (!take_ref)
-			rk_rga_job_put(job);
 		return -ENODEV;
 	}
 
-	return rk_rga_sched_queue_on_hw(job, hw, take_ref);
+	return rk_rga_sched_queue_on_hw(job, hw);
 }
 
+/* The job also takes the caller's reference on @hw. */
 VISIBLE_IF_KUNIT int rk_rga_sched_queue_on_hw(struct rk_rga_job *job,
-					      struct rk_rga_hw *hw,
-					      bool take_ref)
+					      struct rk_rga_hw *hw)
 {
 	unsigned long flags;
 	int ret;
@@ -410,8 +413,6 @@ VISIBLE_IF_KUNIT int rk_rga_sched_queue_on_hw(struct rk_rga_job *job,
 	job->run.hw = hw;
 	if (!job->rga)
 		job->rga = hw->rga;
-	if (take_ref)
-		rk_rga_job_get(job);
 
 	/*
 	 * A suspended core is not refused here.  Userspace is frozen while it
@@ -423,7 +424,7 @@ VISIBLE_IF_KUNIT int rk_rga_sched_queue_on_hw(struct rk_rga_job *job,
 	ret = rk_rga_hw_gate_locked(hw);
 	if (ret && ret != -EAGAIN) {
 		spin_unlock_irqrestore(&hw->job_lock, flags);
-		rk_rga_job_complete_queued(job, ret);
+		rk_rga_job_complete(job, ret);
 		return ret;
 	}
 
@@ -444,11 +445,6 @@ VISIBLE_IF_KUNIT int rk_rga_sched_queue_on_hw(struct rk_rga_job *job,
 	return 0;
 }
 
-int rk_rga_sched_queue(struct rk_rga_job *job)
-{
-	return rk_rga_sched_queue_ref(job, true);
-}
-
 void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result)
 {
 	struct rk_rga_job *job, *tmp;
@@ -462,7 +458,7 @@ void rk_rga_hw_abort_queued_jobs(struct rk_rga_hw *hw, int result)
 
 	list_for_each_entry_safe(job, tmp, &aborted, node) {
 		list_del_init(&job->node);
-		rk_rga_job_complete_queued(job, result);
+		rk_rga_job_complete(job, result);
 	}
 }
 
@@ -526,7 +522,7 @@ VISIBLE_IF_KUNIT int rk_rga_hw_abort_session_jobs(struct rk_rga_hw *hw,
 	rk_rga_sched_run_done(hw, reset_ret ? NULL : active, result);
 	list_for_each_entry_safe(job, tmp, &aborted, node) {
 		list_del_init(&job->node);
-		rk_rga_job_complete_queued(job, result);
+		rk_rga_job_complete(job, result);
 	}
 
 	return reset_ret;

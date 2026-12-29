@@ -207,7 +207,6 @@ rk_rga_incompatible_hw_pending_acquire_kunit(struct kunit *test)
 	job->release_fence = release_fence;
 
 	KUNIT_ASSERT_EQ(test, rk_rga_session_track_job(session, job), 0);
-	rk_rga_job_get(job);
 	KUNIT_ASSERT_EQ(test, rk_rga_job_arm_acquire_callbacks(job), 0);
 	KUNIT_ASSERT_TRUE(test, job->acquires.waiting);
 	KUNIT_ASSERT_EQ(test, dma_fence_get_status(release_fence), 0);
