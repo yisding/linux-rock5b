@@ -33,7 +33,7 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
 	hw->power.resets = (struct reset_control *)&hw->power.reset_pulse_active;
 	hw->admit.online = true;
-	/* The recovery pulse revokes the register lease under io.lock. */
+	hw->io.window_open = true;
 	trace->fail_at = U32_MAX;
 	ret = rk_mpp_reset_domain_register_member(domain, hw);
 	KUNIT_ASSERT_EQ(test, ret, 0);
@@ -55,7 +55,7 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, result.quiesced);
 	KUNIT_EXPECT_TRUE(test, result.reusable);
 	KUNIT_EXPECT_EQ(test, trace->count, 2U);
-	KUNIT_EXPECT_EQ(test, hw->io.reset_epoch, 1ULL);
+	KUNIT_EXPECT_FALSE(test, hw->io.window_open);
 
 	/* An unbind resets the core offline; the coordinator still gets it back. */
 	ccu = rk_mpp_kunit_alloc_hw(test, true);

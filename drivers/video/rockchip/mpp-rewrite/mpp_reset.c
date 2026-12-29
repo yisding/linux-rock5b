@@ -256,7 +256,7 @@ rk_mpp_reset_domain_recovery_pulse(struct rk_mpp_hw *hw, u64 *epoch)
 	domain = hw->power.reset_domain;
 	if (epoch)
 		*epoch = domain->reset_domain_epoch;
-	rk_mpp_hw_close_window(hw, domain->reset_domain_epoch);
+	rk_mpp_hw_close_window(hw);
 	atomic_inc(&hw->power.reset_pulse_active);
 	ret = rk_mpp_reset_domain_assert(hw);
 	if (ret)

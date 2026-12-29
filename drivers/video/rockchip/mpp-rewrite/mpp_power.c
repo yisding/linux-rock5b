@@ -12,47 +12,38 @@
 #include "mpp_power.h"
 #include "mpp_reset.h"
 #include "mpp_run.h"
-#include "mpp_slot.h"
 #include "mpp_topology.h"
 
 /*
- * The raw register lease is published immediately before a START doorbell and
- * invalidated before any reset write or final clock gate. Hard IRQ may only
- * touch MMIO while this snapshot is live; a nonzero generation additionally
- * binds a direct-core interrupt to the active slot that published it. HARD CCU
- * members use generation zero because descriptor ownership belongs to the
- * coordinator chain rather than to the physical core that raises the IRQ.
+ * The register window opens immediately before START and closes before a reset
+ * line moves or the last clock stops.  An interrupt handler touches registers
+ * only while it is open.
  */
-static void
-rk_mpp_hw_close_window_locked(struct rk_mpp_hw *hw, u64 epoch)
+static void rk_mpp_hw_close_window_locked(struct rk_mpp_hw *hw)
 {
 	lockdep_assert_held(&hw->io.lock);
-
-	if (epoch)
-		hw->io.reset_epoch = epoch;
 	hw->io.window_open = false;
-	hw->io.window_epoch = hw->io.reset_epoch;
 	hw->io.window_generation = 0;
+	hw->io.irq_status = 0;
 }
 
-void rk_mpp_hw_close_window(struct rk_mpp_hw *hw, u64 epoch)
+void rk_mpp_hw_close_window(struct rk_mpp_hw *hw)
 {
-	unsigned long flags;
-
-	raw_spin_lock_irqsave(&hw->io.lock, flags);
-	rk_mpp_hw_close_window_locked(hw, epoch);
-	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
+	guard(raw_spinlock_irqsave)(&hw->io.lock);
+	rk_mpp_hw_close_window_locked(hw);
 }
 
+/*
+ * This leaves the interrupt status alone: a hard-CCU core is opened again while
+ * the status of an earlier frame may still wait for its thread.
+ */
 int
 rk_mpp_hw_open_window_locked(struct rk_mpp_hw *hw, u64 generation)
 {
 	lockdep_assert_held(&hw->io.lock);
-
 	if (!hw->io.count)
 		return -ENODEV;
 
-	hw->io.window_epoch = hw->io.reset_epoch;
 	hw->io.window_generation = generation;
 	hw->io.window_open = true;
 
@@ -62,111 +53,38 @@ rk_mpp_hw_open_window_locked(struct rk_mpp_hw *hw, u64 generation)
 int
 rk_mpp_hw_open_window(struct rk_mpp_hw *hw, u64 generation)
 {
-	unsigned long flags;
-	int ret;
-
-	raw_spin_lock_irqsave(&hw->io.lock, flags);
-	ret = rk_mpp_hw_open_window_locked(hw, generation);
-	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
-
-	return ret;
+	guard(raw_spinlock_irqsave)(&hw->io.lock);
+	return rk_mpp_hw_open_window_locked(hw, generation);
 }
 
-bool
-rk_mpp_hw_irq_register_lease_snapshot_locked(struct rk_mpp_hw *hw,
-					     struct rk_mpp_irq_register_lease *lease)
+/*
+ * Is the window open for what runs now?
+ *
+ * Open alone is not enough.  A soft-CCU decoder keeps the cores of its siblings
+ * powered, so the window of a core can outlive its job and is then open for a
+ * job that is gone.  A window with generation 0 is the exception: the
+ * coordinator of a hard-CCU decoder decides which core finishes a frame, so the
+ * interrupt of a core says nothing about the job in its slot.
+ */
+bool rk_mpp_hw_window_current_locked(struct rk_mpp_hw *hw)
 {
-	unsigned long flags;
-	bool lease_current = true;
-
 	lockdep_assert_held(&hw->io.lock);
-	if (!hw->io.count || !hw->io.window_open)
-		return false;
 
-	lease->register_epoch = hw->io.window_epoch;
-	lease->register_generation = hw->io.window_generation;
-	if (!lease->register_generation)
-		return true;
-
-	spin_lock_irqsave(&hw->slot->lock, flags);
-	if (!rk_mpp_hw_active_job_locked(hw) ||
-	    rk_mpp_hw_active_generation_locked(hw) !=
-		    lease->register_generation)
-		lease_current = false;
-	spin_unlock_irqrestore(&hw->slot->lock, flags);
-
-	return lease_current;
+	return hw->io.window_open &&
+	       (!hw->io.window_generation ||
+		rk_mpp_hw_runs_generation(hw, hw->io.window_generation));
 }
 
-void rk_mpp_hw_clear_irq_record_locked(struct rk_mpp_hw *hw)
+/* Return: what the hard interrupt left for its thread, 0 for nothing */
+u32 rk_mpp_hw_take_irq_status(struct rk_mpp_hw *hw)
 {
-	lockdep_assert_held(&hw->slot->lock);
+	u32 status;
 
+	guard(raw_spinlock_irqsave)(&hw->io.lock);
+	status = hw->io.irq_status;
 	hw->io.irq_status = 0;
-	hw->io.irq_recorded = false;
-	hw->io.irq_epoch = 0;
-	hw->io.irq_generation = 0;
-}
 
-bool
-rk_mpp_hw_irq_record_current_locked(const struct rk_mpp_hw *hw)
-{
-	lockdep_assert_held(&hw->io.lock);
-	lockdep_assert_held(&hw->slot->lock);
-
-	if (!hw->io.irq_recorded)
-		return false;
-	if (!hw->io.count || !hw->io.window_open ||
-	    hw->io.irq_epoch != hw->io.window_epoch ||
-	    hw->io.irq_generation != hw->io.window_generation)
-		return false;
-	if (hw->io.irq_generation &&
-	    (!rk_mpp_hw_active_job_locked(hw) ||
-	     rk_mpp_hw_active_generation_locked(hw) != hw->io.irq_generation))
-		return false;
-
-	return true;
-}
-
-void
-rk_mpp_hw_record_irq_status(struct rk_mpp_hw *hw,
-			    const struct rk_mpp_irq_register_lease *lease,
-			    u32 status)
-{
-	unsigned long flags;
-
-	lockdep_assert_held(&hw->io.lock);
-	if (!status)
-		return;
-
-	spin_lock_irqsave(&hw->slot->lock, flags);
-	if (hw->io.irq_status && hw->io.irq_recorded &&
-	    (hw->io.irq_epoch != lease->register_epoch ||
-	     hw->io.irq_generation != lease->register_generation))
-		rk_mpp_hw_clear_irq_record_locked(hw);
-	hw->io.irq_status |= status;
-	hw->io.irq_recorded = true;
-	hw->io.irq_epoch = lease->register_epoch;
-	hw->io.irq_generation = lease->register_generation;
-	spin_unlock_irqrestore(&hw->slot->lock, flags);
-}
-
-bool rk_mpp_hw_take_irq_status(struct rk_mpp_hw *hw, u32 *irq_status)
-{
-	unsigned long regs_flags;
-	unsigned long flags;
-	bool lease_current;
-
-	raw_spin_lock_irqsave(&hw->io.lock, regs_flags);
-	spin_lock_irqsave(&hw->slot->lock, flags);
-	lease_current = rk_mpp_hw_irq_record_current_locked(hw);
-	if (irq_status)
-		*irq_status = lease_current ? hw->io.irq_status : 0;
-	rk_mpp_hw_clear_irq_record_locked(hw);
-	spin_unlock_irqrestore(&hw->slot->lock, flags);
-	raw_spin_unlock_irqrestore(&hw->io.lock, regs_flags);
-
-	return lease_current;
+	return status;
 }
 
 /*
@@ -351,7 +269,7 @@ static bool rk_mpp_hw_drop_power_ref(struct rk_mpp_hw *hw)
 
 	WRITE_ONCE(hw->io.count, hw->io.count - 1);
 	if (!hw->io.count)
-		rk_mpp_hw_close_window_locked(hw, hw->io.reset_epoch);
+		rk_mpp_hw_close_window_locked(hw);
 
 	return true;
 }

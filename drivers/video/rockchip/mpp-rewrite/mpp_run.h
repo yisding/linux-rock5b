@@ -11,13 +11,11 @@
  * @job_id: its number in the session
  * @client_type: its kind, RK_MPP_DEVICE_BUTT without a job
  * @start_ns: when it started
- * @irq_status: interrupt status that nobody has handled yet
  */
 struct rk_mpp_hw_activity {
 	u32 session_id;
 	u32 job_id;
 	u32 client_type;
-	u32 irq_status;
 	u64 start_ns;
 };
 
@@ -39,6 +37,7 @@ u64
 rk_mpp_activation_install_locked(struct rk_mpp_hw *hw,
 				 struct rk_mpp_activation *activation);
 bool rk_mpp_hw_is_idle(struct rk_mpp_hw *hw);
+bool rk_mpp_hw_runs_generation(struct rk_mpp_hw *hw, u64 generation);
 void rk_mpp_hw_get_activity(struct rk_mpp_hw *hw,
 			    struct rk_mpp_hw_activity *activity);
 bool

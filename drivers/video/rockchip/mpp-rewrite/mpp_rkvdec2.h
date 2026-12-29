@@ -79,9 +79,7 @@ void rk_mpp_rkvdec2_prepare(struct rk_mpp_job *job);
 int rk_mpp_rkvdec2_validate(struct rk_mpp_job *job);
 int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job);
 void rk_mpp_rkvdec2_release(struct rk_mpp_job *job);
-irqreturn_t
-rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw,
-		   const struct rk_mpp_irq_register_lease *lease);
+irqreturn_t rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 u32 rk_mpp_rkvdec2_read_ccu_mode(struct rk_mpp_hw *hw);

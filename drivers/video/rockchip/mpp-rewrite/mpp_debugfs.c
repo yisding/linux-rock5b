@@ -198,7 +198,8 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 			   READ_ONCE(hw->admit.failed),
 			   pm_runtime_active(hw->dev),
 			   refcount_read(&hw->admit.refs),
-			   atomic_read(&hw->admit.queued), activity.irq_status,
+			   atomic_read(&hw->admit.queued),
+			   READ_ONCE(hw->io.irq_status),
 			   activity.session_id, activity.job_id,
 			   activity.client_type, active_ms,
 			   hw->ccu_mode ?: "none");

@@ -82,9 +82,6 @@ irqreturn_t rk_mpp_hw_aux_irq(int irq, void *data)
 {
 	struct rk_mpp_aux_irq *aux = data;
 	struct rk_mpp_hw *hw = aux->hw;
-	struct rk_mpp_irq_register_lease lease;
-	unsigned long flags;
-	irqreturn_t ret;
 
 	if (!READ_ONCE(hw->irq.aux_active) ||
 	    unlikely(READ_ONCE(hw->admit.failed)))
@@ -92,23 +89,16 @@ irqreturn_t rk_mpp_hw_aux_irq(int irq, void *data)
 	if (!aux->desc || !aux->desc->handler)
 		return IRQ_NONE;
 
-	raw_spin_lock_irqsave(&hw->io.lock, flags);
-	if (!rk_mpp_hw_irq_register_lease_snapshot_locked(hw, &lease)) {
-		raw_spin_unlock_irqrestore(&hw->io.lock, flags);
+	guard(raw_spinlock_irqsave)(&hw->io.lock);
+	if (!rk_mpp_hw_window_current_locked(hw))
 		return IRQ_HANDLED;
-	}
-	ret = aux->desc->handler(hw);
-	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 
-	return ret;
+	return aux->desc->handler(hw);
 }
 
 irqreturn_t rk_mpp_hw_irq(int irq, void *data)
 {
 	struct rk_mpp_hw *hw = data;
-	struct rk_mpp_irq_register_lease lease;
-	unsigned long flags;
-	irqreturn_t ret;
 
 	/* Teardown may briefly balance a quarantined IRQ before freeing it. */
 	if (unlikely(READ_ONCE(hw->admit.failed)))
@@ -130,16 +120,11 @@ irqreturn_t rk_mpp_hw_irq(int irq, void *data)
 	 * how the sibling RGA driver's version of this fix came to exist in
 	 * only one of the two drivers.
 	 */
-	raw_spin_lock_irqsave(&hw->io.lock, flags);
-	if (unlikely(!rk_mpp_hw_irq_register_lease_snapshot_locked(hw,
-								   &lease))) {
-		raw_spin_unlock_irqrestore(&hw->io.lock, flags);
+	guard(raw_spinlock_irqsave)(&hw->io.lock);
+	if (unlikely(!rk_mpp_hw_window_current_locked(hw)))
 		return IRQ_NONE;
-	}
-	ret = hw->ops->irq(hw, &lease);
-	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 
-	return ret;
+	return hw->ops->irq(hw);
 }
 
 irqreturn_t rk_mpp_hw_irq_thread(int irq, void *data)

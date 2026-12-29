@@ -142,13 +142,19 @@ static void rk_mpp_av1_afbc_config_kunit(struct kunit *test)
 
 static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 {
+	static const struct rk_mpp_aux_irq_desc desc = {
+		.handler = rk_mpp_av1_afbc_irq,
+	};
+	struct rk_mpp_aux_irq aux = { .desc = &desc };
 	struct rk_mpp_service *srv;
+	struct rk_mpp_job *job;
 	struct rk_mpp_hw *hw;
 	void __iomem *afbc;
 	void __iomem *vcd;
 	void *regs;
 	void *vcd_regs;
 	unsigned long flags;
+	u64 generation;
 	bool observed;
 	int ret;
 
@@ -205,12 +211,23 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	hw->av1->status_generation = 0;
 	hw->av1->start_ns = 0;
 	writel(0, afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
+	job = rk_mpp_kunit_alloc_job(test, rk_mpp_kunit_alloc_session(test, srv),
+				     hw);
+	generation = rk_mpp_kunit_run_job(test, hw, job);
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_av1_start_afbc(hw, 6, 0x1234);
+	ret = rk_mpp_av1_start_afbc(hw, generation, 0x1234);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, hw->av1->armed_generation, 6ULL);
+	KUNIT_EXPECT_EQ(test, hw->av1->armed_generation, generation);
 	KUNIT_EXPECT_EQ(test, readl(vcd + RK_MPP_AV1_IRQ_BASE), 0x1234U);
+
+	/* Its interrupt, with the locks that the dispatcher holds. */
+	aux.hw = hw;
+	writel(BIT(0), afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_aux_irq(0, &aux), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.av1_afbc_irq_count), 1);
+	KUNIT_EXPECT_EQ(test, hw->av1->status_generation, generation);
+	rk_mpp_kunit_drop_job(test, hw, job);
 
 	hw->av1->armed_generation = 0;
 	hw->av1->status_generation = 0;

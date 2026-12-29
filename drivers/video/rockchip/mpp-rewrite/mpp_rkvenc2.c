@@ -501,9 +501,7 @@ rk_mpp_rkvenc2_handle_bs_overflow(struct rk_mpp_hw *hw,
 			     job->id, top, bottom, write, read);
 }
 
-static irqreturn_t
-rk_mpp_rkvenc2_irq(struct rk_mpp_hw *hw,
-		   const struct rk_mpp_irq_register_lease *lease)
+static irqreturn_t rk_mpp_rkvenc2_irq(struct rk_mpp_hw *hw)
 {
 	u32 status;
 
@@ -517,7 +515,7 @@ rk_mpp_rkvenc2_irq(struct rk_mpp_hw *hw,
 		writel(RK_MPP_RKVENC_INT_WATCHDOG,
 		       hw->regs[0] + RK_MPP_RKVENC_INT_MASK_BASE);
 
-	rk_mpp_hw_record_irq_status(hw, lease, status);
+	hw->io.irq_status |= status;
 
 	/* Slice/overflow processing may notify or log, so it belongs in thread. */
 	return IRQ_WAKE_THREAD;
@@ -567,7 +565,7 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 		rk_mpp_session_poll_notify(job->session);
 
 	if (!(irq_status & RK_MPP_RKVENC_INT_END)) {
-		rk_mpp_hw_take_irq_status(hw, NULL);
+		rk_mpp_hw_take_irq_status(hw);
 		mutex_unlock(&hw->run_lock);
 		return IRQ_HANDLED;
 	}

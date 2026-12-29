@@ -11,7 +11,8 @@
 
 /**
  * struct rk_mpp_hard_ccu_hw - what hard CCU needs for a core or a coordinator
- * @lock: guards @jobs and @nodes_used.  A core's slot lock may be taken inside.
+ * @lock: guards @jobs and @nodes_used.  A core's io.lock and slot lock may be
+ *	  taken inside.
  * @jobs: coordinator: the chain of jobs, in the order the hardware runs them
  * @nodes: core: memory for descriptors
  * @nodes_iova: where the hardware sees @nodes

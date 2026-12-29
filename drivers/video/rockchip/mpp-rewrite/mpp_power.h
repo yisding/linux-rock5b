@@ -10,42 +10,27 @@
 #error "include mpp.h instead"
 #endif
 
-/* The register window that an interrupt found open; hw->io.lock. */
-struct rk_mpp_irq_register_lease {
-	u64 register_epoch;
-	u64 register_generation;
-};
-
 /**
  * struct rk_mpp_hw_io - when an interrupt handler may touch registers
- * @lock: held by the hard interrupt around the whole backend handler
+ * @lock: guards everything here.  The hard interrupt holds it around the whole
+ *	  backend handler.
  * @count: how many holders keep the core powered and its clocks on.  Without
  *	   @lock ask rk_mpp_hw_powered().
- * @window_open: a job is started, so an interrupt can be its own
- * @reset_epoch: number of the last reset
- * @window_epoch: @reset_epoch when the window was opened
+ * @window_open: a job is started, so an interrupt can be its own.  Never set
+ *		 while @count is zero.
  * @window_generation: the job it was opened for, 0 for a chain
- * @irq_recorded: @irq_status holds something, for the two numbers below
- * @irq_epoch: @window_epoch of the interrupt
- * @irq_generation: @window_generation of the interrupt
- * @irq_status: what the hard interrupt read, for the interrupt thread
+ * @irq_status: what the hard interrupt read, for the interrupt thread.  It
+ *		belongs to the job and to the window: installing or claiming a job
+ *		clears it, and so does closing the window.
  *
  * power_off() takes @lock before it gates the clocks, so a handler can never be
  * in the middle of a register access when they stop.
- *
- * The four @irq members are not covered by @lock but by slot->lock, because
- * they are forgotten together with the job they belong to.
  */
 struct rk_mpp_hw_io {
 	raw_spinlock_t lock;
 	unsigned int count;
 	bool window_open;
-	u64 reset_epoch;
-	u64 window_epoch;
 	u64 window_generation;
-	bool irq_recorded;
-	u64 irq_epoch;
-	u64 irq_generation;
 	u32 irq_status;
 };
 
@@ -79,22 +64,13 @@ struct rk_mpp_hw_power {
 	bool terminally_drained;
 };
 
-void rk_mpp_hw_close_window(struct rk_mpp_hw *hw, u64 epoch);
+void rk_mpp_hw_close_window(struct rk_mpp_hw *hw);
 int
 rk_mpp_hw_open_window_locked(struct rk_mpp_hw *hw, u64 generation);
 int
 rk_mpp_hw_open_window(struct rk_mpp_hw *hw, u64 generation);
-bool
-rk_mpp_hw_irq_register_lease_snapshot_locked(struct rk_mpp_hw *hw,
-					     struct rk_mpp_irq_register_lease *lease);
-void rk_mpp_hw_clear_irq_record_locked(struct rk_mpp_hw *hw);
-bool
-rk_mpp_hw_irq_record_current_locked(const struct rk_mpp_hw *hw);
-void
-rk_mpp_hw_record_irq_status(struct rk_mpp_hw *hw,
-			    const struct rk_mpp_irq_register_lease *lease,
-			    u32 status);
-bool rk_mpp_hw_take_irq_status(struct rk_mpp_hw *hw, u32 *irq_status);
+bool rk_mpp_hw_window_current_locked(struct rk_mpp_hw *hw);
+u32 rk_mpp_hw_take_irq_status(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_powered(const struct rk_mpp_hw *hw);
 void rk_mpp_hw_assert_powered(const struct rk_mpp_hw *hw);
 int rk_mpp_hw_read_clk_rates(struct rk_mpp_hw *hw);

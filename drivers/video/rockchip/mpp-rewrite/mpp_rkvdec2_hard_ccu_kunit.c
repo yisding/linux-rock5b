@@ -1634,7 +1634,9 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvdec2_ccu);
 	ccu->power.resets = (struct reset_control *)&ccu->power.reset_pulse_active;
 	INIT_LIST_HEAD(&ccu->admit.link);
-	/* The group reset revokes every member's lease under its io.lock. */
+	core0->io.window_open = true;
+	core1->io.window_open = true;
+	ccu->io.window_open = true;
 
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_reset_domain_register_member(domain, core0), 0);
@@ -1673,9 +1675,9 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&core0->power.reset_pulse_active), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&core1->power.reset_pulse_active), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&ccu->power.reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, core0->io.reset_epoch, 1ULL);
-	KUNIT_EXPECT_EQ(test, core1->io.reset_epoch, 1ULL);
-	KUNIT_EXPECT_EQ(test, ccu->io.reset_epoch, 1ULL);
+	KUNIT_EXPECT_FALSE(test, core0->io.window_open);
+	KUNIT_EXPECT_FALSE(test, core1->io.window_open);
+	KUNIT_EXPECT_FALSE(test, ccu->io.window_open);
 
 	memset(cores, 0, sizeof(cores));
 	cores[0].hw = core0;
@@ -1702,9 +1704,6 @@ static void rk_mpp_cluster_reset_group_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&core0->power.reset_pulse_active), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&core1->power.reset_pulse_active), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&ccu->power.reset_pulse_active), 0);
-	KUNIT_EXPECT_EQ(test, core0->io.reset_epoch, 2ULL);
-	KUNIT_EXPECT_EQ(test, core1->io.reset_epoch, 2ULL);
-	KUNIT_EXPECT_EQ(test, ccu->io.reset_epoch, 2ULL);
 
 	WRITE_ONCE(core1->power.reset_domain, NULL);
 	memset(trace, 0, sizeof(*trace));

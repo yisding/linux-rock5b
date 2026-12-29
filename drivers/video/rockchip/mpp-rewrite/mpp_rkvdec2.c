@@ -888,9 +888,7 @@ int rk_mpp_rkvdec2_validate(struct rk_mpp_job *job)
 					      RK_MPP_RKVDEC_START_BASE);
 }
 
-irqreturn_t
-rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw,
-		   const struct rk_mpp_irq_register_lease *lease)
+irqreturn_t rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw)
 {
 	u32 status;
 
@@ -900,7 +898,7 @@ rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw,
 	atomic_inc(&hw->srv->counters.irq_count);
 
 	writel(0, hw->regs[0] + RK_MPP_RKVDEC_INT_STA_BASE);
-	rk_mpp_hw_record_irq_status(hw, lease, status);
+	hw->io.irq_status |= status;
 
 	return IRQ_WAKE_THREAD;
 }

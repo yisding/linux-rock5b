@@ -1028,7 +1028,7 @@ static void rk_mpp_hw_start_order_kunit(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, watch.open);
 
 		rk_mpp_hw_disarm_watchdog(hw);
-		rk_mpp_hw_close_window(hw, 0);
+		rk_mpp_hw_close_window(hw);
 		writel(0, start);
 	}
 	rk_mpp_kunit_drop_job(test, hw, job);

@@ -366,9 +366,7 @@ err_unlock:
 	return ret;
 }
 
-static irqreturn_t
-rk_mpp_av1_irq(struct rk_mpp_hw *hw,
-	       const struct rk_mpp_irq_register_lease *lease)
+static irqreturn_t rk_mpp_av1_irq(struct rk_mpp_hw *hw)
 {
 	unsigned long flags;
 	u32 status;
@@ -382,7 +380,7 @@ rk_mpp_av1_irq(struct rk_mpp_hw *hw,
 	raw_spin_lock_irqsave(&hw->irq.aux_lock, flags);
 	hw->av1->vcd_irq_ns = ktime_get_mono_fast_ns();
 	raw_spin_unlock_irqrestore(&hw->irq.aux_lock, flags);
-	rk_mpp_hw_record_irq_status(hw, lease, status);
+	hw->io.irq_status |= status;
 
 	return IRQ_WAKE_THREAD;
 }

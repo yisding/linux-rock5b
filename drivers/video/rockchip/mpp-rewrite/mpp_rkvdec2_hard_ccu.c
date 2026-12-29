@@ -122,7 +122,7 @@ err_invalidate:
 		struct rk_mpp_hw *hw =
 			rk_mpp_cluster_power_lease_core(job, i);
 
-		rk_mpp_hw_close_window(hw, 0);
+		rk_mpp_hw_close_window(hw);
 	}
 
 	return ret;
@@ -722,6 +722,7 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 	 * complete old one or the complete new one.
 	 */
 	spin_lock_irqsave(&ccu->hard->lock, ccu_flags);
+	raw_spin_lock(&hw->io.lock);
 	spin_lock(&hw->slot->lock);
 	if (!rk_mpp_hw_active_retry_matches_locked(hw, job, old) ||
 	    !successor || successor->job != job || !group || !token ||
@@ -763,7 +764,7 @@ rk_mpp_hw_commit_active_retry(struct rk_mpp_hw *hw,
 	old->transition_reason = RK_MPP_END_RETRY_REPLACED;
 	list_add_tail(&successor->job_link, &job->activations);
 	WRITE_ONCE(job->activation, successor);
-	rk_mpp_hw_clear_irq_record_locked(hw);
+	hw->io.irq_status = 0;
 	hw->slot->fault_pending = false;
 	hw->slot->fault_generation = 0;
 	committed = true;
@@ -783,6 +784,7 @@ rollback_hw:
 	put_hw = true;
 unlock:
 	spin_unlock(&hw->slot->lock);
+	raw_spin_unlock(&hw->io.lock);
 	spin_unlock_irqrestore(&ccu->hard->lock, ccu_flags);
 unlock_session:
 	mutex_unlock(&session->lock);
@@ -1594,9 +1596,9 @@ rk_mpp_cluster_reset_group(struct rk_mpp_cluster_reset_request *request,
 	for (i = 0; i < request->count; i++) {
 		struct rk_mpp_hw *hw = request->cores[i].hw;
 
-		rk_mpp_hw_close_window(hw, result->epoch);
+		rk_mpp_hw_close_window(hw);
 	}
-	rk_mpp_hw_close_window(ccu, result->epoch);
+	rk_mpp_hw_close_window(ccu);
 	for (i = 0; i < request->count; i++) {
 		struct rk_mpp_rkvdec2_stop_core *core = &request->cores[i];
 		struct rk_mpp_hw *hw = core->hw;
@@ -2135,9 +2137,7 @@ rk_mpp_rkvdec2_hard_ccu_fault_owner(struct rk_mpp_hw *source,
 	return fallback ?: source;
 }
 
-static irqreturn_t
-rk_mpp_rkvdec2_hard_ccu_irq(struct rk_mpp_hw *hw,
-			    const struct rk_mpp_irq_register_lease *lease)
+static irqreturn_t rk_mpp_rkvdec2_hard_ccu_irq(struct rk_mpp_hw *hw)
 {
 	const struct rk_mpp_rkvdec2_link_info *link_info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
@@ -2149,11 +2149,11 @@ rk_mpp_rkvdec2_hard_ccu_irq(struct rk_mpp_hw *hw,
 	irq_val = readl_relaxed(link + link_info->irq_base);
 	core_status = readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_INT_STA_BASE);
 	if (!rk_mpp_rkvdec2_link_irq_decode(irq_val, core_status, &status))
-		return rk_mpp_rkvdec2_irq(hw, lease);
+		return rk_mpp_rkvdec2_irq(hw);
 
 	atomic_inc(&hw->srv->counters.irq_count);
 	writel(rk_mpp_rkvdec2_link_irq_ack(irq_val), link + link_info->irq_base);
-	rk_mpp_hw_record_irq_status(hw, lease, status);
+	hw->io.irq_status |= status;
 
 	return IRQ_WAKE_THREAD;
 }
@@ -2162,9 +2162,10 @@ static irqreturn_t rk_mpp_rkvdec2_hard_ccu_thread(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_hw *ccu;
 	u32 completed = 0;
-	u32 irq_status = 0;
+	u32 irq_status;
 
-	if (!rk_mpp_hw_take_irq_status(hw, &irq_status) || !irq_status) {
+	irq_status = rk_mpp_hw_take_irq_status(hw);
+	if (!irq_status) {
 		atomic_inc(&hw->srv->counters.spurious_irq_count);
 		rk_mpp_debug_record_values(hw->srv, hw,
 					   RK_MPP_DEBUG_SPURIOUS_IRQ,

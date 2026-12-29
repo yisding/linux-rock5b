@@ -172,7 +172,8 @@ struct rk_mpp_hw_match {
  *	  held.  NULL: rk_mpp_hw_stop_and_recover() is enough.
  * @release: give back what the job holds besides its core.  Also runs for a job
  *	     that never started, and may run twice.  May be NULL.
- * @irq: hard interrupt; io.lock held
+ * @irq: hard interrupt; io.lock held.  It leaves the status for @thread in
+ *	 io.irq_status.
  * @thread: threaded half of @irq
  * @quiesce_aux_irqs: silence the auxiliary lines at their source.  May be NULL.
  */
@@ -184,8 +185,7 @@ struct rk_mpp_backend_ops {
 	int (*stop)(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 		    struct rk_mpp_cluster_recovery_result *result);
 	void (*release)(struct rk_mpp_job *job);
-	irqreturn_t (*irq)(struct rk_mpp_hw *hw,
-			   const struct rk_mpp_irq_register_lease *lease);
+	irqreturn_t (*irq)(struct rk_mpp_hw *hw);
 	irqreturn_t (*thread)(struct rk_mpp_hw *hw);
 	void (*quiesce_aux_irqs)(struct rk_mpp_hw *hw);
 };
