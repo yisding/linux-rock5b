@@ -147,13 +147,13 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	job->flags = MPP_FLAGS_REG_FD_NO_TRANS;
 
 	other->dev = other_dev;
-	other->match = &rk_mpp_rkvenc2_core;
+	rk_mpp_kunit_set_match(other, &rk_mpp_rkvenc2_core);
 	other->core_id = 1;
 	other->admit.online = true;
 	list_add_tail(&other->admit.link, &srv->hw_list);
 
 	original->dev = map_dev;
-	original->match = &rk_mpp_rkvenc2_core;
+	rk_mpp_kunit_set_match(original, &rk_mpp_rkvenc2_core);
 	original->core_id = 0;
 	original->admit.online = true;
 	list_add_tail(&original->admit.link, &srv->hw_list);
@@ -173,7 +173,7 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, job->current_activation->selected_hw, NULL);
 
 	rebound->dev = map_dev;
-	rebound->match = &rk_mpp_rkvenc2_core;
+	rk_mpp_kunit_set_match(rebound, &rk_mpp_rkvenc2_core);
 	rebound->core_id = 2;
 	rebound->admit.online = true;
 	list_add_tail(&rebound->admit.link, &srv->hw_list);
@@ -204,7 +204,7 @@ static void rk_mpp_job_queue_current_kunit(struct kunit *test)
 
 	match->type = RK_MPP_DEVICE_RKVDEC;
 	session->state_seq = 7;
-	hw->match = match;
+	rk_mpp_kunit_set_match(hw, match);
 	hw->core_id = 0;
 	job->session_seq = 6;
 	job->client_type = RK_MPP_DEVICE_RKVDEC;

@@ -102,7 +102,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	 * completion below shows which core its DONE event names.
 	 */
 	hw_dev = rk_mpp_kunit_device(test, "kunit-done-core");
-	hw->match = &rk_mpp_rkvdec2_core;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
 	hw->dev = hw_dev;
 	hw->core_id = 1;
 	srv->debug_events = kunit_kcalloc(test, RK_MPP_DEBUG_EVENT_COUNT,

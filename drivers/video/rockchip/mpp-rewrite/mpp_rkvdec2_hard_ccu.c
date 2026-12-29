@@ -26,20 +26,20 @@
 #include "mpp_sched.h"
 #include "mpp_topology.h"
 
-bool
-rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(struct rk_mpp_service *srv,
-					 struct rk_mpp_hw *core)
+/*
+ * The coordinator may hand a descriptor to any of its cores, so all of them must
+ * see the same addresses.
+ */
+static bool rk_mpp_rkvdec2_hard_ccu_can_serve(struct rk_mpp_hw *core)
 {
 	struct rk_mpp_hw *hw;
 
-	if (!rk_mpp_rkvdec2_hard_ccu_enabled(core))
-		return true;
-
-	list_for_each_entry(hw, &srv->hw_list, admit.link) {
+	lockdep_assert_held(&core->srv->hw_lock);
+	list_for_each_entry(hw, &core->srv->hw_list, admit.link) {
 		if (!rk_mpp_hw_usable(hw) || hw == core ||
 		    hw->ccu_node != core->ccu_node)
 			continue;
-		if (!rk_mpp_rkvdec2_hard_ccu_enabled(hw) ||
+		if (hw->group_ops != core->group_ops ||
 		    hw->iommu.domain != core->iommu.domain)
 			return false;
 	}
@@ -489,45 +489,50 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_ccu_link_mode(struct rk_mpp_job *job, bool a
 	return link_mode;
 }
 
-void rk_mpp_rkvdec2_release_link_table(struct rk_mpp_job *job)
+/*
+ * Take a job off the chain.  The last one stops the coordinator; otherwise the
+ * next job inherits the hold on the sibling cores' power.
+ */
+static void rk_mpp_rkvdec2_leave_chain(struct rk_mpp_job *job,
+				       struct rk_mpp_hw *ccu)
 {
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
-	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
-	struct rk_mpp_cluster *cluster = ccu ? READ_ONCE(ccu->admit.cluster) : NULL;
-	unsigned long flags;
-	bool ccu_empty = true;
+	struct rk_mpp_cluster *cluster = READ_ONCE(ccu->admit.cluster);
 
-	rk_mpp_job_resources(job)->rkvdec_ccu = NULL;
-
-	if (rk_mpp_job_resources(job)->rkvdec_ccu_started && ccu) {
-		mutex_lock(&ccu->run_lock);
-		ccu_empty = rk_mpp_cluster_remove_ccu_job(cluster, job, ccu);
-		if (!ccu_empty)
-			rk_mpp_cluster_transfer_power_lease(cluster, job, ccu);
-		/*
-		 * A terminally isolated coordinator has already had its
-		 * clocks and runtime-PM references drained, so its register
-		 * window is no longer accessible -- and it is already stopped,
-		 * which is exactly what this write would assert.  Mirror the
-		 * guard rk_mpp_rkvdec2_force_stop_ccu() applies before its own
-		 * MMIO.  power.count is defence in depth: every job that sets
-		 * rkvdec_ccu_started holds a coordinator power reference until
-		 * after this point.
-		 */
-		if (ccu_empty && !READ_ONCE(ccu->power.terminally_stopped) &&
-		    !READ_ONCE(ccu->power.terminally_drained) &&
-		    atomic_read(&ccu->power.count) > 0 &&
-		    rk_mpp_rkvdec2_ccu_regs_ready(ccu))
-			writel_relaxed(0,
-				       ccu->regs[0] +
-				       RK_MPP_RKVDEC_CCU_WORK_BASE);
-		mutex_unlock(&ccu->run_lock);
-	} else {
+	if (!rk_mpp_job_resources(job)->rkvdec_ccu_started) {
 		rk_mpp_cluster_remove_ccu_job(cluster, job, ccu);
+		return;
 	}
 
-	rk_mpp_rkvdec2_release_ccu_power(job, ccu);
-	rk_mpp_cluster_power_lease_release(job);
+	guard(mutex)(&ccu->run_lock);
+	if (!rk_mpp_cluster_remove_ccu_job(cluster, job, ccu)) {
+		rk_mpp_cluster_transfer_power_lease(cluster, job, ccu);
+		return;
+	}
+	/*
+	 * A terminally isolated coordinator has already had its clocks and
+	 * runtime-PM references drained, so its register window is no longer
+	 * accessible -- and it is already stopped, which is exactly what this
+	 * write would assert.  Mirror the guard rk_mpp_rkvdec2_force_stop_ccu()
+	 * applies before its own MMIO.  power.count is defence in depth: every
+	 * job that sets rkvdec_ccu_started holds a coordinator power reference
+	 * until after this point.
+	 */
+	if (!READ_ONCE(ccu->power.terminally_stopped) &&
+	    !READ_ONCE(ccu->power.terminally_drained) &&
+	    atomic_read(&ccu->power.count) > 0 &&
+	    rk_mpp_rkvdec2_ccu_regs_ready(ccu))
+		writel_relaxed(0, ccu->regs[0] + RK_MPP_RKVDEC_CCU_WORK_BASE);
+}
+
+VISIBLE_IF_KUNIT void rk_mpp_rkvdec2_hard_ccu_release(struct rk_mpp_job *job)
+{
+	struct rk_mpp_activation_resources *res = rk_mpp_job_resources(job);
+	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
+	unsigned long flags;
+
+	if (res->rkvdec_ccu)
+		rk_mpp_rkvdec2_leave_chain(job, res->rkvdec_ccu);
+	rk_mpp_rkvdec2_release(job);
 
 	/*
 	 * Only return the node to the pool.  The coordinator running list
@@ -536,31 +541,26 @@ void rk_mpp_rkvdec2_release_link_table(struct rk_mpp_job *job)
 	 * words and could point a running cross-core chain at an unused
 	 * node, silently dropping the queued jobs behind it.
 	 */
-	if (rk_mpp_job_resources(job)->rkvdec_link_active && hw &&
-	    hw->rkvdec_link_used) {
+	if (res->rkvdec_link_active && hw && hw->rkvdec_link_used) {
 		spin_lock_irqsave(&hw->lock, flags);
-		if (rk_mpp_job_resources(job)->rkvdec_link_index <
-		    hw->rkvdec_link_capacity)
-			clear_bit(rk_mpp_job_resources(job)->rkvdec_link_index,
-				  hw->rkvdec_link_used);
+		if (res->rkvdec_link_index < hw->rkvdec_link_capacity)
+			clear_bit(res->rkvdec_link_index, hw->rkvdec_link_used);
 		spin_unlock_irqrestore(&hw->lock, flags);
 	}
 
-	rk_mpp_job_resources(job)->rkvdec_link_vaddr = NULL;
-	rk_mpp_job_resources(job)->rkvdec_link_iova = 0;
-	rk_mpp_job_resources(job)->rkvdec_link_index = 0;
-	rk_mpp_job_resources(job)->rkvdec_link_active = false;
-	rk_mpp_job_resources(job)->rkvdec_ccu_listed = false;
-	rk_mpp_job_resources(job)->rkvdec_ccu_core_work = 0;
-	rk_mpp_job_resources(job)->rkvdec_ccu_cfg_addr = 0;
-	rk_mpp_job_resources(job)->rkvdec_ccu_link_mode = 0;
-	rk_mpp_job_resources(job)->rkvdec_ccu_ctrl = 0;
-	rk_mpp_job_resources(job)->rkvdec_ccu_work = 0;
-	rk_mpp_job_resources(job)->rkvdec_ccu_cfg_done = 0;
-	rk_mpp_job_resources(job)->rkvdec_ccu_desc_valid = false;
-	rk_mpp_job_resources(job)->rkvdec_ccu_started = false;
-
-	rk_mpp_hw_put(ccu);
+	res->rkvdec_link_vaddr = NULL;
+	res->rkvdec_link_iova = 0;
+	res->rkvdec_link_index = 0;
+	res->rkvdec_link_active = false;
+	res->rkvdec_ccu_listed = false;
+	res->rkvdec_ccu_core_work = 0;
+	res->rkvdec_ccu_cfg_addr = 0;
+	res->rkvdec_ccu_link_mode = 0;
+	res->rkvdec_ccu_ctrl = 0;
+	res->rkvdec_ccu_work = 0;
+	res->rkvdec_ccu_cfg_done = 0;
+	res->rkvdec_ccu_desc_valid = false;
+	res->rkvdec_ccu_started = false;
 }
 
 static int rk_mpp_rkvdec2_reserve_link_table(struct rk_mpp_job *job)
@@ -574,8 +574,7 @@ static int rk_mpp_rkvdec2_reserve_link_table(struct rk_mpp_job *job)
 		return -EOPNOTSUPP;
 	if (rk_mpp_job_resources(job)->rkvdec_link_active)
 		return 0;
-	if (rk_mpp_rkvdec2_hard_ccu_enabled(hw) &&
-	    !rk_mpp_job_resources(job)->rkvdec_ccu) {
+	if (hw->group_ops && !rk_mpp_job_resources(job)->rkvdec_ccu) {
 		rk_mpp_job_resources(job)->rkvdec_ccu =
 			rk_mpp_hw_get_ccu_for_core(job->session->srv, hw);
 		if (!rk_mpp_job_resources(job)->rkvdec_ccu)
@@ -594,7 +593,7 @@ static int rk_mpp_rkvdec2_reserve_link_table(struct rk_mpp_job *job)
 	spin_unlock_irqrestore(&hw->lock, flags);
 
 	if (index >= hw->rkvdec_link_capacity) {
-		rk_mpp_rkvdec2_release_link_table(job);
+		rk_mpp_rkvdec2_hard_ccu_release(job);
 		return -ENOSPC;
 	}
 
@@ -715,7 +714,7 @@ int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job)
 					     next_iova);
 	if (ret) {
 		dev_dbg(hw->dev, "failed to stage rkvdec link table: %d\n", ret);
-		rk_mpp_rkvdec2_release_link_table(job);
+		rk_mpp_rkvdec2_hard_ccu_release(job);
 		return ret;
 	}
 
@@ -723,7 +722,7 @@ int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job)
 	if (ret) {
 		dev_dbg(hw->dev, "failed to prepare rkvdec ccu descriptor: %d\n",
 			ret);
-		rk_mpp_rkvdec2_release_link_table(job);
+		rk_mpp_rkvdec2_hard_ccu_release(job);
 		return ret;
 	}
 
@@ -1252,7 +1251,7 @@ int rk_mpp_cluster_start_ccu_job(struct rk_mpp_job *job)
 	 * CFG_DONE, in add mode too, so the descriptor the CCU is about to
 	 * fetch and the task's buffers cannot be resolved through stale
 	 * translations left over from a previous job's mappings.  Admission
-	 * (rk_mpp_rkvdec2_hard_ccu_dma_ready_locked) has proved every sibling
+	 * (rk_mpp_rkvdec2_hard_ccu_can_serve) has proved every sibling
 	 * core shares this domain, so one flush covers whichever core the CCU
 	 * dispatches the descriptor to.
 	 */
@@ -2182,16 +2181,47 @@ rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
 	}
 }
 
-struct rk_mpp_hw *
-rk_mpp_hard_fault_owner(struct list_head *fault_hws,
-			struct rk_mpp_hw *source, u32 descriptor_iova,
-			bool descriptor_valid)
+/* The descriptor that @hw is working on, if its registers can be read now. */
+static bool rk_mpp_rkvdec2_current_descriptor(struct rk_mpp_hw *hw,
+					      u32 *descriptor)
 {
+	unsigned long flags;
+	bool valid = false;
+
+	if (!rk_mpp_hw_reg_range_valid(hw, RK_MPP_RKVDEC_LINK_REGION,
+				       RK_MPP_RKVDEC_LINK_CFG_ADDR_BASE,
+				       sizeof(u32)))
+		return false;
+
+	/*
+	 * The IOMMU callback races completion and timeout power-off.  Reading a
+	 * gated RK3588 register file can stall the interconnect, so hold the same
+	 * live-MMIO gate as the normal hard-IRQ dispatcher.
+	 */
+	raw_spin_lock_irqsave(&hw->io.lock, flags);
+	if (hw->io.count) {
+		*descriptor = readl_relaxed(hw->regs[RK_MPP_RKVDEC_LINK_REGION] +
+					    RK_MPP_RKVDEC_LINK_CFG_ADDR_BASE);
+		valid = true;
+	}
+	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
+
+	return valid;
+}
+
+/*
+ * The coordinator picks the core that decodes a descriptor, so the core that
+ * faulted need not be the one that holds the job.  Look for the job with the
+ * descriptor the faulting core was working on.
+ */
+static struct rk_mpp_hw *
+rk_mpp_rkvdec2_hard_ccu_fault_owner(struct rk_mpp_hw *source,
+				    struct list_head *fault_hws,
+				    u32 *descriptor)
+{
+	bool known = rk_mpp_rkvdec2_current_descriptor(source, descriptor);
 	struct rk_mpp_hw *fallback = NULL;
 	struct rk_mpp_hw *hw;
-
-	if (!source || !rk_mpp_rkvdec2_hard_ccu_enabled(source))
-		return source;
 
 	list_for_each_entry(hw, fault_hws, iommu.fault_link) {
 		struct rk_mpp_job *job;
@@ -2201,15 +2231,15 @@ rk_mpp_hard_fault_owner(struct list_head *fault_hws,
 
 		if (hw->iommu.domain != source->iommu.domain ||
 		    hw->ccu_node != source->ccu_node ||
-		    !rk_mpp_rkvdec2_hard_ccu_enabled(hw))
+		    hw->group_ops != source->group_ops)
 			continue;
 
 		spin_lock_irqsave(&hw->lock, flags);
 		job = rk_mpp_hw_active_job_locked(hw);
 		active = job && READ_ONCE(rk_mpp_job_resources(job)->rkvdec_ccu_started);
-		exact = active && descriptor_valid &&
+		exact = active && known &&
 			lower_32_bits(rk_mpp_job_resources(job)->rkvdec_link_iova) ==
-			descriptor_iova;
+			*descriptor;
 		spin_unlock_irqrestore(&hw->lock, flags);
 
 		if (!active)
@@ -2224,36 +2254,30 @@ rk_mpp_hard_fault_owner(struct list_head *fault_hws,
 	return fallback ?: source;
 }
 
-bool rk_mpp_hard_fault_descriptor_iova(struct rk_mpp_hw *hw,
-				       u32 *descriptor_iova)
+static irqreturn_t
+rk_mpp_rkvdec2_hard_ccu_irq(struct rk_mpp_hw *hw,
+			    const struct rk_mpp_irq_register_lease *lease)
 {
-	unsigned long flags;
-	bool valid = false;
+	const struct rk_mpp_rkvdec2_link_info *link_info =
+		&rk_mpp_rkvdec2_vdpu381_link_info;
+	void __iomem *link = hw->regs[RK_MPP_RKVDEC_LINK_REGION];
+	u32 core_status;
+	u32 irq_val;
+	u32 status;
 
-	if (!descriptor_iova || !rk_mpp_rkvdec2_hard_ccu_enabled(hw) ||
-	    !rk_mpp_hw_reg_range_valid(hw, RK_MPP_RKVDEC_LINK_REGION,
-				       RK_MPP_RKVDEC_LINK_CFG_ADDR_BASE,
-				       sizeof(u32)))
-		return false;
+	irq_val = readl_relaxed(link + link_info->irq_base);
+	core_status = readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_INT_STA_BASE);
+	if (!rk_mpp_rkvdec2_link_irq_decode(irq_val, core_status, &status))
+		return rk_mpp_rkvdec2_irq(hw, lease);
 
-	/*
-	 * The IOMMU callback races completion and timeout power-off.  Reading a
-	 * gated RK3588 register file can stall the interconnect, so hold the same
-	 * live-MMIO gate as the normal hard-IRQ dispatcher.
-	 */
-	raw_spin_lock_irqsave(&hw->io.lock, flags);
-	if (hw->io.count) {
-		*descriptor_iova = readl_relaxed(
-			hw->regs[RK_MPP_RKVDEC_LINK_REGION] +
-			RK_MPP_RKVDEC_LINK_CFG_ADDR_BASE);
-		valid = true;
-	}
-	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
+	atomic_inc(&hw->srv->counters.irq_count);
+	writel(rk_mpp_rkvdec2_link_irq_ack(irq_val), link + link_info->irq_base);
+	rk_mpp_hw_record_irq_status(hw, lease, status);
 
-	return valid;
+	return IRQ_WAKE_THREAD;
 }
 
-irqreturn_t rk_mpp_rkvdec2_hard_ccu_thread(struct rk_mpp_hw *hw)
+static irqreturn_t rk_mpp_rkvdec2_hard_ccu_thread(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_hw *ccu;
 	u32 completed = 0;
@@ -2299,26 +2323,46 @@ irqreturn_t rk_mpp_rkvdec2_hard_ccu_thread(struct rk_mpp_hw *hw)
 	return IRQ_HANDLED;
 }
 
-int rk_mpp_hw_alloc_rkvdec_link(struct rk_mpp_hw *hw)
+VISIBLE_IF_KUNIT const struct rk_mpp_backend_ops rk_mpp_rkvdec2_hard_ccu_ops = {
+	.prepare = rk_mpp_rkvdec2_prepare,
+	.validate = rk_mpp_rkvdec2_validate,
+	.submit = rk_mpp_rkvdec2_submit,
+	.release = rk_mpp_rkvdec2_hard_ccu_release,
+	.irq = rk_mpp_rkvdec2_hard_ccu_irq,
+	.thread = rk_mpp_rkvdec2_hard_ccu_thread,
+};
+
+VISIBLE_IF_KUNIT const struct rk_mpp_group_ops
+rk_mpp_rkvdec2_hard_ccu_group_ops = {
+	.can_serve = rk_mpp_rkvdec2_hard_ccu_can_serve,
+	.fault_owner = rk_mpp_rkvdec2_hard_ccu_fault_owner,
+};
+
+/**
+ * rk_mpp_rkvdec2_hard_ccu_init() - let the coordinator schedule this core
+ * @hw: a decoder core that is being probed
+ *
+ * Allocates the descriptors and replaces the core's hooks.
+ *
+ * Return: 0, -EOPNOTSUPP without a link register block, or another error that
+ * fails the probe
+ */
+int rk_mpp_rkvdec2_hard_ccu_init(struct rk_mpp_hw *hw)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct device *dev = hw->dev;
-	u32 capacity;
+	u32 capacity = 0;
 	size_t node_size;
 	size_t size;
 	int ret;
-
-	if (hw->match->type != RK_MPP_DEVICE_RKVDEC ||
-	    !rk_mpp_rkvdec2_hard_ccu_enabled(hw))
-		return 0;
 
 	if (!rk_mpp_rkvdec2_link_regs_ready(hw, info)) {
 		dev_err(dev, "rkvdec link MMIO unavailable in hard-CCU mode\n");
 		return -EOPNOTSUPP;
 	}
 
-	capacity = hw->task_capacity;
+	of_property_read_u32(dev->of_node, "rockchip,task-capacity", &capacity);
 	if (capacity < 2)
 		return dev_err_probe(dev, -EINVAL,
 				     "hard-CCU link pool needs at least two nodes\n");
@@ -2347,6 +2391,9 @@ int rk_mpp_hw_alloc_rkvdec_link(struct rk_mpp_hw *hw)
 	dev_info(dev, "rkvdec link table dma %pad nodes %u node_size %zu\n",
 		 &hw->rkvdec_link_iova, hw->rkvdec_link_capacity,
 		 node_size);
+	hw->ops = &rk_mpp_rkvdec2_hard_ccu_ops;
+	hw->group_ops = &rk_mpp_rkvdec2_hard_ccu_group_ops;
+	hw->ccu_mode = "hard";
 
 	return 0;
 }
@@ -2389,7 +2436,7 @@ int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw)
 	if (rk_mpp_hw_is_coordinator(hw)) {
 		ccu = hw;
 		rk_mpp_hw_get(ccu);
-	} else if (rk_mpp_rkvdec2_hard_ccu_enabled(hw)) {
+	} else if (hw->group_ops) {
 		/* An active job pins its exact coordinator even once offline. */
 		ccu = rk_mpp_hw_get_active_ccu_if(hw, NULL, 0);
 		if (!ccu)

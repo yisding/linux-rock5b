@@ -9,7 +9,6 @@
 #include "mpp.h"
 #include "mpp_debug.h"
 #include "mpp_debugfs.h"
-#include "mpp_rkvdec2.h"
 #include "mpp_run.h"
 #include "mpp_topology.h"
 
@@ -190,7 +189,6 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 		u32 irq_status;
 		u64 active_start_ns = 0;
 		u64 active_ms;
-		const char *ccu_mode = "none";
 
 		spin_lock_irqsave(&hw->lock, flags);
 		job = rk_mpp_hw_active_job_locked(hw);
@@ -205,11 +203,6 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 		active_ms = active_start_ns && snapshot_ns >= active_start_ns ?
 			(snapshot_ns - active_start_ns) / NSEC_PER_MSEC : 0;
 
-		if (rk_mpp_rkvdec2_soft_ccu_enabled(hw))
-			ccu_mode = "soft";
-		else if (rk_mpp_rkvdec2_hard_ccu_enabled(hw))
-			ccu_mode = "hard";
-
 		seq_printf(s, "%s %s %d %u %u %u %d %d %#x %u %u %u %llu %s\n",
 			   dev_name(hw->dev), hw->match->name, hw->core_id,
 			   READ_ONCE(hw->admit.online),
@@ -218,7 +211,7 @@ static int rk_mpp_debug_state_show(struct seq_file *s, void *unused)
 			   refcount_read(&hw->admit.refs),
 			   atomic_read(&hw->admit.queued), irq_status,
 			   active_session, active_job, active_client, active_ms,
-			   ccu_mode);
+			   hw->ccu_mode ?: "none");
 	}
 
 	seq_puts(s, "\n# clusters: node coordinator members cores core_type reset_domain dma_groups\n");

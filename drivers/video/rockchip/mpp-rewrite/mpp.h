@@ -358,11 +358,64 @@ struct rk_mpp_activation {
 };
 
 /**
+ * struct rk_mpp_backend_ops - what one kind of core does its own way
+ * @init: finish probing the core.  It may replace the core's @ops and set its
+ *	  @group_ops.  May be NULL.
+ * @prepare: complete a job's register image, before it is checked and queued.
+ *	     May be NULL.
+ * @validate: refuse a register image that must not reach the hardware
+ * @submit: start a job
+ * @stop: stop the core under a running job and make it usable again; run_lock
+ *	  held.  NULL: rk_mpp_hw_stop_and_recover() is enough.
+ * @release: give back what the job holds besides its core.  Also runs for a job
+ *	     that never started, and may run twice.  May be NULL.
+ * @irq: hard interrupt; io.lock held
+ * @thread: threaded half of @irq
+ * @quiesce_aux_irqs: silence the auxiliary lines at their source.  May be NULL.
+ */
+struct rk_mpp_backend_ops {
+	int (*init)(struct rk_mpp_hw *hw);
+	void (*prepare)(struct rk_mpp_job *job);
+	int (*validate)(struct rk_mpp_job *job);
+	int (*submit)(struct rk_mpp_job *job);
+	int (*stop)(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+		    struct rk_mpp_cluster_recovery_result *result);
+	void (*release)(struct rk_mpp_job *job);
+	irqreturn_t (*irq)(struct rk_mpp_hw *hw,
+			   const struct rk_mpp_irq_register_lease *lease);
+	irqreturn_t (*thread)(struct rk_mpp_hw *hw);
+	void (*quiesce_aux_irqs)(struct rk_mpp_hw *hw);
+};
+
+/**
+ * struct rk_mpp_group_ops - one engine that is spread over several cores
+ * @can_serve: may @hw take jobs beside the cores that are online now?
+ *	       hw_lock held.
+ * @fault_owner: the core whose job caused the IOMMU fault that @source
+ *		 reported.  @fault_hws lists all cores and is locked;
+ *		 @descriptor gets the descriptor the hardware was working on, or
+ *		 stays 0.  Runs in hard interrupt context.
+ *
+ * Only a decoder whose coordinator schedules the frames by itself (hard CCU)
+ * has these; rk_mpp_hw.group_ops is NULL for every other core.
+ */
+struct rk_mpp_group_ops {
+	bool (*can_serve)(struct rk_mpp_hw *hw);
+	struct rk_mpp_hw *(*fault_owner)(struct rk_mpp_hw *source,
+					 struct list_head *fault_hws,
+					 u32 *descriptor);
+};
+
+/**
  * struct rk_mpp_hw - one core, or the coordinator (CCU) of several
  * @dev: the device; constant like everything down to @hw_id
  * @srv: the service
  * @match: what the driver knows about this kind of device
+ * @ops: what this kind of core does its own way; never NULL
+ * @group_ops: set if the core is one part of a larger engine, else NULL
  * @ccu_node: the coordinator's device tree node, if the core has one
+ * @ccu_mode: "soft" or "hard" for a decoder with a coordinator, else NULL.
+ *	      Only for people to read; the code goes by @ops and @group_ops.
  * @regs: the register blocks
  * @reg_size: their sizes
  * @num_regs: how many there are
@@ -382,7 +435,10 @@ struct rk_mpp_hw {
 	struct device *dev;
 	struct rk_mpp_service *srv;
 	const struct rk_mpp_hw_match *match;
+	const struct rk_mpp_backend_ops *ops;
+	const struct rk_mpp_group_ops *group_ops;
 	struct device_node *ccu_node;
+	const char *ccu_mode;
 	void __iomem *regs[RK_MPP_MAX_HW_REGS];
 	resource_size_t reg_size[RK_MPP_MAX_HW_REGS];
 	int num_regs;
@@ -418,8 +474,6 @@ struct rk_mpp_hw {
 
 	/* The decoder's coordinator. */
 	struct mutex ccu_recovery_lock; /* serializes shared-CCU recovery/admission */
-	u32 rkvdec_ccu_mode;
-	u32 task_capacity;
 	struct list_head rkvdec_ccu_jobs;
 	void *rkvdec_link_vaddr;
 	dma_addr_t rkvdec_link_iova;
@@ -584,16 +638,6 @@ struct rk_mpp_reg_result {
 	u32 rkvdec_perf_sel[RK_MPP_RKVDEC_PERF_SEL_NUM];
 };
 
-struct rk_mpp_backend_ops {
-	int (*validate)(struct rk_mpp_job *job,
-			const struct rk_mpp_reg_image *image);
-	int (*submit)(struct rk_mpp_job *job,
-		      const struct rk_mpp_reg_image *image);
-	irqreturn_t (*irq)(struct rk_mpp_hw *hw,
-			   const struct rk_mpp_irq_register_lease *lease);
-	irqreturn_t (*thread)(struct rk_mpp_hw *hw);
-	void (*quiesce_aux_irqs)(struct rk_mpp_hw *hw);
-};
 
 struct rk_mpp_job {
 	struct list_head link;

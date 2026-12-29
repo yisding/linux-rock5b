@@ -13,9 +13,6 @@
 #include "mpp_import.h"
 #include "mpp_job.h"
 #include "mpp_poll.h"
-#include "mpp_rkvdec2.h"
-#include "mpp_rkvdec2_hard_ccu.h"
-#include "mpp_rkvenc2_dchs.h"
 #include "mpp_run.h"
 #include "mpp_session.h"
 
@@ -176,8 +173,6 @@ static void rk_mpp_job_release(struct rk_mpp_job *job)
 		kfree(job->reqs[i].payload);
 	for (i = 0; i < job->reg_image.binding_count; i++)
 		rk_mpp_import_put(job->reg_image.bindings[i].import);
-	WARN_ON_ONCE(rk_mpp_rkvdec2_job_has_live_leases(job));
-	rk_mpp_rkvdec2_release_link_table(job);
 	rk_mpp_job_release_activation_storage(job);
 	for (i = 0; i < RK_MPP_MAX_REGIONS; i++)
 		kfree(job->reg_image.regions[i].regs);
@@ -292,6 +287,7 @@ static bool
 rk_mpp_activation_drain_resources(struct rk_mpp_activation *activation)
 {
 	struct rk_mpp_job *job = activation ? activation->job : NULL;
+	struct rk_mpp_hw *hw;
 
 	if (!job || activation != READ_ONCE(job->current_activation))
 		return false;
@@ -300,11 +296,9 @@ rk_mpp_activation_drain_resources(struct rk_mpp_activation *activation)
 	    activation->resource_state != RK_MPP_ACTIVATION_RESOURCES_OWNED)
 		return false;
 
-	rk_mpp_rkvenc2_dchs_release(job);
-	rk_mpp_rkvdec2_release_link_table(job);
-	if (WARN_ON_ONCE(rk_mpp_rkvdec2_job_has_live_leases(job)) ||
-	    WARN_ON_ONCE(rk_mpp_job_resources(job)->rkvenc_dchs_active))
-		return false;
+	hw = activation->selected_hw;
+	if (hw && hw->ops->release)
+		hw->ops->release(job);
 	memset(&activation->resources, 0, sizeof(activation->resources));
 	activation->resource_state = RK_MPP_ACTIVATION_RESOURCES_DRAINED;
 

@@ -30,7 +30,7 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	domain->backend_ops = &rk_mpp_kunit_reset_ops;
 	domain->backend_data = trace;
 	hw->srv = srv;
-	hw->match = &rk_mpp_rkvdec2_core;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
 	hw->power.resets = (struct reset_control *)&hw->power.reset_pulse_active;
 	hw->admit.online = true;
 	/* The recovery pulse revokes the register lease under io.lock. */
@@ -70,7 +70,7 @@ static void rk_mpp_cluster_recovery_result_kunit(struct kunit *test)
 	hw->core_mask = 0x00030000;
 	hw->admit.online = false;
 	mutex_lock(&hw->run_lock);
-	ret = rk_mpp_rkvdec2_reset_soft_ccu_job(job, &result);
+	ret = rk_mpp_rkvdec2_stop(hw, job, &result);
 	mutex_unlock(&hw->run_lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_FALSE(test, result.reusable);

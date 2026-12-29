@@ -44,32 +44,6 @@ const struct rk_mpp_hw_match rk_mpp_rkvdec2_ccu = {
 	.min_reg_size = RK_MPP_RKVDEC2_CCU_MIN_REG_SIZE,
 };
 
-static bool rk_mpp_rkvdec2_ccu_mode_valid(u32 mode)
-{
-	return mode == RK_MPP_RKVDEC_CCU_MODE_SOFT ||
-	       mode == RK_MPP_RKVDEC_CCU_MODE_HARD;
-}
-
-VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_normalize_ccu_mode(u32 mode)
-{
-	if (rk_mpp_rkvdec2_ccu_mode_valid(mode))
-		return mode;
-
-	return RK_MPP_RKVDEC_CCU_MODE_SOFT;
-}
-
-bool rk_mpp_rkvdec2_soft_ccu_enabled(const struct rk_mpp_hw *hw)
-{
-	return hw && hw->ccu_node &&
-	       hw->rkvdec_ccu_mode == RK_MPP_RKVDEC_CCU_MODE_SOFT;
-}
-
-bool rk_mpp_rkvdec2_hard_ccu_enabled(const struct rk_mpp_hw *hw)
-{
-	return hw && hw->ccu_node &&
-	       hw->rkvdec_ccu_mode == RK_MPP_RKVDEC_CCU_MODE_HARD;
-}
-
 VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_ccu_timeout_threshold(u32 width, u32 height,
 							  u32 bitdepth)
 {
@@ -96,15 +70,6 @@ u32 rk_mpp_cluster_power_lease_core_count(const struct rk_mpp_job *job)
 		READ_ONCE(rk_mpp_job_resources(job)->rkvdec_ccu_power_lease);
 
 	return lease ? lease->power_lease_core_count : 0;
-}
-
-bool
-rk_mpp_rkvdec2_job_has_live_leases(const struct rk_mpp_job *job)
-{
-	return rk_mpp_job_resources(job)->rkvdec_ccu_started ||
-	       rk_mpp_job_resources(job)->rkvdec_ccu_listed ||
-	       rk_mpp_job_resources(job)->rkvdec_ccu_powered ||
-	       READ_ONCE(rk_mpp_job_resources(job)->rkvdec_ccu_power_lease);
 }
 
 struct rk_mpp_hw *
@@ -420,7 +385,7 @@ static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_job *job)
 	struct rk_mpp_hw *ccu;
 	int ret;
 
-	if (!rk_mpp_rkvdec2_soft_ccu_enabled(hw))
+	if (!hw->ccu_node)
 		return 0;
 
 	if (!rk_mpp_job_resources(job)->rkvdec_ccu) {
@@ -478,7 +443,7 @@ int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_service *srv,
 		return -EINVAL;
 
 	mutex_lock(&srv->hw_lock);
-	if (!rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, core)) {
+	if (!rk_mpp_hw_group_ready_locked(core)) {
 		ret = -EXDEV;
 		goto unlock;
 	}
@@ -497,17 +462,26 @@ unlock:
 	return 0;
 }
 
-int
-rk_mpp_rkvdec2_reset_soft_ccu_job(struct rk_mpp_job *job,
-				  struct rk_mpp_cluster_recovery_result *result)
+/*
+ * Stop a core that its coordinator knows about.
+ *
+ * Resetting a soft-CCU core behind its coordinator's back leaves the
+ * coordinator holding the core registered as work-pending, with whatever
+ * CORE_ERR the reset latched.  Releasing the job does no coordinator MMIO, so
+ * if a sibling job keeps the coordinator powered that state outlives the job,
+ * and the next one on this core stalls until its watchdog.  Such a core
+ * therefore gets the disconnect / reset / clear-error / reconnect bracket the
+ * vendor applies to every soft-CCU core reset.  The job must still own its
+ * coordinator power reference.
+ */
+VISIBLE_IF_KUNIT int
+rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+		    struct rk_mpp_cluster_recovery_result *result)
 {
-	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
 	u32 core_mask;
 	int ret;
 
-	if (!hw)
-		return -EINVAL;
 	if (!ccu)
 		return rk_mpp_hw_stop_and_recover(hw, job, result);
 
@@ -600,7 +574,11 @@ void rk_mpp_rkvdec2_read_perf_sel(struct rk_mpp_job *job,
 	}
 }
 
-void rk_mpp_rkvdec2_prepare_ccu_regs(struct rk_mpp_job *job)
+/*
+ * What the coordinator needs in every register image: which session the frame
+ * belongs to, and a timeout of its own instead of the core's.
+ */
+void rk_mpp_rkvdec2_prepare(struct rk_mpp_job *job)
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_session *session = job->session;
@@ -610,8 +588,7 @@ void rk_mpp_rkvdec2_prepare_ccu_regs(struct rk_mpp_job *job)
 	u32 timeout;
 	u32 session_id;
 
-	if (job->client_type != RK_MPP_DEVICE_RKVDEC || !job->current_activation->selected_hw ||
-	    !job->current_activation->selected_hw->ccu_node)
+	if (!job->current_activation->selected_hw->ccu_node)
 		return;
 
 	session_id = session->id & (RK_MPP_RKVDEC_FILM_IDX_MASK >>
@@ -645,9 +622,23 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_decoded_length(u32 dec_get, u32 stream_addr)
 	return (dec_get - stream_addr) << 10;
 }
 
-static int rk_mpp_rkvdec2_submit(
-	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image)
+/*
+ * Give back what a job borrowed from its coordinator: the coordinator's power,
+ * the power of the sibling cores and the reference.
+ */
+void rk_mpp_rkvdec2_release(struct rk_mpp_job *job)
 {
+	struct rk_mpp_hw *ccu = rk_mpp_job_resources(job)->rkvdec_ccu;
+
+	rk_mpp_job_resources(job)->rkvdec_ccu = NULL;
+	rk_mpp_rkvdec2_release_ccu_power(job, ccu);
+	rk_mpp_cluster_power_lease_release(job);
+	rk_mpp_hw_put(ccu);
+}
+
+int rk_mpp_rkvdec2_submit(struct rk_mpp_job *job)
+{
+	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_activation_claim_token claim = {};
 	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
 	struct rk_mpp_hw *ccu = NULL;
@@ -665,7 +656,7 @@ static int rk_mpp_rkvdec2_submit(
 	if (!hw)
 		return READ_ONCE(job->canceled) ? -ECANCELED : -ENODEV;
 
-	hard_ccu = rk_mpp_rkvdec2_hard_ccu_enabled(hw);
+	hard_ccu = !!hw->group_ops;
 
 	if (image->reg_words > RK_MPP_RKVDEC_RLC_WORD)
 		rk_mpp_job_resources(job)->rkvdec_stream_addr =
@@ -829,7 +820,7 @@ err_clear_active:
 		ret = 0;
 		goto err_retain_active;
 	}
-	rk_mpp_rkvdec2_release_link_table(job);
+	hw->ops->release(job);
 	WARN_ON_ONCE(!rk_mpp_activation_claim_put(&claim));
 	goto err_retain_active;
 err_unlock:
@@ -839,7 +830,7 @@ err_unlock:
 	 * the job's only completer, and its completion drain then finds
 	 * nothing left to tear down.
 	 */
-	rk_mpp_rkvdec2_release_link_table(job);
+	hw->ops->release(job);
 err_retain_active:
 	mutex_unlock(&hw->run_lock);
 	if (ccu)
@@ -852,9 +843,9 @@ out_put_hw:
 	return ret;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_validate(
-	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image)
+int rk_mpp_rkvdec2_validate(struct rk_mpp_job *job)
 {
+	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	int ret;
 
@@ -866,31 +857,11 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_validate(
 					      RK_MPP_RKVDEC_START_BASE);
 }
 
-static irqreturn_t
+irqreturn_t
 rk_mpp_rkvdec2_irq(struct rk_mpp_hw *hw,
 		   const struct rk_mpp_irq_register_lease *lease)
 {
-	const struct rk_mpp_rkvdec2_link_info *link_info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	u32 status;
-
-	if (rk_mpp_rkvdec2_hard_ccu_enabled(hw) &&
-	    rk_mpp_rkvdec2_link_regs_ready(hw, link_info)) {
-		void __iomem *link = hw->regs[RK_MPP_RKVDEC_LINK_REGION];
-		u32 irq_val = readl_relaxed(link + link_info->irq_base);
-		u32 core_status = readl_relaxed(hw->regs[0] +
-						RK_MPP_RKVDEC_INT_STA_BASE);
-
-		if (rk_mpp_rkvdec2_link_irq_decode(irq_val, core_status,
-						   &status)) {
-			atomic_inc(&hw->srv->counters.irq_count);
-			writel(rk_mpp_rkvdec2_link_irq_ack(irq_val),
-			       link + link_info->irq_base);
-			rk_mpp_hw_record_irq_status(hw, lease, status);
-
-			return IRQ_WAKE_THREAD;
-		}
-	}
 
 	status = readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_INT_STA_BASE);
 	if (!(status & RK_MPP_RKVDEC_IRQ_RAW))
@@ -920,9 +891,6 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 	int bus_idle_status;
 	int reset_ret;
 	int ret;
-
-	if (rk_mpp_rkvdec2_hard_ccu_enabled(hw))
-		return rk_mpp_rkvdec2_hard_ccu_thread(hw);
 
 	mutex_lock(&hw->run_lock);
 	job = rk_mpp_hw_take_irq_job(hw, &irq_status, &fault_pending, &claim);
@@ -957,7 +925,7 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 	}
 
 	if (irq_status & link_info->err_mask) {
-		reset_ret = rk_mpp_rkvdec2_reset_soft_ccu_job(job, &recovery);
+		reset_ret = rk_mpp_rkvdec2_stop(hw, job, &recovery);
 		if (reset_ret) {
 			rk_mpp_hw_restore_or_quarantine(hw, NULL, &claim, false,
 							reset_ret, reset_ret,
@@ -1003,29 +971,42 @@ static irqreturn_t rk_mpp_rkvdec2_thread(struct rk_mpp_hw *hw)
 	return IRQ_HANDLED;
 }
 
+/* How the device tree wants the cores of this coordinator to be scheduled. */
+VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_read_ccu_mode(struct rk_mpp_hw *hw)
+{
+	u32 mode;
+
+	if (of_property_read_u32(hw->ccu_node, "rockchip,ccu-mode", &mode))
+		return RK_MPP_RKVDEC_CCU_MODE_DEFAULT;
+	if (mode != RK_MPP_RKVDEC_CCU_MODE_SOFT &&
+	    mode != RK_MPP_RKVDEC_CCU_MODE_HARD) {
+		dev_warn(hw->dev, "invalid rkvdec ccu-mode %u; using soft mode\n",
+			 mode);
+		return RK_MPP_RKVDEC_CCU_MODE_DEFAULT;
+	}
+
+	return mode;
+}
+
+VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_init(struct rk_mpp_hw *hw)
+{
+	if (!hw->ccu_node)
+		return 0;
+	if (rk_mpp_rkvdec2_read_ccu_mode(hw) == RK_MPP_RKVDEC_CCU_MODE_HARD)
+		return rk_mpp_rkvdec2_hard_ccu_init(hw);
+
+	hw->ccu_mode = "soft";
+
+	return 0;
+}
+
 static const struct rk_mpp_backend_ops rk_mpp_rkvdec2_backend_ops = {
+	.init = rk_mpp_rkvdec2_init,
+	.prepare = rk_mpp_rkvdec2_prepare,
 	.validate = rk_mpp_rkvdec2_validate,
 	.submit = rk_mpp_rkvdec2_submit,
+	.stop = rk_mpp_rkvdec2_stop,
+	.release = rk_mpp_rkvdec2_release,
 	.irq = rk_mpp_rkvdec2_irq,
 	.thread = rk_mpp_rkvdec2_thread,
 };
-
-void rk_mpp_hw_read_rkvdec_ccu_mode(struct rk_mpp_hw *hw)
-{
-	struct device *dev = hw->dev;
-	u32 mode = RK_MPP_RKVDEC_CCU_MODE_SOFT;
-	u32 requested;
-
-	if (hw->match->type != RK_MPP_DEVICE_RKVDEC || !hw->ccu_node)
-		return;
-
-	requested = mode;
-	if (of_property_read_u32(hw->ccu_node, "rockchip,ccu-mode", &requested))
-		requested = mode;
-
-	mode = rk_mpp_rkvdec2_normalize_ccu_mode(requested);
-	if (mode != requested)
-		dev_warn(dev, "invalid rkvdec ccu-mode %u; using soft mode\n",
-			 requested);
-	hw->rkvdec_ccu_mode = mode;
-}

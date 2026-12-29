@@ -83,7 +83,7 @@ rk_mpp_rkvenc2_watchdog_threshold(u32 watchdog, u32 resolution, u64 core_rate)
 	       (u32)threshold;
 }
 
-bool rk_mpp_job_rkvenc_slice_mode(struct rk_mpp_job *job)
+VISIBLE_IF_KUNIT bool rk_mpp_job_rkvenc_slice_mode(struct rk_mpp_job *job)
 {
 	const struct rk_mpp_reg_image *image = &job->reg_image;
 	u32 enc_pic;
@@ -109,7 +109,8 @@ bool rk_mpp_job_rkvenc_slice_mode(struct rk_mpp_job *job)
  * job-private register image after fd-to-IOVA translation (so word 22 holds a
  * real address rather than a packed fd) and before any MMIO write.
  */
-void rk_mpp_job_rkvenc_fixup_slice_flush(struct rk_mpp_job *job)
+VISIBLE_IF_KUNIT void
+rk_mpp_job_rkvenc_fixup_slice_flush(struct rk_mpp_job *job)
 {
 	struct rk_mpp_reg_image *image = &job->reg_image;
 
@@ -124,6 +125,13 @@ void rk_mpp_job_rkvenc_fixup_slice_flush(struct rk_mpp_job *job)
 
 	image->regs[RK_MPP_RKVENC_SLI_SPLIT_WORD] &=
 		~RK_MPP_RKVENC_SLI_SPLIT_FLUSH;
+}
+
+static void rk_mpp_rkvenc2_prepare(struct rk_mpp_job *job)
+{
+	job->rkvenc_slice_mode = rk_mpp_job_rkvenc_slice_mode(job);
+	if (job->rkvenc_slice_mode)
+		rk_mpp_job_rkvenc_fixup_slice_flush(job);
 }
 
 static int rk_mpp_rkvenc2_program_watchdog(struct rk_mpp_hw *hw)
@@ -148,9 +156,9 @@ static int rk_mpp_rkvenc2_program_watchdog(struct rk_mpp_hw *hw)
 	return 0;
 }
 
-static int rk_mpp_rkvenc2_validate(
-	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image)
+static int rk_mpp_rkvenc2_validate(struct rk_mpp_job *job)
 {
+	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	int ret;
 
@@ -191,9 +199,9 @@ static void rk_mpp_rkvenc2_drain_int_status(struct rk_mpp_hw *hw)
 		writel(status, hw->regs[0] + RK_MPP_RKVENC_INT_CLR_BASE);
 }
 
-static int rk_mpp_rkvenc2_submit(
-	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image)
+static int rk_mpp_rkvenc2_submit(struct rk_mpp_job *job)
 {
+	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_activation_claim_token claim = {};
 	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
 	u32 start_value = 0;
@@ -617,8 +625,10 @@ static irqreturn_t rk_mpp_rkvenc2_thread(struct rk_mpp_hw *hw)
 }
 
 static const struct rk_mpp_backend_ops rk_mpp_rkvenc2_backend_ops = {
+	.prepare = rk_mpp_rkvenc2_prepare,
 	.validate = rk_mpp_rkvenc2_validate,
 	.submit = rk_mpp_rkvenc2_submit,
+	.release = rk_mpp_rkvenc2_dchs_release,
 	.irq = rk_mpp_rkvenc2_irq,
 	.thread = rk_mpp_rkvenc2_thread,
 };

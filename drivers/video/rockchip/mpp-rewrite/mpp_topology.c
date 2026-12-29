@@ -11,7 +11,6 @@
 
 #include "mpp.h"
 #include "mpp_irq.h"
-#include "mpp_rkvdec2_hard_ccu.h"
 #include "mpp_run.h"
 #include "mpp_sched.h"
 #include "mpp_topology.h"
@@ -303,13 +302,19 @@ static bool rk_mpp_hw_ccu_online_locked(struct rk_mpp_service *srv,
 	return false;
 }
 
+/* Can the engine that @hw is a part of work with the cores online now? */
+bool rk_mpp_hw_group_ready_locked(struct rk_mpp_hw *hw)
+{
+	return !hw->group_ops || hw->group_ops->can_serve(hw);
+}
+
 /* @hw takes jobs now: usable itself, and so is the coordinator it needs. */
 bool rk_mpp_hw_serving_locked(struct rk_mpp_service *srv,
 			      struct rk_mpp_hw *hw)
 {
 	return rk_mpp_hw_usable(hw) && !rk_mpp_hw_is_coordinator(hw) &&
 	       rk_mpp_hw_ccu_online_locked(srv, hw) &&
-	       rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, hw);
+	       rk_mpp_hw_group_ready_locked(hw);
 }
 
 bool

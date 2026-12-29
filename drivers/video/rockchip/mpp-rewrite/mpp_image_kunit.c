@@ -586,10 +586,7 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, job->reg_image.bindings[0].import, import);
 	KUNIT_EXPECT_PTR_EQ(test, job->reg_image.bindings[1].import, import);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 3);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_rkvdec2_validate(job,
-						 &job->reg_image),
-			0);
+	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_validate(job), 0);
 
 	job->reg_image.translated = false;
 	job->reg_image.regs[RK_MPP_RKVDEC_REG_FMT] =

@@ -12,8 +12,6 @@
 #include "mpp_debug.h"
 #include "mpp_import.h"
 #include "mpp_job.h"
-#include "mpp_rkvdec2.h"
-#include "mpp_rkvenc2.h"
 #include "mpp_run.h"
 #include "mpp_sched.h"
 #include "mpp_topology.h"
@@ -129,25 +127,21 @@ int rk_mpp_job_submit(struct rk_mpp_job *job)
 {
 	struct rk_mpp_service *srv = job->session->srv;
 	const struct rk_mpp_backend_ops *ops;
-	const struct rk_mpp_reg_image *image = &job->reg_image;
 	int ret = 0;
 
 	if (!job->current_activation->selected_hw)
 		return -ENODEV;
 
-	ops = job->current_activation->selected_hw->match->ops;
-	if (!ops || !ops->submit)
+	ops = job->current_activation->selected_hw->ops;
+	if (!ops->submit)
 		return -EOPNOTSUPP;
-	job->rkvenc_slice_mode = rk_mpp_job_rkvenc_slice_mode(job);
-	if (job->rkvenc_slice_mode)
-		rk_mpp_job_rkvenc_fixup_slice_flush(job);
-	rk_mpp_rkvdec2_prepare_ccu_regs(job);
+	if (ops->prepare)
+		ops->prepare(job);
 	ret = rk_mpp_job_alloc_result(job);
 	if (ret)
 		return ret;
 	if (ops->validate) {
-		ret = ops->validate(job, image);
-
+		ret = ops->validate(job);
 		if (ret)
 			return ret;
 	}
@@ -298,8 +292,6 @@ void rk_mpp_scheduler_work(struct work_struct *work)
 
 	while ((job = rk_mpp_scheduler_take_job(srv))) {
 		struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
-		const struct rk_mpp_backend_ops *ops = hw ? hw->match->ops : NULL;
-		const struct rk_mpp_reg_image *image = &job->reg_image;
 		int ret;
 
 		rk_mpp_count_dispatched_core(job);
@@ -308,7 +300,7 @@ void rk_mpp_scheduler_work(struct work_struct *work)
 			ret = -ECANCELED;
 		else if (!hw)
 			ret = -ENODEV;
-		else if (!ops || !ops->submit)
+		else if (!hw->ops->submit)
 			ret = -EOPNOTSUPP;
 		else {
 			/*
@@ -316,7 +308,7 @@ void rk_mpp_scheduler_work(struct work_struct *work)
 			 * would refuse this one.  Let the worker clear it first.
 			 */
 			flush_work(&hw->iommu_fault_work);
-			ret = ops->submit(job, image);
+			ret = hw->ops->submit(job);
 		}
 
 		/*

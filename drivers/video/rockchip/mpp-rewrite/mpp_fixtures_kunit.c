@@ -72,6 +72,14 @@ int rk_mpp_kunit_hw_init(struct kunit *test, struct rk_mpp_hw *hw,
 					 hw);
 }
 
+void rk_mpp_kunit_set_match(struct rk_mpp_hw *hw,
+			    const struct rk_mpp_hw_match *match)
+{
+	hw->match = match;
+	if (match->ops)
+		hw->ops = match->ops;
+}
+
 struct rk_mpp_hw *
 rk_mpp_kunit_alloc_hw(struct kunit *test, bool coordinator)
 {
@@ -339,11 +347,11 @@ rk_mpp_activation_retry_quarantine_subtest(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, successor);
 
 	hw->srv = srv;
-	hw->match = &rk_mpp_rkvdec2_core;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
 	hw->dev = hw_dev;
 	hw->admit.online = true;
 	ccu->srv = srv;
-	ccu->match = &rk_mpp_rkvdec2_ccu;
+	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvdec2_ccu);
 	ccu->dev = ccu_dev;
 	ccu->admit.online = true;
 

@@ -277,11 +277,11 @@ static void rk_mpp_activation_recovered_terminal_kunit(struct kunit *test)
 	occupant = rk_mpp_kunit_alloc_job(test, session, hw);
 
 	hw->srv = srv;
-	hw->match = &rk_mpp_rkvdec2_core;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
 	hw->dev = hw_dev;
 	hw->admit.online = true;
 	ccu->srv = srv;
-	ccu->match = &rk_mpp_rkvdec2_ccu;
+	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvdec2_ccu);
 	ccu->dev = ccu_dev;
 	ccu->admit.online = true;
 	cluster->coordinator = ccu;
@@ -919,14 +919,14 @@ static void rk_mpp_hw_abort_defers_to_frame_kunit(struct kunit *test)
 							  RK_MPP_END_SESSION_CLOSE));
 
 	/* No core has an engine stop, so a reusable reset defers as well. */
-	hw->match = &rk_mpp_rkvdec2_core;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_hw_abort_defers_to_frame(hw,
 							  RK_MPP_END_SESSION_CLOSE));
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_hw_abort_defers_to_frame(hw,
 							  RK_MPP_END_SESSION_RESET));
-	hw->match = &rk_mpp_rkvenc2_core;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvenc2_core);
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_hw_abort_defers_to_frame(hw,
 							  RK_MPP_END_SESSION_CLOSE));
@@ -935,14 +935,14 @@ static void rk_mpp_hw_abort_defers_to_frame_kunit(struct kunit *test)
 							  RK_MPP_END_SESSION_RESET));
 
 	/* Only administrative cancels spare the frame. */
-	hw->match = &rk_mpp_av1_core;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_av1_core);
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_hw_abort_defers_to_frame(hw,
 							  RK_MPP_END_SESSION_CLOSE));
 	KUNIT_EXPECT_TRUE(test,
 			  rk_mpp_hw_abort_defers_to_frame(hw,
 							  RK_MPP_END_SESSION_RESET));
-	hw->match = &rk_mpp_rkvdec2_core;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
 	KUNIT_EXPECT_FALSE(test,
 			   rk_mpp_hw_abort_defers_to_frame(hw,
 							   RK_MPP_END_TIMEOUT));

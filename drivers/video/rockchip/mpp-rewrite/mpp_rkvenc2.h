@@ -6,10 +6,10 @@
 
 extern const struct rk_mpp_hw_match rk_mpp_rkvenc2_core;
 extern const struct rk_mpp_hw_match rk_mpp_rkvenc2_ccu;
-bool rk_mpp_job_rkvenc_slice_mode(struct rk_mpp_job *job);
-void rk_mpp_job_rkvenc_fixup_slice_flush(struct rk_mpp_job *job);
 
 #if IS_ENABLED(CONFIG_KUNIT)
+bool rk_mpp_job_rkvenc_slice_mode(struct rk_mpp_job *job);
+void rk_mpp_job_rkvenc_fixup_slice_flush(struct rk_mpp_job *job);
 u32
 rk_mpp_rkvenc2_watchdog_threshold(u32 watchdog, u32 resolution, u64 core_rate);
 void rk_mpp_job_push_rkvenc_slice(struct rk_mpp_job *job, u32 value);

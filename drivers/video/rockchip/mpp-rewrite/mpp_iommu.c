@@ -14,7 +14,6 @@
 #include "mpp_hw.h"
 #include "mpp_iommu.h"
 #include "mpp_power.h"
-#include "mpp_rkvdec2_hard_ccu.h"
 #include "mpp_run.h"
 #include "mpp_topology.h"
 
@@ -403,8 +402,7 @@ static int rk_mpp_iommu_fault_handler(struct iommu_domain *domain,
 	struct rk_mpp_hw *source = NULL;
 	struct rk_mpp_hw *target = NULL;
 	unsigned long flags;
-	u32 descriptor_iova = 0;
-	bool descriptor_valid = false;
+	u32 descriptor = 0;
 
 	atomic_inc(&srv->counters.iommu_fault_count);
 
@@ -413,17 +411,17 @@ static int rk_mpp_iommu_fault_handler(struct iommu_domain *domain,
 					    iommu_dev);
 	if (source) {
 		target = source;
-		descriptor_valid = rk_mpp_hard_fault_descriptor_iova(
-			source, &descriptor_iova);
-		target = rk_mpp_hard_fault_owner(&srv->fault_hws, source,
-						 descriptor_iova, descriptor_valid);
+		if (source->group_ops)
+			target = source->group_ops->fault_owner(source,
+								&srv->fault_hws,
+								&descriptor);
 		rk_mpp_hw_get(target);
 		if (rk_mpp_hw_mark_iommu_fault(target))
 			schedule_work(&target->iommu_fault_work);
 		if (target != source)
 			dev_err_ratelimited(source->dev,
 					    "IOMMU fault iova %#lx status %#x descriptor %#x; recovering owner %s\n",
-					    iova, status, descriptor_iova,
+					    iova, status, descriptor,
 					    dev_name(target->dev));
 		else
 			dev_err_ratelimited(source->dev,

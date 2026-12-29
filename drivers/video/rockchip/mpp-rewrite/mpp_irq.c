@@ -69,9 +69,8 @@ void rk_mpp_hw_deactivate_aux_irqs(struct rk_mpp_hw *hw)
 	if (!hw->irq.aux_count)
 		return;
 
-	if (atomic_read(&hw->power.count) > 0 && hw->match->ops &&
-	    hw->match->ops->quiesce_aux_irqs)
-		hw->match->ops->quiesce_aux_irqs(hw);
+	if (atomic_read(&hw->power.count) > 0 && hw->ops->quiesce_aux_irqs)
+		hw->ops->quiesce_aux_irqs(hw);
 	WRITE_ONCE(hw->irq.aux_active, false);
 	for (i = 0; i < hw->irq.aux_count; i++) {
 		if (hw->irq.aux[i].registered)
@@ -114,7 +113,7 @@ irqreturn_t rk_mpp_hw_irq(int irq, void *data)
 	/* Teardown may briefly balance a quarantined IRQ before freeing it. */
 	if (unlikely(READ_ONCE(hw->admit.failed)))
 		return IRQ_HANDLED;
-	if (!hw->match->ops || !hw->match->ops->irq)
+	if (!hw->ops->irq)
 		return IRQ_NONE;
 
 	/*
@@ -137,7 +136,7 @@ irqreturn_t rk_mpp_hw_irq(int irq, void *data)
 		raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 		return IRQ_NONE;
 	}
-	ret = hw->match->ops->irq(hw, &lease);
+	ret = hw->ops->irq(hw, &lease);
 	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
 
 	return ret;
@@ -149,8 +148,8 @@ irqreturn_t rk_mpp_hw_irq_thread(int irq, void *data)
 
 	if (unlikely(READ_ONCE(hw->admit.failed)))
 		return IRQ_HANDLED;
-	if (!hw->match->ops || !hw->match->ops->thread)
+	if (!hw->ops->thread)
 		return IRQ_HANDLED;
 
-	return hw->match->ops->thread(hw);
+	return hw->ops->thread(hw);
 }

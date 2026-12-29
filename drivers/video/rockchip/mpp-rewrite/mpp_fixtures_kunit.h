@@ -31,6 +31,9 @@ void rk_mpp_kunit_dma_buf_put(void *data);
 void rk_mpp_kunit_cancel_hw_work(void *data);
 int rk_mpp_kunit_hw_init(struct kunit *test, struct rk_mpp_hw *hw,
 			 bool coordinator);
+/* Make @hw this kind of core, as probe does; after rk_mpp_kunit_hw_init(). */
+void rk_mpp_kunit_set_match(struct rk_mpp_hw *hw,
+			    const struct rk_mpp_hw_match *match);
 struct rk_mpp_hw *
 rk_mpp_kunit_alloc_hw(struct kunit *test, bool coordinator);
 struct rk_mpp_session *

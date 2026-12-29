@@ -35,6 +35,9 @@ static struct lock_class_key rk_mpp_ccu_run_lock_key;
 
 static struct lock_class_key rk_mpp_ccu_hw_lock_key;
 
+/* For a coordinator, and until probe knows the kind of core. */
+static const struct rk_mpp_backend_ops rk_mpp_no_backend_ops;
+
 /*
  * Every lock, list, completion, reference and work item of a hardware object
  * that does not depend on the device behind it.  Probe and the KUnit fixtures
@@ -43,6 +46,7 @@ static struct lock_class_key rk_mpp_ccu_hw_lock_key;
  */
 VISIBLE_IF_KUNIT void rk_mpp_hw_state_init(struct rk_mpp_hw *hw, bool coordinator)
 {
+	hw->ops = &rk_mpp_no_backend_ops;
 	refcount_set(&hw->admit.refs, 1);
 	init_completion(&hw->admit.released);
 	mutex_init(&hw->run_lock);
@@ -266,7 +270,8 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	struct rk_mpp_hw *hw;
 	struct device *dev = &pdev->dev;
 	int alias_id;
-	bool hard_ccu_dma_ready;
+	char ccu_mode[16] = "";
+	bool group_ready;
 	int ret;
 	int i;
 
@@ -289,6 +294,8 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	rk_mpp_hw_state_init(hw, match->type == RK_MPP_DEVICE_BUTT);
+	if (match->ops)
+		hw->ops = match->ops;
 
 	hw->ccu_node = of_parse_phandle(dev->of_node, "rockchip,ccu", 0);
 	if (hw->ccu_node) {
@@ -298,8 +305,6 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	of_property_read_u32(dev->of_node, "rockchip,task-capacity",
-			     &hw->task_capacity);
 	of_property_read_u32(dev->of_node, "rockchip,core-mask",
 			     &hw->core_mask);
 	ret = rk_mpp_validate_core_topology(!!match->ccu_compatible,
@@ -319,7 +324,6 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENODEV,
 				     "%s references a disabled CCU\n",
 				     match->name);
-	rk_mpp_hw_read_rkvdec_ccu_mode(hw);
 	hw->iommu.node = of_parse_phandle(dev->of_node, "iommus", 0);
 	if (hw->iommu.node) {
 		ret = devm_add_action_or_reset(dev, rk_mpp_of_node_put,
@@ -388,9 +392,11 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = rk_mpp_hw_alloc_rkvdec_link(hw);
-	if (ret)
-		return ret;
+	if (hw->ops->init) {
+		ret = hw->ops->init(hw);
+		if (ret)
+			return ret;
+	}
 
 	pm_runtime_set_autosuspend_delay(dev, 200);
 	pm_runtime_use_autosuspend(dev);
@@ -403,7 +409,7 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (match->ops && match->ops->irq) {
+	if (hw->ops->irq) {
 		if (hw->irq.line < 0)
 			return -ENODEV;
 		ret = devm_request_threaded_irq(dev, hw->irq.line,
@@ -467,21 +473,21 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 	WARN_ON_ONCE(hw->admit.cluster &&
 		     !rk_mpp_cluster_contains_published_view_locked(srv,
 								    hw->admit.cluster));
-	hard_ccu_dma_ready = rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(srv, hw);
+	group_ready = rk_mpp_hw_group_ready_locked(hw);
 	rk_mpp_refresh_hw_support_locked(srv);
 	mutex_unlock(&srv->hw_lock);
-	if (!hard_ccu_dma_ready)
+	if (!group_ready)
 		dev_err(dev,
 			"hard-CCU decoder cores do not share one DMA/IOMMU domain; hardware support disabled\n");
 
 	platform_set_drvdata(pdev, hw);
 
+	if (hw->ccu_mode)
+		snprintf(ccu_mode, sizeof(ccu_mode), " %s-ccu", hw->ccu_mode);
 	dev_info(dev, "bound %s core %d hw_id %#x irq %d regs %d clocks %d%s%s\n",
 		 match->name, hw->core_id, hw->hw_id, hw->irq.line,
 		 hw->num_regs, hw->power.num_clks,
-		 hw->ccu_node ? " ccu-gated" : "",
-		 rk_mpp_rkvdec2_soft_ccu_enabled(hw) ? " soft-ccu" :
-		 rk_mpp_rkvdec2_hard_ccu_enabled(hw) ? " hard-ccu" : "");
+		 hw->ccu_node ? " ccu-gated" : "", ccu_mode);
 
 	return 0;
 
@@ -517,8 +523,7 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 	mutex_unlock(&srv->hw_lock);
 
 	/* Only a hard-CCU chain can hold this core's work in another core's job. */
-	if (!rk_mpp_hw_is_coordinator(hw) && hw->ccu_node &&
-	    rk_mpp_rkvdec2_hard_ccu_enabled(hw)) {
+	if (hw->group_ops) {
 		/*
 		 * An active job pins its exact coordinator even after that CCU
 		 * has been made offline or removed from the service list.

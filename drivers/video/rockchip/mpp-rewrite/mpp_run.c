@@ -14,9 +14,7 @@
 #include "mpp_job.h"
 #include "mpp_power.h"
 #include "mpp_reset.h"
-#include "mpp_rkvdec2.h"
 #include "mpp_rkvdec2_hard_ccu.h"
-#include "mpp_rkvdec2_link.h"
 #include "mpp_rkvenc2_dchs.h"
 #include "mpp_run.h"
 #include "mpp_topology.h"
@@ -626,24 +624,14 @@ rk_mpp_activation_release_selected_hw(struct rk_mpp_activation *activation)
 	return released;
 }
 
-/*
- * Stop the core running @job the way its mode needs.
- *
- * Resetting a soft-CCU core behind its coordinator's back leaves the
- * coordinator holding the core registered as work-pending, with whatever
- * CORE_ERR the reset latched.  Link-table release does no coordinator MMIO,
- * so if a sibling job keeps the coordinator powered that state outlives the
- * job, and the next one on this core stalls until its watchdog.  Such a core
- * therefore gets the disconnect / reset / clear-error / reconnect bracket the
- * vendor applies to every soft-CCU core reset.  The job must still own its
- * coordinator power reference, and the caller holds @hw's run_lock.
- */
+/* Stop the core running @job, the way this kind of core needs it. */
 static int
 rk_mpp_hw_stop_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 		   struct rk_mpp_cluster_recovery_result *result)
 {
-	if (rk_mpp_rkvdec2_soft_ccu_enabled(hw))
-		return rk_mpp_rkvdec2_reset_soft_ccu_job(job, result);
+	lockdep_assert_held(&hw->run_lock);
+	if (hw->ops->stop)
+		return hw->ops->stop(hw, job, result);
 
 	return rk_mpp_hw_stop_and_recover(hw, job, result);
 }

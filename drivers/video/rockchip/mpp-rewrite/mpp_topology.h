@@ -71,6 +71,7 @@ rk_mpp_cluster_contains_published_view_locked(struct rk_mpp_service *srv,
 u32
 rk_mpp_cluster_dma_group_count_locked(const struct rk_mpp_cluster *cluster);
 void rk_mpp_clusters_destroy(struct rk_mpp_service *srv);
+bool rk_mpp_hw_group_ready_locked(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_serving_locked(struct rk_mpp_service *srv,
 			      struct rk_mpp_hw *hw);
 bool

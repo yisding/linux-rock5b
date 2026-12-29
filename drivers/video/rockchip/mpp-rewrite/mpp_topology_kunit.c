@@ -29,11 +29,11 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 	enc2 = rk_mpp_kunit_alloc_hw(test, false);
 	dec0 = rk_mpp_kunit_alloc_hw(test, false);
 
-	enc0->match = &enc_match;
+	rk_mpp_kunit_set_match(enc0, &enc_match);
 	enc0->core_id = 0;
-	enc2->match = &enc_match;
+	rk_mpp_kunit_set_match(enc2, &enc_match);
 	enc2->core_id = 2;
-	dec0->match = &dec_match;
+	rk_mpp_kunit_set_match(dec0, &dec_match);
 	dec0->ccu_node = &ccu0;
 	dec0->core_id = 0;
 	dec0->core_mask = 0x00010001;
@@ -132,13 +132,13 @@ static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
 	hw1 = rk_mpp_kunit_alloc_hw(test, false);
 	hw2 = rk_mpp_kunit_alloc_hw(test, false);
 
-	hw0->match = &rk_mpp_rkvenc2_core;
+	rk_mpp_kunit_set_match(hw0, &rk_mpp_rkvenc2_core);
 	hw0->core_id = 0;
 	hw0->admit.online = true;
-	hw1->match = &rk_mpp_rkvenc2_core;
+	rk_mpp_kunit_set_match(hw1, &rk_mpp_rkvenc2_core);
 	hw1->core_id = 1;
 	hw1->admit.online = true;
-	hw2->match = &rk_mpp_rkvenc2_core;
+	rk_mpp_kunit_set_match(hw2, &rk_mpp_rkvenc2_core);
 	hw2->core_id = 2;
 	hw2->admit.online = true;
 	list_add_tail(&hw0->admit.link, &srv->hw_list);
@@ -279,31 +279,31 @@ static void rk_mpp_cluster_membership_kunit(struct kunit *test)
 	duplicate_dev->of_node = identity;
 
 	core0->srv = srv;
-	core0->match = &rk_mpp_rkvdec2_core;
+	rk_mpp_kunit_set_match(core0, &rk_mpp_rkvdec2_core);
 	core0->ccu_node = identity;
 	core0->power.reset_domain = domain;
 	core0->iommu.group = dma0;
 	core1->srv = srv;
-	core1->match = &rk_mpp_rkvdec2_core;
+	rk_mpp_kunit_set_match(core1, &rk_mpp_rkvdec2_core);
 	core1->ccu_node = identity;
 	core1->power.reset_domain = domain;
 	core1->iommu.group = dma1;
 	ccu->srv = srv;
 	ccu->dev = ccu_dev;
-	ccu->match = &rk_mpp_rkvdec2_ccu;
+	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvdec2_ccu);
 	ccu->power.reset_domain = domain;
 	ccu->admit.online = true;
 	INIT_LIST_HEAD(&ccu->admit.link);
 	duplicate->srv = srv;
 	duplicate->dev = duplicate_dev;
-	duplicate->match = &rk_mpp_rkvdec2_ccu;
+	rk_mpp_kunit_set_match(duplicate, &rk_mpp_rkvdec2_ccu);
 	duplicate->power.reset_domain = domain;
 	wrong_type->srv = srv;
-	wrong_type->match = &rk_mpp_rkvenc2_core;
+	rk_mpp_kunit_set_match(wrong_type, &rk_mpp_rkvenc2_core);
 	wrong_type->ccu_node = identity;
 	wrong_type->power.reset_domain = domain;
 	wrong_domain->srv = srv;
-	wrong_domain->match = &rk_mpp_rkvdec2_core;
+	rk_mpp_kunit_set_match(wrong_domain, &rk_mpp_rkvdec2_core);
 	wrong_domain->ccu_node = identity;
 	wrong_domain->power.reset_domain = other_domain;
 

@@ -119,9 +119,9 @@ static void rk_mpp_av1_clear_cache(struct rk_mpp_hw *hw)
 		writel_relaxed(0, hw->regs[1] + offsets[i]);
 }
 
-static int rk_mpp_av1_validate(
-	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image)
+static int rk_mpp_av1_validate(struct rk_mpp_job *job)
 {
+	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_av1_afbc_config config;
 	struct rk_mpp_hw *hw = job->current_activation->selected_hw;
 	int ret;
@@ -137,9 +137,9 @@ static int rk_mpp_av1_validate(
 	return rk_mpp_av1_build_afbc_config(job, image, &config);
 }
 
-static int rk_mpp_av1_submit(
-	struct rk_mpp_job *job, const struct rk_mpp_reg_image *image)
+static int rk_mpp_av1_submit(struct rk_mpp_job *job)
 {
+	const struct rk_mpp_reg_image *image = &job->reg_image;
 	struct rk_mpp_activation_claim_token claim = {};
 	struct rk_mpp_av1_afbc_config config;
 	struct rk_mpp_hw *hw;

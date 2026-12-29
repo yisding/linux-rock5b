@@ -21,7 +21,7 @@ static void rk_mpp_core_counter_kunit(struct kunit *test)
 	u32 i;
 
 	hw = rk_mpp_kunit_alloc_hw(test, false);
-	hw->match = &rk_mpp_rkvenc2_core;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvenc2_core);
 	hw->core_id = 1;
 	for (client = 0; client < RK_MPP_DEBUG_CLIENT_COUNT; client++) {
 		for (i = 0; i < RK_MPP_CORE_COUNTER_COUNT; i++) {
@@ -47,7 +47,7 @@ static void rk_mpp_core_counter_kunit(struct kunit *test)
 			atomic64_read(&max_ns[RK_MPP_DEBUG_CLIENT_RKVENC][1]),
 			7LL);
 
-	hw->match = &rk_mpp_rkvdec2_core;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
 	hw->core_id = 2;
 	KUNIT_EXPECT_EQ(test, rk_mpp_core_counter_index(hw), 2);
 	rk_mpp_count_core(counters, hw);
@@ -64,7 +64,7 @@ static void rk_mpp_core_counter_kunit(struct kunit *test)
 			atomic64_read(&max_ns[RK_MPP_DEBUG_CLIENT_RKVDEC][2]),
 			9LL);
 
-	hw->match = &rk_mpp_av1_core;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_av1_core);
 	hw->core_id = 0;
 	KUNIT_EXPECT_EQ(test, rk_mpp_core_counter_index(hw), 0);
 	rk_mpp_count_core(counters, hw);
@@ -86,7 +86,7 @@ static void rk_mpp_core_counter_kunit(struct kunit *test)
 	rk_mpp_count_core(counters, hw);
 	rk_mpp_count_core_ns(counters_ns, hw, 1000, false);
 
-	hw->match = &rk_mpp_rkvenc2_ccu;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvenc2_ccu);
 	hw->core_id = 0;
 	KUNIT_EXPECT_EQ(test, rk_mpp_core_counter_index(hw), -EINVAL);
 	rk_mpp_count_core(counters, hw);

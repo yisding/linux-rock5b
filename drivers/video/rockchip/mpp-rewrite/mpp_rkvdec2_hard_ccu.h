@@ -45,9 +45,6 @@ struct rk_mpp_activation_retry_token {
 };
 
 bool
-rk_mpp_rkvdec2_hard_ccu_dma_ready_locked(struct rk_mpp_service *srv,
-					 struct rk_mpp_hw *core);
-bool
 rk_mpp_rkvdec2_ccu_job_error(const struct rk_mpp_job *job,
 			     const struct rk_mpp_rkvdec2_link_info *info);
 bool
@@ -56,7 +53,6 @@ rk_mpp_rkvdec2_ccu_job_done(const struct rk_mpp_job *job,
 u32
 rk_mpp_cluster_prepare_resend_chain(struct rk_mpp_cluster *cluster,
 				    struct rk_mpp_hw *ccu);
-void rk_mpp_rkvdec2_release_link_table(struct rk_mpp_job *job);
 int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job);
 int rk_mpp_cluster_start_ccu_job(struct rk_mpp_job *job);
 int
@@ -78,18 +74,14 @@ void
 rk_mpp_hw_abort_ccu_active_dependents(struct rk_mpp_hw *ccu,
 				      struct rk_mpp_hw *skip, int result,
 				      const struct rk_mpp_cluster_recovery_result *group);
-struct rk_mpp_hw *
-rk_mpp_hard_fault_owner(struct list_head *fault_hws,
-			struct rk_mpp_hw *source, u32 descriptor_iova,
-			bool descriptor_valid);
-bool rk_mpp_hard_fault_descriptor_iova(struct rk_mpp_hw *hw,
-				       u32 *descriptor_iova);
-irqreturn_t rk_mpp_rkvdec2_hard_ccu_thread(struct rk_mpp_hw *hw);
-int rk_mpp_hw_alloc_rkvdec_link(struct rk_mpp_hw *hw);
+int rk_mpp_rkvdec2_hard_ccu_init(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_has_ccu_chain(struct rk_mpp_hw *ccu);
 int rk_mpp_hw_shutdown_hard_ccu(struct rk_mpp_hw *hw);
 
 #if IS_ENABLED(CONFIG_KUNIT)
+extern const struct rk_mpp_backend_ops rk_mpp_rkvdec2_hard_ccu_ops;
+extern const struct rk_mpp_group_ops rk_mpp_rkvdec2_hard_ccu_group_ops;
+void rk_mpp_rkvdec2_hard_ccu_release(struct rk_mpp_job *job);
 struct rk_mpp_activation *
 rk_mpp_activation_alloc_successor(struct rk_mpp_job *job);
 void
