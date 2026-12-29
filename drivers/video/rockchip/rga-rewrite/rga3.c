@@ -3,12 +3,18 @@
 #include <kunit/visibility.h>
 #include "rga3_regs.h"
 
-void rk_rga3_read_irq_status(struct rk_rga_hw *hw,
-			     struct rk_rga_task_exec *exec)
+static void rk_rga3_read_irq(struct rk_rga_hw *hw, struct rk_rga_irq *irq)
 {
-	exec->intr_status = rk_rga_read(hw, RK_RGA3_INT_RAW);
-	exec->hw_status = rk_rga_read(hw, RK_RGA3_STATUS0);
-	exec->parse_status = 0;
+	irq->intr = rk_rga_read(hw, RK_RGA3_INT_RAW);
+	irq->done = irq->intr & RK_RGA3_INT_DONE_MASK;
+	if (irq->intr & RK_RGA3_INT_ERROR_MASK)
+		irq->error = irq->intr & RK_RGA3_INT_RGA_MMU_INTR ? -EACCES :
+								    -EFAULT;
+}
+
+static void rk_rga3_read_status(struct rk_rga_hw *hw, struct rk_rga_irq *irq)
+{
+	irq->hw_status = rk_rga_read(hw, RK_RGA3_STATUS0);
 }
 
 static void rk_rga3_clear_irq(struct rk_rga_hw *hw)
@@ -47,19 +53,6 @@ static void rk_rga3_start(struct rk_rga_hw *hw,
 	rk_rga_write(hw, RK_RGA3_SYS_CTRL_CMD_MODE |
 		     RK_RGA3_SYS_CTRL_RGA_LGC_CLK_ON, RK_RGA3_SYS_CTRL);
 	rk_rga_write(hw, RK_RGA3_CMD_CTRL_LINE_START, RK_RGA3_CMD_CTRL);
-}
-
-int rk_rga3_irq_result(const struct rk_rga_task_exec *exec)
-{
-	if (exec->intr_status & RK_RGA3_INT_RGA_MMU_INTR)
-		return -EACCES;
-	if (exec->intr_status & (RK_RGA3_INT_RGA_MI_RD_BUS_ERR |
-				RK_RGA3_INT_RGA_MI_WR_BUS_ERR |
-				RK_RGA3_INT_WIN0_FBCD_DEC_ERR |
-				RK_RGA3_INT_WIN1_FBCD_DEC_ERR))
-		return -EFAULT;
-
-	return -EFAULT;
 }
 
 static u32 rk_rga3_read_version(struct rk_rga_hw *hw,
@@ -108,5 +101,7 @@ const struct rk_rga_engine rk_rga3_engine = {
 	.emit = rk_rga3_emit,
 	.start = rk_rga3_start,
 	.soft_reset = rk_rga3_soft_reset,
+	.read_irq = rk_rga3_read_irq,
+	.read_status = rk_rga3_read_status,
 	.clear_irq = rk_rga3_clear_irq,
 };

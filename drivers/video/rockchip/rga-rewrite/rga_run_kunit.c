@@ -121,72 +121,144 @@ static void rk_rga_start_order_kunit(struct kunit *test)
 	}
 }
 
-static void rk_rga_irq_completion_result_kunit(struct kunit *test)
+/* What each interrupt register value means for the job. */
+static void rk_rga_read_irq_kunit(struct kunit *test)
 {
-	struct rk_rga_hw *hw;
-	u32 *regs;
-	struct rk_rga_job job = { };
+	static const struct {
+		const struct rk_rga_engine *engine;
+		u32 offset;
+		u32 intr;
+		bool done;
+		bool progress;
+		int error;
+	} cases[] = {
+		{ &rk_rga3_engine, RK_RGA3_INT_RAW, 0 },
+		{ &rk_rga3_engine, RK_RGA3_INT_RAW, RK_RGA3_INT_FRM_DONE,
+		  .done = true },
+		{ &rk_rga3_engine, RK_RGA3_INT_RAW,
+		  RK_RGA3_INT_FRM_DONE | RK_RGA3_INT_RGA_MMU_INTR,
+		  .done = true, .error = -EACCES },
+		{ &rk_rga3_engine, RK_RGA3_INT_RAW,
+		  RK_RGA3_INT_FRM_DONE | RK_RGA3_INT_RGA_MI_RD_BUS_ERR,
+		  .done = true, .error = -EFAULT },
+		{ &rk_rga2_engine, RK_RGA2_INT, 0 },
+		{ &rk_rga2_engine, RK_RGA2_INT,
+		  RK_RGA2_INT_ALL_CMD_DONE_INT_FLAG, .done = true },
+		{ &rk_rga2_engine, RK_RGA2_INT, RK_RGA2_INT_READ_CNT_FLAG,
+		  .progress = true },
+		{ &rk_rga2_engine, RK_RGA2_INT,
+		  RK_RGA2_INT_ALL_CMD_DONE_INT_FLAG | RK_RGA2_INT_MMU_INT_FLAG,
+		  .done = true, .error = -EACCES },
+		{ &rk_rga2_engine, RK_RGA2_INT,
+		  RK_RGA2_INT_ALL_CMD_DONE_INT_FLAG | RK_RGA2_INT_CONFIG_ERR,
+		  .done = true, .error = -EACCES },
+		{ &rk_rga2_engine, RK_RGA2_INT, RK_RGA2_INT_ERROR_INT_FLAG,
+		  .error = -EFAULT },
+		{ &rk_rga2_engine, RK_RGA2_INT,
+		  RK_RGA2_INT_ERROR_INT_FLAG | RK_RGA2_INT_CONFIG_ERR,
+		  .error = -EACCES },
+		{ &rk_rga2_engine, RK_RGA2_INT,
+		  RK_RGA2_INT_ERROR_INT_FLAG | RK_RGA2_INT_MMU_INT_FLAG,
+		  .error = -EFAULT },
+	};
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
+	u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
 
-	job.exec_storage.intr_status = RK_RGA3_INT_FRM_DONE;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_irq_completion_result(&rk_rga3_engine,
-						     &job.exec_storage), 0);
-	job.exec_storage.intr_status = RK_RGA3_INT_FRM_DONE | RK_RGA3_INT_RGA_MMU_INTR;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_irq_completion_result(&rk_rga3_engine,
-						     &job.exec_storage),
-			-EACCES);
-	job.exec_storage.intr_status = RK_RGA3_INT_FRM_DONE |
-			  RK_RGA3_INT_RGA_MI_RD_BUS_ERR;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_irq_completion_result(&rk_rga3_engine,
-						     &job.exec_storage),
-			-EFAULT);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	hw->regs = (void __iomem *)regs;
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct rk_rga_irq irq = {};
 
-	job.exec_storage.intr_status = RK_RGA2_INT_ALL_CMD_DONE_INT_FLAG |
-			  RK_RGA2_INT_MMU_INT_FLAG;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_irq_completion_result(&rk_rga2_engine,
-						     &job.exec_storage),
-			-EACCES);
-	job.exec_storage.intr_status = RK_RGA2_INT_ALL_CMD_DONE_INT_FLAG |
-			  RK_RGA2_INT_CONFIG_ERR;
-	job.exec_storage.parse_status = RK_RGA2_PARSE_SRC1_ODD_VIOLATION;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_irq_completion_result(&rk_rga2_engine,
-						     &job.exec_storage),
-			-EACCES);
-	KUNIT_EXPECT_TRUE(test, RK_RGA2_INT_ERROR_MASK &
-			  RK_RGA2_INT_CONFIG_ERR);
+		regs[cases[i].offset / 4] = cases[i].intr;
+		cases[i].engine->read_irq(hw, &irq);
+		KUNIT_EXPECT_EQ_MSG(test, irq.done, cases[i].done, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, irq.progress, cases[i].progress,
+				    "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, irq.error, cases[i].error,
+				    "case %u", i);
+	}
+
 	KUNIT_EXPECT_TRUE(test, RK_RGA2_INT_CLEAR_MASK &
 			  RK_RGA2_INT_CONFIG_ERR_CLEAR);
 	KUNIT_EXPECT_TRUE(test, RK_RGA2_INT_ENABLE_MASK &
 			  RK_RGA2_INT_CONFIG_ERR_EN);
 	KUNIT_EXPECT_EQ(test, RK_RGA2_PARSE_KNOWN_MASK, GENMASK(3, 0));
-	job.exec_storage.iommu_fault_seen = true;
-	KUNIT_EXPECT_EQ(test,
-			rk_rga_task_exec_terminal_result(&job.exec_storage, 0),
-			-EIO);
+}
+
+static void rk_rga_hw_irq_kunit(struct kunit *test)
+{
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
+	u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	struct rk_rga_task_exec exec = {};
+	struct rk_rga_service *rga;
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	rga = rk_rga_kunit_alloc_service(test);
+	KUNIT_ASSERT_NOT_NULL(test, rga);
+	hw->rga = rga;
+	hw->regs = (void __iomem *)regs;
 
 	/* A DONE that follows an error does not undo it. */
-	hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	hw->rga = kunit_kzalloc(test, sizeof(*hw->rga), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hw->rga);
-	regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, regs);
-	hw->regs = (void __iomem *)regs;
-	hw->engine = &rk_rga3_engine;
-	memset(&job, 0, sizeof(job));
 	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_RGA_MI_RD_BUS_ERR;
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq_status(hw, &job.exec_storage),
-			IRQ_WAKE_THREAD);
-	KUNIT_EXPECT_EQ(test, job.exec_storage.irq_result, -EFAULT);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &exec), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, exec.irq.error, -EFAULT);
 	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_FRM_DONE;
-	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq_status(hw, &job.exec_storage),
-			IRQ_WAKE_THREAD);
-	KUNIT_EXPECT_EQ(test, job.exec_storage.irq_result, -EFAULT);
-	KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->irq_error_count), 1);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &exec), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, exec.irq.error, -EFAULT);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->irq_error_count), 1);
+	exec.iommu_fault_seen = true;
+	KUNIT_EXPECT_EQ(test, rk_rga_task_exec_terminal_result(&exec, 0), -EIO);
+
+	/* The peer on the shared line. */
+	regs[RK_RGA3_INT_RAW / 4] = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &exec), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, NULL), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->irq_spurious_count), 0);
+
+	/* An empty slot: every latch is cleared, an error alone included. */
+	regs[RK_RGA3_INT_RAW / 4] = RK_RGA3_INT_RGA_MI_RD_BUS_ERR;
+	regs[RK_RGA3_INT_CLR / 4] = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, NULL), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->irq_spurious_count), 1);
+	KUNIT_EXPECT_EQ(test, regs[RK_RGA3_INT_CLR / 4],
+			(u32)(RK_RGA3_INT_DONE_MASK | RK_RGA3_INT_ERROR_MASK));
+
+	/* Progress ends nothing. */
+	memset(&exec, 0, sizeof(exec));
+	hw->engine = &rk_rga2_engine;
+	regs[RK_RGA2_INT / 4] = RK_RGA2_INT_WRITE_CNT_FLAG;
+	KUNIT_EXPECT_EQ(test, rk_rga_hw_irq(hw, &exec), IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, exec.irq_seen);
+	KUNIT_EXPECT_EQ(test, regs[RK_RGA2_INT / 4],
+			(u32)(RK_RGA2_INT_LINE_RD_CLEAR |
+			      RK_RGA2_INT_LINE_WR_CLEAR));
+}
+
+/* The parser's verdict is counted once per failed run. */
+static void rk_rga_report_error_kunit(struct kunit *test)
+{
+	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
+	struct rk_rga_irq irq = {
+		.intr = RK_RGA2_INT_MMU_INT_FLAG,
+		.parse_status = RK_RGA2_PARSE_SRC1_ODD_VIOLATION,
+		.error = -EACCES,
+	};
+	struct rk_rga_service *rga;
+
+	rga = rk_rga_kunit_alloc_service(test);
+	KUNIT_ASSERT_NOT_NULL(test, rga);
+	hw->rga = rga;
+
+	rk_rga2_engine.report_error(hw, &irq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->rga2_config_error_count), 0);
+
+	irq.intr = RK_RGA2_INT_CONFIG_ERR;
+	rk_rga2_engine.report_error(hw, &irq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->rga2_config_error_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->rga2_last_config_intr),
+			(int)RK_RGA2_INT_CONFIG_ERR);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rga->rga2_last_parse_status),
+			(int)RK_RGA2_PARSE_SRC1_ODD_VIOLATION);
 }
 
 static void rk_rga_iommu_fault_generation_kunit(struct kunit *test)
@@ -457,9 +529,9 @@ static void rk_rga_timeout_target_replacement_kunit(struct kunit *test)
 							   &hw->active_ref));
 	spin_unlock_irq(&hw->job_lock);
 	replacement->current_exec->irq_seen = true;
-	replacement->current_exec->irq_result = -EFAULT;
+	replacement->current_exec->irq.error = -EFAULT;
 	rk_rga_task_exec_forget_irq(hw, replacement->current_exec);
-	KUNIT_EXPECT_EQ(test, replacement->current_exec->irq_result, 0);
+	KUNIT_EXPECT_EQ(test, replacement->current_exec->irq.error, 0);
 	KUNIT_EXPECT_EQ(test, rk_rga_irq_thread(0, hw), IRQ_HANDLED);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active_ref.exec,
 			    replacement->current_exec);
@@ -489,7 +561,9 @@ static void rk_rga_timeout_target_replacement_kunit(struct kunit *test)
 
 static struct kunit_case rk_rga_run_test_cases[] = {
 	KUNIT_CASE(rk_rga_start_order_kunit),
-	KUNIT_CASE(rk_rga_irq_completion_result_kunit),
+	KUNIT_CASE(rk_rga_read_irq_kunit),
+	KUNIT_CASE(rk_rga_hw_irq_kunit),
+	KUNIT_CASE(rk_rga_report_error_kunit),
 	KUNIT_CASE(rk_rga_iommu_fault_generation_kunit),
 	KUNIT_CASE(rk_rga_reset_failure_retains_active_kunit),
 	KUNIT_CASE(rk_rga_abort_reset_failure_retains_dma_kunit),

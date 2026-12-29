@@ -105,6 +105,16 @@ enum rk_rga_task_exec_state {
 	RK_RGA_TASK_EXEC_QUARANTINED,
 };
 
+/* What the engine said when its interrupt was read. */
+struct rk_rga_irq {
+	u32 intr;		/* RK_RGA2_INT or RK_RGA3_INT_RAW */
+	u32 hw_status;		/* RK_RGA2_STATUS2 or RK_RGA3_STATUS0 */
+	u32 parse_status;	/* RK_RGA2_INTR_STATUS2 */
+	bool done;
+	bool progress;		/* RGA2: a line count was reached */
+	int error;		/* 0, or the errno the job ends with */
+};
+
 struct rk_rga_task_exec {
 	struct list_head job_link;
 	struct rk_rga_job *job;
@@ -122,10 +132,7 @@ struct rk_rga_task_exec {
 	u64 hw_start_ns;
 	u32 task_index;
 	u32 mapping_count;
-	u32 intr_status;
-	u32 hw_status;
-	u32 parse_status;
-	int irq_result;
+	struct rk_rga_irq irq;	/* the first error, or the last DONE */
 	enum rk_rga_task_exec_state state;
 	bool irq_seen;
 	bool iommu_fault_seen;
@@ -368,11 +375,18 @@ struct rk_rga_task_plan {
  * @pre_start: what the engine needs before every start.  May fail.
  * @start: program the registers of a run, the doorbell last
  * @soft_reset: stop whatever runs.  Fails if the engine does not confirm it.
- * @clear_irq: acknowledge every interrupt, with hw->job_lock held
+ * @report_error: log and count the details of a failed run
+ * @read_irq: read the interrupt register and say what it means
+ * @read_status: read the registers that explain it
+ * @clear_irq: acknowledge every interrupt
+ * @ack_progress: acknowledge @progress only; the engine is still running
  *
  * A hook is NULL where the hardware has no such step.  Only RGA2 has
- * @check_bases, @map_image, @unmap and @pre_start; only RGA3 has @finish_plan.
- * From @emit to @soft_reset, hw->run_lock is held.
+ * @check_bases, @map_image, @unmap, @pre_start, @report_error and
+ * @ack_progress; only RGA3 has @finish_plan.
+ *
+ * hw->run_lock is held from @emit to @report_error, hw->job_lock from
+ * @read_irq on.  The registers are live from @map_image on.
  */
 struct rk_rga_engine {
 	const char *name;
@@ -402,7 +416,11 @@ struct rk_rga_engine {
 	int (*pre_start)(struct rk_rga_hw *hw);
 	void (*start)(struct rk_rga_hw *hw, const struct rk_rga_task_exec *exec);
 	int (*soft_reset)(struct rk_rga_hw *hw);
+	void (*report_error)(struct rk_rga_hw *hw, const struct rk_rga_irq *irq);
+	void (*read_irq)(struct rk_rga_hw *hw, struct rk_rga_irq *irq);
+	void (*read_status)(struct rk_rga_hw *hw, struct rk_rga_irq *irq);
 	void (*clear_irq)(struct rk_rga_hw *hw);
+	void (*ack_progress)(struct rk_rga_hw *hw);
 };
 
 static inline void rk_rga_cmd_write(struct rk_rga_job *job, u32 offset, u32 value)
@@ -542,13 +560,10 @@ rk_rga_job_publish_armed_acquire_callbacks(struct rk_rga_job *job);
 int rk_rga_job_arm_acquire_callbacks(struct rk_rga_job *job);
 int rk_rga_hw_refresh_iommu(struct rk_rga_hw *hw);
 void rk_rga_hw_restore_iommu_after_reset(struct rk_rga_hw *hw);
-int rk_rga_irq_completion_result(const struct rk_rga_engine *engine,
-				 const struct rk_rga_task_exec *exec);
 int
 rk_rga_task_exec_terminal_result(const struct rk_rga_task_exec *exec,
 				 int result);
-irqreturn_t rk_rga_hw_irq_status(struct rk_rga_hw *hw,
-				 struct rk_rga_task_exec *exec);
+irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
 int rk_rga_task_plan_build(struct rk_rga_job *job,
 			   const struct rk_rga_engine *engine);
 void rk_rga_job_emit_cmd(struct rk_rga_job *job,

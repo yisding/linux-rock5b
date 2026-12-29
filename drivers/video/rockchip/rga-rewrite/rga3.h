@@ -61,9 +61,6 @@ struct rk_rga3_alpha_factor {
 	u8 bottom;
 };
 
-void rk_rga3_read_irq_status(struct rk_rga_hw *hw,
-			     struct rk_rga_task_exec *exec);
-int rk_rga3_irq_result(const struct rk_rga_task_exec *exec);
 int rk_rga3_format_info(u32 format, bool write,
 			struct rk_rga3_format_info *info);
 extern const struct rk_rga3_alpha_factor

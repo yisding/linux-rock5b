@@ -82,12 +82,29 @@ static void rk_rga2_write_full_csc(struct rk_rga_hw *hw,
 	rk_rga_write(hw, (__u32)csc->coe_v.off, RK_RGA2_DST_CSC_OFF2_OFFSET);
 }
 
-void rk_rga2_read_irq_status(struct rk_rga_hw *hw,
-			     struct rk_rga_task_exec *exec)
+static int rk_rga2_irq_error(u32 intr)
 {
-	exec->intr_status = rk_rga_read(hw, RK_RGA2_INT);
-	exec->hw_status = rk_rga_read(hw, RK_RGA2_STATUS2);
-	exec->parse_status = rk_rga_read(hw, RK_RGA2_INTR_STATUS2);
+	if (!(intr & RK_RGA2_INT_ERROR_MASK))
+		return 0;
+	/* A refused command keeps its own errno, whatever else is latched. */
+	if (intr & RK_RGA2_INT_CONFIG_ERR)
+		return -EACCES;
+
+	return intr & RK_RGA2_INT_ERROR_INT_FLAG ? -EFAULT : -EACCES;
+}
+
+static void rk_rga2_read_irq(struct rk_rga_hw *hw, struct rk_rga_irq *irq)
+{
+	irq->intr = rk_rga_read(hw, RK_RGA2_INT);
+	irq->done = irq->intr & RK_RGA2_INT_DONE_MASK;
+	irq->progress = irq->intr & RK_RGA2_INT_LINE_MASK;
+	irq->error = rk_rga2_irq_error(irq->intr);
+}
+
+static void rk_rga2_read_status(struct rk_rga_hw *hw, struct rk_rga_irq *irq)
+{
+	irq->hw_status = rk_rga_read(hw, RK_RGA2_STATUS2);
+	irq->parse_status = rk_rga_read(hw, RK_RGA2_INTR_STATUS2);
 }
 
 static void rk_rga2_clear_irq(struct rk_rga_hw *hw)
@@ -112,7 +129,7 @@ VISIBLE_IF_KUNIT u32 rk_rga2_line_irq_ack(u32 intr)
 	return intr | RK_RGA2_INT_LINE_RD_CLEAR | RK_RGA2_INT_LINE_WR_CLEAR;
 }
 
-void rk_rga2_clear_line_irq(struct rk_rga_hw *hw)
+static void rk_rga2_ack_progress(struct rk_rga_hw *hw)
 {
 	rk_rga_write(hw, rk_rga2_line_irq_ack(rk_rga_read(hw, RK_RGA2_INT)),
 		     RK_RGA2_INT);
@@ -172,33 +189,21 @@ static void rk_rga2_start(struct rk_rga_hw *hw,
 		     RK_RGA2_CMD_CTRL_CMD_LINE_ST, RK_RGA2_CMD_CTRL);
 }
 
-int rk_rga2_irq_result(const struct rk_rga_task_exec *exec)
+/* Say what the command parser did not like. */
+static void rk_rga2_report_error(struct rk_rga_hw *hw,
+				 const struct rk_rga_irq *irq)
 {
-	if (exec->intr_status & RK_RGA2_INT_CONFIG_ERR)
-		return -EACCES;
-	if (exec->intr_status & RK_RGA2_INT_ERROR_INT_FLAG)
-		return -EFAULT;
-	if (exec->intr_status & RK_RGA2_INT_MMU_INT_FLAG)
-		return -EACCES;
-	if (exec->intr_status & RK_RGA2_INT_SCL_ERROR_INTR)
-		return -EACCES;
-	if (exec->intr_status & RK_RGA2_INT_FBCIN_DEC_ERROR)
-		return -EACCES;
-	if (exec->hw_status & (RK_RGA2_STATUS2_RPP_ERROR |
-			      RK_RGA2_STATUS2_BUS_ERROR))
-		return -EFAULT;
+	u32 status = irq->parse_status;
 
-	return -EFAULT;
-}
+	if (!(irq->intr & RK_RGA2_INT_CONFIG_ERR))
+		return;
 
-void rk_rga2_log_parse_error(struct rk_rga_hw *hw,
-			     const struct rk_rga_task_exec *exec)
-{
-	u32 status = exec->parse_status;
-
+	atomic_inc(&hw->rga->rga2_config_error_count);
+	atomic_set(&hw->rga->rga2_last_config_intr, irq->intr);
+	atomic_set(&hw->rga->rga2_last_parse_status, status);
 	dev_err_ratelimited(hw->dev,
 			    "RGA2 config error: intr=%#x parse_status=%#x\n",
-			    exec->intr_status, status);
+			    irq->intr, status);
 	if (status & RK_RGA2_PARSE_SRC_DST_RECT_NOT_EQUAL)
 		dev_err_ratelimited(hw->dev,
 				    "RGA2 parser: source and destination rectangles differ\n");
@@ -276,5 +281,9 @@ const struct rk_rga_engine rk_rga2_engine = {
 	.pre_start = rk_rga2_soft_reset,
 	.start = rk_rga2_start,
 	.soft_reset = rk_rga2_soft_reset,
+	.report_error = rk_rga2_report_error,
+	.read_irq = rk_rga2_read_irq,
+	.read_status = rk_rga2_read_status,
 	.clear_irq = rk_rga2_clear_irq,
+	.ack_progress = rk_rga2_ack_progress,
 };

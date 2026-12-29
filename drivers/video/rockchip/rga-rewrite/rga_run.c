@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_drv.h"
 #include <kunit/visibility.h>
-#include "rga2_regs.h"
-#include "rga3_regs.h"
 
 #define RK_RGA_JOB_TIMEOUT_MS		1000
 
@@ -412,7 +410,7 @@ VISIBLE_IF_KUNIT void rk_rga_task_exec_forget_irq(struct rk_rga_hw *hw,
 
 	spin_lock_irqsave(&hw->job_lock, flags);
 	hw->engine->clear_irq(hw);
-	exec->irq_result = 0;
+	memset(&exec->irq, 0, sizeof(exec->irq));
 	exec->irq_seen = false;
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 }
@@ -492,93 +490,50 @@ VISIBLE_IF_KUNIT int rk_rga_hw_schedule_timeout(struct rk_rga_hw *hw,
 }
 
 VISIBLE_IF_KUNIT int
-rk_rga_irq_completion_result(const struct rk_rga_engine *engine,
-			     const struct rk_rga_task_exec *exec)
-{
-	if (engine == &rk_rga3_engine)
-		return exec->intr_status & RK_RGA3_INT_ERROR_MASK ?
-		       rk_rga3_irq_result(exec) : 0;
-
-	return exec->intr_status & RK_RGA2_INT_ERROR_MASK ?
-	       rk_rga2_irq_result(exec) : 0;
-}
-
-VISIBLE_IF_KUNIT int
 rk_rga_task_exec_terminal_result(const struct rk_rga_task_exec *exec,
 				 int result)
 {
 	return exec->iommu_fault_seen ? -EIO : result;
 }
 
-VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq_status(struct rk_rga_hw *hw,
-						  struct rk_rga_task_exec *exec)
+/* An interrupt while @exec was in the core's slot; NULL if it was empty. */
+VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw,
+					   struct rk_rga_task_exec *exec)
 {
-	bool done;
-	bool error;
+	const struct rk_rga_engine *engine = hw->engine;
+	struct rk_rga_irq irq = {};
 
-	if (hw->engine == &rk_rga3_engine) {
-		rk_rga3_read_irq_status(hw, exec);
-		done = exec->intr_status & RK_RGA3_INT_DONE_MASK;
-		error = exec->intr_status & RK_RGA3_INT_ERROR_MASK;
-		if (!done && !error)
-			return IRQ_NONE;
-		exec->irq_seen = true;
-		hw->engine->clear_irq(hw);
-	} else {
-		rk_rga2_read_irq_status(hw, exec);
-		done = exec->intr_status & RK_RGA2_INT_DONE_MASK;
-		error = exec->intr_status & RK_RGA2_INT_ERROR_MASK;
-		if (!done && !error) {
-			if (exec->intr_status & RK_RGA2_INT_LINE_MASK) {
-				rk_rga2_clear_line_irq(hw);
-				return IRQ_HANDLED;
-			}
-			return IRQ_NONE;
-		}
-		exec->irq_seen = true;
-		if (exec->intr_status & RK_RGA2_INT_CONFIG_ERR) {
-			atomic_inc(&hw->rga->rga2_config_error_count);
-			atomic_set(&hw->rga->rga2_last_config_intr,
-				   exec->intr_status);
-			atomic_set(&hw->rga->rga2_last_parse_status,
-				   exec->parse_status);
-		}
-		hw->engine->clear_irq(hw);
+	engine->read_irq(hw, &irq);
+	if (exec)
+		engine->read_status(hw, &irq);
+	if (!irq.done && !irq.error && !irq.progress)
+		return IRQ_NONE;
+
+	if (!exec) {
+		/* It belongs to nothing that still runs. */
+		engine->clear_irq(hw);
+		atomic_inc(&hw->rga->irq_spurious_count);
+		return IRQ_HANDLED;
 	}
+	if (!irq.done && !irq.error) {
+		engine->ack_progress(hw);
+		return IRQ_HANDLED;
+	}
+
+	exec->irq_seen = true;
+	engine->clear_irq(hw);
 	/*
 	 * RGA3 keeps running after an error, and its shared line stays enabled
 	 * until the thread runs, so a DONE can follow.  It must not turn the
 	 * failed task into a good one or skip its recovery reset.
 	 */
-	if (!exec->irq_result) {
-		exec->irq_result = rk_rga_irq_completion_result(hw->engine, exec);
-		if (exec->irq_result)
+	if (!exec->irq.error) {
+		exec->irq = irq;
+		if (irq.error)
 			atomic_inc(&hw->rga->irq_error_count);
 	}
 
 	return IRQ_WAKE_THREAD;
-}
-
-static irqreturn_t rk_rga_hw_clear_spurious_irq(struct rk_rga_hw *hw)
-{
-	u32 intr;
-
-	if (hw->engine == &rk_rga3_engine) {
-		intr = rk_rga_read(hw, RK_RGA3_INT_RAW);
-		if (!(intr & (RK_RGA3_INT_DONE_MASK | RK_RGA3_INT_ERROR_MASK)))
-			return IRQ_NONE;
-		hw->engine->clear_irq(hw);
-	} else {
-		intr = rk_rga_read(hw, RK_RGA2_INT);
-		if (!(intr & (RK_RGA2_INT_DONE_MASK | RK_RGA2_INT_ERROR_MASK |
-			      RK_RGA2_INT_LINE_MASK)))
-			return IRQ_NONE;
-		hw->engine->clear_irq(hw);
-	}
-
-	atomic_inc(&hw->rga->irq_spurious_count);
-
-	return IRQ_HANDLED;
 }
 
 VISIBLE_IF_KUNIT int rk_rga_task_plan_build(struct rk_rga_job *job,
@@ -733,10 +688,7 @@ irqreturn_t rk_rga_irq_handler(int irq, void *data)
 		return IRQ_NONE;
 	}
 	exec = rk_rga_hw_active_exec_locked(hw);
-	if (exec)
-		ret = rk_rga_hw_irq_status(hw, exec);
-	else
-		ret = rk_rga_hw_clear_spurious_irq(hw);
+	ret = rk_rga_hw_irq(hw, exec);
 	if (ret == IRQ_WAKE_THREAD) {
 		if (rk_rga_task_exec_ref_empty(&hw->irq_ref)) {
 			if (WARN_ON_ONCE(!rk_rga_task_exec_ref_clone(
@@ -836,10 +788,9 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 	}
 	WARN_ON_ONCE(!rk_rga_task_exec_ref_put(&trigger));
 	rk_rga_hw_cancel_timeout(hw);
-	result = rk_rga_task_exec_terminal_result(exec, exec->irq_result);
-	if (hw->engine == &rk_rga2_engine &&
-	    (exec->intr_status & RK_RGA2_INT_CONFIG_ERR))
-		rk_rga2_log_parse_error(hw, exec);
+	result = rk_rga_task_exec_terminal_result(exec, exec->irq.error);
+	if (exec->irq.error && hw->engine->report_error)
+		hw->engine->report_error(hw, &exec->irq);
 	if (result) {
 		reset_ret = rk_rga_hw_reset_for_recovery(hw);
 		/* Prevent a failed reset from retriggering on powered-off MMIO. */
@@ -948,6 +899,7 @@ rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
 	struct rk_rga_retirement retirement = {};
 	struct rk_rga_task_exec_ref claim = {};
 	struct rk_rga_task_exec *exec;
+	struct rk_rga_irq irq = {};
 	unsigned long flags;
 	bool irq_disabled;
 	bool recover;
@@ -981,10 +933,8 @@ rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
 		return;
 	}
 
-	if (hw->engine == &rk_rga3_engine)
-		rk_rga3_read_irq_status(hw, exec);
-	else
-		rk_rga2_read_irq_status(hw, exec);
+	hw->engine->read_irq(hw, &irq);
+	hw->engine->read_status(hw, &irq);
 
 	if (WARN_ON_ONCE(rk_rga_hw_take_active_locked(hw, &claim) != exec)) {
 		spin_unlock_irqrestore(&hw->job_lock, flags);
@@ -1000,22 +950,14 @@ rk_rga_hw_recover_active(struct rk_rga_hw *hw, bool iommu_fault,
 		result = -EIO;
 		dev_err(hw->dev, "job failed on IOMMU fault\n");
 	} else {
-		bool done = hw->engine == &rk_rga3_engine ?
-			    !!(exec->intr_status & RK_RGA3_INT_DONE_MASK) :
-			    !!(exec->intr_status & RK_RGA2_INT_DONE_MASK);
-
 		atomic_inc(&hw->rga->timeout_count);
-		if (done) {
-			/*
-			 * The blit finished while the watchdog held the IRQ
-			 * line masked, so the latched completion was never
-			 * delivered.  Report what the hardware actually did;
-			 * the recovery reset below still clears the latch.
-			 */
-			result = rk_rga_irq_completion_result(hw->engine, exec);
-		} else {
-			result = -EBUSY;
-		}
+		/*
+		 * If the blit finished while the watchdog held the IRQ line
+		 * masked, the latched completion was never delivered.  Report
+		 * what the hardware actually did; the recovery reset below
+		 * still clears the latch.
+		 */
+		result = irq.done ? irq.error : -EBUSY;
 	}
 
 	reset_ret = rk_rga_hw_reset_for_recovery(hw);

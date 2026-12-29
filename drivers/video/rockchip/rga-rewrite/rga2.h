@@ -103,12 +103,6 @@ int rk_rga2_map_image(struct rk_rga_job *job, struct rga_img_info_t *img,
 		      const struct rk_rga_img_layout *layout,
 		      struct rk_rga_hw *hw, enum rk_rga2_mmu_channel channel);
 void rk_rga2_unmap(struct rk_rga_hw *hw, struct rk_rga_task_exec *exec);
-void rk_rga2_read_irq_status(struct rk_rga_hw *hw,
-			     struct rk_rga_task_exec *exec);
-void rk_rga2_clear_line_irq(struct rk_rga_hw *hw);
-int rk_rga2_irq_result(const struct rk_rga_task_exec *exec);
-void rk_rga2_log_parse_error(struct rk_rga_hw *hw,
-			     const struct rk_rga_task_exec *exec);
 int rk_rga2_format_info(u32 format, bool write,
 			struct rk_rga2_format_info *info);
 int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
