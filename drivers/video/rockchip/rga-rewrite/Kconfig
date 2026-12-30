@@ -2,6 +2,8 @@
 config ROCKCHIP_RGA_REWRITE
 	tristate "Rockchip RGA compatibility rewrite"
 	depends on ARCH_ROCKCHIP && ROCKCHIP_IOMMU
+	# RGA2 has an MMU for pages of 4 KiB, and gets tables of kernel pages.
+	depends on PAGE_SIZE_4KB
 	depends on !ROCKCHIP_MULTI_RGA
 	depends on !VIDEO_ROCKCHIP_RGA
 	select NEED_TASKS_RCU
