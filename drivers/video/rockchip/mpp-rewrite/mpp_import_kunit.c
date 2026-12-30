@@ -567,14 +567,17 @@ static void rk_mpp_import_cache_identity_kunit(struct kunit *test)
 	imports[1].dma_group_id = 1;
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		const struct rk_mpp_import *expected = NULL;
+
+		if (cases[i].found >= 0)
+			expected = &imports[cases[i].found];
 		group.id = cases[i].group_id;
 		hws[1]->iommu.group = group.id ? &group : NULL;
 		found = rk_mpp_session_get_import(session, cases[i].fd,
 						  hws[cases[i].hw],
 						  &dmabufs[cases[i].dmabuf],
 						  session->state_seq, NULL);
-		KUNIT_EXPECT_PTR_EQ_MSG(test, found, cases[i].found < 0 ? NULL :
-					&imports[cases[i].found], "case %u", i);
+		KUNIT_EXPECT_PTR_EQ_MSG(test, found, expected, "case %u", i);
 		rk_mpp_import_put(found);
 		for (j = 0; j < ARRAY_SIZE(cached); j++) {
 			bool left = cases[i].left & BIT(j);

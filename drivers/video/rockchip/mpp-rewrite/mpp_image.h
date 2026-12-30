@@ -4,7 +4,6 @@
 
 #include "mpp.h"
 
-
 /* A block of registers: its place in the offsets that userspace uses, its size. */
 struct rk_mpp_reg_region_desc {
 	u32 abi_offset;
