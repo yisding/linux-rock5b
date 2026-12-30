@@ -6,6 +6,13 @@
 #include <linux/bits.h>
 
 #define RK_RGA3_CMD_REG_COUNT		48
+
+/*
+ * Registers and command words are two address spaces: see rga2_regs.h.  The
+ * names of command words end in _OFFSET.
+ */
+
+/* Registers */
 #define RK_RGA3_SYS_CTRL	0x000
 #define RK_RGA3_CMD_CTRL	0x004
 #define RK_RGA3_CMD_ADDR	0x008
@@ -17,15 +24,21 @@
 #define RK_RGA3_STATUS0		0x034
 #define RK_RGA3_CMD_STATE	0x040
 #define RK_RGA3_MIN_REG_SIZE	0x044
+
+/* VERSION_NUM */
 #define RK_RGA3_VERSION_MAJOR	GENMASK(31, 28)
 #define RK_RGA3_VERSION_MINOR	GENMASK(27, 20)
 #define RK_RGA3_VERSION_REVISION	GENMASK(19, 0)
+
+/* SYS_CTRL, RO_SRST and CMD_CTRL */
 #define RK_RGA3_SYS_CTRL_CCLK_SRESET	BIT(4)
 #define RK_RGA3_SYS_CTRL_ACLK_SRESET	BIT(3)
 #define RK_RGA3_SYS_CTRL_RGA_LGC_CLK_ON	BIT(2)
 #define RK_RGA3_SYS_CTRL_CMD_MODE	BIT(1)
 #define RK_RGA3_RO_SRST_RST_DONE	GENMASK(5, 0)
 #define RK_RGA3_CMD_CTRL_LINE_START	BIT(0)
+
+/* INT_EN, INT_RAW and INT_CLR */
 #define RK_RGA3_INT_WIN1_VOR_FIFO_REN_ERR	BIT(29)
 #define RK_RGA3_INT_WIN1_VOR_FIFO_WEN_ERR	BIT(28)
 #define RK_RGA3_INT_WIN1_HOR_FIFO_REN_ERR	BIT(27)
@@ -72,6 +85,8 @@
 	 RK_RGA3_INT_WIN1_HOR_FIFO_REN_ERR | \
 	 RK_RGA3_INT_WIN1_VOR_FIFO_WEN_ERR | \
 	 RK_RGA3_INT_WIN1_VOR_FIFO_REN_ERR)
+
+/* Command words: two windows that are read, how they overlap, the result */
 #define RK_RGA3_WIN0_RD_CTRL_OFFSET		0x000
 #define RK_RGA3_WIN0_Y_BASE_OFFSET		0x010
 #define RK_RGA3_WIN0_U_BASE_OFFSET		0x014
@@ -109,6 +124,8 @@
 #define RK_RGA3_WR_Y_BASE_OFFSET		0x0b0
 #define RK_RGA3_WR_U_BASE_OFFSET		0x0b4
 #define RK_RGA3_WR_V_BASE_OFFSET		0x0b8
+
+/* WIN0_RD_CTRL and WIN1_RD_CTRL, with the values of two of the fields */
 #define RK_RGA3_WIN0_ENABLE			BIT(0)
 #define RK_RGA3_WIN0_RD_MODE			GENMASK(2, 1)
 #define RK_RGA3_MODE_RASTER			0
@@ -132,19 +149,27 @@
 #define RK_RGA3_WIN0_Y2R_EN			BIT(24)
 #define RK_RGA3_WIN0_R2Y_EN			BIT(25)
 #define RK_RGA3_WIN0_CSC_MODE			GENMASK(27, 26)
+
+/* Values of WIN0_CSC_MODE */
 #define RK_RGA3_CSC_BT601_LIMITED		0
 #define RK_RGA3_CSC_BT709_LIMITED		1
 #define RK_RGA3_CSC_BT601_FULL			2
+
+/* OVLP_CTRL */
 #define RK_RGA3_OVLP_MODE			GENMASK(1, 0)
 #define RK_RGA3_OVLP_FIELD			BIT(2)
 #define RK_RGA3_OVLP_TOP_ALPHA_EN		BIT(4)
 #define RK_RGA3_OVLP_TOP_KEY_EN		GENMASK(19, 5)
+
+/* OVLP_TOP_CTRL and _BOT_CTRL, OVLP_TOP_ALPHA and _BOT_ALPHA */
 #define RK_RGA3_ALPHA_COLOR_MODE		BIT(0)
 #define RK_RGA3_ALPHA_MODE			BIT(1)
 #define RK_RGA3_ALPHA_BLEND_MODE		GENMASK(3, 2)
 #define RK_RGA3_ALPHA_CAL_MODE			BIT(4)
 #define RK_RGA3_ALPHA_FACTOR			GENMASK(7, 5)
 #define RK_RGA3_ALPHA_GLOBAL			GENMASK(23, 16)
+
+/* Values of these fields */
 #define RK_RGA3_ALPHA_GLOBAL_BLEND		0
 #define RK_RGA3_ALPHA_PER_PIXEL			1
 #define RK_RGA3_ALPHA_PER_PIXEL_GLOBAL		2
@@ -157,6 +182,8 @@
 #define RK_RGA3_ALPHA_ONE			1
 #define RK_RGA3_ALPHA_OPPOSITE			2
 #define RK_RGA3_ALPHA_OPPOSITE_INVERSE		3
+
+/* WR_CTRL */
 #define RK_RGA3_WR_MODE				GENMASK(1, 0)
 #define RK_RGA3_WR_FBCE_SPARSE_EN		BIT(2)
 #define RK_RGA3_WR_PIC_FORMAT			GENMASK(7, 4)
@@ -166,6 +193,8 @@
 #define RK_RGA3_WR_PIX_SWAP			BIT(12)
 #define RK_RGA3_WR_OUTSTANDING_MAX		GENMASK(18, 13)
 #define RK_RGA3_WR_YC_SWAP			BIT(20)
+
+/* Limits of the engine */
 #define RK_RGA3_FACTOR_MAX			(2 << 15)
 #define RK_RGA3_INPUT_MAX_SIZE			8176
 #define RK_RGA3_OUTPUT_MAX_SIZE			8128

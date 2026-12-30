@@ -65,7 +65,7 @@ static void rk_rga2_write_full_csc(struct rk_rga_hw *hw,
 	}
 
 	for (u32 i = 0; i < ARRAY_SIZE(rows); i++) {
-		u32 reg = RK_RGA2_DST_CSC_OFFSET + i * RK_RGA2_DST_CSC_ROW_SIZE;
+		u32 reg = RK_RGA2_DST_CSC + i * RK_RGA2_DST_CSC_ROW_SIZE;
 
 		rk_rga_write(hw, (u16)rows[i]->r_v | y_limits, reg);
 		rk_rga_write(hw, (u16)rows[i]->g_y | uv_limits, reg + 4);

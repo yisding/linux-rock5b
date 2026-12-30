@@ -100,7 +100,7 @@ static void rk_rga2_full_csc_registers_kunit(struct kunit *test)
 	};
 	req->feature.full_csc_clip_en = 1;
 	rk_rga2_engine.start(hw, run);
-	KUNIT_EXPECT_MEMEQ(test, &regs[RK_RGA2_DST_CSC_OFFSET / 4], matrix,
+	KUNIT_EXPECT_MEMEQ(test, &regs[RK_RGA2_DST_CSC / 4], matrix,
 			   sizeof(matrix));
 
 	/* Without limits everything from 0 to 255 is let through. */
@@ -108,7 +108,7 @@ static void rk_rga2_full_csc_registers_kunit(struct kunit *test)
 	matrix[0] = 0x00ff0001;
 	matrix[1] = 0x00fffffe;
 	rk_rga2_engine.start(hw, run);
-	KUNIT_EXPECT_MEMEQ(test, &regs[RK_RGA2_DST_CSC_OFFSET / 4], matrix,
+	KUNIT_EXPECT_MEMEQ(test, &regs[RK_RGA2_DST_CSC / 4], matrix,
 			   sizeof(matrix));
 }
 

@@ -6,6 +6,15 @@
 #include <linux/bits.h>
 
 #define RK_RGA2_CMD_REG_COUNT		32
+
+/*
+ * Two address spaces.  Registers are at offsets for rk_rga_read() and
+ * rk_rga_write().  Command words, whose names end in _OFFSET, are at offsets in
+ * the command buffer, for rk_rga_cmd_write(); the engine fetches them itself.
+ * Both begin at 0.
+ */
+
+/* Registers */
 #define RK_RGA2_SYS_CTRL	0x000
 #define RK_RGA2_CMD_CTRL	0x004
 #define RK_RGA2_CMD_BASE	0x008
@@ -15,10 +24,17 @@
 #define RK_RGA2_WORK_CNT	0x020
 #define RK_RGA2_INTR_STATUS2	0x024
 #define RK_RGA2_VERSION_NUM	0x028
+/* Rows for Y, U and V: a word for each coefficient, one for the offset. */
+#define RK_RGA2_DST_CSC		0x060
+#define RK_RGA2_DST_CSC_ROW_SIZE	0x010
 #define RK_RGA2_MIN_REG_SIZE	0x090
+
+/* VERSION_NUM */
 #define RK_RGA2_VERSION_MAJOR	GENMASK(31, 24)
 #define RK_RGA2_VERSION_MINOR	GENMASK(23, 20)
 #define RK_RGA2_VERSION_REVISION	GENMASK(19, 0)
+
+/* SYS_CTRL and CMD_CTRL */
 #define RK_RGA2_SYS_CTRL_AUTO_RST		BIT(5)
 #define RK_RGA2_SYS_CTRL_CCLK_SRESET		BIT(4)
 #define RK_RGA2_SYS_CTRL_ACLK_SRESET		BIT(3)
@@ -27,6 +43,8 @@
 #define RK_RGA2_SYS_CTRL_CMD_MODE		BIT(1)
 #define RK_RGA2_SYS_CTRL_CMD_OP_ST		BIT(0)
 #define RK_RGA2_CMD_CTRL_CMD_LINE_ST		BIT(0)
+
+/* INT: for each cause a flag, an enable and a clear bit */
 #define RK_RGA2_INT_CONFIG_ERR_CLEAR		BIT(27)
 #define RK_RGA2_INT_CONFIG_ERR_EN		BIT(26)
 #define RK_RGA2_INT_CONFIG_ERR			BIT(25)
@@ -73,8 +91,12 @@
 	 RK_RGA2_INT_SCL_ERROR_EN | RK_RGA2_INT_FBCIN_DEC_ERROR_EN | \
 	 RK_RGA2_INT_CONFIG_ERR_EN | \
 	 RK_RGA2_INT_ALL_CMD_DONE_INT_EN)
+
+/* STATUS2 */
 #define RK_RGA2_STATUS2_RPP_ERROR		BIT(0)
 #define RK_RGA2_STATUS2_BUS_ERROR		BIT(1)
+
+/* INTR_STATUS2 */
 #define RK_RGA2_PARSE_SRC_DST_RECT_NOT_EQUAL	BIT(0)
 #define RK_RGA2_PARSE_SRC1_HORI_BND_ERR		BIT(1)
 #define RK_RGA2_PARSE_SRC1_VERT_BND_ERR		BIT(2)
@@ -84,12 +106,16 @@
 	 RK_RGA2_PARSE_SRC1_HORI_BND_ERR | \
 	 RK_RGA2_PARSE_SRC1_VERT_BND_ERR | \
 	 RK_RGA2_PARSE_SRC1_ODD_VIOLATION)
+
+/* Interrupts at a line of the picture */
 #define RK_RGA2_READ_LINE_CNT			0x030
 #define RK_RGA2_WRITE_LINE_CNT			0x034
 #define RK_RGA2_SYS_CTRL_HOLD_MODE_EN		BIT(9)
 #define RK_RGA2_LINE_RD_THRESHOLD		GENMASK(12, 0)
 #define RK_RGA2_LINE_WR_START			GENMASK(12, 0)
 #define RK_RGA2_LINE_WR_STEP			GENMASK(28, 16)
+
+/* Command words.  Some have another meaning, and so another name, in a mode. */
 #define RK_RGA2_MODE_CTRL_OFFSET		0x000
 #define RK_RGA2_SRC_INFO_OFFSET		0x004
 #define RK_RGA2_SRC_BASE0_OFFSET		0x008
@@ -127,17 +153,20 @@
 #define RK_RGA2_DST_QUANTIZE_OFFSET_OFFSET	0x064
 #define RK_RGA2_MASK_BASE_OFFSET		0x068
 #define RK_RGA2_MMU_CTRL1_OFFSET		0x06c
+
+/* MMU_CTRL1 */
 #define RK_RGA2_MMU_CTRL1_SRC_EN		BIT(0)
 #define RK_RGA2_MMU_CTRL1_SRC1_EN		BIT(4)
 #define RK_RGA2_MMU_CTRL1_DST_EN		BIT(8)
 #define RK_RGA2_MMU_CTRL1_ELS_EN		BIT(12)
+
+/* The page table of each channel */
 #define RK_RGA2_MMU_SRC_BASE_OFFSET		0x070
 #define RK_RGA2_MMU_SRC1_BASE_OFFSET		0x074
 #define RK_RGA2_MMU_DST_BASE_OFFSET		0x078
 #define RK_RGA2_MMU_ELS_BASE_OFFSET		0x07c
-/* Rows for Y, U and V: a word for each coefficient, one for the offset. */
-#define RK_RGA2_DST_CSC_OFFSET			0x060
-#define RK_RGA2_DST_CSC_ROW_SIZE		0x010
+
+/* MODE_CTRL */
 #define RK_RGA2_MODE_RENDER_MODE		GENMASK(2, 0)
 #define RK_RGA2_MODE_BITBLT_MODE		BIT(3)
 #define RK_RGA2_MODE_COLOR_FILL_MODE		BIT(4)
@@ -148,6 +177,8 @@
 #define RK_RGA2_MODE_SRC_GAUSS_EN		BIT(17)
 #define RK_RGA2_MOSAIC_MODE_OFFSET		0x030
 #define RK_RGA2_HW_RENDER_UPDATE_PALETTE	3
+
+/* Command words of an OSD, and the fields of its two control words */
 #define RK_RGA2_OSD_CTRL0_OFFSET		0x020
 #define RK_RGA2_OSD_CTRL1_OFFSET		0x024
 #define RK_RGA2_OSD_COLOR0_OFFSET		0x028
@@ -171,6 +202,8 @@
 #define RK_RGA2_OSD_CTRL1_INVERT_Y		BIT(13)
 #define RK_RGA2_OSD_CTRL1_INVERT_C		BIT(14)
 #define RK_RGA2_OSD_CTRL1_UNFIX_INDEX		GENMASK(19, 16)
+
+/* SRC_INFO */
 #define RK_RGA2_SRC_FORMAT			GENMASK(3, 0)
 #define RK_RGA2_SRC_RB_SWAP			BIT(4)
 #define RK_RGA2_SRC_ALPHA_SWAP			BIT(5)
@@ -190,6 +223,8 @@
 #define RK_RGA2_SRC_VSD_MODE_SEL		BIT(29)
 #define RK_RGA2_SRC_HSP_MODE_SEL		BIT(30)
 #define RK_RGA2_SRC_HSD_MODE_SEL		BIT(31)
+
+/* DST_INFO */
 #define RK_RGA2_DST_FORMAT			GENMASK(3, 0)
 #define RK_RGA2_DST_RB_SWAP			BIT(4)
 #define RK_RGA2_DST_ALPHA_SWAP			BIT(5)
@@ -207,12 +242,16 @@
 #define RK_RGA2_DST_Y4_EN			BIT(25)
 #define RK_RGA2_DST_NN_QUANTIZE_EN		BIT(26)
 #define RK_RGA2_DST_SRC1_A1555_ALPHA_EN	BIT(28)
+
+/* ALPHA_CTRL0 */
 #define RK_RGA2_ALPHA_ROP_0			BIT(0)
 #define RK_RGA2_ALPHA_ROP_SEL			BIT(1)
 #define RK_RGA2_ALPHA_ROP_MODE			GENMASK(3, 2)
 #define RK_RGA2_ALPHA_SRC_GLOBAL		GENMASK(11, 4)
 #define RK_RGA2_ALPHA_DST_GLOBAL		GENMASK(19, 12)
 #define RK_RGA2_ALPHA_ROP_ENDIAN		BIT(20)
+
+/* ALPHA_CTRL1 */
 #define RK_RGA2_ALPHA_CTRL1_DST_COLOR_M0	BIT(0)
 #define RK_RGA2_ALPHA_CTRL1_SRC_COLOR_M0	BIT(1)
 #define RK_RGA2_ALPHA_CTRL1_DST_FACTOR_M0	GENMASK(4, 2)
@@ -231,10 +270,14 @@
 #define RK_RGA2_ALPHA_CTRL1_SRC_BLEND_M1	GENMASK(27, 26)
 #define RK_RGA2_ALPHA_CTRL1_DST_ALPHA_M1	BIT(28)
 #define RK_RGA2_ALPHA_CTRL1_SRC_ALPHA_M1	BIT(29)
+
+/* GAUSS_COE, DST_QUANTIZE_SCALE and _OFFSET */
 #define RK_RGA2_GAUSS_COE0			GENMASK(5, 0)
 #define RK_RGA2_GAUSS_COE1			GENMASK(13, 8)
 #define RK_RGA2_GAUSS_COE2			GENMASK(23, 16)
 #define RK_RGA2_NN_QUANTIZE_MASK		GENMASK(9, 0)
+
+/* Values of the fields of ALPHA_CTRL1 */
 #define RK_RGA2_ALPHA_STRAIGHT			0
 #define RK_RGA2_ALPHA_GLOBAL			0
 #define RK_RGA2_ALPHA_PER_PIXEL		1
@@ -243,6 +286,8 @@
 #define RK_RGA2_ALPHA_OPPOSITE_INVERSE		3
 #define RK_RGA2_ALPHA_PRE_MULTIPLIED		0
 #define RK_RGA2_ALPHA_NO_PRE_MULTIPLIED	1
+
+/* Values of SRC_HSCL_MODE and SRC_VSCL_MODE */
 #define RK_RGA2_SCALE_BYPASS			0
 #define RK_RGA2_SCALE_DOWN			1
 #define RK_RGA2_SCALE_UP			2
