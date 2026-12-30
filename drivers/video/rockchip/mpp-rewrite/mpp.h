@@ -125,8 +125,8 @@ struct rk_mpp_session;
  * @min_reg_size: how large the register block of a coordinator must be; for a
  *		  core, @codec says so
  * @codec: its registers, as userspace sees them; NULL for a coordinator
- * @aux_irqs: interrupts besides the first
- * @aux_irq_count: how many
+ * @aux_irq_index: which interrupt of the device ops->aux_irq handles
+ * @aux_irq_name: for /proc/interrupts
  * @expected_hw_id: value of the version register
  * @ops: its hooks; NULL if it needs none
  */
@@ -140,8 +140,8 @@ struct rk_mpp_hw_match {
 	bool reset_requires_terminal_isolation;
 	resource_size_t min_reg_size;
 	const struct rk_mpp_codec *codec;
-	const struct rk_mpp_aux_irq_desc *aux_irqs;
-	u8 aux_irq_count;
+	u32 aux_irq_index;
+	const char *aux_irq_name;
 	u32 expected_hw_id;
 	const struct rk_mpp_backend_ops *ops;
 };
@@ -172,7 +172,9 @@ struct rk_mpp_hw_match {
  *	     the core must be reset before anything else runs on it.  Returns the
  *	     result of the job, 0 or an error.  These two are called by the
  *	     interrupt thread with run_lock held.
- * @quiesce_aux_irqs: silence the auxiliary lines at their source.  May be NULL.
+ * @aux_irq: hard interrupt of the second line; io.lock held.  NULL if there is
+ *	     none.
+ * @quiesce_aux_irq: silence the second line at its source
  */
 struct rk_mpp_backend_ops {
 	int (*init)(struct rk_mpp_hw *hw);
@@ -187,7 +189,8 @@ struct rk_mpp_backend_ops {
 			 u32 *status);
 	int (*collect)(struct rk_mpp_hw *hw, struct rk_mpp_job *job, u32 status,
 		       bool *stop);
-	void (*quiesce_aux_irqs)(struct rk_mpp_hw *hw);
+	irqreturn_t (*aux_irq)(struct rk_mpp_hw *hw);
+	void (*quiesce_aux_irq)(struct rk_mpp_hw *hw);
 };
 
 /**

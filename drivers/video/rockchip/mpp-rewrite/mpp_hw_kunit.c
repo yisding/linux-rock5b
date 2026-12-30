@@ -153,6 +153,10 @@ static bool rk_mpp_kunit_irq_masked(int irq)
 	return irqd_irq_disabled(irq_get_irq_data(irq));
 }
 
+static void rk_mpp_kunit_quiesce_aux_irq(struct rk_mpp_hw *hw)
+{
+}
+
 /* How often the hooks below ran since a core began to go away. */
 static u32 rk_mpp_kunit_stops;
 static u32 rk_mpp_kunit_leaves;
@@ -190,7 +194,10 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 		u32 failing_leaves;
 		u32 failing_stops;
 	} ways[] = { { false, 0, 0 }, { false, 1, 1 }, { true, 0, 0 } };
-	static const struct rk_mpp_backend_ops ops = { .stop = rk_mpp_kunit_stop };
+	static const struct rk_mpp_backend_ops ops = {
+		.stop = rk_mpp_kunit_stop,
+		.quiesce_aux_irq = rk_mpp_kunit_quiesce_aux_irq,
+	};
 	static const struct rk_mpp_group_ops group_ops = {
 		.lock = rk_mpp_kunit_no_group,
 		.leave = rk_mpp_kunit_leave,
@@ -198,13 +205,12 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
 	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
 	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
-	struct rk_mpp_aux_irq *aux = &hw->irq.aux[0];
+	int aux_irq = rk_mpp_kunit_alloc_irq(test);
 	int irq = rk_mpp_kunit_alloc_irq(test);
 	struct platform_device *pdev;
 	struct rk_mpp_job *job;
 	u32 i;
 
-	aux->irq = rk_mpp_kunit_alloc_irq(test);
 	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
 	platform_set_drvdata(pdev, hw);
@@ -216,10 +222,10 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 	rk_mpp_kunit_add_power(test, hw, "mpp-going-away");
 	rk_mpp_kunit_request_irq(test, hw, irq);
 	KUNIT_ASSERT_EQ(test,
-			devm_request_irq(hw->dev, aux->irq, rk_mpp_hw_aux_irq, 0,
-					 "mpp-kunit-aux", aux), 0);
-	aux->registered = true;
-	hw->irq.aux_count = 1;
+			devm_request_irq(hw->dev, aux_irq, rk_mpp_hw_aux_irq, 0,
+					 "mpp-kunit-aux", hw), 0);
+	hw->irq.aux_line = aux_irq;
+	hw->irq.aux_registered = true;
 	list_add_tail(&hw->admit.link, &srv->hw_list);
 
 	for (i = 0; i < ARRAY_SIZE(ways); i++) {
@@ -247,7 +253,7 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 			rk_mpp_hw_driver.shutdown(pdev);
 		KUNIT_EXPECT_TRUE(test, rk_mpp_kunit_irq_masked(irq));
 		KUNIT_EXPECT_EQ(test, irq_has_action(irq), !unbind);
-		KUNIT_EXPECT_EQ(test, irq_has_action(aux->irq), !unbind);
+		KUNIT_EXPECT_EQ(test, irq_has_action(aux_irq), !unbind);
 		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_stops,
 				ways[i].failing_stops + 1);
 		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_leaves,

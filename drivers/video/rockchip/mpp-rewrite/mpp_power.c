@@ -249,7 +249,7 @@ void rk_mpp_hw_power_off(struct rk_mpp_hw *hw)
 	if (!rk_mpp_hw_powered(hw))
 		return;
 
-	rk_mpp_hw_deactivate_aux_irqs(hw);
+	rk_mpp_hw_deactivate_aux_irq(hw);
 	if (!rk_mpp_hw_drop_power_ref(hw))
 		return;
 
@@ -282,7 +282,7 @@ bool rk_mpp_hw_terminal_drain_power(struct rk_mpp_hw *hw)
 {
 	int ret;
 
-	rk_mpp_hw_deactivate_aux_irqs(hw);
+	rk_mpp_hw_deactivate_aux_irq(hw);
 	while (rk_mpp_hw_drop_power_ref(hw)) {
 		clk_bulk_disable_unprepare(hw->power.num_clks, hw->power.clks);
 		ret = pm_runtime_put_sync_suspend(hw->dev);

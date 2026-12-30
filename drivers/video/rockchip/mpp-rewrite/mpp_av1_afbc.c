@@ -273,7 +273,7 @@ bool rk_mpp_av1_afbc_ack(struct rk_mpp_hw *hw)
 	return observed;
 }
 
-void rk_mpp_av1_quiesce_aux_irqs(struct rk_mpp_hw *hw)
+void rk_mpp_av1_quiesce_afbc_irq(struct rk_mpp_hw *hw)
 {
 	void __iomem *afbc = hw->regs[2];
 	struct rk_mpp_service *srv = hw->srv;

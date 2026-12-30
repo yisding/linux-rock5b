@@ -168,7 +168,7 @@ int rk_mpp_hw_stop_and_recover(struct rk_mpp_hw *hw)
 	if (READ_ONCE(hw->power.terminally_drained))
 		return rk_mpp_hw_terminal_isolate(hw);
 
-	rk_mpp_hw_deactivate_aux_irqs(hw);
+	rk_mpp_hw_deactivate_aux_irq(hw);
 	ret = rk_mpp_hw_reset(hw);
 	if (ret) {
 		rk_mpp_hw_fail(hw, ret);

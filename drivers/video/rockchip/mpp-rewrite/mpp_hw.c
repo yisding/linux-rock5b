@@ -368,7 +368,6 @@ static int rk_mpp_hw_request_irqs(struct rk_mpp_hw *hw)
 {
 	struct device *dev = hw->dev;
 	int ret;
-	u32 i;
 
 	if (hw->ops->irq) {
 		if (hw->irq.line < 0)
@@ -383,21 +382,17 @@ static int rk_mpp_hw_request_irqs(struct rk_mpp_hw *hw)
 		hw->irq.registered = true;
 	}
 
-	hw->irq.aux_count = hw->match->aux_irq_count;
-	for (i = 0; i < hw->irq.aux_count; i++) {
-		const struct rk_mpp_aux_irq_desc *desc = &hw->match->aux_irqs[i];
-		struct rk_mpp_aux_irq *aux = &hw->irq.aux[i];
-
-		aux->irq = platform_get_irq(to_platform_device(dev), desc->index);
-		if (aux->irq < 0)
-			return aux->irq;
-		aux->hw = hw;
-		aux->desc = desc;
-		ret = devm_request_irq(dev, aux->irq, rk_mpp_hw_aux_irq, 0,
-				       desc->name, aux);
+	if (hw->ops->aux_irq) {
+		hw->irq.aux_line = platform_get_irq(to_platform_device(dev),
+						    hw->match->aux_irq_index);
+		if (hw->irq.aux_line < 0)
+			return hw->irq.aux_line;
+		ret = devm_request_irq(dev, hw->irq.aux_line,
+				       rk_mpp_hw_aux_irq, 0,
+				       hw->match->aux_irq_name, hw);
 		if (ret)
 			return ret;
-		aux->registered = true;
+		hw->irq.aux_registered = true;
 	}
 
 	return 0;
@@ -615,18 +610,15 @@ static void rk_mpp_hw_stop_until_quiet(struct rk_mpp_hw *hw,
 
 static void rk_mpp_hw_free_irqs(struct rk_mpp_hw *hw)
 {
-	struct rk_mpp_aux_irq *aux;
-
 	if (hw->irq.registered) {
 		/* The core has no job, so its handler does nothing now. */
 		rk_mpp_hw_restore_irq_depth(hw);
 		devm_free_irq(hw->dev, hw->irq.line, hw);
 		hw->irq.registered = false;
 	}
-	for (aux = hw->irq.aux; aux < hw->irq.aux + hw->irq.aux_count; aux++) {
-		if (aux->registered)
-			devm_free_irq(hw->dev, aux->irq, aux);
-		aux->registered = false;
+	if (hw->irq.aux_registered) {
+		devm_free_irq(hw->dev, hw->irq.aux_line, hw);
+		hw->irq.aux_registered = false;
 	}
 }
 

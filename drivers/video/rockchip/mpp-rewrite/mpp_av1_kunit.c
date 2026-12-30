@@ -132,11 +132,7 @@ static void rk_mpp_av1_afbc_config_kunit(struct kunit *test)
 
 static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 {
-	static const struct rk_mpp_aux_irq_desc desc = {
-		.handler = rk_mpp_av1_afbc_irq,
-	};
 	const struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ };
-	struct rk_mpp_aux_irq aux = { .desc = &desc };
 	struct rk_mpp_service *srv;
 	struct rk_mpp_job *job;
 	struct rk_mpp_hw *hw;
@@ -154,6 +150,7 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, hw->av1);
 	srv = rk_mpp_kunit_alloc_service(test);
 	hw->srv = srv;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_av1_core);
 
 	regs = kunit_kzalloc(test, RK_MPP_AV1_AFBC_MIN_REG_SIZE, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
@@ -213,9 +210,8 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(vcd + RK_MPP_AV1_IRQ_BASE), 0x1234U);
 
 	/* Its interrupt, with the locks that the dispatcher holds. */
-	aux.hw = hw;
 	writel(BIT(0), afbc + RK_MPP_AV1_AFBC_ACKNOWLEDGE);
-	KUNIT_EXPECT_EQ(test, rk_mpp_hw_aux_irq(0, &aux), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_aux_irq(0, hw), IRQ_HANDLED);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.av1_afbc_irq_count), 1);
 	KUNIT_EXPECT_EQ(test, hw->av1->status_generation, generation);
 
@@ -223,7 +219,7 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	mutex_lock(&hw->run_lock);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_slot_claim(hw, &end), job);
 	writel(RK_MPP_AV1_AFBC_CONTROL_STREAMS, afbc + RK_MPP_AV1_AFBC_CONTROL);
-	KUNIT_EXPECT_EQ(test, rk_mpp_hw_aux_irq(0, &aux), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_aux_irq(0, hw), IRQ_HANDLED);
 	KUNIT_EXPECT_EQ(test, readl(afbc + RK_MPP_AV1_AFBC_CONTROL),
 			RK_MPP_AV1_AFBC_CONTROL_STREAMS | BIT(0));
 	rk_mpp_slot_unclaim(hw, &end);

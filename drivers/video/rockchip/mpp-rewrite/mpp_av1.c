@@ -20,16 +20,6 @@
 
 static const struct rk_mpp_backend_ops rk_mpp_av1_backend_ops;
 
-static const struct rk_mpp_aux_irq_desc rk_mpp_av1_aux_irqs[] = {
-	{
-		.name = "av1dec-afbc",
-		.index = 2,
-		.handler = rk_mpp_av1_afbc_irq,
-	},
-};
-
-static_assert(ARRAY_SIZE(rk_mpp_av1_aux_irqs) <= RK_MPP_MAX_AUX_IRQS);
-
 static const u16 rk_mpp_av1_vcd_regs[] = {
 	65, 67, 69, 71, 73, 75, 77, 79, 81, 83, 85, 87, 89, 91,
 	93, 95, 97, 99, 101, 103, 105, 107, 109, 111, 113, 115,
@@ -89,8 +79,8 @@ const struct rk_mpp_hw_match rk_mpp_av1_core = {
 	.requires_clocks = true,
 	.reset_requires_terminal_isolation = true,
 	.codec = &rk_mpp_av1_codec,
-	.aux_irqs = rk_mpp_av1_aux_irqs,
-	.aux_irq_count = ARRAY_SIZE(rk_mpp_av1_aux_irqs),
+	.aux_irq_index = 2,
+	.aux_irq_name = "av1dec-afbc",
 	.expected_hw_id = RK_MPP_AV1_HW_ID,
 	.ops = &rk_mpp_av1_backend_ops,
 };
@@ -211,7 +201,7 @@ static int rk_mpp_av1_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	ret = rk_mpp_job_power_on(hw, job);
 	if (ret)
 		return ret;
-	rk_mpp_hw_deactivate_aux_irqs(hw);
+	rk_mpp_hw_deactivate_aux_irq(hw);
 	rk_mpp_av1_disarm_afbc(hw);
 	if (vsi) {
 		ret = vsi_iommu_prepare_dma(hw->dev);
@@ -291,5 +281,6 @@ static const struct rk_mpp_backend_ops rk_mpp_av1_backend_ops = {
 	.irq = rk_mpp_av1_irq,
 	.progress = rk_mpp_av1_progress,
 	.collect = rk_mpp_av1_collect,
-	.quiesce_aux_irqs = rk_mpp_av1_quiesce_aux_irqs,
+	.aux_irq = rk_mpp_av1_afbc_irq,
+	.quiesce_aux_irq = rk_mpp_av1_quiesce_afbc_irq,
 };

@@ -24,7 +24,7 @@ struct rk_mpp_av1_hw {
 int rk_mpp_av1_build_afbc_config(struct rk_mpp_job *job);
 bool rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw);
 bool rk_mpp_av1_afbc_ack(struct rk_mpp_hw *hw);
-void rk_mpp_av1_quiesce_aux_irqs(struct rk_mpp_hw *hw);
+void rk_mpp_av1_quiesce_afbc_irq(struct rk_mpp_hw *hw);
 irqreturn_t rk_mpp_av1_afbc_irq(struct rk_mpp_hw *hw);
 void
 rk_mpp_av1_program_afbc(struct rk_mpp_hw *hw,

@@ -77,26 +77,20 @@ void rk_mpp_hw_restore_irq_depth(struct rk_mpp_hw *hw)
 	}
 }
 
-void rk_mpp_hw_deactivate_aux_irqs(struct rk_mpp_hw *hw)
+void rk_mpp_hw_deactivate_aux_irq(struct rk_mpp_hw *hw)
 {
-	u32 i;
-
-	if (!hw->irq.aux_count)
+	if (!hw->irq.aux_registered)
 		return;
 
-	if (rk_mpp_hw_powered(hw) && hw->ops->quiesce_aux_irqs)
-		hw->ops->quiesce_aux_irqs(hw);
+	if (rk_mpp_hw_powered(hw))
+		hw->ops->quiesce_aux_irq(hw);
 	WRITE_ONCE(hw->irq.aux_active, false);
-	for (i = 0; i < hw->irq.aux_count; i++) {
-		if (hw->irq.aux[i].registered)
-			synchronize_irq(hw->irq.aux[i].irq);
-	}
+	synchronize_irq(hw->irq.aux_line);
 }
 
 irqreturn_t rk_mpp_hw_aux_irq(int irq, void *data)
 {
-	struct rk_mpp_aux_irq *aux = data;
-	struct rk_mpp_hw *hw = aux->hw;
+	struct rk_mpp_hw *hw = data;
 
 	if (!READ_ONCE(hw->irq.aux_active) ||
 	    unlikely(READ_ONCE(hw->admit.failed)))
@@ -110,7 +104,7 @@ irqreturn_t rk_mpp_hw_aux_irq(int irq, void *data)
 	if (!hw->io.window_open)
 		return IRQ_HANDLED;
 
-	return aux->desc->handler(hw);
+	return hw->ops->aux_irq(hw);
 }
 
 irqreturn_t rk_mpp_hw_irq(int irq, void *data)
