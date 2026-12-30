@@ -15,29 +15,8 @@
 
 static void rk_mpp_av1_reg_layout_kunit(struct kunit *test)
 {
-	resource_size_t sizes[RK_MPP_MAX_HW_REGS] = {
-		RK_MPP_AV1_VCD_MIN_REG_SIZE,
-		RK_MPP_AV1_CACHE_MIN_REG_SIZE,
-		RK_MPP_AV1_AFBC_MIN_REG_SIZE,
-	};
 	u32 region = U32_MAX;
 	u32 offset = U32_MAX;
-
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_mmio_layout(&rk_mpp_av1_codec.layout, 3,
-						    sizes),
-			0);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_mmio_layout(&rk_mpp_av1_codec.layout, 2,
-						    sizes),
-			-EINVAL);
-
-	sizes[1]--;
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_mmio_layout(&rk_mpp_av1_codec.layout, 3,
-						    sizes),
-			-EINVAL);
-	sizes[1]++;
 
 	KUNIT_ASSERT_EQ(test,
 			rk_mpp_reg_region_for_span(&rk_mpp_av1_codec.layout, 0,

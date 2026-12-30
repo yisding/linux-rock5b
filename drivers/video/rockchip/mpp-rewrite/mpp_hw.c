@@ -64,69 +64,31 @@ const struct of_device_id rk_mpp_hw_of_match[] = {
 
 MODULE_DEVICE_TABLE(of, rk_mpp_hw_of_match);
 
-VISIBLE_IF_KUNIT int rk_mpp_validate_clock_count(bool required, int count)
+/* What userspace may address has to be there.  A block that is missing has size 0. */
+VISIBLE_IF_KUNIT bool rk_mpp_hw_regs_large_enough(const struct rk_mpp_hw *hw)
 {
-	if (count < 0)
-		return count;
-	if (required && !count)
-		return -EINVAL;
-
-	return count;
-}
-
-VISIBLE_IF_KUNIT int rk_mpp_validate_mmio_size(resource_size_t minimum, int count,
-					       resource_size_t size)
-{
-	if (!minimum)
-		return 0;
-	if (count < 1 || size < minimum)
-		return -EINVAL;
-
-	return 0;
-}
-
-VISIBLE_IF_KUNIT int
-rk_mpp_validate_mmio_layout(const struct rk_mpp_reg_layout *layout, int count,
-			    const resource_size_t sizes[RK_MPP_MAX_HW_REGS])
-{
+	const struct rk_mpp_reg_layout *layout;
 	u32 i;
 
-	if (!layout || !layout->region_count ||
-	    layout->region_count > RK_MPP_MAX_HW_REGS)
-		return -EINVAL;
-	if (count < layout->region_count)
-		return -EINVAL;
+	if (!hw->match->codec)
+		return hw->reg_size[0] >= hw->match->min_reg_size;
 
+	layout = &hw->match->codec->layout;
 	for (i = 0; i < layout->region_count; i++) {
-		if (!layout->regions[i].size ||
-		    sizes[i] < layout->regions[i].size)
-			return -EINVAL;
+		if (hw->reg_size[i] < layout->regions[i].size)
+			return false;
 	}
 
-	return 0;
+	return true;
 }
 
-VISIBLE_IF_KUNIT int rk_mpp_validate_hw_id(u32 expected, u32 actual)
-{
-	if (!expected || actual != expected)
-		return -ENODEV;
-
-	return 0;
-}
-
-VISIBLE_IF_KUNIT int rk_mpp_validate_core_topology(bool ccu_required, bool ccu_present,
-						   bool core_mask_required, u32 core_mask)
+/* One bit for the core, and the same bit in the upper half. */
+VISIBLE_IF_KUNIT bool rk_mpp_core_mask_valid(u32 core_mask)
 {
 	u32 low_mask = core_mask & RK_MPP_RKVDEC_CCU_CORE_LOW_MASK;
 
-	if (ccu_required && !ccu_present)
-		return -EINVAL;
-	if (core_mask_required &&
-	    (hweight32(low_mask) != 1 ||
-	     core_mask != (low_mask | low_mask << 16)))
-		return -EINVAL;
-
-	return 0;
+	return hweight32(low_mask) == 1 &&
+	       core_mask == (low_mask | low_mask << 16);
 }
 
 static void rk_mpp_hw_pm_disable(void *data)
@@ -223,7 +185,7 @@ static int rk_mpp_hw_alloc_rcb(struct rk_mpp_hw *hw)
 	return 0;
 }
 
-static int rk_mpp_hw_read_id(struct rk_mpp_hw *hw)
+VISIBLE_IF_KUNIT int rk_mpp_hw_read_id(struct rk_mpp_hw *hw)
 {
 	int ret;
 
@@ -236,9 +198,8 @@ static int rk_mpp_hw_read_id(struct rk_mpp_hw *hw)
 
 	hw->hw_id = readl(hw->regs[0]);
 	rk_mpp_hw_power_off(hw);
-	ret = rk_mpp_validate_hw_id(hw->match->expected_hw_id, hw->hw_id);
-	if (ret)
-		return dev_err_probe(hw->dev, ret,
+	if (hw->hw_id != hw->match->expected_hw_id)
+		return dev_err_probe(hw->dev, -ENODEV,
 				     "%s hardware id %#x does not match expected %#x\n",
 				     hw->match->name, hw->hw_id,
 				     hw->match->expected_hw_id);
@@ -265,14 +226,13 @@ static int rk_mpp_hw_read_dt(struct rk_mpp_hw *hw)
 
 	of_property_read_u32(dev->of_node, "rockchip,core-mask",
 			     &hw->core_mask);
-	ret = rk_mpp_validate_core_topology(!!match->ccu_compatible,
-					    !!hw->ccu_node,
-					    match->requires_core_mask,
-					    hw->core_mask);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "%s has no required %s\n", match->name,
-				     !hw->ccu_node ? "CCU" : "core mask");
+	if (match->ccu_compatible && !hw->ccu_node)
+		return dev_err_probe(dev, -EINVAL, "%s has no required CCU\n",
+				     match->name);
+	if (match->requires_core_mask && !rk_mpp_core_mask_valid(hw->core_mask))
+		return dev_err_probe(dev, -EINVAL,
+				     "%s has no required core mask\n",
+				     match->name);
 	if (match->ccu_compatible &&
 	    !of_device_is_compatible(hw->ccu_node, match->ccu_compatible))
 		return dev_err_probe(dev, -EINVAL,
@@ -293,9 +253,7 @@ static int rk_mpp_hw_read_dt(struct rk_mpp_hw *hw)
 static int rk_mpp_hw_map_regs(struct rk_mpp_hw *hw)
 {
 	struct platform_device *pdev = to_platform_device(hw->dev);
-	const struct rk_mpp_hw_match *match = hw->match;
 	struct resource *res;
-	int ret;
 	int i;
 
 	for (i = 0; i < RK_MPP_MAX_HW_REGS; i++) {
@@ -310,18 +268,10 @@ static int rk_mpp_hw_map_regs(struct rk_mpp_hw *hw)
 		hw->reg_size[i] = resource_size(res);
 		hw->num_regs++;
 	}
-	if (match->codec)
-		ret = rk_mpp_validate_mmio_layout(&match->codec->layout,
-						  hw->num_regs,
-						  hw->reg_size);
-	else
-		ret = rk_mpp_validate_mmio_size(match->min_reg_size,
-						hw->num_regs,
-						hw->reg_size[0]);
-	if (ret)
-		return dev_err_probe(hw->dev, ret,
+	if (!rk_mpp_hw_regs_large_enough(hw))
+		return dev_err_probe(hw->dev, -EINVAL,
 				     "%s register window is missing or too small\n",
-				     match->name);
+				     hw->match->name);
 
 	return 0;
 }
@@ -336,10 +286,12 @@ static int rk_mpp_hw_get_irq_clocks_and_resets(struct rk_mpp_hw *hw)
 		return ret;
 	hw->irq.line = ret < 0 ? -1 : ret;
 
-	ret = rk_mpp_validate_clock_count(hw->match->requires_clocks,
-					  devm_clk_bulk_get_all(dev, &hw->power.clks));
+	ret = devm_clk_bulk_get_all(dev, &hw->power.clks);
 	if (ret < 0)
 		return ret;
+	if (!ret && hw->match->requires_clocks)
+		return dev_err_probe(dev, -EINVAL, "%s has no clocks\n",
+				     hw->match->name);
 	hw->power.num_clks = ret;
 	ret = rk_mpp_hw_read_clk_rates(hw);
 	if (ret)
@@ -440,12 +392,16 @@ static int rk_mpp_hw_publish(struct rk_mpp_hw *hw)
 	guard(mutex)(&srv->hw_lock);
 	ret = rk_mpp_alloc_core_id_locked(srv, match, alias_id);
 	if (ret < 0)
-		return ret;
+		return dev_err_probe(hw->dev, ret,
+				     "no core number for %s, alias %d\n",
+				     match->name, alias_id);
 	hw->core_id = ret;
 	ret = rk_mpp_validate_core_mask_locked(srv, match, hw->ccu_node,
 					       hw->core_mask);
 	if (ret)
-		return ret;
+		return dev_err_probe(hw->dev, ret,
+				     "another %s has a bit of core mask %#x\n",
+				     match->name, hw->core_mask);
 
 	hw->admit.online = true;
 	list_add_tail(&hw->admit.link, &srv->hw_list);

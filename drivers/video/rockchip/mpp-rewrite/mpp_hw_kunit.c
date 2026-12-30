@@ -15,107 +15,84 @@
 #include "mpp_sched.h"
 #include "mpp_slot.h"
 
-static void rk_mpp_clock_count_kunit(struct kunit *test)
+static void rk_mpp_hw_regs_kunit(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_clock_count(true, -EPROBE_DEFER),
-			-EPROBE_DEFER);
-	KUNIT_EXPECT_EQ(test, rk_mpp_validate_clock_count(true, 0),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test, rk_mpp_validate_clock_count(true, 3), 3);
-	KUNIT_EXPECT_EQ(test, rk_mpp_validate_clock_count(false, 0), 0);
-}
+	static const struct rk_mpp_hw_match *const cores[] = {
+		&rk_mpp_rkvenc2_core, &rk_mpp_rkvdec2_core, &rk_mpp_av1_core,
+	};
+	const struct rk_mpp_reg_layout *layout;
+	struct rk_mpp_hw *hw;
+	u32 i, j;
 
-static void rk_mpp_mmio_size_kunit(struct kunit *test)
-{
-	KUNIT_EXPECT_EQ(test, rk_mpp_validate_mmio_size(0, 0, 0), 0);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_mmio_size(RK_MPP_RKVENC2_MIN_REG_SIZE,
-						  0, 0),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_mmio_size(RK_MPP_RKVENC2_MIN_REG_SIZE,
-						  1,
-						  RK_MPP_RKVENC2_MIN_REG_SIZE - 1),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_mmio_size(RK_MPP_RKVENC2_MIN_REG_SIZE,
-						  1,
-						  RK_MPP_RKVENC2_MIN_REG_SIZE),
-			0);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_mmio_size(RK_MPP_RKVDEC2_MIN_REG_SIZE,
-						  1,
-						  RK_MPP_RKVDEC2_MIN_REG_SIZE - 1),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_mmio_size(RK_MPP_RKVDEC2_MIN_REG_SIZE,
-						  1,
-						  RK_MPP_RKVDEC2_MIN_REG_SIZE),
-			0);
+	for (i = 0; i < ARRAY_SIZE(cores); i++) {
+		hw = rk_mpp_kunit_alloc_hw(test, false);
+		hw->match = cores[i];
+		layout = &cores[i]->codec->layout;
+		KUNIT_EXPECT_FALSE(test, rk_mpp_hw_regs_large_enough(hw));
+		for (j = 0; j < layout->region_count; j++)
+			hw->reg_size[j] = layout->regions[j].size;
+		KUNIT_EXPECT_TRUE(test, rk_mpp_hw_regs_large_enough(hw));
+		for (j = 0; j < layout->region_count; j++) {
+			hw->reg_size[j]--;
+			KUNIT_EXPECT_FALSE_MSG(test,
+					       rk_mpp_hw_regs_large_enough(hw),
+					       "%s block %u", cores[i]->name, j);
+			hw->reg_size[j]++;
+		}
+	}
+
+	hw = rk_mpp_kunit_alloc_hw(test, true);
+	hw->match = &rk_mpp_rkvdec2_ccu;
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_regs_large_enough(hw));
+	hw->reg_size[0] = rk_mpp_rkvdec2_ccu.min_reg_size;
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_regs_large_enough(hw));
+	/* This one is only a node in the device tree. */
+	hw->match = &rk_mpp_rkvenc2_ccu;
+	hw->reg_size[0] = 0;
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_regs_large_enough(hw));
 }
 
 static void rk_mpp_hw_id_kunit(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_hw_id(0,
-					      RK_MPP_RKVENC2_HW_ID),
-			-ENODEV);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_hw_id(RK_MPP_RKVENC2_HW_ID,
-					      RK_MPP_RKVDEC2_HW_ID),
-			-ENODEV);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_hw_id(RK_MPP_RKVENC2_HW_ID,
-					      RK_MPP_RKVENC2_HW_ID),
-			0);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_hw_id(RK_MPP_RKVDEC2_HW_ID,
-					      RK_MPP_RKVDEC2_HW_ID),
-			0);
-	KUNIT_EXPECT_EQ(test, (u32)RK_MPP_AV1_HW_ID, 0x80019000U);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_hw_id(RK_MPP_AV1_HW_ID,
-					      RK_MPP_AV1_HW_ID),
-			0);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_hw_id(RK_MPP_AV1_HW_ID,
-					      RK_MPP_RKVDEC2_HW_ID),
-			-ENODEV);
+	static const struct {
+		const struct rk_mpp_hw_match *match;
+		u32 id;
+	} cores[] = {
+		{ &rk_mpp_rkvenc2_core, 0x50603312 },
+		{ &rk_mpp_rkvdec2_core, 0x53813f05 },
+		{ &rk_mpp_av1_core, 0x80019000 },
+	};
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	u32 *mmio = kunit_kzalloc(test, sizeof(*mmio), GFP_KERNEL);
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, mmio);
+	hw->srv = rk_mpp_kunit_alloc_service(test);
+	rk_mpp_kunit_add_power(test, hw, "kunit-id");
+	hw->regs[0] = (void __iomem *)mmio;
+	for (i = 0; i < ARRAY_SIZE(cores); i++) {
+		/* AV1 has no second interrupt yet, so its AFBC block is left alone. */
+		rk_mpp_kunit_set_match(hw, cores[i].match);
+		*mmio = cores[i].id;
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_read_id(hw), 0);
+		KUNIT_EXPECT_EQ(test, hw->hw_id, cores[i].id);
+		*mmio = cores[(i + 1) % ARRAY_SIZE(cores)].id;
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_read_id(hw), -ENODEV);
+	}
 }
 
-static void rk_mpp_core_topology_kunit(struct kunit *test)
+static void rk_mpp_core_mask_kunit(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_core_topology(false, false, false, 0),
-			0);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_core_topology(true, false, false, 0),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_core_topology(true, true, false, 0),
-			0);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_core_topology(true, true, true, 0),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_core_topology(true, true, true, 0x00000001),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_core_topology(true, true, true, 0x00010000),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_core_topology(true, true, true, 0x00030003),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_core_topology(true, true, true, 0x00040004),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_core_topology(true, true, true, 0x00010001),
-			0);
-	KUNIT_EXPECT_EQ(test,
-			rk_mpp_validate_core_topology(true, true, true, 0x00020002),
-			0);
+	static const u32 bad[] = {
+		0, 0x00000001, 0x00010000, 0x00030003, 0x00040004, 0x00010002,
+	};
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(bad); i++)
+		KUNIT_EXPECT_FALSE_MSG(test, rk_mpp_core_mask_valid(bad[i]),
+				       "mask %#x", bad[i]);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_core_mask_valid(0x00010001));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_core_mask_valid(0x00020002));
 }
 
 static void rk_mpp_kunit_free_irq(void *data)
@@ -576,10 +553,9 @@ static void rk_mpp_hw_sleep_during_start_kunit(struct kunit *test)
 }
 
 static struct kunit_case rk_mpp_hw_test_cases[] = {
-	KUNIT_CASE(rk_mpp_clock_count_kunit),
-	KUNIT_CASE(rk_mpp_mmio_size_kunit),
+	KUNIT_CASE(rk_mpp_hw_regs_kunit),
 	KUNIT_CASE(rk_mpp_hw_id_kunit),
-	KUNIT_CASE(rk_mpp_core_topology_kunit),
+	KUNIT_CASE(rk_mpp_core_mask_kunit),
 	KUNIT_CASE_SLOW(rk_mpp_hw_going_away_kunit),
 	KUNIT_CASE_SLOW(rk_mpp_hw_coordinator_going_away_kunit),
 	KUNIT_CASE(rk_mpp_hw_sleep_kunit),
