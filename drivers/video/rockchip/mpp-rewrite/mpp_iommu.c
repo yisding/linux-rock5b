@@ -137,7 +137,6 @@ static int rk_mpp_dma_group_join_locked(struct rk_mpp_hw *hw,
 
 	hw->iommu.group = dma_group;
 	list_add_tail(&hw->iommu.group_link, &dma_group->members);
-	dma_group->member_count++;
 
 	return 0;
 }
@@ -172,7 +171,7 @@ void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw)
 	guard(mutex)(&hw->srv->dma_group_lock);
 	list_del_init(&hw->iommu.group_link);
 	hw->iommu.group = NULL;
-	if (--dma_group->member_count || dma_group->isolated)
+	if (!list_empty(&dma_group->members) || dma_group->isolated)
 		return;
 
 	list_del(&dma_group->link);
@@ -237,7 +236,7 @@ void rk_mpp_dma_groups_destroy(struct rk_mpp_service *srv)
 	guard(mutex)(&srv->dma_group_lock);
 	list_for_each_entry_safe(dma_group, tmp, &srv->dma_groups, link) {
 		list_del(&dma_group->link);
-		WARN_ON_ONCE(dma_group->member_count);
+		WARN_ON_ONCE(!list_empty(&dma_group->members));
 		if (dma_group->isolated) {
 			/*
 			 * On purpose this leaks the domain, which is still

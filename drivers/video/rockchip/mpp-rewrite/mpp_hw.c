@@ -201,9 +201,7 @@ static int rk_mpp_hw_alloc_rcb(struct rk_mpp_hw *hw)
 	if (!size)
 		return 0;
 
-	hw->rcb.vaddr = dmam_alloc_coherent(dev, size, &hw->rcb.iova,
-					    GFP_KERNEL);
-	if (!hw->rcb.vaddr)
+	if (!dmam_alloc_coherent(dev, size, &hw->rcb.iova, GFP_KERNEL))
 		return -ENOMEM;
 	ret = rk_mpp_dma_u32_span(hw->rcb.iova, size);
 	if (ret) {

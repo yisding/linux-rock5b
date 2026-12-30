@@ -114,8 +114,6 @@ int rk_mpp_session_poll_job(struct rk_mpp_session *session, u32 flags)
 		}
 		if (job->state == RK_MPP_JOB_DONE) {
 			list_del_init(&job->session_link);
-			if (session->active_job_count)
-				session->active_job_count--;
 			ret = job->result;
 			mutex_unlock(&session->lock);
 			if (!ret)

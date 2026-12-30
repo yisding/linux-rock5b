@@ -476,7 +476,6 @@ static void rk_mpp_batch_refused_job_kunit(struct kunit *test)
 	poller->poll_cnt = 1;
 	finished->state = RK_MPP_JOB_DONE;
 	list_add_tail(&finished->session_link, &sessions[1]->active_jobs);
-	sessions[1]->active_job_count = 1;
 
 	INIT_LIST_HEAD(&batch.jobs);
 	list_add_tail(&refused->link, &batch.jobs);
@@ -484,7 +483,6 @@ static void rk_mpp_batch_refused_job_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_execute_jobs(&batch), -ECANCELED);
 	KUNIT_EXPECT_TRUE(test, list_empty(&sessions[1]->active_jobs));
-	KUNIT_EXPECT_EQ(test, sessions[1]->active_job_count, 0U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&finished->refs), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.rejected_job_count), 1);
 }

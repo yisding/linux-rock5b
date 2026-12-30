@@ -24,7 +24,6 @@ enum rk_mpp_iommu_provider {
  * @dma_domain: the domain the DMA API uses
  * @isolate_domain: empty; attached for good if a core cannot be stopped
  * @id: names the group in an import; never reused, unlike this address
- * @member_count: how many cores are in @members
  * @isolated: @isolate_domain is attached
  *
  * Protected by srv->dma_group_lock.
@@ -36,7 +35,6 @@ struct rk_mpp_dma_group {
 	struct iommu_domain *dma_domain;
 	struct iommu_domain *isolate_domain;
 	u64 id;
-	u32 member_count;
 	bool isolated;
 };
 

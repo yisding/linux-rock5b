@@ -18,9 +18,7 @@ KUNIT_DEFINE_ACTION_WRAPPER(rk_mpp_kunit_kfree, kfree, const void *);
 static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv;
-	struct rk_mpp_session session = {
-		.active_job_count = 2,
-	};
+	struct rk_mpp_session session = {};
 	struct rk_mpp_debug_event *done = NULL;
 	struct device *hw_dev;
 	struct rk_mpp_hw *hw;
@@ -67,7 +65,6 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 	rk_mpp_session_abort_jobs(&session, RK_MPP_END_SESSION_RESET);
 
 	KUNIT_EXPECT_TRUE(test, list_empty(&session.active_jobs));
-	KUNIT_EXPECT_EQ(test, session.active_job_count, 0U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
 	KUNIT_EXPECT_TRUE(test, list_empty(&queued->session_link));
 	KUNIT_EXPECT_TRUE(test, list_empty(&queued->sched_link));
@@ -135,7 +132,6 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 	struct rk_mpp_service *srv;
 	struct rk_mpp_session session = {
 		.initialized = true,
-		.active_job_count = 2,
 	};
 	struct rk_mpp_batch_state batch = {};
 	struct rk_mpp_request req = {
@@ -203,7 +199,6 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&session.imports));
 	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 1);
 	KUNIT_EXPECT_TRUE(test, list_empty(&session.active_jobs));
-	KUNIT_EXPECT_EQ(test, session.active_job_count, 0U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&srv->queued_jobs));
 	KUNIT_EXPECT_TRUE(test, list_empty(&queued->session_link));
 	KUNIT_EXPECT_TRUE(test, list_empty(&queued->sched_link));
@@ -261,7 +256,6 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 	pm_runtime_get_noresume(dev);
 
 	session->initialized = true;
-	session->active_job_count = 1;
 	refcount_set(&session->refs, 2);
 	INIT_LIST_HEAD(&batch.jobs);
 
@@ -299,7 +293,6 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 			0);
 	KUNIT_EXPECT_TRUE(test, list_empty(&session->imports));
 	KUNIT_EXPECT_TRUE(test, list_empty(&session->active_jobs));
-	KUNIT_EXPECT_EQ(test, session->active_job_count, 0U);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
 	KUNIT_EXPECT_TRUE(test, completion_done(&hw->admit.released));
 	KUNIT_EXPECT_EQ(test, refcount_read(&session->refs), 1);
@@ -323,7 +316,6 @@ static void rk_mpp_file_release_public_cleanup_kunit(struct kunit *test)
 	session = kzalloc(sizeof(*session), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, session);
 	session->srv = srv;
-	session->active_job_count = 1;
 	mutex_init(&session->lock);
 	mutex_init(&session->explicit_map_lock);
 	INIT_LIST_HEAD(&session->imports);

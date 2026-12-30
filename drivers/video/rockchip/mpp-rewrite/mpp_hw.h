@@ -12,9 +12,8 @@
 
 /**
  * struct rk_mpp_hw_rcb - row buffers of a decoder that the driver provides
- * @vaddr: kernel address, or NULL if the core has none
  * @iova: what the core sees
- * @size: bytes at @iova
+ * @size: bytes at @iova, 0 if the core has none
  * @min_width: smallest picture width that uses them
  * @descs: which address register gets how many bytes
  * @count: how many entries of @descs are valid
@@ -22,7 +21,6 @@
  * Constant after probe.
  */
 struct rk_mpp_hw_rcb {
-	void *vaddr;
 	dma_addr_t iova;
 	size_t size;
 	u32 min_width;

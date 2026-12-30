@@ -75,7 +75,6 @@ const struct rk_mpp_hw_match rk_mpp_rkvdec2_core = {
 	.type = RK_MPP_DEVICE_RKVDEC,
 	.requires_clocks = true,
 	.requires_core_mask = true,
-	.min_reg_size = RK_MPP_RKVDEC2_MIN_REG_SIZE,
 	.codec = &rk_mpp_rkvdec2_codec,
 	.expected_hw_id = RK_MPP_RKVDEC2_HW_ID,
 	.ops = &rk_mpp_rkvdec2_backend_ops,

@@ -50,7 +50,6 @@ void rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
 			WARN_ON_ONCE(!noted);
 		}
 	}
-	session->active_job_count = 0;
 	mutex_unlock(&session->lock);
 	rk_mpp_session_poll_notify(session);
 

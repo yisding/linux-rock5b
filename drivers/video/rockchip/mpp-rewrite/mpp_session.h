@@ -23,7 +23,6 @@
  * @trans_count: how many there are
  * @id: number for logs and debugfs
  * @next_job_id: number of the last job
- * @active_job_count: length of @active_jobs
  * @state_seq: goes up when the jobs of the session are aborted; jobs that were
  *	       built before that are not queued any more
  * @sched_defer_stamp: the scheduler scan that passed over a job of this
@@ -49,7 +48,6 @@ struct rk_mpp_session {
 	u32 trans_count;
 	u32 id;
 	u32 next_job_id;
-	u32 active_job_count;
 	u64 state_seq;
 	u64 sched_defer_stamp;
 	struct device *explicit_map_dev;

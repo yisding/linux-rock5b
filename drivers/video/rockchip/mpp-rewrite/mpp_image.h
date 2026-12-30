@@ -112,7 +112,6 @@ struct rk_mpp_span {
  * @binding_capacity: how many fit
  * @rcb_descs: row buffers that the job wants
  * @rcb_count: how many
- * @translated: every file descriptor has been replaced by an address
  * @fail_index: the register that made the job invalid, or -1.  The event of a
  *		rejected job names it.
  */
@@ -136,7 +135,6 @@ struct rk_mpp_reg_image {
 	u32 binding_capacity;
 	struct rk_mpp_rcb_desc rcb_descs[RK_MPP_MAX_RCB_ELEMS];
 	u32 rcb_count;
-	bool translated;
 	s32 fail_index;
 };
 

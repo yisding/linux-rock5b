@@ -268,10 +268,10 @@ static void rk_mpp_rkvenc2_start_failure_kunit(struct kunit *test)
 	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvenc2_core);
 	rk_mpp_kunit_add_power(test, hw, "mpp-enc-core");
 	KUNIT_ASSERT_EQ(test, hw->ops->init(hw), 0);
-	regs = kunit_kzalloc(test, hw->match->min_reg_size, GFP_KERNEL);
+	regs = kunit_kzalloc(test, RK_MPP_RKVENC2_MIN_REG_SIZE, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 	hw->regs[0] = (void __iomem *)regs;
-	hw->reg_size[0] = hw->match->min_reg_size;
+	hw->reg_size[0] = RK_MPP_RKVENC2_MIN_REG_SIZE;
 
 	job->client_type = RK_MPP_DEVICE_RKVENC;
 	job->reg_image.reg_words = RK_MPP_RKVENC_DCHS_WORD + 1;

@@ -122,7 +122,8 @@ struct rk_mpp_session;
  * @reset_requires_terminal_isolation: a reset does not prove that the core has
  *				       stopped using memory, so a core that had
  *				       to be reset is cut off from it for good
- * @min_reg_size: how large the first register block must be
+ * @min_reg_size: how large the register block of a coordinator must be; for a
+ *		  core, @codec says so
  * @codec: its registers, as userspace sees them; NULL for a coordinator
  * @aux_irqs: interrupts besides the first
  * @aux_irq_count: how many

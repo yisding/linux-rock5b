@@ -57,7 +57,6 @@ const struct rk_mpp_hw_match rk_mpp_rkvenc2_core = {
 	.ccu_compatible = "rockchip,rkv-encoder-v2-ccu",
 	.type = RK_MPP_DEVICE_RKVENC,
 	.requires_clocks = true,
-	.min_reg_size = RK_MPP_RKVENC2_MIN_REG_SIZE,
 	.codec = &rk_mpp_rkvenc2_codec,
 	.expected_hw_id = RK_MPP_RKVENC2_HW_ID,
 	.ops = &rk_mpp_rkvenc2_backend_ops,

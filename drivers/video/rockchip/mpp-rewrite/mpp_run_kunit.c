@@ -768,9 +768,10 @@ static void rk_mpp_hw_end_matrix_kunit(struct kunit *test)
 	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
 	/* As if switching the group to its empty domain had just worked. */
 	struct rk_mpp_dma_group cut_off = { .isolated = true };
+	const u32 reg_bytes = kind->core->codec->layout.regions[0].size;
 	struct rk_mpp_reg_region region = {
-		.reg_words = kind->core->min_reg_size / sizeof(u32),
-		.reg_bytes = kind->core->min_reg_size,
+		.reg_words = reg_bytes / sizeof(u32),
+		.reg_bytes = reg_bytes,
 	};
 	struct clk_bulk_data clks[2];
 	struct rk_mpp_job *other = NULL;

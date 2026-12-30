@@ -225,7 +225,6 @@ static void rk_mpp_job_queue_current_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_queue_current_locked(job), 0);
 	KUNIT_EXPECT_FALSE(test, list_empty(&session->active_jobs));
 	KUNIT_EXPECT_FALSE(test, list_empty(&srv->queued_jobs));
-	KUNIT_EXPECT_EQ(test, session->active_job_count, 1U);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.queued_job_count), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&hw->admit.queued), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 3);

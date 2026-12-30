@@ -763,8 +763,6 @@ int rk_mpp_job_translate_reg_image(struct rk_mpp_job *job)
 	bool no_trans = job->flags & MPP_FLAGS_REG_FD_NO_TRANS;
 	int ret;
 
-	if (image->translated)
-		return 0;
 	if (!rk_mpp_job_has_reg_image(job) && !image->offset_count &&
 	    !image->rcb_count)
 		return 0;
@@ -804,13 +802,8 @@ int rk_mpp_job_translate_reg_image(struct rk_mpp_job *job)
 	 * neither a caller-supplied IOVA nor an optional zero fd plus a later
 	 * offset can become an unretained literal DMA address.
 	 */
-	if (no_trans || rk_mpp_job_has_reg_image(job)) {
-		ret = rk_mpp_job_validate_explicit_iovas(job);
-		if (ret)
-			return ret;
-	}
-
-	image->translated = true;
+	if (no_trans || rk_mpp_job_has_reg_image(job))
+		return rk_mpp_job_validate_explicit_iovas(job);
 
 	return 0;
 }

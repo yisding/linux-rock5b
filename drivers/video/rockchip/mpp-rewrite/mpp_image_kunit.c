@@ -301,7 +301,6 @@ static void rk_mpp_av1_post_offset_provenance_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_translate_reg_image(job), 0);
 	KUNIT_EXPECT_EQ(test, regs[65], 0U);
 
-	job->reg_image.translated = false;
 	binding.import = &import;
 	job->reg_image.bindings = &binding;
 	job->reg_image.binding_count = 1;
@@ -312,7 +311,6 @@ static void rk_mpp_av1_post_offset_provenance_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, regs[65], 0x80000040U);
 
 	/* AV1 address registers are dereferenceable and reject exact-end. */
-	job->reg_image.translated = false;
 	binding.offset = 0;
 	regs[65] = lower_32_bits(import.iova);
 	job->reg_image.offsets[0].offset = (u32)dmabuf.size;
@@ -320,7 +318,6 @@ static void rk_mpp_av1_post_offset_provenance_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, binding.offset, 0U);
 
 	/* One byte further is a genuine out-of-bounds address. */
-	job->reg_image.translated = false;
 	binding.offset = 0;
 	regs[65] = lower_32_bits(import.iova);
 	job->reg_image.offsets[0].offset = (u32)dmabuf.size + 1;
@@ -632,7 +629,6 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	job->reg_image.reads[0].offset = RK_MPP_RKVDEC_INT_STA_BASE;
 
 	KUNIT_ASSERT_EQ(test, rk_mpp_job_translate_reg_image(job), 0);
-	KUNIT_EXPECT_TRUE(test, job->reg_image.translated);
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[160], 0x80000004U);
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[162], 0x80000008U);
 	KUNIT_EXPECT_EQ(test, job->reg_image.regs[173], raw_h264_only_173);
@@ -643,7 +639,6 @@ static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&import->refs), 3);
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_validate(job), 0);
 
-	job->reg_image.translated = false;
 	job->reg_image.regs[RK_MPP_RKVDEC_REG_FMT] =
 		rk_mpp_rkvdec2_codec.table_count;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_translate_reg_image(job), -EINVAL);
@@ -736,7 +731,6 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 	job->reg_image.offset_count = 1;
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_translate_reg_image(job), 0);
 	KUNIT_EXPECT_EQ(test, regs[17], 0x1020U);
-	KUNIT_EXPECT_TRUE(test, job->reg_image.translated);
 
 	refcount_set(&import->refs, 1);
 	kfree(job->reg_image.bindings);
@@ -774,7 +768,6 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 	job->flags = 0;
 	regs[17] = 0;
 	regs[128] = 0;
-	job->reg_image.translated = false;
 	job->reg_image.bindings = NULL;
 	job->reg_image.binding_count = 0;
 	job->reg_image.binding_capacity = 0;

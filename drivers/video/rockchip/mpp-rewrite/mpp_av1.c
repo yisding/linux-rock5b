@@ -88,7 +88,6 @@ const struct rk_mpp_hw_match rk_mpp_av1_core = {
 	.type = RK_MPP_DEVICE_AV1DEC,
 	.requires_clocks = true,
 	.reset_requires_terminal_isolation = true,
-	.min_reg_size = RK_MPP_AV1_VCD_MIN_REG_SIZE,
 	.codec = &rk_mpp_av1_codec,
 	.aux_irqs = rk_mpp_av1_aux_irqs,
 	.aux_irq_count = ARRAY_SIZE(rk_mpp_av1_aux_irqs),

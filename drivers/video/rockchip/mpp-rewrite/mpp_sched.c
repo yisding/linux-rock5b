@@ -79,7 +79,6 @@ VISIBLE_IF_KUNIT int rk_mpp_job_queue_current_locked(struct rk_mpp_job *job)
 	job->result = -EINPROGRESS;
 	rk_mpp_job_get(job);
 	list_add_tail(&job->session_link, &session->active_jobs);
-	session->active_job_count++;
 
 	rk_mpp_job_get(job);
 	job->queued_ns = ktime_get_mono_fast_ns();

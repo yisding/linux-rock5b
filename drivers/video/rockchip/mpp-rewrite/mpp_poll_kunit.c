@@ -26,9 +26,7 @@ static void rk_mpp_poll_irq_check_size_kunit(struct kunit *test)
 
 static void rk_mpp_session_poll_nonblock_pending_kunit(struct kunit *test)
 {
-	struct rk_mpp_session session = {
-		.active_job_count = 1,
-	};
+	struct rk_mpp_session session = {};
 	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_POLL_HW_IRQ,
 	};
@@ -48,7 +46,6 @@ static void rk_mpp_session_poll_nonblock_pending_kunit(struct kunit *test)
 						MPP_FLAGS_POLL_NON_BLOCK),
 			-EAGAIN);
 	KUNIT_EXPECT_FALSE(test, list_empty(&session.active_jobs));
-	KUNIT_EXPECT_EQ(test, session.active_job_count, 1U);
 	KUNIT_EXPECT_EQ(test, job->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_ACTIVE);
 	KUNIT_EXPECT_EQ(test, job->result, -EINPROGRESS);
@@ -75,9 +72,7 @@ struct rk_mpp_kunit_poll_slice_buf {
 
 static void rk_mpp_session_poll_irq_nonblock_last_kunit(struct kunit *test)
 {
-	struct rk_mpp_session session = {
-		.active_job_count = 1,
-	};
+	struct rk_mpp_session session = {};
 	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_POLL_HW_IRQ,
 		.size = sizeof(struct rk_mpp_kunit_poll_slice_buf),
@@ -144,7 +139,6 @@ static void rk_mpp_session_poll_irq_nonblock_last_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, buf->slice_info[0],
 			RK_MPP_RKVENC_SLICE_LAST | 0x200);
 	KUNIT_EXPECT_TRUE(test, list_empty(&session.active_jobs));
-	KUNIT_EXPECT_EQ(test, session.active_job_count, 0U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 }
 
@@ -172,9 +166,7 @@ static int rk_mpp_kunit_poll_interrupted(struct kunit *test,
  */
 static void rk_mpp_session_poll_irq_interrupted_kunit(struct kunit *test)
 {
-	struct rk_mpp_session session = {
-		.active_job_count = 1,
-	};
+	struct rk_mpp_session session = {};
 	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_POLL_HW_IRQ,
 	};
@@ -221,9 +213,7 @@ static void rk_mpp_session_poll_irq_interrupted_kunit(struct kunit *test)
 /* The buffer ends the poll, or else the end of the frame does. */
 static void rk_mpp_session_poll_irq_ends_kunit(struct kunit *test)
 {
-	struct rk_mpp_session session = {
-		.active_job_count = 1,
-	};
+	struct rk_mpp_session session = {};
 	struct rk_mpp_kunit_poll_slice_buf buf = { .cfg.count_max = 2 };
 	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_POLL_HW_IRQ,
@@ -353,9 +343,7 @@ static void rk_mpp_session_poll_irq_race_kunit(struct kunit *test)
 
 static void rk_mpp_session_poll_irq_nonslice_kunit(struct kunit *test)
 {
-	struct rk_mpp_session session = {
-		.active_job_count = 1,
-	};
+	struct rk_mpp_session session = {};
 	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_POLL_HW_IRQ,
 		.size = 1,
@@ -377,7 +365,6 @@ static void rk_mpp_session_poll_irq_nonslice_kunit(struct kunit *test)
 	/* A non-slice job must not interpret the slice-result payload. */
 	KUNIT_EXPECT_EQ(test, rk_mpp_session_poll_irq(&session, &req, 0), 0);
 	KUNIT_EXPECT_TRUE(test, list_empty(&session.active_jobs));
-	KUNIT_EXPECT_EQ(test, session.active_job_count, 0U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
 	KUNIT_EXPECT_EQ(test, rk_mpp_session_poll_irq(&session, &req, 0),
 			-EIO);
