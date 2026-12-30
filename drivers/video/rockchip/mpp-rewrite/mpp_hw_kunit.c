@@ -377,7 +377,7 @@ static void rk_mpp_kunit_expect_awake(struct kunit *test, struct rk_mpp_hw *hw,
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_usable(hw));
 	KUNIT_EXPECT_EQ(test, srv->bound_hw_count, 1U);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_kunit_irq_masked(hw->irq.line));
-	/* Meanwhile, the scheduler has passed over the jobs of this core. */
+	/* Meanwhile, no job could start. */
 	flush_work(&srv->sched_work);
 	KUNIT_EXPECT_NE(test, srv->sched_scan_stamp, stamp);
 }
@@ -412,6 +412,8 @@ static void rk_mpp_hw_sleep_kunit(struct kunit *test)
 	rk_mpp_kunit_request_irq(test, hw, irq);
 	dev_set_drvdata(hw->dev, hw);
 	list_add_tail(&hw->admit.link, &srv->hw_list);
+	scoped_guard(mutex, &srv->hw_lock)
+		rk_mpp_refresh_hw_support_locked(srv);
 
 	job = rk_mpp_kunit_alloc_job(test, rk_mpp_kunit_alloc_session(test, srv),
 				     hw);
@@ -444,8 +446,7 @@ static void rk_mpp_hw_sleep_kunit(struct kunit *test)
 	pm_runtime_put_noidle(hw->dev);
 
 	KUNIT_EXPECT_EQ(test, pm->suspend(hw->dev), 0);
-	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
-	KUNIT_EXPECT_EQ(test, srv->bound_hw_count, 0U);
+	KUNIT_EXPECT_FALSE(test, schedule_work(&srv->sched_work));
 	KUNIT_EXPECT_TRUE(test, rk_mpp_kunit_irq_masked(irq));
 	KUNIT_EXPECT_EQ(test, pm->resume(hw->dev), 0);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_usable(hw));
@@ -460,10 +461,112 @@ static void rk_mpp_hw_sleep_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pm->resume(hw->dev), 0);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_usable(hw));
 	KUNIT_EXPECT_TRUE(test, rk_mpp_kunit_irq_masked(irq));
-	hw->admit.online = false;
-	KUNIT_EXPECT_EQ(test, pm->suspend(hw->dev), 0);
-	KUNIT_EXPECT_EQ(test, pm->resume(hw->dev), 0);
-	KUNIT_EXPECT_FALSE(test, READ_ONCE(hw->admit.online));
+	KUNIT_EXPECT_EQ(test, atomic_read(&hw->irq.disable_depth), 1);
+}
+
+struct rk_mpp_kunit_nap {
+	struct dev_pm_domain domain;
+	struct work_struct work;
+	struct device *dev;
+	bool requested;
+	int ret;
+};
+
+static void rk_mpp_kunit_nap_work(struct work_struct *work)
+{
+	struct rk_mpp_kunit_nap *nap = container_of(work, struct rk_mpp_kunit_nap,
+						    work);
+
+	nap->ret = rk_mpp_hw_driver.driver.pm->suspend(nap->dev);
+}
+
+/* The system goes to sleep while the core wakes up for its first job. */
+static int rk_mpp_kunit_nap_resume(struct device *dev)
+{
+	struct rk_mpp_kunit_nap *nap = container_of(dev->pm_domain,
+						    struct rk_mpp_kunit_nap,
+						    domain);
+
+	if (!nap->requested) {
+		nap->requested = true;
+		schedule_work(&nap->work);
+		msleep(30);
+	}
+
+	return 0;
+}
+
+static int rk_mpp_kunit_nap_suspend(struct device *dev)
+{
+	return 0;
+}
+
+static int rk_mpp_kunit_nap_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+				  struct rk_mpp_hw *group)
+{
+	return rk_mpp_job_power_on(hw, job) ?: rk_mpp_hw_install_job(hw, job);
+}
+
+/* No job is lost when a core, or another one, goes to sleep. */
+static void rk_mpp_hw_sleep_during_start_kunit(struct kunit *test)
+{
+	static const struct rk_mpp_backend_ops ops = {
+		.start = rk_mpp_kunit_nap_start,
+		.stop = rk_mpp_kunit_stop,
+	};
+	const struct rk_mpp_end end = { .reason = RK_MPP_END_REMOVE };
+	const struct dev_pm_ops *pm = rk_mpp_hw_driver.driver.pm;
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_session *session = rk_mpp_kunit_alloc_session(test, srv);
+	struct rk_mpp_hw *hws[2];
+	struct rk_mpp_kunit_nap *nap;
+	struct rk_mpp_job *job;
+	u32 i;
+
+	if (!pm)
+		kunit_skip(test, "no system sleep in this kernel");
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		hws[i] = rk_mpp_kunit_alloc_hw(test, false);
+		hws[i]->srv = srv;
+		hws[i]->core_id = i;
+		hws[i]->admit.online = true;
+		rk_mpp_kunit_set_match(hws[i], &rk_mpp_rkvenc2_core);
+		hws[i]->ops = &ops;
+		rk_mpp_kunit_add_power(test, hws[i], i ? "mpp-nap1" : "mpp-nap0");
+		dev_set_drvdata(hws[i]->dev, hws[i]);
+		list_add_tail(&hws[i]->admit.link, &srv->hw_list);
+	}
+	nap = kunit_kzalloc(test, sizeof(*nap), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nap);
+	nap->domain.ops.runtime_resume = rk_mpp_kunit_nap_resume;
+	nap->domain.ops.runtime_suspend = rk_mpp_kunit_nap_suspend;
+	INIT_WORK(&nap->work, rk_mpp_kunit_nap_work);
+	nap->dev = hws[0]->dev;
+	hws[0]->dev->pm_domain = &nap->domain;
+
+	/* The job is not in the queue any more, and not on the core yet. */
+	job = rk_mpp_kunit_queue_job(test, session, hws[0]);
+	schedule_work(&srv->sched_work);
+	flush_work(&srv->sched_work);
+	flush_work(&nap->work);
+	KUNIT_EXPECT_TRUE(test, nap->requested);
+	KUNIT_EXPECT_EQ(test, nap->ret, -EBUSY);
+	KUNIT_EXPECT_EQ(test, job->result, -EINPROGRESS);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hws[0], job));
+	rk_mpp_hw_end_job(hws[0], &end);
+
+	/* The other core sleeps already: a job has to wait for it. */
+	KUNIT_EXPECT_EQ(test, pm->suspend(hws[1]->dev), 0);
+	job = rk_mpp_kunit_queue_job(test, session, hws[0]);
+	schedule_work(&srv->sched_work);
+	flush_work(&srv->sched_work);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hws[0]));
+	KUNIT_EXPECT_EQ(test, atomic_read(&hws[0]->admit.queued), 1);
+	KUNIT_EXPECT_EQ(test, pm->resume(hws[1]->dev), 0);
+	flush_work(&srv->sched_work);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hws[0], job));
+	rk_mpp_hw_end_job(hws[0], &end);
+	hws[0]->dev->pm_domain = NULL;
 }
 
 static struct kunit_case rk_mpp_hw_test_cases[] = {
@@ -474,6 +577,7 @@ static struct kunit_case rk_mpp_hw_test_cases[] = {
 	KUNIT_CASE_SLOW(rk_mpp_hw_going_away_kunit),
 	KUNIT_CASE_SLOW(rk_mpp_hw_coordinator_going_away_kunit),
 	KUNIT_CASE(rk_mpp_hw_sleep_kunit),
+	KUNIT_CASE(rk_mpp_hw_sleep_during_start_kunit),
 	{}
 };
 

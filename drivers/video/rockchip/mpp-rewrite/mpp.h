@@ -258,7 +258,6 @@ struct rk_mpp_group_ops {
  * @iommu: how the core reaches memory
  * @admit: may it get work, and who still uses it
  * @rcb: row buffers
- * @sleep: what suspend has to give back
  * @av1: only on an AV1 core, see mpp_av1_afbc.h
  * @hard: only under hard CCU, see mpp_rkvdec2_hard_ccu.h
  */
@@ -286,7 +285,6 @@ struct rk_mpp_hw {
 	struct rk_mpp_hw_iommu iommu;
 	struct rk_mpp_hw_admit admit;
 	struct rk_mpp_hw_rcb rcb;
-	struct rk_mpp_hw_sleep sleep;
 	struct rk_mpp_av1_hw *av1;
 	struct rk_mpp_hard_ccu_hw *hard;
 };

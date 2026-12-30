@@ -654,13 +654,6 @@ static void rk_mpp_hw_remove(struct platform_device *pdev)
 	rk_mpp_dma_group_unregister(hw);
 }
 
-static void rk_mpp_hw_set_online(struct rk_mpp_hw *hw, bool online)
-{
-	guard(mutex)(&hw->srv->hw_lock);
-	WRITE_ONCE(hw->admit.online, online);
-	rk_mpp_refresh_hw_support_locked(hw->srv);
-}
-
 static void rk_mpp_hw_shutdown(struct platform_device *pdev)
 {
 	struct rk_mpp_hw *hw = platform_get_drvdata(pdev);
@@ -669,7 +662,10 @@ static void rk_mpp_hw_shutdown(struct platform_device *pdev)
 		.result = -ESHUTDOWN,
 	};
 
-	rk_mpp_hw_set_online(hw, false);
+	scoped_guard(mutex, &hw->srv->hw_lock) {
+		WRITE_ONCE(hw->admit.online, false);
+		rk_mpp_refresh_hw_support_locked(hw->srv);
+	}
 	rk_mpp_hw_stop_until_quiet(hw, &end);
 	rk_mpp_hw_pause_irq(hw);
 	rk_mpp_hw_unregister_fault_handler(hw);
@@ -686,7 +682,7 @@ static bool rk_mpp_hw_busy(struct rk_mpp_hw *hw)
 }
 
 /*
- * Let everything around @hw, which is offline, come to an end.
+ * Let everything around @hw come to an end; no job can start.
  * Return: 0, or -EBUSY if it still has work, or why the IOMMU is not ready
  */
 static int rk_mpp_hw_settle(struct rk_mpp_hw *hw)
@@ -728,7 +724,7 @@ static int rk_mpp_hw_disconnect(struct rk_mpp_hw *hw)
 	if (ret)
 		rk_mpp_hw_fail(hw, ret);
 	else
-		hw->sleep.irq_disabled = rk_mpp_hw_pause_irq(hw);
+		rk_mpp_hw_pause_irq(hw);
 
 	return ret;
 }
@@ -743,18 +739,16 @@ static int rk_mpp_hw_reconnect(struct rk_mpp_hw *hw)
 		rk_mpp_hw_fail(hw, ret);
 		return ret;
 	}
-	rk_mpp_hw_resume_irq(hw, hw->sleep.irq_disabled);
-	hw->sleep.irq_disabled = false;
+	rk_mpp_hw_resume_irq(hw, hw->irq.registered);
 
 	return 0;
 }
 
-static void rk_mpp_hw_back_online(struct rk_mpp_hw *hw)
+/* Jobs start again when the last core that went to sleep is back. */
+static void rk_mpp_hw_awake(struct rk_mpp_hw *hw)
 {
-	if (!hw->sleep.was_online)
-		return;
-	rk_mpp_hw_set_online(hw, true);
-	schedule_work(&hw->srv->sched_work);
+	if (enable_work(&hw->srv->sched_work))
+		schedule_work(&hw->srv->sched_work);
 }
 
 static int rk_mpp_hw_suspend(struct device *dev)
@@ -762,8 +756,12 @@ static int rk_mpp_hw_suspend(struct device *dev)
 	struct rk_mpp_hw *hw = dev_get_drvdata(dev);
 	int ret;
 
-	hw->sleep.was_online = READ_ONCE(hw->admit.online);
-	rk_mpp_hw_set_online(hw, false);
+	/*
+	 * No core gets a job from here on: one needs its coordinator too, and a
+	 * decoder powers its siblings.  A job that was on its way has arrived when
+	 * this returns, so either @hw is busy or it stays idle.
+	 */
+	disable_work_sync(&hw->srv->sched_work);
 	ret = rk_mpp_hw_settle(hw) ?: rk_mpp_hw_disconnect(hw);
 	if (!ret) {
 		ret = pm_runtime_force_suspend(dev);
@@ -771,7 +769,7 @@ static int rk_mpp_hw_suspend(struct device *dev)
 			return 0;
 		rk_mpp_hw_reconnect(hw);
 	}
-	rk_mpp_hw_back_online(hw);
+	rk_mpp_hw_awake(hw);
 
 	return ret;
 }
@@ -781,9 +779,12 @@ static int rk_mpp_hw_resume(struct device *dev)
 	struct rk_mpp_hw *hw = dev_get_drvdata(dev);
 	int ret;
 
-	ret = pm_runtime_force_resume(dev) ?: rk_mpp_hw_reconnect(hw);
-	if (!ret)
-		rk_mpp_hw_back_online(hw);
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		rk_mpp_hw_fail(hw, ret);
+	else
+		ret = rk_mpp_hw_reconnect(hw);
+	rk_mpp_hw_awake(hw);
 
 	return ret;
 }

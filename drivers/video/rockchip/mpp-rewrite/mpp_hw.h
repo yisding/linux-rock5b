@@ -30,12 +30,6 @@ struct rk_mpp_hw_rcb {
 	u32 count;
 };
 
-/* What suspend took away, so that resume gives back exactly that. */
-struct rk_mpp_hw_sleep {
-	bool was_online;
-	bool irq_disabled;
-};
-
 extern const struct of_device_id rk_mpp_hw_of_match[];
 extern struct platform_driver rk_mpp_hw_driver;
 
