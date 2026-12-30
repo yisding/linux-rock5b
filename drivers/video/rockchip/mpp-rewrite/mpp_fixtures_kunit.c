@@ -162,7 +162,7 @@ rk_mpp_kunit_queue_job(struct kunit *test, struct rk_mpp_session *session,
 u64 rk_mpp_kunit_run_job(struct kunit *test, struct rk_mpp_hw *hw,
 			 struct rk_mpp_job *job)
 {
-	guard(spinlock_irqsave)(&hw->slot->lock);
+	guard(raw_spinlock_irqsave)(&hw->slot->lock);
 	KUNIT_ASSERT_PTR_EQ(test, hw->slot->job, NULL);
 
 	return rk_mpp_slot_install_locked(hw->slot, job);

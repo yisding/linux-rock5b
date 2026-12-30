@@ -70,7 +70,7 @@ VISIBLE_IF_KUNIT struct rk_mpp_job *rk_mpp_slot_clear(struct rk_mpp_hw *hw)
 	struct rk_mpp_job *job;
 
 	guard(raw_spinlock_irqsave)(&hw->io.lock);
-	guard(spinlock)(&slot->lock);
+	guard(raw_spinlock)(&slot->lock);
 	job = slot->job;
 	slot->job = NULL;
 	slot->ending = false;
@@ -82,7 +82,7 @@ VISIBLE_IF_KUNIT struct rk_mpp_job *rk_mpp_slot_clear(struct rk_mpp_hw *hw)
 /* Does @hw have nothing to do?  A job that is being ended still counts. */
 bool rk_mpp_hw_is_idle(struct rk_mpp_hw *hw)
 {
-	guard(spinlock_irqsave)(&hw->slot->lock);
+	guard(raw_spinlock_irqsave)(&hw->slot->lock);
 
 	return !hw->slot->job && !hw->slot->fault_pending;
 }
@@ -90,7 +90,7 @@ bool rk_mpp_hw_is_idle(struct rk_mpp_hw *hw)
 /* Is the job that was installed with this number still running? */
 bool rk_mpp_hw_runs_generation(struct rk_mpp_hw *hw, u64 generation)
 {
-	guard(spinlock_irqsave)(&hw->slot->lock);
+	guard(raw_spinlock_irqsave)(&hw->slot->lock);
 
 	return rk_mpp_slot_running_locked(hw->slot) &&
 	       hw->slot->generation == generation;
@@ -98,7 +98,7 @@ bool rk_mpp_hw_runs_generation(struct rk_mpp_hw *hw, u64 generation)
 
 bool rk_mpp_hw_runs_job(struct rk_mpp_hw *hw, const struct rk_mpp_job *job)
 {
-	guard(spinlock_irqsave)(&hw->slot->lock);
+	guard(raw_spinlock_irqsave)(&hw->slot->lock);
 
 	return rk_mpp_slot_running_locked(hw->slot) == job;
 }
@@ -113,7 +113,7 @@ void rk_mpp_hw_get_activity(struct rk_mpp_hw *hw,
 		.client_type = RK_MPP_DEVICE_BUTT,
 	};
 
-	guard(spinlock_irqsave)(&hw->slot->lock);
+	guard(raw_spinlock_irqsave)(&hw->slot->lock);
 	job = rk_mpp_slot_running_locked(hw->slot);
 	if (!job)
 		return;
@@ -131,7 +131,7 @@ struct rk_mpp_hw *rk_mpp_hw_get_active_ccu(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_hw *ccu;
 
-	guard(spinlock_irqsave)(&hw->slot->lock);
+	guard(raw_spinlock_irqsave)(&hw->slot->lock);
 	ccu = hw->slot->job ? hw->slot->job->rkvdec2.ccu : NULL;
 	rk_mpp_hw_get(ccu);
 
@@ -179,7 +179,7 @@ int rk_mpp_hw_install_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
 		return -ENODEV;
 
 	guard(raw_spinlock_irqsave)(&hw->io.lock);
-	guard(spinlock)(&slot->lock);
+	guard(raw_spinlock)(&slot->lock);
 	ret = rk_mpp_job_may_start(hw, job);
 	if (ret)
 		return ret;
@@ -233,7 +233,7 @@ void rk_mpp_hw_renew_job(struct rk_mpp_hw *hw)
 	rk_mpp_hw_disarm_watchdog(hw);
 
 	guard(raw_spinlock_irqsave)(&hw->io.lock);
-	guard(spinlock)(&slot->lock);
+	guard(raw_spinlock)(&slot->lock);
 	rk_mpp_slot_new_run_locked(slot);
 	slot->fault_pending = false;
 	slot->fault_generation = 0;
@@ -250,7 +250,7 @@ void rk_mpp_hw_arm_watchdog(struct rk_mpp_hw *hw)
 	const unsigned long timeout = msecs_to_jiffies(RK_MPP_WORK_TIMEOUT_MS);
 
 	lockdep_assert_held(&hw->run_lock);
-	scoped_guard(spinlock_irqsave, &hw->slot->lock)
+	scoped_guard(raw_spinlock_irqsave, &hw->slot->lock)
 		hw->slot->deadline = jiffies + timeout;
 	mod_delayed_work(system_percpu_wq, &hw->slot->timeout_work, timeout);
 }
@@ -325,7 +325,7 @@ struct rk_mpp_job *rk_mpp_slot_claim(struct rk_mpp_hw *hw,
 
 	lockdep_assert_held(&hw->run_lock);
 	guard(raw_spinlock_irqsave)(&hw->io.lock);
-	guard(spinlock)(&slot->lock);
+	guard(raw_spinlock)(&slot->lock);
 	job = rk_mpp_slot_running_locked(slot);
 	applies = job && (!end->job || end->job == job);
 	switch (end->reason) {
@@ -367,7 +367,7 @@ void rk_mpp_slot_unclaim(struct rk_mpp_hw *hw, const struct rk_mpp_end *end)
 
 	lockdep_assert_held(&hw->run_lock);
 	guard(raw_spinlock_irqsave)(&hw->io.lock);
-	guard(spinlock)(&slot->lock);
+	guard(raw_spinlock)(&slot->lock);
 	slot->ending = false;
 	hw->io.irq_status = 0;
 	/* The claim took the fault, and nobody has dealt with it. */
@@ -518,7 +518,7 @@ void rk_mpp_hw_handle_irq(struct rk_mpp_hw *hw)
 
 	guard(mutex)(&hw->run_lock);
 	scoped_guard(raw_spinlock_irqsave, &hw->io.lock) {
-		guard(spinlock)(&hw->slot->lock);
+		guard(raw_spinlock)(&hw->slot->lock);
 		if (hw->slot->fault_pending)
 			return;
 		job = rk_mpp_slot_running_locked(hw->slot);
@@ -729,7 +729,7 @@ VISIBLE_IF_KUNIT bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw)
 	struct rk_mpp_slot *slot = hw->slot;
 	struct rk_mpp_job *job;
 
-	guard(spinlock_irqsave)(&slot->lock);
+	guard(raw_spinlock_irqsave)(&slot->lock);
 	job = rk_mpp_slot_running_locked(slot);
 	if (slot->fault_pending ||
 	    (!job && hw->iommu.provider != RK_MPP_IOMMU_VSI))
@@ -783,7 +783,7 @@ VISIBLE_IF_KUNIT void rk_mpp_slot_init(struct rk_mpp_hw *hw,
 				       struct rk_mpp_slot *slot)
 {
 	slot->hw = hw;
-	spin_lock_init(&slot->lock);
+	raw_spin_lock_init(&slot->lock);
 	INIT_DELAYED_WORK(&slot->timeout_work, rk_mpp_hw_timeout_work);
 	INIT_WORK(&slot->fault_work, rk_mpp_hw_iommu_fault_work);
 	hw->slot = slot;

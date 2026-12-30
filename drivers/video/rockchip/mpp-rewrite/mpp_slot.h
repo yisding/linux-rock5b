@@ -7,7 +7,8 @@
 /**
  * struct rk_mpp_slot - the one job that a core can run, and its watchers
  * @hw: the core
- * @lock: guards everything but the two works.  Interrupt handlers take it.
+ * @lock: guards everything but the two works.  Hard interrupt handlers take it,
+ *	  inside io.lock, so it is raw as well.
  * @job: the job on the core, or NULL.  Holds a reference.  It stays until the
  *	 hardware has provably stopped working on it.
  * @generation: number of the run.  Every run gets a new one, so that an event
@@ -23,7 +24,7 @@
  */
 struct rk_mpp_slot {
 	struct rk_mpp_hw *hw;
-	spinlock_t lock; /* everything but the works */
+	raw_spinlock_t lock; /* everything but the works */
 	struct rk_mpp_job *job;
 	u64 generation;
 	bool ending;

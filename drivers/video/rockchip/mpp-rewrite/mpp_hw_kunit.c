@@ -387,7 +387,7 @@ static void rk_mpp_kunit_late_fault(struct work_struct *work)
 	struct rk_mpp_slot *slot = container_of(work, struct rk_mpp_slot, fault_work);
 
 	msleep(20);
-	guard(spinlock_irq)(&slot->lock);
+	guard(raw_spinlock_irq)(&slot->lock);
 	slot->fault_pending = true;
 }
 

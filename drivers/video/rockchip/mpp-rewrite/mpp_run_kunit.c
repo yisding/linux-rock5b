@@ -424,7 +424,7 @@ static void rk_mpp_old_timer_new_job_kunit(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(timer));
 
 	/* Its own watchdog still works. */
-	scoped_guard(spinlock_irq, &hw->slot->lock)
+	scoped_guard(raw_spinlock_irq, &hw->slot->lock)
 		hw->slot->deadline = jiffies;
 	mod_delayed_work(system_percpu_wq, timer, 0);
 	flush_delayed_work(timer);
@@ -606,7 +606,7 @@ static void rk_mpp_hw_end_job_kunit(struct kunit *test)
 		kunit_info(test, "reason %d, stop %s first\n", end->reason,
 			   i % 2 ? "fails" : "works");
 		job = rk_mpp_kunit_start_on(test, hw);
-		scoped_guard(spinlock_irq, &hw->slot->lock)
+		scoped_guard(raw_spinlock_irq, &hw->slot->lock)
 			hw->slot->deadline = jiffies;
 		if (end->reason == RK_MPP_END_IOMMU_FAULT)
 			KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
@@ -733,7 +733,7 @@ static int rk_mpp_kunit_let_end(struct kunit *test, struct rk_mpp_hw *hw,
 				const struct rk_mpp_end *end)
 {
 	if (end->reason != RK_MPP_END_IRQ) {
-		scoped_guard(spinlock_irq, &hw->slot->lock)
+		scoped_guard(raw_spinlock_irq, &hw->slot->lock)
 			hw->slot->deadline = jiffies;
 		if (end->reason == RK_MPP_END_IOMMU_FAULT)
 			KUNIT_EXPECT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));

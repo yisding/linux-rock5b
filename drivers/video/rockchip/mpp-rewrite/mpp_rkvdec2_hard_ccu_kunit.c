@@ -1256,7 +1256,7 @@ static void rk_mpp_hard_ccu_late_core_kunit(struct kunit *test)
 	rk_mpp_kunit_start_chain_job(test, chain, 1);
 
 	/* The second job inherits what is held, and is sent again. */
-	scoped_guard(spinlock_irq, &cores[0]->slot->lock)
+	scoped_guard(raw_spinlock_irq, &cores[0]->slot->lock)
 		cores[0]->slot->deadline = jiffies;
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(cores[0], &timeout), 0);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(cores[1], chain->jobs[1]));
@@ -1422,7 +1422,7 @@ static int rk_mpp_kunit_end_first(struct kunit *test,
 		KUNIT_ASSERT_TRUE(test, rk_mpp_hw_mark_iommu_fault(hw));
 		break;
 	default:
-		scoped_guard(spinlock_irq, &hw->slot->lock)
+		scoped_guard(raw_spinlock_irq, &hw->slot->lock)
 			hw->slot->deadline = jiffies;
 		break;
 	}
