@@ -386,6 +386,8 @@ void rk_rga_session_end_jobs(struct rk_rga_session *session);
 void rk_rga_jobs_abort_stranded(struct rk_rga_service *rga, int result);
 
 /* rga_fence.c */
+int rk_rga_fence_init(void);
+void rk_rga_fence_exit(void);
 struct dma_fence *rk_rga_fence_create(struct rk_rga_service *rga);
 void rk_rga_fence_signal(struct dma_fence *fence, int result);
 int rk_rga_fence_create_fd(struct dma_fence *fence,

@@ -483,6 +483,10 @@ static int __init rk_rga_init(void)
 	int ret;
 
 	rk_rga_service_state_init(&rk_rga);
+	ret = rk_rga_fence_init();
+	if (ret)
+		return ret;
+
 	/* Before the platform driver, so that a probe can already record. */
 	rk_rga_debugfs_init(&rk_rga);
 
@@ -507,6 +511,7 @@ err_platform:
 	platform_driver_unregister(&rk_rga_platform_driver);
 err_debugfs:
 	rk_rga_debugfs_exit(&rk_rga);
+	rk_rga_fence_exit();
 
 	return ret;
 }
@@ -515,6 +520,8 @@ static void __exit rk_rga_exit(void)
 {
 	misc_deregister(&rk_rga.miscdev);
 	platform_driver_unregister(&rk_rga_platform_driver);
+	/* The last job can be gone while its work is still returning. */
+	rk_rga_fence_exit();
 	/* Last: until here a job could still record an event. */
 	rk_rga_debugfs_exit(&rk_rga);
 }
