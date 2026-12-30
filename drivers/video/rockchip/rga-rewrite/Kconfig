@@ -4,6 +4,7 @@ config ROCKCHIP_RGA_REWRITE
 	depends on ARCH_ROCKCHIP && ROCKCHIP_IOMMU
 	depends on !ROCKCHIP_MULTI_RGA
 	depends on !VIDEO_ROCKCHIP_RGA
+	select NEED_TASKS_RCU
 	select SYNC_FILE
 	help
 	  ABI-compatible /dev/rga rewrite for RK3588 bring-up. This driver

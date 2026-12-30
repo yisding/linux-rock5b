@@ -524,6 +524,12 @@ static void __exit rk_rga_exit(void)
 	rk_rga_fence_exit();
 	/* Last: until here a job could still record an event. */
 	rk_rga_debugfs_exit(&rk_rga);
+	/*
+	 * Somebody may still be returning from rk_rga_fence_release(), which has
+	 * given back the last reference on the module.  Linux 6.18 calls it
+	 * outside of RCU, so what frees the module would not wait for that.
+	 */
+	synchronize_rcu_tasks();
 }
 
 module_init(rk_rga_init);
