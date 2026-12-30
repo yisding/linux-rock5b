@@ -19,6 +19,13 @@ struct rk_rga_service;
 struct rk_rga_run;
 struct rk_rga_task;
 
+/*
+ * The highest address that RGA3's IOMMU may be asked to translate.  The engine
+ * can write to 40 bits, but its commands hold 32, and it adds offsets of planes
+ * and lines to them without noticing a wrap: with a buffer right below 4 GiB it
+ * once went on at address 0.  How much room that needs is not known; 512 MiB is
+ * plenty.
+ */
 #define RK_RGA_IOMMU_DMA_LIMIT		(DMA_BIT_MASK(32) - SZ_512M)
 
 /* Which ends of a user buffer need a shadow page, see rga_userptr.c. */
