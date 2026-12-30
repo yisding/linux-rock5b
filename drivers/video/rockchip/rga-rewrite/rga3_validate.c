@@ -213,7 +213,7 @@ static int rk_rga3_decode_image(const struct rga_img_info_t *img, bool write,
 
 static bool rk_rga3_task_uses_alpha_blend(const struct rga_req *task)
 {
-	return task->alpha_rop_flag & BIT(0);
+	return task->alpha_rop_flag & RK_RGA_FLAG_ALPHA_ROP;
 }
 
 static bool rk_rga3_task_uses_color_key(const struct rga_req *task)
@@ -262,9 +262,10 @@ VISIBLE_IF_KUNIT int rk_rga3_validate_alpha_blend(const struct rga_req *task)
 {
 	if (!rk_rga3_task_uses_alpha_blend(task))
 		return 0;
-	if (!(task->alpha_rop_flag & BIT(3)))
+	if (!(task->alpha_rop_flag & RK_RGA_FLAG_PD))
 		return -EOPNOTSUPP;
-	if (rk_rga_feature_flags(task) & ~RK_RGA3_ALPHA_SUPPORTED_FLAGS)
+	if (rk_rga_feature_flags(task) &
+	    ~(RK_RGA_FLAGS_BLEND | RK_RGA_FLAG_REAL_COLOR))
 		return -EOPNOTSUPP;
 
 	return task->PD_mode >= RK_RGA_ALPHA_BLEND_SRC &&
@@ -280,9 +281,10 @@ static int rk_rga3_validate_color_key(const struct rga_req *task, bool has_pat)
 		return -EOPNOTSUPP;
 	if (!rk_rga3_task_uses_alpha_blend(task))
 		return -EOPNOTSUPP;
-	if (task->src_trans_mode != 0x1e && task->src_trans_mode != 0x1f)
+	if (task->src_trans_mode != RK_RGA_COLOR_KEY_NORMAL &&
+	    task->src_trans_mode != RK_RGA_COLOR_KEY_INVERTED)
 		return -EOPNOTSUPP;
-	if (task->alpha_rop_mode != 0x11)
+	if (task->alpha_rop_mode != RK_RGA_COLOR_KEY_ALPHA_MODE)
 		return -EOPNOTSUPP;
 	if (task->PD_mode != RK_RGA_ALPHA_BLEND_SRC)
 		return -EOPNOTSUPP;
@@ -360,7 +362,8 @@ static int rk_rga3_validate_request(const struct rga_req *task,
 	/* RGA2 may have these. */
 	if (task->mosaic_info.enable || task->osd_info.enable ||
 	    task->pre_intr_info.enable || task->gauss_config.size ||
-	    (task->alpha_rop_flag & BIT(8)) || task->rgba5551_alpha.flags)
+	    (task->alpha_rop_flag & RK_RGA_FLAG_QUANTIZE) ||
+	    task->rgba5551_alpha.flags)
 		return -EOPNOTSUPP;
 
 	ret = rk_rga3_validate_alpha_blend(task);

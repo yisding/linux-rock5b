@@ -88,15 +88,14 @@ VISIBLE_IF_KUNIT bool rk_rga2_dither_flags_allowed(const struct rga_req *task)
 	u16 flags = task->alpha_rop_flag;
 
 	if (rk_rga_format_is_565(task->dst.format))
-		return !(flags & ~RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN);
+		return !(flags & ~RK_RGA_FLAG_DITHER_DOWN);
 	if (!rk_rga2_format_uses_lut(task->dst.format))
 		return !flags;
-	if (flags & ~(RK_RGA2_ALPHA_FLAG_ENABLE |
-		      RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN))
+	if (flags & ~(RK_RGA_FLAG_ALPHA_ROP | RK_RGA_FLAG_DITHER_DOWN))
 		return false;
 
-	return !(flags & RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN) ||
-	       (flags & RK_RGA2_ALPHA_FLAG_ENABLE);
+	return !(flags & RK_RGA_FLAG_DITHER_DOWN) ||
+	       (flags & RK_RGA_FLAG_ALPHA_ROP);
 }
 
 /* The dither bits of DST_INFO.  565 has one method, a map of grey levels two. */
@@ -116,7 +115,7 @@ VISIBLE_IF_KUNIT bool rk_rga2_task_uses_rop(const struct rga_req *task)
 {
 	return task->rop_code ||
 	       (!rk_rga2_dither_flags_allowed(task) &&
-		(rk_rga_feature_flags(task) & ~BIT(8))) ||
+		(rk_rga_feature_flags(task) & ~RK_RGA_FLAG_QUANTIZE)) ||
 	       task->alpha_rop_mode;
 }
 
@@ -163,7 +162,8 @@ static int rk_rga2_decode_feature(const struct rga_req *task,
 		[RK_RGA2_FEATURE_MOSAIC] = task->mosaic_info.enable,
 		[RK_RGA2_FEATURE_ALPHA_BITMAP] =
 			task->rgba5551_alpha.flags & BIT(0),
-		[RK_RGA2_FEATURE_QUANTIZE] = task->alpha_rop_flag & BIT(8),
+		[RK_RGA2_FEATURE_QUANTIZE] =
+			task->alpha_rop_flag & RK_RGA_FLAG_QUANTIZE,
 		[RK_RGA2_FEATURE_COLOR_KEY] =
 			task->color_key_min || task->color_key_max,
 		[RK_RGA2_FEATURE_GAUSS] = task->gauss_config.size,
@@ -224,7 +224,8 @@ static int rk_rga2_validate_mosaic(const struct rga_req *task)
 VISIBLE_IF_KUNIT int rk_rga2_validate_rop(const struct rga_req *task,
 					  u32 *rop_ctrl)
 {
-	if (rk_rga_feature_flags(task) != (BIT(0) | BIT(1)) ||
+	if (rk_rga_feature_flags(task) !=
+		    (RK_RGA_FLAG_ALPHA_ROP | RK_RGA_FLAG_ROP) ||
 	    task->alpha_rop_mode != 0x1 || task->PD_mode ||
 	    task->feature.global_alpha_en)
 		return -EOPNOTSUPP;
@@ -243,13 +244,14 @@ VISIBLE_IF_KUNIT int rk_rga2_validate_rop(const struct rga_req *task,
 static int rk_rga2_validate_color_key(const struct rga_req *task)
 {
 	if (task->alpha_rop_flag !=
-	    (RK_RGA2_ALPHA_FLAGS_BLEND | RK_RGA2_ALPHA_FLAG_REAL_COLOR))
+	    (RK_RGA_FLAGS_BLEND | RK_RGA_FLAG_REAL_COLOR))
 		return -EOPNOTSUPP;
-	if (task->alpha_rop_mode != 0x11)
+	if (task->alpha_rop_mode != RK_RGA_COLOR_KEY_ALPHA_MODE)
 		return -EOPNOTSUPP;
 	if (task->PD_mode != RK_RGA_ALPHA_BLEND_SRC)
 		return -EOPNOTSUPP;
-	if (task->src_trans_mode != 0x1e && task->src_trans_mode != 0x1f)
+	if (task->src_trans_mode != RK_RGA_COLOR_KEY_NORMAL &&
+	    task->src_trans_mode != RK_RGA_COLOR_KEY_INVERTED)
 		return -EOPNOTSUPP;
 	if (!rk_rga2_global_alpha_is_opaque(task))
 		return -EOPNOTSUPP;
@@ -268,7 +270,7 @@ VISIBLE_IF_KUNIT int rk_rga2_validate_quantize(const struct rga_req *task)
 {
 	const struct rga_color_fill_t *color = &task->gr_color;
 
-	if (rk_rga_feature_flags(task) != BIT(8))
+	if (rk_rga_feature_flags(task) != RK_RGA_FLAG_QUANTIZE)
 		return -EOPNOTSUPP;
 	if (task->PD_mode || task->feature.global_alpha_en ||
 	    task->rop_code || task->alpha_rop_mode)
@@ -301,7 +303,7 @@ static int rk_rga2_validate_alpha_bitmap(const struct rga_req *task)
 	if (task->bsfilter_flag != 1)
 		return -EOPNOTSUPP;
 	if (rk_rga_feature_flags(task) !=
-	    (RK_RGA2_ALPHA_FLAGS_BLEND | RK_RGA2_ALPHA_FLAG_REAL_COLOR))
+	    (RK_RGA_FLAGS_BLEND | RK_RGA_FLAG_REAL_COLOR))
 		return -EOPNOTSUPP;
 	if (task->alpha_rop_mode != 0x1 || task->rop_code)
 		return -EOPNOTSUPP;
@@ -350,7 +352,7 @@ static int rk_rga2_validate_osd(const struct rga_req *task)
 		return -EINVAL;
 	if (task->bsfilter_flag != 1)
 		return -EOPNOTSUPP;
-	if (rk_rga_feature_flags(task) != RK_RGA2_ALPHA_FLAGS_BLEND)
+	if (rk_rga_feature_flags(task) != RK_RGA_FLAGS_BLEND)
 		return -EOPNOTSUPP;
 	if (task->alpha_rop_mode != 0x1 || task->rop_code ||
 	    task->rgba5551_alpha.flags)

@@ -46,10 +46,10 @@ static void rk_rga2_validator_chain_exclusions_kunit(struct kunit *test)
 	task.pat = rk_rga_kunit_img(0x30000000, RK_RGA_FORMAT_ARGB_5551,
 				    1280, 720);
 	task.bsfilter_flag = 1;
-	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_CAL_MODE |
-			      RK_RGA2_ALPHA_FLAG_REAL_COLOR;
+	task.alpha_rop_flag = RK_RGA_FLAG_ALPHA_ROP |
+			      RK_RGA_FLAG_PD |
+			      RK_RGA_FLAG_CAL_MODE |
+			      RK_RGA_FLAG_REAL_COLOR;
 	task.alpha_rop_mode = 0x1;
 	task.PD_mode = RK_RGA_ALPHA_BLEND_DST_OVER;
 	task.rgba5551_alpha.flags = BIT(0);
@@ -157,7 +157,7 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 		.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGB_565,
 					80, 64),
 		.alpha_rop_flag = BIT(0) | BIT(1) |
-				  RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN,
+				  RK_RGA_FLAG_DITHER_DOWN,
 		.alpha_rop_mode = 0x1,
 		.rop_code = RK_RGA_ROP_AND,
 	};
@@ -173,7 +173,7 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 
 	/* The bit stays significant for a 32-bit destination. */
 	task.alpha_rop_flag = BIT(0) | BIT(1) |
-			      RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+			      RK_RGA_FLAG_DITHER_DOWN;
 	task.src.format = RK_RGA_FORMAT_RGBA_8888;
 	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
 	KUNIT_EXPECT_EQ(test, rk_rga2_validate_rop(&task, &rop_ctrl),
@@ -182,7 +182,7 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 	/* Quantize on 565 with the bit: not mistaken for ROP, and accepted. */
 	task.src.format = RK_RGA_FORMAT_RGB_565;
 	task.dst.format = RK_RGA_FORMAT_RGB_565;
-	task.alpha_rop_flag = BIT(8) | RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	task.alpha_rop_flag = BIT(8) | RK_RGA_FLAG_DITHER_DOWN;
 	task.alpha_rop_mode = 0;
 	task.rop_code = 0;
 	KUNIT_EXPECT_FALSE(test, rk_rga2_task_uses_rop(&task));
@@ -191,14 +191,14 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga2_validate_quantize(&task), -EOPNOTSUPP);
 
 	/* Alpha-bitmap and OSD compare the same masked word. */
-	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_CAL_MODE |
-			      RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	task.alpha_rop_flag = RK_RGA_FLAG_ALPHA_ROP |
+			      RK_RGA_FLAG_PD |
+			      RK_RGA_FLAG_CAL_MODE |
+			      RK_RGA_FLAG_DITHER_DOWN;
 	KUNIT_EXPECT_EQ(test, rk_rga_feature_flags(&task),
-			(u16)(RK_RGA2_ALPHA_FLAG_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_CAL_MODE));
+			(u16)(RK_RGA_FLAG_ALPHA_ROP |
+			      RK_RGA_FLAG_PD |
+			      RK_RGA_FLAG_CAL_MODE));
 	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
 	KUNIT_EXPECT_EQ(test, rk_rga_feature_flags(&task),
 			task.alpha_rop_flag);
@@ -207,7 +207,7 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 	task.src.format = RK_RGA_FORMAT_RGBA_8888;
 	task.dst.format = RK_RGA_FORMAT_RGB_565;
 	task.alpha_rop_flag = BIT(0) | BIT(3) | BIT(9) |
-			      RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+			      RK_RGA_FLAG_DITHER_DOWN;
 	task.PD_mode = RK_RGA_ALPHA_BLEND_SRC_OVER;
 	KUNIT_EXPECT_EQ(test, rk_rga3_validate_alpha_blend(&task), 0);
 	task.alpha_rop_flag |= BIT(7);
@@ -258,8 +258,8 @@ static void rk_rga2_feature_limits_kunit(struct kunit *test)
 	RK_RGA2_KUNIT_WITH(test, task, feature.global_alpha_en = 1, -EOPNOTSUPP);
 
 	task = copy;
-	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAGS_BLEND |
-			      RK_RGA2_ALPHA_FLAG_REAL_COLOR;
+	task.alpha_rop_flag = RK_RGA_FLAGS_BLEND |
+			      RK_RGA_FLAG_REAL_COLOR;
 	task.alpha_rop_mode = 0x11;
 	task.PD_mode = RK_RGA_ALPHA_BLEND_SRC;
 	task.feature.global_alpha_en = 1;
@@ -290,8 +290,8 @@ static void rk_rga2_pattern_limits_kunit(struct kunit *test)
 		.pat = rk_rga_kunit_img(0x30000000, RK_RGA_FORMAT_ARGB_5551,
 					128, 64),
 		.bsfilter_flag = 1,
-		.alpha_rop_flag = RK_RGA2_ALPHA_FLAGS_BLEND |
-				  RK_RGA2_ALPHA_FLAG_REAL_COLOR,
+		.alpha_rop_flag = RK_RGA_FLAGS_BLEND |
+				  RK_RGA_FLAG_REAL_COLOR,
 		.alpha_rop_mode = 0x1,
 		.PD_mode = RK_RGA_ALPHA_BLEND_DST_OVER,
 		.fg_global_alpha = 0xff,
@@ -310,7 +310,7 @@ static void rk_rga2_pattern_limits_kunit(struct kunit *test)
 	task.pat = rk_rga_kunit_img(0x30000000, RK_RGA_FORMAT_RGBA_8888,
 				    128, 64);
 	task.pat.vir_h = 128;
-	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAGS_BLEND;
+	task.alpha_rop_flag = RK_RGA_FLAGS_BLEND;
 	task.feature.global_alpha_en = 1;
 	task.osd_info.enable = 1;
 	task.osd_info.mode_ctrl.block_num = 1;

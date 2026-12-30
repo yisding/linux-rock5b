@@ -353,6 +353,34 @@ struct rga_rgba5551_alpha {
 	__u8 alpha1;
 };
 
+/* rga_req.alpha_rop_flag */
+#define RK_RGA_FLAG_ALPHA_ROP		BIT(0)	/* blend, or ROP */
+#define RK_RGA_FLAG_ROP			BIT(1)
+#define RK_RGA_FLAG_PD			BIT(3)	/* blend by PD_mode */
+#define RK_RGA_FLAG_CAL_MODE		BIT(4)
+#define RK_RGA_FLAG_DITHER_DOWN		BIT(5)
+#define RK_RGA_FLAG_QUANTIZE		BIT(8)
+#define RK_RGA_FLAG_REAL_COLOR		BIT(9)	/* not premultiplied */
+/* What every blend that RGA2 takes has in alpha_rop_flag. */
+#define RK_RGA_FLAGS_BLEND		(RK_RGA_FLAG_ALPHA_ROP | \
+					 RK_RGA_FLAG_PD | RK_RGA_FLAG_CAL_MODE)
+
+/* rga_req.rop_code */
+#define RK_RGA_ROP_AND			0x88
+#define RK_RGA_ROP_OR			0xee
+#define RK_RGA_ROP_NOT_DST		0x55
+#define RK_RGA_ROP_NOT_SRC		0x33
+#define RK_RGA_ROP_XOR			0xf6
+#define RK_RGA_ROP_NOT_XOR		0xf9
+
+/* rga_req.src_trans_mode of a colour key, and its alpha_rop_mode */
+#define RK_RGA_COLOR_KEY_NORMAL		0x1e
+#define RK_RGA_COLOR_KEY_INVERTED	0x1f
+#define RK_RGA_COLOR_KEY_ALPHA_MODE	0x11
+
+/* rga_req.handle_flag: the images name imports instead of memory. */
+#define RK_RGA_HANDLE_FLAG_ENABLE	BIT(0)
+
 struct rga_req {
 	__u8 render_mode;
 	struct rga_img_info_t src;

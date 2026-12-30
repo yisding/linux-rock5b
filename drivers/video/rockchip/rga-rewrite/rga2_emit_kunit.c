@@ -425,13 +425,13 @@ static void rk_rga2_rop_emit_kunit(struct kunit *test)
 	/* librga dithers every 565 destination, a ROP's too. */
 	task.src.format = RK_RGA_FORMAT_RGB_565;
 	task.dst.format = RK_RGA_FORMAT_RGB_565;
-	task.alpha_rop_flag |= RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	task.alpha_rop_flag |= RK_RGA_FLAG_DITHER_DOWN;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit(job), RK_RGA_CORE_RGA2_MASK);
 	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4] &
 			  RK_RGA2_DST_DITHER_DOWN_EN);
 	task.src.format = RK_RGA_FORMAT_RGBA_8888;
 	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
-	task.alpha_rop_flag &= ~RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	task.alpha_rop_flag &= ~RK_RGA_FLAG_DITHER_DOWN;
 
 	task.rop_code = 0x12;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
@@ -499,10 +499,10 @@ static void rk_rga2_colorkey_emit_kunit(struct kunit *test)
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_BGRA_8888,
 				    320, 240);
 	task.yuv2rgb_mode = 0;
-	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_CAL_MODE |
-			      RK_RGA2_ALPHA_FLAG_REAL_COLOR;
+	task.alpha_rop_flag = RK_RGA_FLAG_ALPHA_ROP |
+			      RK_RGA_FLAG_PD |
+			      RK_RGA_FLAG_CAL_MODE |
+			      RK_RGA_FLAG_REAL_COLOR;
 	task.alpha_rop_mode = 0x11;
 	task.PD_mode = RK_RGA_ALPHA_BLEND_SRC;
 	task.feature.global_alpha_en = true;
@@ -690,10 +690,10 @@ static void rk_rga2_alpha_bitmap_emit_kunit(struct kunit *test)
 	task.pat = pat;
 	task.yuv2rgb_mode = 0;
 	task.bsfilter_flag = 1;
-	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_CAL_MODE |
-			      RK_RGA2_ALPHA_FLAG_REAL_COLOR;
+	task.alpha_rop_flag = RK_RGA_FLAG_ALPHA_ROP |
+			      RK_RGA_FLAG_PD |
+			      RK_RGA_FLAG_CAL_MODE |
+			      RK_RGA_FLAG_REAL_COLOR;
 	task.alpha_rop_mode = 0x1;
 	task.PD_mode = RK_RGA_ALPHA_BLEND_DST_OVER;
 	task.feature.global_alpha_en = true;
@@ -736,7 +736,7 @@ static void rk_rga2_alpha_bitmap_emit_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), -EOPNOTSUPP);
 
 	task.pat.format = RK_RGA_FORMAT_ARGB_5551;
-	task.alpha_rop_flag &= ~RK_RGA2_ALPHA_FLAG_REAL_COLOR;
+	task.alpha_rop_flag &= ~RK_RGA_FLAG_REAL_COLOR;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), -EOPNOTSUPP);
 }
 
@@ -779,9 +779,9 @@ static void rk_rga2_osd_emit_kunit(struct kunit *test)
 	task.pat = osd;
 	task.yuv2rgb_mode = 0;
 	task.bsfilter_flag = 1;
-	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_PD_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_CAL_MODE;
+	task.alpha_rop_flag = RK_RGA_FLAG_ALPHA_ROP |
+			      RK_RGA_FLAG_PD |
+			      RK_RGA_FLAG_CAL_MODE;
 	task.alpha_rop_mode = 0x1;
 	task.PD_mode = RK_RGA_ALPHA_BLEND_DST_OVER;
 	task.feature.global_alpha_en = true;
@@ -1196,8 +1196,8 @@ static void rk_rga2_librga_y4_dither_emit_kunit(struct kunit *test)
 					1280, 720),
 		.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_Y4,
 					1280, 720),
-		.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_ENABLE |
-				  RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN,
+		.alpha_rop_flag = RK_RGA_FLAG_ALPHA_ROP |
+				  RK_RGA_FLAG_DITHER_DOWN,
 		.dither_mode = 1,
 		.yuv2rgb_mode = 1 << 2,
 	};
@@ -1243,8 +1243,8 @@ static void rk_rga2_librga_y4_dither_emit_kunit(struct kunit *test)
 
 	task.full_csc.flag = RK_RGA_FULL_CSC_ENABLE;
 	task.yuv2rgb_mode = 3 << 2;
-	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_ENABLE |
-			      RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	task.alpha_rop_flag = RK_RGA_FLAG_ALPHA_ROP |
+			      RK_RGA_FLAG_DITHER_DOWN;
 
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
 	dst_info = cmd[RK_RGA2_DST_INFO_OFFSET / 4];
@@ -1276,7 +1276,7 @@ static void rk_rga2_librga_565_dither_emit_kunit(struct kunit *test)
 					80, 64),
 		.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGB_565,
 					80, 64),
-		.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN,
+		.alpha_rop_flag = RK_RGA_FLAG_DITHER_DOWN,
 	};
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
 	u32 *cmd = rk_rga_kunit_cmd(job);
@@ -1301,12 +1301,12 @@ static void rk_rga2_librga_565_dither_emit_kunit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dst_info & RK_RGA2_DST_DITHER_DOWN_EN);
 
 	/* Other flags on a 565 destination are still refused. */
-	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN | BIT(7);
+	task.alpha_rop_flag = RK_RGA_FLAG_DITHER_DOWN | BIT(7);
 	KUNIT_EXPECT_FALSE(test, rk_rga2_dither_flags_allowed(&task));
 
 	/* The flag stays refused for a 32-bit destination. */
 	task.dst.format = RK_RGA_FORMAT_RGBA_8888;
-	task.alpha_rop_flag = RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+	task.alpha_rop_flag = RK_RGA_FLAG_DITHER_DOWN;
 	KUNIT_EXPECT_FALSE(test, rk_rga2_dither_flags_allowed(&task));
 }
 

@@ -537,18 +537,18 @@ VISIBLE_IF_KUNIT void rk_rga2_emit_mmu(const struct rk_rga_plan *plan, u32 *cmd)
 	u32 ctrl = 0;
 
 	/* RGA2 alpha mode reads destination through the src1 MMU channel. */
-	if (dst && (plan->req.alpha_rop_flag & BIT(0)) &&
+	if (dst && (plan->req.alpha_rop_flag & RK_RGA_FLAG_ALPHA_ROP) &&
 	    !plan->req.bsfilter_flag)
 		src1 = dst;
 
 	if (src0)
-		ctrl |= BIT(0);
+		ctrl |= RK_RGA2_MMU_CTRL1_SRC_EN;
 	if (src1)
-		ctrl |= BIT(4);
+		ctrl |= RK_RGA2_MMU_CTRL1_SRC1_EN;
 	if (dst)
-		ctrl |= BIT(8);
+		ctrl |= RK_RGA2_MMU_CTRL1_DST_EN;
 	if (els)
-		ctrl |= BIT(12);
+		ctrl |= RK_RGA2_MMU_CTRL1_ELS_EN;
 
 	rk_rga_cmd_write(cmd, RK_RGA2_MMU_CTRL1_OFFSET, ctrl);
 	rk_rga_cmd_write(cmd, RK_RGA2_MMU_SRC_BASE_OFFSET, src0 >> 4);

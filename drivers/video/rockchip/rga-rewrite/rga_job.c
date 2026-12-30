@@ -110,7 +110,7 @@ static int rk_rga_job_prepare_locked(struct rk_rga_session *session,
 
 	/* Check every direct image before importing any of them. */
 	for (u32 i = 0; !ret && i < job->task_count; i++)
-		if (!(reqs[i].handle_flag & 1))
+		if (!(reqs[i].handle_flag & RK_RGA_HANDLE_FLAG_ENABLE))
 			ret = rk_rga_preflight_direct_task(&reqs[i]);
 
 	for (u32 i = 0; !ret && i < job->task_count; i++) {

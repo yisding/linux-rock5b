@@ -82,7 +82,8 @@ static u32 rk_rga_task_img_mask(const struct rga_req *task)
 	case RK_RGA_RENDER_BITBLT:
 	case RK_RGA_RENDER_COLOR_PALETTE:
 		if (task->bsfilter_flag ||
-		    ((task->handle_flag & 1) && task->pat.yrgb_addr))
+		    ((task->handle_flag & RK_RGA_HANDLE_FLAG_ENABLE) &&
+		     task->pat.yrgb_addr))
 			return BIT(RK_RGA_IMAGE_SRC) | BIT(RK_RGA_IMAGE_DST) |
 			       BIT(RK_RGA_IMAGE_PAT);
 		return BIT(RK_RGA_IMAGE_SRC) | BIT(RK_RGA_IMAGE_DST);
@@ -367,7 +368,7 @@ int rk_rga_resolve_task_locked(struct rk_rga_session *session,
 	for (u32 i = 0; !ret && i < ARRAY_SIZE(img); i++) {
 		if (!(mask & BIT(i)))
 			continue;
-		if (req->handle_flag & 1)
+		if (req->handle_flag & RK_RGA_HANDLE_FLAG_ENABLE)
 			ret = rk_rga_resolve_img_handles_locked(
 				session, img[i], imports, import_count,
 				task->planes[i]);

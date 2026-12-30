@@ -8,7 +8,6 @@
  */
 
 #include "rga_drv.h"
-#include "rga2_regs.h"
 
 struct rga_img_info_t *rk_rga_req_image(struct rga_req *req,
 					enum rk_rga_image which)
@@ -92,7 +91,7 @@ u16 rk_rga_feature_flags(const struct rga_req *task)
 	u16 flags = task->alpha_rop_flag;
 
 	if (rk_rga_format_is_565(task->dst.format))
-		flags &= ~RK_RGA2_ALPHA_FLAG_DST_DITHER_DOWN;
+		flags &= ~RK_RGA_FLAG_DITHER_DOWN;
 
 	return flags;
 }

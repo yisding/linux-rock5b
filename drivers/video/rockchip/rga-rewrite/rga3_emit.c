@@ -181,7 +181,7 @@ static void rk_rga3_emit_layer_blend(u32 *cmd, u32 ctrl_reg, u32 alpha_reg,
 				     const struct rk_rga3_image *layer,
 				     u8 global_alpha, u32 factor)
 {
-	u32 color_mode = task->alpha_rop_flag & BIT(9) ?
+	u32 color_mode = task->alpha_rop_flag & RK_RGA_FLAG_REAL_COLOR ?
 			 RK_RGA3_ALPHA_NO_PRE_MULTIPLIED :
 			 RK_RGA3_ALPHA_PRE_MULTIPLIED;
 	u32 blend_mode = RK_RGA3_ALPHA_PER_PIXEL;
