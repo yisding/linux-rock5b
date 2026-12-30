@@ -98,8 +98,6 @@ static void rk_mpp_rkvdec2_ccu_mode_kunit(struct kunit *test)
 
 static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_hw *hw;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_job *job;
@@ -138,7 +136,7 @@ static void rk_mpp_rkvdec2_soft_ccu_program_kunit(struct kunit *test)
 	mutex_lock(&ccu->run_lock);
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_soft_ccu_arm(hw, job), 0);
 	KUNIT_EXPECT_EQ(test,
-			link[info->irq_base / sizeof(*link)] &
+			link[RK_MPP_RKVDEC_LINK_IRQ_BASE / sizeof(*link)] &
 			(RK_MPP_RKVDEC_LINK_CORE_WORK_MODE |
 			 RK_MPP_RKVDEC_LINK_CCU_WORK_MODE),
 			(u32)(RK_MPP_RKVDEC_LINK_CORE_WORK_MODE |

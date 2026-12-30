@@ -24,7 +24,6 @@
  *		the chain.
  * @running_desc: core: the descriptor of its job from the moment that the hardware
  *		  may work on it, else 0.  Interrupt handlers read it.
- * @node_size: size of one descriptor
  * @node_count: how many there are
  */
 struct rk_mpp_hard_ccu_hw {
@@ -37,7 +36,6 @@ struct rk_mpp_hard_ccu_hw {
 	dma_addr_t nodes_iova;
 	unsigned long *nodes_used;
 	u32 running_desc;
-	u32 node_size;
 	u32 node_count;
 };
 

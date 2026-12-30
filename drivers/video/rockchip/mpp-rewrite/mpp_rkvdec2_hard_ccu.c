@@ -94,8 +94,6 @@ err_close:
 
 static void rk_mpp_rkvdec2_fix_core_rcb_regs(struct rk_mpp_hw *hw)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	void __iomem *link;
 	dma_addr_t rcb_iova;
 	u32 rcb_offset = 0;
@@ -103,11 +101,11 @@ static void rk_mpp_rkvdec2_fix_core_rcb_regs(struct rk_mpp_hw *hw)
 	u32 i;
 
 	if (!hw->rcb.size || !hw->rcb.count ||
-	    !rk_mpp_rkvdec2_link_regs_ready(hw, info))
+	    !rk_mpp_rkvdec2_link_regs_ready(hw))
 		return;
 
 	link = hw->regs[RK_MPP_RKVDEC_LINK_REGION];
-	irq_val = readl_relaxed(link + info->irq_base);
+	irq_val = readl_relaxed(link + RK_MPP_RKVDEC_LINK_IRQ_BASE);
 	if (irq_val & RK_MPP_RKVDEC_LINK_FIX_RCB)
 		return;
 
@@ -133,27 +131,25 @@ static void rk_mpp_rkvdec2_fix_core_rcb_regs(struct rk_mpp_hw *hw)
 		rcb_offset = next_offset;
 	}
 
-	irq_val = readl_relaxed(link + info->irq_base);
+	irq_val = readl_relaxed(link + RK_MPP_RKVDEC_LINK_IRQ_BASE);
 	irq_val |= RK_MPP_RKVDEC_LINK_FIX_RCB;
-	writel_relaxed(irq_val, link + info->irq_base);
+	writel_relaxed(irq_val, link + RK_MPP_RKVDEC_LINK_IRQ_BASE);
 }
 
 VISIBLE_IF_KUNIT void rk_mpp_rkvdec2_prepare_core_for_ccu(struct rk_mpp_hw *hw)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	void __iomem *link;
 	u32 irq_val;
 
-	if (!rk_mpp_rkvdec2_link_regs_ready(hw, info))
+	if (!rk_mpp_rkvdec2_link_regs_ready(hw))
 		return;
 
 	rk_mpp_rkvdec2_fix_core_rcb_regs(hw);
 
 	link = hw->regs[RK_MPP_RKVDEC_LINK_REGION];
-	irq_val = readl_relaxed(link + info->irq_base);
+	irq_val = readl_relaxed(link + RK_MPP_RKVDEC_LINK_IRQ_BASE);
 	irq_val |= RK_MPP_RKVDEC_LINK_CCU_WORK_MODE;
-	writel_relaxed(irq_val, link + info->irq_base);
+	writel_relaxed(irq_val, link + RK_MPP_RKVDEC_LINK_IRQ_BASE);
 }
 
 static dma_addr_t rk_mpp_rkvdec2_next_unused_link_iova(struct rk_mpp_hw *hw)
@@ -168,13 +164,11 @@ static dma_addr_t rk_mpp_rkvdec2_next_unused_link_iova(struct rk_mpp_hw *hw)
 	if (index >= hard->node_count)
 		return 0;
 
-	return hard->nodes_iova + index * hard->node_size;
+	return hard->nodes_iova + index * RK_MPP_RKVDEC_LINK_NODE_SIZE;
 }
 
 static void rk_mpp_hard_ccu_relink_locked(struct rk_mpp_hw *ccu)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_job *job;
 
 	lockdep_assert_held(&ccu->hard->lock);
@@ -194,7 +188,7 @@ static void rk_mpp_hard_ccu_relink_locked(struct rk_mpp_hw *ccu)
 			next_iova = next->rkvdec2.hard.desc_iova;
 		}
 
-		table[info->next_word] = lower_32_bits(next_iova);
+		table[RK_MPP_RKVDEC_LINK_NEXT_WORD] = lower_32_bits(next_iova);
 	}
 }
 
@@ -214,7 +208,7 @@ VISIBLE_IF_KUNIT u32 rk_mpp_hard_ccu_frame_status(const struct rk_mpp_job *job)
 	if (!table)
 		return 0;
 
-	status = READ_ONCE(table[rk_mpp_rkvdec2_vdpu381_link_info.irq_status_word]);
+	status = READ_ONCE(table[RK_MPP_RKVDEC_LINK_STATUS_WORD]);
 	/* The rest of the results are there as well. */
 	if (status)
 		dma_rmb();
@@ -225,8 +219,6 @@ VISIBLE_IF_KUNIT u32 rk_mpp_hard_ccu_frame_status(const struct rk_mpp_job *job)
 /* Leave out what is done, so that the chain can be started again. */
 VISIBLE_IF_KUNIT void rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_job *job;
 	struct rk_mpp_job *prev = NULL;
 
@@ -240,7 +232,7 @@ VISIBLE_IF_KUNIT void rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu)
 		if (prev) {
 			u32 *prev_table = prev->rkvdec2.hard.desc;
 
-			prev_table[info->next_word] =
+			prev_table[RK_MPP_RKVDEC_LINK_NEXT_WORD] =
 				lower_32_bits(job->rkvdec2.hard.desc_iova);
 		}
 		prev = job;
@@ -250,7 +242,7 @@ VISIBLE_IF_KUNIT void rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu)
 		u32 *table = prev->rkvdec2.hard.desc;
 		struct rk_mpp_hw *hw = rk_mpp_job_hw(prev);
 
-		table[info->next_word] =
+		table[RK_MPP_RKVDEC_LINK_NEXT_WORD] =
 			lower_32_bits(rk_mpp_rkvdec2_next_unused_link_iova(hw));
 	}
 }
@@ -418,8 +410,8 @@ static int rk_mpp_rkvdec2_reserve_link_table(struct rk_mpp_job *job)
 		return -ENOSPC;
 
 	hard->desc_index = index;
-	hard->desc = (u8 *)pool->nodes + index * pool->node_size;
-	hard->desc_iova = pool->nodes_iova + index * pool->node_size;
+	hard->desc = (u8 *)pool->nodes + index * RK_MPP_RKVDEC_LINK_NODE_SIZE;
+	hard->desc_iova = pool->nodes_iova + index * RK_MPP_RKVDEC_LINK_NODE_SIZE;
 	hard->has_desc = true;
 
 	return 0;
@@ -461,7 +453,6 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_stage_link_table(struct rk_mpp_job *job)
 	next_iova = rk_mpp_rkvdec2_next_unused_link_iova(hw);
 	spin_unlock_irqrestore(&hw->hard->lock, flags);
 	ret = rk_mpp_rkvdec2_fill_link_table(&job->reg_image,
-					     &rk_mpp_rkvdec2_vdpu381_link_info,
 					     job->rkvdec2.hard.desc,
 					     job->rkvdec2.hard.desc_iova,
 					     next_iova);
@@ -534,7 +525,7 @@ static int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 
 	if (!job->rkvdec2.hard.has_desc)
 		return -EINVAL;
-	if (!rk_mpp_rkvdec2_link_regs_ready(hw, &rk_mpp_rkvdec2_vdpu381_link_info) ||
+	if (!rk_mpp_rkvdec2_link_regs_ready(hw) ||
 	    !rk_mpp_rkvdec2_ccu_regs_ready(ccu))
 		return -EOPNOTSUPP;
 
@@ -1042,8 +1033,6 @@ static int rk_mpp_hard_ccu_finish_job(struct rk_mpp_hw *ccu,
 				      struct rk_mpp_hw *hw,
 				      struct rk_mpp_job *job, bool *stopped)
 {
-	const struct rk_mpp_rkvdec2_link_info *link_info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ, .job = job };
 	bool decode_error;
 	u32 status;
@@ -1055,11 +1044,10 @@ static int rk_mpp_hard_ccu_finish_job(struct rk_mpp_hw *ccu,
 	rk_mpp_hw_disarm_watchdog(hw);
 
 	status = rk_mpp_hard_ccu_frame_status(job);
-	end.result = rk_mpp_rkvdec2_read_link_table(job, link_info,
-						    job->rkvdec2.hard.desc);
+	end.result = rk_mpp_rkvdec2_read_link_table(job, job->rkvdec2.hard.desc);
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_IRQ, end.result, status, 0);
 
-	decode_error = status & link_info->err_mask;
+	decode_error = status & RK_MPP_RKVDEC_INT_ERROR_MASK;
 	if (decode_error) {
 		ret = rk_mpp_rkvdec2_force_stop_ccu(ccu);
 		if (ret) {
@@ -1169,8 +1157,6 @@ static bool rk_mpp_hard_ccu_may_resend(enum rk_mpp_end_reason reason)
 static int rk_mpp_hard_ccu_stop(struct rk_mpp_hw *ccu, struct rk_mpp_job *job,
 				struct rk_mpp_end *end)
 {
-	const struct rk_mpp_rkvdec2_link_info *link_info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	int ret;
 
 	lockdep_assert_held(&ccu->hard->chain_lock);
@@ -1185,8 +1171,7 @@ static int rk_mpp_hard_ccu_stop(struct rk_mpp_hw *ccu, struct rk_mpp_job *job,
 	     end->reason != RK_MPP_END_IOMMU_FAULT) ||
 	    !rk_mpp_hard_ccu_frame_status(job))
 		return 0;
-	ret = rk_mpp_rkvdec2_read_link_table(job, link_info,
-					     job->rkvdec2.hard.desc);
+	ret = rk_mpp_rkvdec2_read_link_table(job, job->rkvdec2.hard.desc);
 	if (end->reason != RK_MPP_END_TIMEOUT)
 		return 0;
 
@@ -1195,7 +1180,7 @@ static int rk_mpp_hard_ccu_stop(struct rk_mpp_hw *ccu, struct rk_mpp_job *job,
 		dev_err_ratelimited(rk_mpp_job_hw(job)->dev,
 				    "client %u job %u hard-CCU readback failed: %d\n",
 				    job->client_type, job->id, ret);
-	else if (rk_mpp_hard_ccu_frame_status(job) & link_info->err_mask)
+	else if (rk_mpp_hard_ccu_frame_status(job) & RK_MPP_RKVDEC_INT_ERROR_MASK)
 		ccu->hard->peer_result = -EIO;
 
 	return 0;
@@ -1315,20 +1300,18 @@ rk_mpp_rkvdec2_hard_ccu_fault_owner(struct rk_mpp_hw *source,
 
 static irqreturn_t rk_mpp_rkvdec2_hard_ccu_irq(struct rk_mpp_hw *hw)
 {
-	const struct rk_mpp_rkvdec2_link_info *link_info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	void __iomem *link = hw->regs[RK_MPP_RKVDEC_LINK_REGION];
 	u32 core_status;
 	u32 irq_val;
 	u32 status;
 
-	irq_val = readl_relaxed(link + link_info->irq_base);
+	irq_val = readl_relaxed(link + RK_MPP_RKVDEC_LINK_IRQ_BASE);
 	core_status = readl_relaxed(hw->regs[0] + RK_MPP_RKVDEC_INT_STA_BASE);
 	if (!rk_mpp_rkvdec2_link_irq_decode(irq_val, core_status, &status))
 		return rk_mpp_rkvdec2_irq(hw);
 
 	atomic_inc(&hw->srv->counters.irq_count);
-	writel(rk_mpp_rkvdec2_link_irq_ack(irq_val), link + link_info->irq_base);
+	writel(rk_mpp_rkvdec2_link_irq_ack(irq_val), link + RK_MPP_RKVDEC_LINK_IRQ_BASE);
 	hw->io.irq_status |= status;
 
 	return IRQ_WAKE_THREAD;
@@ -1383,16 +1366,13 @@ VISIBLE_IF_KUNIT void rk_mpp_hard_ccu_hw_init(struct rk_mpp_hard_ccu_hw *hard)
 /* Allocate the descriptors of the core @hw. */
 static int rk_mpp_hard_ccu_alloc_nodes(struct rk_mpp_hw *hw)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_hard_ccu_hw *hard = hw->hard;
 	struct device *dev = hw->dev;
 	u32 capacity = 0;
-	size_t node_size;
 	size_t size;
 	int ret;
 
-	if (!rk_mpp_rkvdec2_link_regs_ready(hw, info)) {
+	if (!rk_mpp_rkvdec2_link_regs_ready(hw)) {
 		dev_err(dev, "rkvdec link MMIO unavailable in hard-CCU mode\n");
 		return -EOPNOTSUPP;
 	}
@@ -1401,8 +1381,7 @@ static int rk_mpp_hard_ccu_alloc_nodes(struct rk_mpp_hw *hw)
 	if (capacity < 2)
 		return dev_err_probe(dev, -EINVAL,
 				     "hard-CCU link pool needs at least two nodes\n");
-	node_size = rk_mpp_rkvdec2_link_node_size(info);
-	if (check_mul_overflow((size_t)capacity, node_size, &size))
+	if (check_mul_overflow((size_t)capacity, RK_MPP_RKVDEC_LINK_NODE_SIZE, &size))
 		return -EOVERFLOW;
 
 	hard->nodes = dmam_alloc_coherent(dev, size, &hard->nodes_iova,
@@ -1418,11 +1397,10 @@ static int rk_mpp_hard_ccu_alloc_nodes(struct rk_mpp_hw *hw)
 	hard->nodes_used = devm_bitmap_zalloc(dev, capacity, GFP_KERNEL);
 	if (!hard->nodes_used)
 		return -ENOMEM;
-	hard->node_size = node_size;
 	hard->node_count = capacity;
 
 	dev_info(dev, "rkvdec link table dma %pad nodes %u node_size %zu\n",
-		 &hard->nodes_iova, hard->node_count, node_size);
+		 &hard->nodes_iova, hard->node_count, RK_MPP_RKVDEC_LINK_NODE_SIZE);
 
 	return 0;
 }

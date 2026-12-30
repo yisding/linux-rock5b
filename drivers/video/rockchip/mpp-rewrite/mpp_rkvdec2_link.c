@@ -12,38 +12,30 @@
 #include "mpp_rkvdec2_link.h"
 #include "mpp_rkvdec2_regs.h"
 
-#define RK_MPP_RKVDEC_LINK_NODE_ALIGN	256
+/* The registers up to here are in a descriptor. */
+#define RK_MPP_RKVDEC_LINK_REG_WORDS	286
 
-/* RK3588 VDPU381 link hardware, matching vendor rkvdec_link_v2_hw_info. */
-const struct rk_mpp_rkvdec2_link_info rk_mpp_rkvdec2_vdpu381_link_info = {
-	.table_words = 218,
-	.next_word = 0,
-	.readback_word = 1,
-	.irq_status_word = 180,
-	.write_part_count = 6,
-	.read_part_count = 2,
-	.write_parts = {
-		{ .table_word = 4, .reg_word = 8, .word_count = 28 },
-		{ .table_word = 32, .reg_word = 64, .word_count = 52 },
-		{ .table_word = 84, .reg_word = 128, .word_count = 16 },
-		{ .table_word = 100, .reg_word = 160, .word_count = 48 },
-		{ .table_word = 148, .reg_word = 224, .word_count = 16 },
-		{ .table_word = 164, .reg_word = 256, .word_count = 16 },
-	},
-	.read_parts = {
-		{ .table_word = 180, .reg_word = 224, .word_count = 10 },
-		{ .table_word = 190, .reg_word = 258, .word_count = 28 },
-	},
-	.irq_base = 0x00,
-	.err_mask = 0xf0,
+struct rk_mpp_rkvdec2_link_part {
+	u16 table_word;
+	u16 reg_word;
+	u16 word_count;
 };
 
-size_t
-rk_mpp_rkvdec2_link_node_size(const struct rk_mpp_rkvdec2_link_info *info)
-{
-	return ALIGN(info->table_words * sizeof(u32),
-		     RK_MPP_RKVDEC_LINK_NODE_ALIGN);
-}
+/* What the hardware loads before a frame, as in the vendor's rkvdec_link_v2_hw_info. */
+static const struct rk_mpp_rkvdec2_link_part rk_mpp_rkvdec2_link_writes[] = {
+	{ .table_word = 4, .reg_word = 8, .word_count = 28 },
+	{ .table_word = 32, .reg_word = 64, .word_count = 52 },
+	{ .table_word = 84, .reg_word = 128, .word_count = 16 },
+	{ .table_word = 100, .reg_word = 160, .word_count = 48 },
+	{ .table_word = 148, .reg_word = 224, .word_count = 16 },
+	{ .table_word = 164, .reg_word = 256, .word_count = 16 },
+};
+
+/* What it stores after one, from RK_MPP_RKVDEC_LINK_STATUS_WORD on. */
+static const struct rk_mpp_rkvdec2_link_part rk_mpp_rkvdec2_link_reads[] = {
+	{ .table_word = 180, .reg_word = 224, .word_count = 10 },
+	{ .table_word = 190, .reg_word = 258, .word_count = 28 },
+};
 
 bool rk_mpp_rkvdec2_link_irq_decode(u32 irq_val, u32 core_status,
 				    u32 *irq_status)
@@ -61,98 +53,42 @@ u32 rk_mpp_rkvdec2_link_irq_ack(u32 irq_val)
 	return irq_val & ~RK_MPP_RKVDEC_LINK_IRQ_CLEAR_MASK;
 }
 
-static int
-rk_mpp_rkvdec2_link_part_check(const struct rk_mpp_rkvdec2_link_part *part,
-			       u32 table_words)
+int rk_mpp_rkvdec2_fill_link_table(const struct rk_mpp_reg_image *image,
+				   u32 *table, dma_addr_t table_iova,
+				   dma_addr_t next_iova)
 {
-	if (part->table_word > table_words ||
-	    part->word_count > table_words - part->table_word)
-		return -EOVERFLOW;
-
-	return 0;
-}
-
-static int
-rk_mpp_rkvdec2_link_reg_part_check(const struct rk_mpp_rkvdec2_link_part *part,
-				   u32 table_words, u32 reg_words)
-{
-	int ret;
-
-	ret = rk_mpp_rkvdec2_link_part_check(part, table_words);
-	if (ret)
-		return ret;
-	if (part->reg_word > reg_words ||
-	    part->word_count > reg_words - part->reg_word)
-		return -EINVAL;
-
-	return 0;
-}
-
-int
-rk_mpp_rkvdec2_fill_link_table(const struct rk_mpp_reg_image *image,
-			       const struct rk_mpp_rkvdec2_link_info *info,
-			       u32 *table, dma_addr_t table_iova,
-			       dma_addr_t next_iova)
-{
+	const struct rk_mpp_rkvdec2_link_part *part;
 	u32 i;
-	int ret;
 
-	if (!table)
+	if (image->reg_words < RK_MPP_RKVDEC_LINK_REG_WORDS)
 		return -EINVAL;
 
-	memset(table, 0, rk_mpp_rkvdec2_link_node_size(info));
-
-	for (i = 0; i < info->write_part_count; i++) {
-		const struct rk_mpp_rkvdec2_link_part *part =
-			&info->write_parts[i];
-
-		ret = rk_mpp_rkvdec2_link_reg_part_check(part,
-							 info->table_words,
-							 image->reg_words);
-		if (ret)
-			return ret;
+	memset(table, 0, RK_MPP_RKVDEC_LINK_NODE_SIZE);
+	for (i = 0; i < ARRAY_SIZE(rk_mpp_rkvdec2_link_writes); i++) {
+		part = &rk_mpp_rkvdec2_link_writes[i];
 		memcpy(&table[part->table_word], &image->regs[part->reg_word],
 		       part->word_count * sizeof(u32));
 	}
-
-	for (i = 0; i < info->read_part_count; i++) {
-		const struct rk_mpp_rkvdec2_link_part *part =
-			&info->read_parts[i];
-
-		ret = rk_mpp_rkvdec2_link_reg_part_check(part,
-							 info->table_words,
-							 image->reg_words);
-		if (ret)
-			return ret;
-		memset(&table[part->table_word], 0,
-		       part->word_count * sizeof(u32));
-	}
-
-	table[info->next_word] = lower_32_bits(next_iova);
-	table[info->readback_word] = lower_32_bits(table_iova +
-		info->read_parts[0].table_word * sizeof(u32));
+	table[RK_MPP_RKVDEC_LINK_NEXT_WORD] = lower_32_bits(next_iova);
+	table[RK_MPP_RKVDEC_LINK_READBACK_WORD] =
+		lower_32_bits(table_iova +
+			      RK_MPP_RKVDEC_LINK_STATUS_WORD * sizeof(u32));
 
 	return 0;
 }
 
 /* Copy what the hardware wrote into the descriptor @table to the results of @job. */
-int rk_mpp_rkvdec2_read_link_table(struct rk_mpp_job *job,
-				   const struct rk_mpp_rkvdec2_link_info *info,
-				   const u32 *table)
+int rk_mpp_rkvdec2_read_link_table(struct rk_mpp_job *job, const u32 *table)
 {
 	const struct rk_mpp_reg_region *region = &job->reg_result.regions[0];
+	const struct rk_mpp_rkvdec2_link_part *part;
 	u32 i;
-	int ret;
 
-	for (i = 0; i < info->read_part_count; i++) {
-		const struct rk_mpp_rkvdec2_link_part *part =
-			&info->read_parts[i];
+	if (region->reg_words < RK_MPP_RKVDEC_LINK_REG_WORDS)
+		return -EINVAL;
 
-		ret = rk_mpp_rkvdec2_link_reg_part_check(part,
-							 info->table_words,
-							 region->reg_words);
-		if (ret)
-			return ret;
+	for (i = 0; i < ARRAY_SIZE(rk_mpp_rkvdec2_link_reads); i++) {
+		part = &rk_mpp_rkvdec2_link_reads[i];
 		memcpy(&region->regs[part->reg_word], &table[part->table_word],
 		       part->word_count * sizeof(u32));
 	}

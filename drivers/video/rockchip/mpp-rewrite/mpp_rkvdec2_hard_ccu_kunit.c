@@ -85,8 +85,6 @@ static void rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit(struct kunit *test)
 
 static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	unsigned long used[BITS_TO_LONGS(3)] = {};
 	struct rk_mpp_reg_image *image;
 	struct rk_mpp_hw *hw;
@@ -111,15 +109,14 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	hw->hard->nodes_iova = 0x12345000;
 	hw->hard->node_count = 3;
 	hw->hard->nodes_used = used;
-	hw->hard->node_size = rk_mpp_rkvdec2_link_node_size(info);
-	tables = kunit_kzalloc(test, 3 * hw->hard->node_size, GFP_KERNEL);
+	tables = kunit_kzalloc(test, 3 * RK_MPP_RKVDEC_LINK_NODE_SIZE, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, tables);
 	regs = kunit_kcalloc(test, image->reg_words, sizeof(*regs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 	hw->hard->nodes = tables;
 	table0 = tables;
-	table1 = (void *)((u8 *)tables + hw->hard->node_size);
-	table2 = (void *)((u8 *)tables + 2 * hw->hard->node_size);
+	table1 = (void *)((u8 *)tables + RK_MPP_RKVDEC_LINK_NODE_SIZE);
+	table2 = (void *)((u8 *)tables + 2 * RK_MPP_RKVDEC_LINK_NODE_SIZE);
 	image->regs = regs;
 	job0->reg_image = *image;
 	job1->reg_image = *image;
@@ -133,19 +130,19 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job0->rkvdec2.hard.desc_index, 0U);
 	KUNIT_EXPECT_TRUE(test, test_bit(0, used));
 	KUNIT_EXPECT_EQ(test, table0[4], regs[8]);
-	KUNIT_EXPECT_EQ(test, table0[info->next_word],
-			(u32)(hw->hard->nodes_iova + hw->hard->node_size));
+	KUNIT_EXPECT_EQ(test, table0[RK_MPP_RKVDEC_LINK_NEXT_WORD],
+			(u32)(hw->hard->nodes_iova + RK_MPP_RKVDEC_LINK_NODE_SIZE));
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_stage_link_table(job1), 0);
 	KUNIT_EXPECT_TRUE(test, job1->rkvdec2.hard.has_desc);
 	KUNIT_EXPECT_EQ(test, job1->rkvdec2.hard.desc_index, 1U);
 	KUNIT_EXPECT_TRUE(test, test_bit(1, used));
 	KUNIT_EXPECT_FALSE(test, test_bit(2, used));
-	KUNIT_EXPECT_EQ(test, table0[info->next_word],
+	KUNIT_EXPECT_EQ(test, table0[RK_MPP_RKVDEC_LINK_NEXT_WORD],
 			(u32)job1->rkvdec2.hard.desc_iova);
-	KUNIT_EXPECT_EQ(test, table1[info->next_word],
+	KUNIT_EXPECT_EQ(test, table1[RK_MPP_RKVDEC_LINK_NEXT_WORD],
 			(u32)(hw->hard->nodes_iova +
-			      2 * hw->hard->node_size));
+			      2 * RK_MPP_RKVDEC_LINK_NODE_SIZE));
 
 	rk_mpp_rkvdec2_hard_ccu_ops.release(job0);
 	KUNIT_EXPECT_FALSE(test, job0->rkvdec2.hard.has_desc);
@@ -156,26 +153,26 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 	 * every chain rewrite, so a sibling table's next pointer must not
 	 * change when another job's node is released or staged.
 	 */
-	KUNIT_EXPECT_EQ(test, table1[info->next_word],
+	KUNIT_EXPECT_EQ(test, table1[RK_MPP_RKVDEC_LINK_NEXT_WORD],
 			(u32)(hw->hard->nodes_iova +
-			      2 * hw->hard->node_size));
+			      2 * RK_MPP_RKVDEC_LINK_NODE_SIZE));
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_stage_link_table(job2), 0);
 	KUNIT_EXPECT_TRUE(test, job2->rkvdec2.hard.has_desc);
 	KUNIT_EXPECT_EQ(test, job2->rkvdec2.hard.desc_index, 0U);
 	KUNIT_EXPECT_TRUE(test, test_bit(0, used));
-	KUNIT_EXPECT_EQ(test, table1[info->next_word],
+	KUNIT_EXPECT_EQ(test, table1[RK_MPP_RKVDEC_LINK_NEXT_WORD],
 			(u32)(hw->hard->nodes_iova +
-			      2 * hw->hard->node_size));
+			      2 * RK_MPP_RKVDEC_LINK_NODE_SIZE));
 	/*
 	 * The third job reuses node 0.  Node 2 is the spare that reservation
 	 * always keeps: every staged table prelinks to it and none owns it.
 	 */
-	KUNIT_EXPECT_EQ(test, table0[info->next_word],
+	KUNIT_EXPECT_EQ(test, table0[RK_MPP_RKVDEC_LINK_NEXT_WORD],
 			(u32)(hw->hard->nodes_iova +
-			      2 * hw->hard->node_size));
+			      2 * RK_MPP_RKVDEC_LINK_NODE_SIZE));
 	KUNIT_EXPECT_FALSE(test, test_bit(2, used));
-	KUNIT_EXPECT_EQ(test, table2[info->next_word], 0U);
+	KUNIT_EXPECT_EQ(test, table2[RK_MPP_RKVDEC_LINK_NEXT_WORD], 0U);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_rkvdec2_stage_link_table(job0), -ENOSPC);
 	KUNIT_EXPECT_FALSE(test, job0->rkvdec2.hard.has_desc);
@@ -189,8 +186,6 @@ static void rk_mpp_rkvdec2_link_table_ownership_kunit(struct kunit *test)
 
 static void rk_mpp_hard_ccu_chain_kunit(struct kunit *test)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_hw *core;
 	struct rk_mpp_job *job0;
@@ -203,10 +198,10 @@ static void rk_mpp_hard_ccu_chain_kunit(struct kunit *test)
 	core = rk_mpp_kunit_alloc_hard_hw(test, false);
 	job0 = rk_mpp_kunit_alloc_job(test, NULL, core);
 	job1 = rk_mpp_kunit_alloc_job(test, NULL, core);
-	table0 = kunit_kcalloc(test, info->table_words, sizeof(*table0),
+	table0 = kunit_kcalloc(test, RK_MPP_RKVDEC_LINK_TABLE_WORDS, sizeof(*table0),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table0);
-	table1 = kunit_kcalloc(test, info->table_words, sizeof(*table1),
+	table1 = kunit_kcalloc(test, RK_MPP_RKVDEC_LINK_TABLE_WORDS, sizeof(*table1),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table1);
 
@@ -218,22 +213,22 @@ static void rk_mpp_hard_ccu_chain_kunit(struct kunit *test)
 	job1->rkvdec2.hard.desc_iova = 0x2000;
 
 	rk_mpp_hard_ccu_add_job(job0);
-	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0U);
+	KUNIT_EXPECT_EQ(test, table0[RK_MPP_RKVDEC_LINK_NEXT_WORD], 0U);
 	rk_mpp_hard_ccu_add_job(job1);
 	KUNIT_EXPECT_TRUE(test, job0->rkvdec2.hard.listed);
 	KUNIT_EXPECT_TRUE(test, job1->rkvdec2.hard.listed);
-	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0x2000U);
-	KUNIT_EXPECT_EQ(test, table1[info->next_word], 0U);
+	KUNIT_EXPECT_EQ(test, table0[RK_MPP_RKVDEC_LINK_NEXT_WORD], 0x2000U);
+	KUNIT_EXPECT_EQ(test, table1[RK_MPP_RKVDEC_LINK_NEXT_WORD], 0U);
 	KUNIT_EXPECT_NULL(test, rk_mpp_hard_ccu_first_done(ccu));
 
-	table1[info->irq_status_word] = 0x1234;
+	table1[RK_MPP_RKVDEC_LINK_STATUS_WORD] = 0x1234;
 	done = rk_mpp_hard_ccu_first_done(ccu);
 	KUNIT_EXPECT_PTR_EQ(test, done, job1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job1->refs), 2);
 	refcount_dec(&job1->refs);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job1->refs), 1);
 
-	table0[info->irq_status_word] = 0x5678;
+	table0[RK_MPP_RKVDEC_LINK_STATUS_WORD] = 0x5678;
 	done = rk_mpp_hard_ccu_first_done(ccu);
 	KUNIT_EXPECT_PTR_EQ(test, done, job0);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job0->refs), 2);
@@ -241,7 +236,7 @@ static void rk_mpp_hard_ccu_chain_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hard_ccu_remove_job(job1));
 	KUNIT_EXPECT_FALSE(test, job1->rkvdec2.hard.listed);
-	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0U);
+	KUNIT_EXPECT_EQ(test, table0[RK_MPP_RKVDEC_LINK_NEXT_WORD], 0U);
 	done = rk_mpp_hard_ccu_first_done(ccu);
 	KUNIT_EXPECT_PTR_EQ(test, done, job0);
 	refcount_dec(&job0->refs);
@@ -253,13 +248,11 @@ static void rk_mpp_hard_ccu_chain_kunit(struct kunit *test)
 
 static void rk_mpp_hard_ccu_frame_status_kunit(struct kunit *test)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_job *job;
 	u32 *table;
 
 	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
-	table = kunit_kcalloc(test, info->table_words, sizeof(*table),
+	table = kunit_kcalloc(test, RK_MPP_RKVDEC_LINK_TABLE_WORDS, sizeof(*table),
 			      GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table);
 
@@ -267,7 +260,7 @@ static void rk_mpp_hard_ccu_frame_status_kunit(struct kunit *test)
 
 	job->rkvdec2.hard.desc = table;
 	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_frame_status(job), 0U);
-	table[info->irq_status_word] = 0x40;
+	table[RK_MPP_RKVDEC_LINK_STATUS_WORD] = 0x40;
 	KUNIT_EXPECT_EQ(test, rk_mpp_hard_ccu_frame_status(job), 0x40U);
 }
 
@@ -400,8 +393,6 @@ static void rk_mpp_core_hold_kunit(struct kunit *test)
 
 static void rk_mpp_hard_ccu_relink_unfinished_kunit(struct kunit *test)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_job *job0;
 	struct rk_mpp_job *job1;
@@ -415,13 +406,13 @@ static void rk_mpp_hard_ccu_relink_unfinished_kunit(struct kunit *test)
 	job1 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job2 = rk_mpp_kunit_alloc_job(test, NULL,
 				      rk_mpp_kunit_alloc_hard_hw(test, false));
-	table0 = kunit_kcalloc(test, info->table_words, sizeof(*table0),
+	table0 = kunit_kcalloc(test, RK_MPP_RKVDEC_LINK_TABLE_WORDS, sizeof(*table0),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table0);
-	table1 = kunit_kcalloc(test, info->table_words, sizeof(*table1),
+	table1 = kunit_kcalloc(test, RK_MPP_RKVDEC_LINK_TABLE_WORDS, sizeof(*table1),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table1);
-	table2 = kunit_kcalloc(test, info->table_words, sizeof(*table2),
+	table2 = kunit_kcalloc(test, RK_MPP_RKVDEC_LINK_TABLE_WORDS, sizeof(*table2),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table2);
 
@@ -438,22 +429,20 @@ static void rk_mpp_hard_ccu_relink_unfinished_kunit(struct kunit *test)
 	job0->rkvdec2.hard.listed = true;
 	job1->rkvdec2.hard.listed = true;
 	job2->rkvdec2.hard.listed = true;
-	table0[info->next_word] = 0x2000;
-	table1[info->next_word] = 0x3000;
-	table2[info->next_word] = 0x4000;
-	table1[info->irq_status_word] = 0x80;
+	table0[RK_MPP_RKVDEC_LINK_NEXT_WORD] = 0x2000;
+	table1[RK_MPP_RKVDEC_LINK_NEXT_WORD] = 0x3000;
+	table2[RK_MPP_RKVDEC_LINK_NEXT_WORD] = 0x4000;
+	table1[RK_MPP_RKVDEC_LINK_STATUS_WORD] = 0x80;
 
 	rk_mpp_hard_ccu_relink_unfinished(ccu);
 
-	KUNIT_EXPECT_EQ(test, table0[info->next_word], 0x3000U);
-	KUNIT_EXPECT_EQ(test, table1[info->next_word], 0x3000U);
-	KUNIT_EXPECT_EQ(test, table2[info->next_word], 0U);
+	KUNIT_EXPECT_EQ(test, table0[RK_MPP_RKVDEC_LINK_NEXT_WORD], 0x3000U);
+	KUNIT_EXPECT_EQ(test, table1[RK_MPP_RKVDEC_LINK_NEXT_WORD], 0x3000U);
+	KUNIT_EXPECT_EQ(test, table2[RK_MPP_RKVDEC_LINK_NEXT_WORD], 0U);
 }
 
 static void rk_mpp_hard_ccu_get_jobs_kunit(struct kunit *test)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_job *jobs[RK_MPP_MAX_CORES];
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_job *job0;
@@ -468,20 +457,20 @@ static void rk_mpp_hard_ccu_get_jobs_kunit(struct kunit *test)
 	job0 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job1 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job2 = rk_mpp_kunit_alloc_job(test, NULL, NULL);
-	table0 = kunit_kcalloc(test, info->table_words, sizeof(*table0),
+	table0 = kunit_kcalloc(test, RK_MPP_RKVDEC_LINK_TABLE_WORDS, sizeof(*table0),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table0);
-	table1 = kunit_kcalloc(test, info->table_words, sizeof(*table1),
+	table1 = kunit_kcalloc(test, RK_MPP_RKVDEC_LINK_TABLE_WORDS, sizeof(*table1),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table1);
-	table2 = kunit_kcalloc(test, info->table_words, sizeof(*table2),
+	table2 = kunit_kcalloc(test, RK_MPP_RKVDEC_LINK_TABLE_WORDS, sizeof(*table2),
 			       GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, table2);
 
 	job0->rkvdec2.hard.desc = table0;
 	job1->rkvdec2.hard.desc = table1;
 	job2->rkvdec2.hard.desc = table2;
-	table1[info->irq_status_word] = 0x40;
+	table1[RK_MPP_RKVDEC_LINK_STATUS_WORD] = 0x40;
 
 	list_add_tail(&job0->rkvdec2.hard.node, &ccu->hard->jobs);
 	list_add_tail(&job1->rkvdec2.hard.node, &ccu->hard->jobs);
@@ -602,8 +591,6 @@ static void rk_mpp_rkvdec2_ccu_stop_command_kunit(struct kunit *test)
 
 static void rk_mpp_rkvdec2_fixed_rcb_link_kunit(struct kunit *test)
 {
-	const struct rk_mpp_rkvdec2_link_info *info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_hw *hw;
 	u32 *regs;
 	u32 *link;
@@ -631,11 +618,11 @@ static void rk_mpp_rkvdec2_fixed_rcb_link_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, regs[10], 0x80000000U);
 	KUNIT_EXPECT_EQ(test, regs[12], 0x80000100U);
 	KUNIT_EXPECT_EQ(test,
-			link[info->irq_base / sizeof(*link)] &
+			link[RK_MPP_RKVDEC_LINK_IRQ_BASE / sizeof(*link)] &
 			RK_MPP_RKVDEC_LINK_FIX_RCB,
 			(u32)RK_MPP_RKVDEC_LINK_FIX_RCB);
 	KUNIT_EXPECT_EQ(test,
-			link[info->irq_base / sizeof(*link)] &
+			link[RK_MPP_RKVDEC_LINK_IRQ_BASE / sizeof(*link)] &
 			RK_MPP_RKVDEC_LINK_CCU_WORK_MODE,
 			(u32)RK_MPP_RKVDEC_LINK_CCU_WORK_MODE);
 
@@ -643,11 +630,11 @@ static void rk_mpp_rkvdec2_fixed_rcb_link_kunit(struct kunit *test)
 	rk_mpp_rkvdec2_prepare_core_for_ccu(hw);
 	KUNIT_EXPECT_EQ(test, regs[10], 0U);
 
-	link[info->irq_base / sizeof(*link)] = 0;
+	link[RK_MPP_RKVDEC_LINK_IRQ_BASE / sizeof(*link)] = 0;
 	hw->rcb.size = 0x100;
 	rk_mpp_rkvdec2_prepare_core_for_ccu(hw);
 	KUNIT_EXPECT_EQ(test,
-			link[info->irq_base / sizeof(*link)] &
+			link[RK_MPP_RKVDEC_LINK_IRQ_BASE / sizeof(*link)] &
 			RK_MPP_RKVDEC_LINK_FIX_RCB, 0U);
 }
 
@@ -956,7 +943,7 @@ static void rk_mpp_hard_ccu_resend_kunit(struct kunit *test)
 	memcpy(job->rkvdec2.hold.cores, cores, sizeof(cores));
 	job->rkvdec2.hard.has_desc = true;
 	job->rkvdec2.hard.desc =
-		kunit_kcalloc(test, rk_mpp_rkvdec2_vdpu381_link_info.table_words,
+		kunit_kcalloc(test, RK_MPP_RKVDEC_LINK_TABLE_WORDS,
 			      sizeof(u32), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job->rkvdec2.hard.desc);
 	job->rkvdec2.hard.desc_iova = 0x12345000;
@@ -1087,10 +1074,8 @@ static struct rk_mpp_kunit_chain *rk_mpp_kunit_alloc_chain(struct kunit *test)
 		hw->core_mask = 0x00010001 << i;
 		hw->ccu_node = &chain->node;
 		hw->hard->node_count = 2;
-		hw->hard->node_size =
-			rk_mpp_rkvdec2_link_node_size(&rk_mpp_rkvdec2_vdpu381_link_info);
 		hw->hard->nodes_iova = 0x12340000 + i * 0x1000;
-		hw->hard->nodes = kunit_kcalloc(test, 2, hw->hard->node_size,
+		hw->hard->nodes = kunit_kcalloc(test, 2, RK_MPP_RKVDEC_LINK_NODE_SIZE,
 						GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, hw->hard->nodes);
 		hw->hard->nodes_used = kunit_kzalloc(test, sizeof(long), GFP_KERNEL);
@@ -1159,7 +1144,7 @@ static void rk_mpp_hard_ccu_start_kunit(struct kunit *test)
 			(u32)(RK_MPP_RKVDEC_CCU_ADD_MODE |
 			      RK_MPP_RKVDEC_LINK_ADD_CFG_NUM));
 	table = chain->jobs[0]->rkvdec2.hard.desc;
-	KUNIT_EXPECT_EQ(test, table[rk_mpp_rkvdec2_vdpu381_link_info.next_word],
+	KUNIT_EXPECT_EQ(test, table[RK_MPP_RKVDEC_LINK_NEXT_WORD],
 			0x12341000U);
 
 	/* One job holds the power of all cores, and each has the coordinator's. */
@@ -1274,7 +1259,7 @@ static void rk_mpp_hard_ccu_late_core_kunit(struct kunit *test)
 	/* When it has no job any more, stopping the chain does not take it. */
 	rk_mpp_kunit_start_chain_job(test, chain, 0);
 	table = chain->jobs[1]->rkvdec2.hard.desc;
-	table[rk_mpp_rkvdec2_vdpu381_link_info.irq_status_word] =
+	table[RK_MPP_RKVDEC_LINK_STATUS_WORD] =
 		RK_MPP_KUNIT_FRAME_DONE;
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_irq_thread(0, cores[1]), IRQ_HANDLED);
 	KUNIT_EXPECT_EQ(test, chain->jobs[1]->result, 0);
@@ -1442,7 +1427,7 @@ static void rk_mpp_hard_ccu_end_kunit(struct kunit *test)
 	for (i = 0; i < ARRAY_SIZE(chain->jobs); i++) {
 		u32 *table = chain->jobs[i]->rkvdec2.hard.desc;
 
-		table[rk_mpp_rkvdec2_vdpu381_link_info.irq_status_word] =
+		table[RK_MPP_RKVDEC_LINK_STATUS_WORD] =
 			param->done[i];
 	}
 	chain->ccu->admit.online = !param->ccu_offline;
@@ -1522,7 +1507,7 @@ static void rk_mpp_hard_ccu_wiped_status_kunit(struct kunit *test)
 
 	rk_mpp_kunit_start_chain_job(test, chain, 1);
 	table = chain->jobs[1]->rkvdec2.hard.desc;
-	table[rk_mpp_rkvdec2_vdpu381_link_info.irq_status_word] =
+	table[RK_MPP_RKVDEC_LINK_STATUS_WORD] =
 		RK_MPP_KUNIT_FRAME_DONE;
 	hw->io.irq_status = RK_MPP_KUNIT_FRAME_DONE;
 	rk_mpp_kunit_start_chain_job(test, chain, 0);

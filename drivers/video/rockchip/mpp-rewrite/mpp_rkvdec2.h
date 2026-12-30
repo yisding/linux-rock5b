@@ -48,9 +48,7 @@ extern const struct rk_mpp_codec rk_mpp_rkvdec2_codec;
 int rk_mpp_rkvdec2_acquire_ccu_power(struct rk_mpp_job *job);
 int rk_mpp_core_hold_acquire(struct rk_mpp_job *job, u32 core_mask);
 void rk_mpp_rkvdec2_configure_cache(struct rk_mpp_hw *hw);
-bool
-rk_mpp_rkvdec2_link_regs_ready(struct rk_mpp_hw *hw,
-			       const struct rk_mpp_rkvdec2_link_info *info);
+bool rk_mpp_rkvdec2_link_regs_ready(struct rk_mpp_hw *hw);
 int rk_mpp_rkvdec2_ccu_core_mask(struct rk_mpp_hw *core, u32 *mask);
 void rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw);
 

@@ -210,12 +210,10 @@ void rk_mpp_rkvdec2_configure_cache(struct rk_mpp_hw *hw)
 		       hw->regs[0] + RK_MPP_RKVDEC_MAX_READS_BASE);
 }
 
-bool
-rk_mpp_rkvdec2_link_regs_ready(struct rk_mpp_hw *hw,
-			       const struct rk_mpp_rkvdec2_link_info *info)
+bool rk_mpp_rkvdec2_link_regs_ready(struct rk_mpp_hw *hw)
 {
 	return rk_mpp_hw_reg_range_valid(hw, RK_MPP_RKVDEC_LINK_REGION,
-					 info->irq_base, sizeof(u32));
+					 RK_MPP_RKVDEC_LINK_IRQ_BASE, sizeof(u32));
 }
 
 /* Like rk_mpp_job_may_start(), for a job that has a coordinator. */
@@ -239,13 +237,11 @@ static int rk_mpp_rkvdec2_may_start(const struct rk_mpp_hw *hw,
 VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_hw *hw,
 						 struct rk_mpp_job *job)
 {
-	const struct rk_mpp_rkvdec2_link_info *link_info =
-		&rk_mpp_rkvdec2_vdpu381_link_info;
 	struct rk_mpp_hw *ccu = job->rkvdec2.ccu;
 	void __iomem *ccu_regs;
 	void __iomem *link;
 
-	if (!rk_mpp_rkvdec2_link_regs_ready(hw, link_info))
+	if (!rk_mpp_rkvdec2_link_regs_ready(hw))
 		return -EOPNOTSUPP;
 	if (!hw->core_mask)
 		return -EINVAL;
@@ -257,7 +253,7 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_soft_ccu_arm(struct rk_mpp_hw *hw,
 	link = hw->regs[RK_MPP_RKVDEC_LINK_REGION];
 	writel_relaxed(RK_MPP_RKVDEC_LINK_CORE_WORK_MODE |
 		       RK_MPP_RKVDEC_LINK_CCU_WORK_MODE,
-		       link + link_info->irq_base);
+		       link + RK_MPP_RKVDEC_LINK_IRQ_BASE);
 
 	ccu_regs = ccu->regs[0];
 	writel_relaxed(RK_MPP_RKVDEC_CCU_WORK_EN,
@@ -608,7 +604,7 @@ static int rk_mpp_rkvdec2_collect(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 			rk_mpp_rkvdec2_decoded_length(end, start);
 	}
 
-	*stop = status & rk_mpp_rkvdec2_vdpu381_link_info.err_mask;
+	*stop = status & RK_MPP_RKVDEC_INT_ERROR_MASK;
 	if (!*stop)
 		rk_mpp_rkvdec2_wait_bus_idle(hw);
 
