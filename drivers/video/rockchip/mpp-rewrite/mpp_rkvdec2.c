@@ -408,26 +408,18 @@ static int rk_mpp_rkvdec2_stop(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
  *
  * The caller holds run_lock and the job has not ended, so the core is powered.
  */
-int rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw)
+void rk_mpp_rkvdec2_wait_bus_idle(struct rk_mpp_hw *hw)
 {
 	u32 value;
-	int ret;
 
-	if (!rk_mpp_hw_powered(hw))
-		return -EOPNOTSUPP;
-
-	ret = readl_poll_timeout(hw->regs[0] + RK_MPP_RKVDEC_DEBUG_INT_BASE,
-				 value, value & RK_MPP_RKVDEC_DEBUG_BUS_IDLE,
-				 1, RK_MPP_CCU_STOP_TIMEOUT_US);
-	if (ret) {
+	if (readl_poll_timeout(hw->regs[0] + RK_MPP_RKVDEC_DEBUG_INT_BASE,
+			       value, value & RK_MPP_RKVDEC_DEBUG_BUS_IDLE,
+			       1, RK_MPP_CCU_STOP_TIMEOUT_US)) {
 		atomic_inc(&hw->srv->counters.rkvdec_bus_not_idle_count);
-		if (hw->dev)
-			dev_warn_ratelimited(hw->dev,
-					     "completing job with bus not idle after %uus\n",
-					     RK_MPP_CCU_STOP_TIMEOUT_US);
+		dev_warn_ratelimited(hw->dev,
+				     "completing job with bus not idle after %uus\n",
+				     RK_MPP_CCU_STOP_TIMEOUT_US);
 	}
-
-	return ret;
 }
 
 /*

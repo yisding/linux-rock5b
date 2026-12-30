@@ -141,7 +141,6 @@ void rk_mpp_job_init(struct rk_mpp_job *job,
 		     struct rk_mpp_session *session);
 bool rk_mpp_job_note_end_locked(struct rk_mpp_job *job,
 				enum rk_mpp_end_reason reason, int result);
-bool rk_mpp_job_result_fixed_locked(struct rk_mpp_job *job);
 struct rk_mpp_hw *rk_mpp_job_get_hw(struct rk_mpp_job *job);
 void rk_mpp_job_drop_hw(struct rk_mpp_job *job);
 void rk_mpp_job_complete(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,

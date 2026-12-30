@@ -240,7 +240,7 @@ bool rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw)
 			status_ns = ktime_get_mono_fast_ns();
 			hw->av1->status_generation =
 				hw->av1->armed_generation;
-			if (srv && hw->av1->vcd_irq_ns) {
+			if (hw->av1->vcd_irq_ns) {
 				atomic_inc(&srv->counters.av1_afbc_after_vcd_count);
 				observed_max_ns =
 					&srv->counters.av1_vcd_to_afbc_observed_max_ns;
@@ -250,11 +250,11 @@ bool rk_mpp_av1_afbc_ack_locked(struct rk_mpp_hw *hw)
 					rk_mpp_atomic64_max(observed_max_ns,
 							    status_delta);
 				}
-			} else if (srv) {
+			} else {
 				atomic_inc(&srv->counters.av1_afbc_before_vcd_count);
 			}
 		}
-	} else if (srv) {
+	} else {
 		atomic_inc(&srv->counters.av1_afbc_prestart_status_count);
 	}
 

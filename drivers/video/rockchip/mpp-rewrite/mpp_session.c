@@ -32,7 +32,6 @@ void rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
 			       enum rk_mpp_end_reason reason)
 {
 	struct rk_mpp_job *job, *tmp;
-	bool noted;
 	LIST_HEAD(aborted);
 
 	mutex_lock(&session->lock);
@@ -40,15 +39,8 @@ void rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
 	list_for_each_entry_safe(job, tmp, &session->active_jobs, session_link) {
 		WRITE_ONCE(job->canceled, true);
 		list_move_tail(&job->session_link, &aborted);
-		/*
-		 * A completer fixes the result before it drains and publishes
-		 * DONE.  A job caught in between is already beyond cancelling.
-		 */
-		if (job->state != RK_MPP_JOB_DONE &&
-		    !rk_mpp_job_result_fixed_locked(job)) {
-			noted = rk_mpp_job_note_end_locked(job, reason, -ECANCELED);
-			WARN_ON_ONCE(!noted);
-		}
+		/* No effect if a completer has fixed the result already. */
+		rk_mpp_job_note_end_locked(job, reason, -ECANCELED);
 	}
 	mutex_unlock(&session->lock);
 	rk_mpp_session_poll_notify(session);

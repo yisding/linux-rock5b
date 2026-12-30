@@ -175,19 +175,6 @@ bool rk_mpp_job_note_end_locked(struct rk_mpp_job *job,
 	return true;
 }
 
-/*
- * True once a completer has fixed this job's result.  DONE is published only
- * after that completer has given back what the job held, so a job can be
- * finalized and not yet DONE.  It then has nothing left to cancel and accepts no
- * further terminal reason.
- */
-bool rk_mpp_job_result_fixed_locked(struct rk_mpp_job *job)
-{
-	lockdep_assert_held(&job->session->lock);
-
-	return job->outcome.fixed;
-}
-
 /* Choose between @result and what was noted before, for good. */
 VISIBLE_IF_KUNIT bool rk_mpp_job_fix_result(struct rk_mpp_job *job,
 					    enum rk_mpp_end_reason reason,

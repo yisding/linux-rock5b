@@ -17,20 +17,13 @@
 #include "mpp_session.h"
 #include "mpp_topology.h"
 
+/* Give @job, which nobody else knows yet, a core. */
 int rk_mpp_job_select_hw(struct rk_mpp_job *job)
 {
 	struct rk_mpp_session *session = job->session;
 	struct rk_mpp_service *srv = session->srv;
 	struct rk_mpp_hw *selected = NULL;
 	struct device *map_dev = NULL;
-	int ret = 0;
-
-	scoped_guard(mutex, &session->lock) {
-		if (job->state != RK_MPP_JOB_STAGED)
-			return -EINVAL;
-		if (rk_mpp_job_hw(job))
-			return 0;
-	}
 
 	if (job->flags & MPP_FLAGS_REG_FD_NO_TRANS) {
 		mutex_lock(&session->explicit_map_lock);
@@ -46,15 +39,9 @@ int rk_mpp_job_select_hw(struct rk_mpp_job *job)
 	if (!selected)
 		return -ENODEV;
 
-	scoped_guard(mutex, &session->lock) {
-		if (job->state != RK_MPP_JOB_STAGED)
-			ret = -ECANCELED;
-		else if (!rk_mpp_job_hw(job))
-			WRITE_ONCE(job->hw, no_free_ptr(selected));
-	}
-	rk_mpp_hw_put(selected);
+	WRITE_ONCE(job->hw, selected);
 
-	return ret;
+	return 0;
 }
 
 /* Caller serializes hardware availability with srv->hw_lock. */
@@ -96,25 +83,17 @@ unlock_session:
 int rk_mpp_job_submit(struct rk_mpp_job *job)
 {
 	struct rk_mpp_service *srv = job->session->srv;
-	const struct rk_mpp_backend_ops *ops;
-	int ret = 0;
+	const struct rk_mpp_backend_ops *ops = rk_mpp_job_hw(job)->ops;
+	int ret;
 
-	if (!rk_mpp_job_hw(job))
-		return -ENODEV;
-
-	ops = rk_mpp_job_hw(job)->ops;
-	if (!ops->start)
-		return -EOPNOTSUPP;
 	if (ops->prepare)
 		ops->prepare(job);
 	ret = rk_mpp_job_alloc_result(job);
 	if (ret)
 		return ret;
-	if (ops->validate) {
-		ret = ops->validate(job);
-		if (ret)
-			return ret;
-	}
+	ret = ops->validate(job);
+	if (ret)
+		return ret;
 
 	/*
 	 * Serialize admission with core/CCU removal.  Once this check passes,
