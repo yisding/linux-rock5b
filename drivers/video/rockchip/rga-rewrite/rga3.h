@@ -95,7 +95,7 @@ static inline bool rk_rga3_has_alpha(const struct rk_rga3_image *image)
 
 int rk_rga3_find_format(u32 format, bool write, struct rk_rga3_format *fmt);
 
-int rk_rga3_validate(const struct rga_req *task, union rk_rga_profile *profile);
+int rk_rga3_validate(const struct rga_req *req, union rk_rga_profile *profile);
 void rk_rga3_finish_plan(struct rk_rga_plan *plan);
 void rk_rga3_emit(const struct rk_rga_plan *plan, u32 *cmd);
 
@@ -105,8 +105,8 @@ int rk_rga3_plan_axis(u32 src, u32 dst, struct rk_rga3_axis *axis);
 int rk_rga3_validate_image(const struct rga_img_info_t *img, bool write);
 int rk_rga3_validate_tile_image(const struct rga_img_info_t *img,
 				bool input);
-int rk_rga3_validate_alpha_blend(const struct rga_req *task);
-int rk_rga3_validate_bitblt(const struct rga_req *task,
+int rk_rga3_validate_alpha_blend(const struct rga_req *req);
+int rk_rga3_validate_bitblt(const struct rga_req *req,
 			    struct rk_rga3_bitblt_profile *profile);
 #endif
 

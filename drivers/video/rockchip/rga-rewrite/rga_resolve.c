@@ -30,7 +30,7 @@ void rk_rga_task_use_import_identities(struct rga_req *req,
 	}
 }
 
-static int rk_rga_preflight_direct_img(const struct rga_req *task,
+static int rk_rga_preflight_direct_img(const struct rga_req *req,
 				       const struct rga_img_info_t *img,
 				       u32 mmu_flags)
 {
@@ -41,14 +41,14 @@ static int rk_rga_preflight_direct_img(const struct rga_req *task,
 	int ret;
 
 	/* Without its MMU flag an address is physical, which is unsupported. */
-	if (!(task->mmu_info.mmu_flag & mmu_flags))
+	if (!(req->mmu_info.mmu_flag & mmu_flags))
 		return rk_rga_img_has_addr(img) ? -EOPNOTSUPP : -EINVAL;
 	if (!img->yrgb_addr && !img->uv_addr)
 		return -EINVAL;
 
 	/* The classification above needs the caller's pointer. */
-	if (img == &task->dst)
-		canvas = rk_rga_canvas_dst(task);
+	if (img == &req->dst)
+		canvas = rk_rga_canvas_dst(req);
 	img = &canvas;
 
 	/*
@@ -72,17 +72,17 @@ static int rk_rga_preflight_direct_img(const struct rga_req *task,
 }
 
 /*
- * The images @task uses, one bit per enum rk_rga_image.  A pattern counts in
+ * The images @req uses, one bit per enum rk_rga_image.  A pattern counts in
  * handle mode whenever it is named, in direct mode only when it is enabled.
  */
-static u32 rk_rga_task_img_mask(const struct rga_req *task)
+static u32 rk_rga_req_img_mask(const struct rga_req *req)
 {
-	switch (task->render_mode) {
+	switch (req->render_mode) {
 	case RK_RGA_RENDER_BITBLT:
 	case RK_RGA_RENDER_COLOR_PALETTE:
-		if (task->bsfilter_flag ||
-		    ((task->handle_flag & RK_RGA_HANDLE_FLAG_ENABLE) &&
-		     task->pat.yrgb_addr))
+		if (req->bsfilter_flag ||
+		    ((req->handle_flag & RK_RGA_HANDLE_FLAG_ENABLE) &&
+		     req->pat.yrgb_addr))
 			return BIT(RK_RGA_IMAGE_SRC) | BIT(RK_RGA_IMAGE_DST) |
 			       BIT(RK_RGA_IMAGE_PAT);
 		return BIT(RK_RGA_IMAGE_SRC) | BIT(RK_RGA_IMAGE_DST);
@@ -96,22 +96,22 @@ static u32 rk_rga_task_img_mask(const struct rga_req *task)
 	}
 }
 
-int rk_rga_preflight_direct_task(const struct rga_req *task)
+int rk_rga_preflight_direct_req(const struct rga_req *req)
 {
-	u32 mask = rk_rga_task_img_mask(task);
+	u32 mask = rk_rga_req_img_mask(req);
 	int ret;
 
-	ret = rk_rga_task_validate_ignored_semantics(task);
+	ret = rk_rga_req_validate_ignored_semantics(req);
 	if (!ret && !mask)
 		ret = -EINVAL;
 	if (!ret && (mask & BIT(RK_RGA_IMAGE_SRC)))
-		ret = rk_rga_preflight_direct_img(task, &task->src,
+		ret = rk_rga_preflight_direct_img(req, &req->src,
 						  RK_RGA_MMU_SRC0);
 	if (!ret && (mask & BIT(RK_RGA_IMAGE_DST)))
-		ret = rk_rga_preflight_direct_img(task, &task->dst,
+		ret = rk_rga_preflight_direct_img(req, &req->dst,
 						  RK_RGA_MMU_DST);
 	if (!ret && (mask & BIT(RK_RGA_IMAGE_PAT)))
-		ret = rk_rga_preflight_direct_img(task, &task->pat,
+		ret = rk_rga_preflight_direct_img(req, &req->pat,
 						  RK_RGA_MMU_SRC1 |
 						  RK_RGA_MMU_ELSE);
 
@@ -358,7 +358,7 @@ int rk_rga_resolve_task_locked(struct rk_rga_session *session,
 		[RK_RGA_IMAGE_DST] = &req->dst,
 		[RK_RGA_IMAGE_PAT] = &req->pat,
 	};
-	u32 mask = rk_rga_task_img_mask(req);
+	u32 mask = rk_rga_req_img_mask(req);
 	int ret = mask ? 0 : -EINVAL;
 
 	for (u32 i = 0; !ret && i < ARRAY_SIZE(img); i++) {

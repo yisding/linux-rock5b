@@ -127,9 +127,9 @@ static void rk_rga_librga_clip_forms_kunit(struct kunit *test)
 	rot.dst.act_h = 720;
 	rot.clip.xmax = 719;
 	rot.clip.ymax = 1279;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&rot), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&rot), 0);
 	rot.clip.xmax = 718;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&rot),
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&rot),
 			-EOPNOTSUPP);
 
 	fill.dst.vir_w = 128;
@@ -138,20 +138,20 @@ static void rk_rga_librga_clip_forms_kunit(struct kunit *test)
 	fill.dst.y_offset = 8;
 	fill.clip.xmax = fill.dst.act_w - 1;
 	fill.clip.ymax = fill.dst.act_h - 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&fill), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&fill), 0);
 	fill.clip.xmax = fill.dst.act_w - 2;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&fill),
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&fill),
 			-EOPNOTSUPP);
 	fill.render_mode = RK_RGA_RENDER_BITBLT;
 	fill.clip.xmax = fill.dst.act_w - 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&fill),
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&fill),
 			-EOPNOTSUPP);
 
 	/* A LUT load has no dst, and librga leaves its clip uninitialized. */
 	memset(&fill.dst, 0, sizeof(fill.dst));
 	memset(&fill.clip, 0x5a, sizeof(fill.clip));
 	fill.render_mode = RK_RGA_RENDER_UPDATE_PALETTE;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&fill), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&fill), 0);
 
 	/* im2d's clip stays in pixels while a P010 dst.vir_w is in bytes. */
 	rot.yuv2rgb_mode = 0;
@@ -167,11 +167,11 @@ static void rk_rga_librga_clip_forms_kunit(struct kunit *test)
 	rot.clip.xmax = 719;
 	rot.clip.ymax = 1279;
 	KUNIT_EXPECT_EQ(test, rk_rga3_validate_bitblt(&rot, &profile), 0);
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&rot), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&rot), 0);
 	rot.sina = -65536;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&rot), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&rot), 0);
 	rot.clip.xmax = 718;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&rot),
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&rot),
 			-EOPNOTSUPP);
 }
 
@@ -183,7 +183,7 @@ static struct kunit_case rk_rga_task_test_cases[] = {
 };
 
 static struct kunit_suite rk_rga_task_test_suite = {
-	.name = "rk_rga_rewrite_task",
+	.name = "rk_rga_rewrite_req",
 	.test_cases = rk_rga_task_test_cases,
 };
 

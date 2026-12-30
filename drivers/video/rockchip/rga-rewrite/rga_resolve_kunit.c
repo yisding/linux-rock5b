@@ -10,34 +10,34 @@ static void rk_rga_direct_img_mem_type_kunit(struct kunit *test)
 	task.mmu_info.mmu_flag = RK_RGA_MMU_SRC0 | RK_RGA_MMU_DST;
 	task.src.yrgb_addr = (u64)INT_MAX + 1;
 	task.dst.yrgb_addr = (u64)INT_MAX + PAGE_SIZE + 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), 0);
 	task.src.vir_w = U16_MAX;
 	task.src.vir_h = U16_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EINVAL);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					 RK_RGA_FORMAT_RGBA_8888);
 
 	/* Each image needs its own MMU flag, or its address is physical. */
 	task.mmu_info.mmu_flag = RK_RGA_MMU_DST;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EOPNOTSUPP);
 	task.mmu_info.mmu_flag = RK_RGA_MMU_SRC0;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EOPNOTSUPP);
 	task.mmu_info.mmu_flag |= RK_RGA_MMU_DST;
 	task.pat = task.src;
 	task.bsfilter_flag = 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EOPNOTSUPP);
 	task.mmu_info.mmu_flag |= RK_RGA_MMU_SRC1;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), 0);
 	task.mmu_info.mmu_flag ^= RK_RGA_MMU_SRC1 | RK_RGA_MMU_ELSE;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), 0);
 
 	/* A missing image is invalid; one named by its chroma address is not. */
 	task.src.yrgb_addr = 0;
 	task.src.uv_addr = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EINVAL);
 	task.src.uv_addr = 0x1000;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), 0);
 
 	/* 8K P010: vir_w is a 15360-byte stride, not a pixel count. */
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP_10B,
@@ -48,13 +48,13 @@ static void rk_rga_direct_img_mem_type_kunit(struct kunit *test)
 	task.src.compact_mode = RK_RGA_10BIT_INCOMPACT;
 	rk_rga_kunit_img_10b_stride(&task.src);
 	task.dst = rk_rga_kunit_img(6, RK_RGA_FORMAT_YCBCR_420_SP, 3840, 2160);
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), 0);
 	task.src.vir_w = RK_RGA_MAX_BYTE_STRIDE + 16;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EINVAL);
 	/* The active window is still bounded by the 8192-pixel canvas. */
 	task.src.vir_w = RK_RGA_MAX_BYTE_STRIDE;
 	task.src.act_w = 8194;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EINVAL);
 }
 
 static void rk_rga_userptr_backing_identity_kunit(struct kunit *test)
@@ -824,30 +824,30 @@ static void rk_rga_direct_rotate_preswapped_dst_kunit(struct kunit *test)
 	task.rotate_mode = 1;
 	task.sina = 65536;
 	task.cosa = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), 0);
 	task.sina = -65536;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), 0);
 
 	/* The window bound still holds where nothing rotates by 90. */
 	task.sina = 0;
 	task.cosa = -65536;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EINVAL);
 	task.rotate_mode = 0;
 	task.cosa = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EINVAL);
 	/* Per-image rotate modes are left to the validators to refuse. */
 	task.rotate_mode = 1;
 	task.sina = 65536;
 	task.dst.rotate_mode = 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EINVAL);
 	task.dst.rotate_mode = 0;
 	/* A swapped canvas that is too small is still refused. */
 	task.dst.vir_h = 143;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EINVAL);
 	task.dst.vir_h = 144;
 	/* Only the destination is un-swapped. */
 	swap(task.src.act_w, task.src.act_h);
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), -EINVAL);
 
 	/* vpp_rkrga crop+transpose: 960x540 at (160,90) onto 360x640/384. */
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
@@ -864,7 +864,7 @@ static void rk_rga_direct_rotate_preswapped_dst_kunit(struct kunit *test)
 	task.rotate_mode = 1;
 	task.sina = 65536;
 	task.cosa = 0;
-	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_task(&task), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_preflight_direct_req(&task), 0);
 }
 
 static struct kunit_case rk_rga_resolve_test_cases[] = {

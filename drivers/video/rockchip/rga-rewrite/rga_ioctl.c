@@ -398,14 +398,14 @@ static long rk_rga_ioctl_blit(unsigned long arg, struct rk_rga_session *session,
 	};
 	struct rga_req __user *uarg = (void __user *)arg;
 	struct rk_rga_job *job;
-	struct rga_req *task;
+	struct rga_req *req;
 	int ret;
 
-	task = memdup_user(uarg, sizeof(*task));
-	if (IS_ERR(task))
-		return PTR_ERR(task);
+	req = memdup_user(uarg, sizeof(*req));
+	if (IS_ERR(req))
+		return PTR_ERR(req);
 
-	job = rk_rga_job_create(session, &request, task, false);
+	job = rk_rga_job_create(session, &request, req, false);
 	if (IS_ERR(job))
 		return PTR_ERR(job);
 

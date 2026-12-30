@@ -343,7 +343,7 @@ struct rk_rga_engine {
 
 	int (*init)(struct rk_rga_hw *hw);
 	u32 (*read_version)(struct rk_rga_hw *hw, struct rga_version_t *version);
-	int (*validate)(const struct rga_req *task,
+	int (*validate)(const struct rga_req *req,
 			union rk_rga_profile *profile);
 	int (*check_bases)(const struct rga_img_info_t *img, bool write);
 	void (*finish_plan)(struct rk_rga_plan *plan);

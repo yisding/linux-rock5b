@@ -164,7 +164,7 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 	u32 rop_ctrl;
 
 	/* librga's imrop word plus the dither bit it sets for 565 output. */
-	KUNIT_EXPECT_TRUE(test, rk_rga2_task_uses_rop(&task));
+	KUNIT_EXPECT_TRUE(test, rk_rga2_req_uses_rop(&task));
 	KUNIT_EXPECT_EQ(test, rk_rga2_validate_rop(&task, &rop_ctrl), 0);
 	KUNIT_EXPECT_EQ(test, rop_ctrl, 0x70U);
 	task.alpha_rop_flag |= BIT(7);
@@ -185,7 +185,7 @@ static void rk_rga2_565_dither_feature_flags_kunit(struct kunit *test)
 	task.alpha_rop_flag = BIT(8) | RK_RGA_FLAG_DITHER_DOWN;
 	task.alpha_rop_mode = 0;
 	task.rop_code = 0;
-	KUNIT_EXPECT_FALSE(test, rk_rga2_task_uses_rop(&task));
+	KUNIT_EXPECT_FALSE(test, rk_rga2_req_uses_rop(&task));
 	KUNIT_EXPECT_EQ(test, rk_rga2_validate_quantize(&task), 0);
 	task.alpha_rop_flag |= BIT(7);
 	KUNIT_EXPECT_EQ(test, rk_rga2_validate_quantize(&task), -EOPNOTSUPP);

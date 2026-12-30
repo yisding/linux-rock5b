@@ -102,21 +102,21 @@ struct rk_rga_transform {
 /* rga_resolve.c */
 void rk_rga_task_use_import_identities(struct rga_req *req,
 				       const struct rk_rga_task *task);
-int rk_rga_preflight_direct_task(const struct rga_req *task);
+int rk_rga_preflight_direct_req(const struct rga_req *req);
 int rk_rga_validate_task_import_aliases(const struct rk_rga_task *task);
 int rk_rga_resolve_task_locked(struct rk_rga_session *session,
 			       struct rk_rga_job *job, struct rk_rga_task *task);
 
-/* rga_task.c */
+/* rga_req.c */
 struct rga_img_info_t *rk_rga_req_image(struct rga_req *req,
 					enum rk_rga_image which);
-struct rga_img_info_t rk_rga_canvas_dst(const struct rga_req *task);
+struct rga_img_info_t rk_rga_canvas_dst(const struct rga_req *req);
 int rk_rga_raster_layout(const struct rga_img_info_t *img, u32 align,
 			 struct rk_rga_img_layout *layout);
 bool rk_rga_img_has_addr(const struct rga_img_info_t *img);
 bool rk_rga_img_is_raster(const struct rga_img_info_t *img);
-u16 rk_rga_feature_flags(const struct rga_req *task);
-int rk_rga_decode_transform(const struct rga_req *task,
+u16 rk_rga_feature_flags(const struct rga_req *req);
+int rk_rga_decode_transform(const struct rga_req *req,
 			    enum rk_rga_mirror_rule rule,
 			    struct rk_rga_transform *transform);
 bool rk_rga_img_rects_disjoint(const struct rga_img_info_t *a,
@@ -125,8 +125,8 @@ bool rk_rga_same_surface_and_size(const struct rga_img_info_t *src,
 				  const struct rga_img_info_t *dst);
 bool rk_rga_same_window(const struct rga_img_info_t *src,
 			const struct rga_img_info_t *dst);
-bool rk_rga_in_place_bitblt_allowed(const struct rga_req *task);
-int rk_rga_task_validate_ignored_semantics(const struct rga_req *task);
+bool rk_rga_in_place_bitblt_allowed(const struct rga_req *req);
+int rk_rga_req_validate_ignored_semantics(const struct rga_req *req);
 
 /* rga_format.c */
 const struct rk_rga_format_info *rk_rga_format_info(u32 format);

@@ -27,16 +27,16 @@ struct rga_img_info_t *rk_rga_req_image(struct rga_req *req,
  * rotation, as in the vendor driver.  Both validators refuse per-image rotate
  * modes, so none is reported for them.
  */
-static u8 rk_rga_quarter_turns(const struct rga_req *task)
+static u8 rk_rga_quarter_turns(const struct rga_req *req)
 {
-	if ((task->rotate_mode & 0x0f) != 1 || task->src.rotate_mode ||
-	    task->dst.rotate_mode)
+	if ((req->rotate_mode & 0x0f) != 1 || req->src.rotate_mode ||
+	    req->dst.rotate_mode)
 		return 0;
-	if (task->sina == 65536 && !task->cosa)
+	if (req->sina == 65536 && !req->cosa)
 		return 1;
-	if (!task->sina && task->cosa == -65536)
+	if (!req->sina && req->cosa == -65536)
 		return 2;
-	if (task->sina == -65536 && !task->cosa)
+	if (req->sina == -65536 && !req->cosa)
 		return 3;
 
 	return 0;
@@ -47,11 +47,11 @@ static u8 rk_rga_quarter_turns(const struct rga_req *task)
  * the canvas height) while its offsets and vir_w/vir_h stay in canvas
  * orientation.  Everything except the scale ratio needs the canvas form.
  */
-struct rga_img_info_t rk_rga_canvas_dst(const struct rga_req *task)
+struct rga_img_info_t rk_rga_canvas_dst(const struct rga_req *req)
 {
-	struct rga_img_info_t dst = task->dst;
+	struct rga_img_info_t dst = req->dst;
 
-	if (rk_rga_quarter_turns(task) & 1)
+	if (rk_rga_quarter_turns(req) & 1)
 		swap(dst.act_w, dst.act_h);
 
 	return dst;
@@ -86,11 +86,11 @@ bool rk_rga_img_has_addr(const struct rga_img_info_t *img)
  * RGA3 has no such control, so it is never a feature request by itself: take
  * it out before a feature check looks at the flag word.
  */
-u16 rk_rga_feature_flags(const struct rga_req *task)
+u16 rk_rga_feature_flags(const struct rga_req *req)
 {
-	u16 flags = task->alpha_rop_flag;
+	u16 flags = req->alpha_rop_flag;
 
-	if (rk_rga_format_is_565(task->dst.format))
+	if (rk_rga_format_is_565(req->dst.format))
 		flags &= ~RK_RGA_FLAG_DITHER_DOWN;
 
 	return flags;
@@ -103,18 +103,18 @@ static u8 rk_rga_mirror_axes(u8 code)
 }
 
 /* The low nibble of rotate_mode turns or mirrors, the high one only mirrors. */
-int rk_rga_decode_transform(const struct rga_req *task,
+int rk_rga_decode_transform(const struct rga_req *req,
 			    enum rk_rga_mirror_rule rule,
 			    struct rk_rga_transform *transform)
 {
-	u8 low = rk_rga_mirror_axes(task->rotate_mode & 0x0f);
-	u8 high = rk_rga_mirror_axes(task->rotate_mode >> 4);
+	u8 low = rk_rga_mirror_axes(req->rotate_mode & 0x0f);
+	u8 high = rk_rga_mirror_axes(req->rotate_mode >> 4);
 	bool half_turn;
 
-	if (task->src.rotate_mode || task->dst.rotate_mode)
+	if (req->src.rotate_mode || req->dst.rotate_mode)
 		return -EOPNOTSUPP;
 
-	transform->turns = rk_rga_quarter_turns(task);
+	transform->turns = rk_rga_quarter_turns(req);
 	transform->mirror = rule == RK_RGA_MIRROR_CANCEL ? low ^ high :
 							   low | high;
 	half_turn = transform->turns >= 2;
@@ -172,30 +172,30 @@ bool rk_rga_same_window(const struct rga_img_info_t *src,
 	       src->x_offset == dst->x_offset && src->y_offset == dst->y_offset;
 }
 
-bool rk_rga_in_place_bitblt_allowed(const struct rga_req *task)
+bool rk_rga_in_place_bitblt_allowed(const struct rga_req *req)
 {
-	if (!task->src.yrgb_addr)
+	if (!req->src.yrgb_addr)
 		return false;
-	if (task->src.yrgb_addr != task->dst.yrgb_addr)
+	if (req->src.yrgb_addr != req->dst.yrgb_addr)
 		return true;
-	if (!rk_rga_same_surface_and_size(&task->src, &task->dst))
+	if (!rk_rga_same_surface_and_size(&req->src, &req->dst))
 		return false;
-	if (rk_rga_quarter_turns(task))
+	if (rk_rga_quarter_turns(req))
 		return false;
-	if (rk_rga_feature_flags(task) || task->PD_mode ||
-	    task->feature.global_alpha_en)
+	if (rk_rga_feature_flags(req) || req->PD_mode ||
+	    req->feature.global_alpha_en)
 		return false;
-	if (task->bsfilter_flag || rk_rga_img_has_addr(&task->pat))
+	if (req->bsfilter_flag || rk_rga_img_has_addr(&req->pat))
 		return false;
-	if (task->full_csc.flag || task->yuv2rgb_mode)
+	if (req->full_csc.flag || req->yuv2rgb_mode)
 		return false;
 
-	return rk_rga_img_rects_disjoint(&task->src, &task->dst);
+	return rk_rga_img_rects_disjoint(&req->src, &req->dst);
 }
 
-static bool rk_rga_task_clip_is_default(const struct rga_req *task)
+static bool rk_rga_req_clip_is_default(const struct rga_req *req)
 {
-	struct rga_img_info_t dst = rk_rga_canvas_dst(task);
+	struct rga_img_info_t dst = rk_rga_canvas_dst(req);
 	u32 right;
 	u32 bottom;
 
@@ -203,12 +203,12 @@ static bool rk_rga_task_clip_is_default(const struct rga_req *task)
 	 * A LUT load writes no destination window for a clip to cut, and
 	 * librga's generate_update_lut_req() sends its clip uninitialized.
 	 */
-	if (task->render_mode == RK_RGA_RENDER_UPDATE_PALETTE)
+	if (req->render_mode == RK_RGA_RENDER_UPDATE_PALETTE)
 		return true;
 
-	if (!memchr_inv(&task->clip, 0, sizeof(task->clip)))
+	if (!memchr_inv(&req->clip, 0, sizeof(req->clip)))
 		return true;
-	if (task->clip.xmin || task->clip.ymin)
+	if (req->clip.xmin || req->clip.ymin)
 		return false;
 
 	/*
@@ -219,9 +219,9 @@ static bool rk_rga_task_clip_is_default(const struct rga_req *task)
 	 * the window check below would refuse every librga rotate. A clip
 	 * covering the whole canvas cannot cut an in-bounds window.
 	 */
-	if (task->dst.vir_w && task->dst.vir_h &&
-	    task->clip.xmax >= task->dst.vir_w - 1 &&
-	    task->clip.ymax >= task->dst.vir_h - 1)
+	if (req->dst.vir_w && req->dst.vir_h &&
+	    req->clip.xmax >= req->dst.vir_w - 1 &&
+	    req->clip.ymax >= req->dst.vir_h - 1)
 		return true;
 
 	/*
@@ -230,10 +230,10 @@ static bool rk_rga_task_clip_is_default(const struct rga_req *task)
 	 * window. The vendor driver fills the window unclipped; do the same
 	 * for this exact librga form only.
 	 */
-	if (task->render_mode == RK_RGA_RENDER_COLOR_FILL &&
-	    task->dst.act_w && task->dst.act_h &&
-	    task->clip.xmax == task->dst.act_w - 1 &&
-	    task->clip.ymax == task->dst.act_h - 1)
+	if (req->render_mode == RK_RGA_RENDER_COLOR_FILL &&
+	    req->dst.act_w && req->dst.act_h &&
+	    req->clip.xmax == req->dst.act_w - 1 &&
+	    req->clip.ymax == req->dst.act_h - 1)
 		return true;
 
 	/*
@@ -248,16 +248,16 @@ static bool rk_rga_task_clip_is_default(const struct rga_req *task)
 		return false;
 
 	/* Ignoring a clip that covers the emitted window is equivalent. */
-	return task->clip.xmax >= right - 1 &&
-	       task->clip.ymax >= bottom - 1;
+	return req->clip.xmax >= right - 1 &&
+	       req->clip.ymax >= bottom - 1;
 }
 
-int rk_rga_task_validate_ignored_semantics(const struct rga_req *task)
+int rk_rga_req_validate_ignored_semantics(const struct rga_req *req)
 {
-	if (!rk_rga_task_clip_is_default(task) ||
-	    memchr_inv(&task->line_draw_info, 0,
-		       sizeof(task->line_draw_info)) ||
-	    task->alpha_global_value || task->uvhds_mode || task->uvvds_mode)
+	if (!rk_rga_req_clip_is_default(req) ||
+	    memchr_inv(&req->line_draw_info, 0,
+		       sizeof(req->line_draw_info)) ||
+	    req->alpha_global_value || req->uvhds_mode || req->uvvds_mode)
 		return -EOPNOTSUPP;
 
 	return 0;

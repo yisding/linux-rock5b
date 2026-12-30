@@ -177,7 +177,7 @@ VISIBLE_IF_KUNIT int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_ind
 	u32 allowed;
 	int ret;
 
-	ret = rk_rga_task_validate_ignored_semantics(req);
+	ret = rk_rga_req_validate_ignored_semantics(req);
 	if (ret)
 		return ret;
 	if (req->core & ~RK_RGA_CORE_MASK)

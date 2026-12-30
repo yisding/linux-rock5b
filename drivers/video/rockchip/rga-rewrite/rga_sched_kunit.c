@@ -796,28 +796,28 @@ static void rk_rga_bitblt_engines_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_MASK);
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&task), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&task), 0);
 	task.alpha_global_value = 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&task),
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&task),
 			-EOPNOTSUPP);
 	task.alpha_global_value = 0;
 	task.uvhds_mode = 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&task),
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&task),
 			-EOPNOTSUPP);
 	task.uvhds_mode = 0;
 	task.uvvds_mode = 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&task),
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&task),
 			-EOPNOTSUPP);
 	task.uvvds_mode = 0;
 	task.line_draw_info.flag = 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&task),
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&task),
 			-EOPNOTSUPP);
 	memset(&task.line_draw_info, 0, sizeof(task.line_draw_info));
 	task.clip.xmax = task.dst.x_offset + task.dst.act_w - 1;
 	task.clip.ymax = task.dst.y_offset + task.dst.act_h - 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&task), 0);
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&task), 0);
 	task.clip.xmin = 1;
-	KUNIT_EXPECT_EQ(test, rk_rga_task_validate_ignored_semantics(&task),
+	KUNIT_EXPECT_EQ(test, rk_rga_req_validate_ignored_semantics(&task),
 			-EOPNOTSUPP);
 	memset(&task.clip, 0, sizeof(task.clip));
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
