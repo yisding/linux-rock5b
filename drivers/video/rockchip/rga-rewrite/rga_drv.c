@@ -399,7 +399,7 @@ VISIBLE_IF_KUNIT int rk_rga_hw_suspend(struct device *dev)
 			goto restore_admission;
 		cancel_delayed_work_sync(&hw->recover_work);
 	}
-	/* A callback already in flight may have published work after snapshot 1. */
+	/* Look again: a callback in flight may have queued work meanwhile. */
 	if (rk_rga_hw_suspend_busy(hw)) {
 		ret = -EBUSY;
 		goto restore_admission;
@@ -536,7 +536,7 @@ module_init(rk_rga_init);
 module_exit(rk_rga_exit);
 
 MODULE_IMPORT_NS("DMA_BUF");
-MODULE_DESCRIPTION("Minimal Rockchip RGA compatibility rewrite");
+MODULE_DESCRIPTION("Rockchip RK3588 RGA 2D engine driver, compatible with librga");
 MODULE_AUTHOR("Yi Ding <yi.s.ding@gmail.com>");
 MODULE_LICENSE("GPL");
 MODULE_VERSION(RK_RGA_REWRITE_VERSION);
