@@ -18,9 +18,8 @@
 
 static u32 rk_rga_core_distance(const struct rk_rga_hw *hw, u32 start)
 {
-	return (hw->index + RK_RGA_CORE_COUNTER_COUNT -
-		(start % RK_RGA_CORE_COUNTER_COUNT)) %
-	       RK_RGA_CORE_COUNTER_COUNT;
+	return (hw->index + RK_RGA_CORE_COUNT - (start % RK_RGA_CORE_COUNT)) %
+	       RK_RGA_CORE_COUNT;
 }
 
 u32 rk_rga_available_core_mask(struct rk_rga_service *rga)

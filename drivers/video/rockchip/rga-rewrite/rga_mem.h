@@ -61,6 +61,11 @@ struct rk_rga_extent {
 	size_t length;
 };
 
+enum rk_rga_import_type {
+	RK_RGA_IMPORT_DMABUF,
+	RK_RGA_IMPORT_USERPTR,
+};
+
 struct rk_rga_import {
 	refcount_t refs;
 	struct rk_rga_service *rga;
