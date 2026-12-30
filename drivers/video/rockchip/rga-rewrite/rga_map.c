@@ -12,6 +12,7 @@
  */
 
 #include "rga_drv.h"
+#include <linux/dma-resv.h>
 #include <kunit/visibility.h>
 
 /*
@@ -115,6 +116,28 @@ static int rk_rga_run_map_userptr(struct rk_rga_hw *hw, struct rk_rga_run *run,
 }
 
 /*
+ * Mapping ends with a wait for the fences of the exporter, for example while it
+ * moves the buffer, and a pending signal breaks that off.  But a job is often
+ * started by a thread of another process, whose signals must not fail it.  So
+ * wait before, without minding signals; the lock keeps new fences out.
+ */
+static struct sg_table *
+rk_rga_dmabuf_map_attachment(struct dma_buf_attachment *attach,
+			     enum dma_data_direction dir)
+{
+	struct dma_resv *resv = attach->dmabuf->resv;
+	struct sg_table *sgt;
+
+	dma_resv_lock(resv, NULL);
+	dma_resv_wait_timeout(resv, DMA_RESV_USAGE_KERNEL, false,
+			      MAX_SCHEDULE_TIMEOUT);
+	sgt = dma_buf_map_attachment(attach, dir);
+	dma_resv_unlock(resv);
+
+	return sgt;
+}
+
+/*
  * The attachment is that of the core which runs the task: another one can get
  * other addresses, bounce buffers or a staging copy from the exporter.
  */
@@ -130,7 +153,7 @@ static int rk_rga_run_map_dmabuf(struct rk_rga_hw *hw, struct rk_rga_run *run,
 		return PTR_ERR(attach);
 	map->attach = attach;
 
-	sgt = dma_buf_map_attachment_unlocked(attach, map->dir);
+	sgt = rk_rga_dmabuf_map_attachment(attach, map->dir);
 	if (IS_ERR(sgt)) {
 		ret = PTR_ERR(sgt);
 		if (ret == -EIO && hw->engine->scattered) {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
 #include <linux/dma-map-ops.h>
+#include <linux/dma-resv.h>
+#include <linux/sched/signal.h>
 #include <linux/swiotlb.h>
 
 /*
@@ -485,6 +487,59 @@ static void rk_rga_map_shared_memory_kunit(struct kunit *test)
 		rk_rga_import_put(imports[i]);
 }
 
+static void rk_rga_kunit_buffer_has_moved(void *fence)
+{
+	msleep(50);
+	dma_fence_signal(fence);
+}
+
+/* A signal is for the thread that starts a job, not for the job. */
+static void rk_rga_map_signal_kunit(struct kunit *test)
+{
+	struct rk_rga_kunit_buf bufs[] = {
+		{ { RK_RGA_KUNIT_SRC, RK_RGA_KUNIT_SRC + PAGE_SIZE } },
+		{ { RK_RGA_KUNIT_DST, RK_RGA_KUNIT_DST + PAGE_SIZE } },
+	};
+	struct rga_req req = {
+		.render_mode = RK_RGA_RENDER_BITBLT,
+		.src = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 1024, 2),
+		.dst = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 1024, 2),
+	};
+	struct rk_rga_hw *hw = rk_rga_kunit_map_hw(test, &rk_rga3_engine);
+	struct dma_fence *move = rk_rga_kunit_alloc_fence(test);
+	struct rk_rga_kunit_racer *exporter;
+	struct rk_rga_import *src, *dst;
+	struct rk_rga_run *run;
+	struct dma_resv *resv;
+
+	KUNIT_ASSERT_NOT_NULL(test, move);
+	exporter = rk_rga_kunit_racer(test, rk_rga_kunit_buffer_has_moved, move);
+	src = rk_rga_kunit_import_buf(test, hw->rga, &bufs[0]);
+	dst = rk_rga_kunit_import_buf(test, hw->rga, &bufs[1]);
+	run = rk_rga_kunit_map_run(test, hw, &req, src, dst);
+	resv = src->dmabuf->resv;
+	dma_resv_lock(resv, NULL);
+	KUNIT_EXPECT_EQ(test, dma_resv_reserve_fences(resv, 1), 0);
+	dma_resv_add_fence(resv, move, DMA_RESV_USAGE_KERNEL);
+	dma_resv_unlock(resv);
+
+	allow_signal(SIGUSR1);
+	send_sig(SIGUSR1, current, 1);
+	rk_rga_kunit_go(exporter);
+	mutex_lock(&hw->run_lock);
+	KUNIT_EXPECT_EQ(test, rk_rga_run_map(hw, run), 0);
+	KUNIT_EXPECT_TRUE(test, dma_fence_is_signaled(move));
+	KUNIT_EXPECT_TRUE(test, signal_pending(current));
+	rk_rga_run_unmap(hw, run);
+	mutex_unlock(&hw->run_lock);
+	flush_signals(current);
+	disallow_signal(SIGUSR1);
+
+	rk_rga_kunit_join(exporter);
+	rk_rga_import_put(src);
+	rk_rga_import_put(dst);
+}
+
 /* What RGA2 writes past the ends of an image is noticed and wiped. */
 static void rk_rga_map_guard_kunit(struct kunit *test)
 {
@@ -691,6 +746,7 @@ static struct kunit_case rk_rga_map_test_cases[] = {
 	KUNIT_CASE(rk_rga_map_unwind_dmabuf_kunit),
 	KUNIT_CASE(rk_rga_map_unwind_user_kunit),
 	KUNIT_CASE(rk_rga_map_shared_memory_kunit),
+	KUNIT_CASE(rk_rga_map_signal_kunit),
 	KUNIT_CASE(rk_rga_map_guard_kunit),
 	KUNIT_CASE(rk_rga_user_memory_kunit),
 	{ }
