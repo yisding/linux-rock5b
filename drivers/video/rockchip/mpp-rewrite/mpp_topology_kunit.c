@@ -18,10 +18,16 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 		.type = RK_MPP_DEVICE_RKVDEC,
 		.requires_core_mask = true,
 	};
+	struct rk_mpp_hw_match av1_match = {
+		.type = RK_MPP_DEVICE_AV1DEC,
+	};
 	struct rk_mpp_service *srv;
 	struct rk_mpp_hw *enc0;
 	struct rk_mpp_hw *enc2;
 	struct rk_mpp_hw *dec0;
+	struct rk_mpp_hw *av1;
+	int id;
+	int i;
 
 	srv = rk_mpp_kunit_alloc_service(test);
 	enc0 = rk_mpp_kunit_alloc_hw(test, false);
@@ -53,6 +59,16 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 	list_add_tail(&dec0->admit.link, &srv->hw_list);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_alloc_core_id_locked(srv, &enc_match, 1), 1);
+	/* Each kind has numbers of its own, and no more than there are. */
+	for (i = 0; i <= RK_MPP_CORE_COUNTER_COUNT; i++) {
+		av1 = rk_mpp_kunit_alloc_hw(test, false);
+		rk_mpp_kunit_set_match(av1, &av1_match);
+		id = rk_mpp_alloc_core_id_locked(srv, &av1_match, -ENODEV);
+		KUNIT_EXPECT_EQ(test, id,
+				i < RK_MPP_CORE_COUNTER_COUNT ? i : -ENOSPC);
+		av1->core_id = i % RK_MPP_CORE_COUNTER_COUNT;
+		list_add_tail(&av1->admit.link, &srv->hw_list);
+	}
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_validate_core_mask_locked(srv, &dec_match,
 							 &ccu0, 0x00010001),
@@ -67,8 +83,16 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 			0);
 }
 
+static bool rk_mpp_kunit_cannot_serve(struct rk_mpp_hw *hw)
+{
+	return false;
+}
+
 static void rk_mpp_job_hw_available_kunit(struct kunit *test)
 {
+	static const struct rk_mpp_group_ops group_ops = {
+		.can_serve = rk_mpp_kunit_cannot_serve,
+	};
 	struct rk_mpp_service *srv;
 	struct device_node *ccu_node;
 	struct device *ccu_dev;
@@ -108,6 +132,9 @@ static void rk_mpp_job_hw_available_kunit(struct kunit *test)
 
 	list_add_tail(&ccu->admit.link, &srv->hw_list);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_hw_available_locked(srv, job));
+	core->group_ops = &group_ops;
+	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
+	core->group_ops = NULL;
 	ccu->admit.failed = true;
 	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
 	ccu->admit.failed = false;
