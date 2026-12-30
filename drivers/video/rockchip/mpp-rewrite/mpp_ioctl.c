@@ -73,14 +73,6 @@ VISIBLE_IF_KUNIT int rk_mpp_check_msg_flags(const struct rk_mpp_command *command
 	return flags & ~(RK_MPP_TRANSPORT_FLAGS | command->flags) ? -EINVAL : 0;
 }
 
-int rk_mpp_poll_interrupt_result(int ret, bool progressed)
-{
-	if (ret == -ERESTARTSYS && progressed)
-		return -EINTR;
-
-	return ret;
-}
-
 VISIBLE_IF_KUNIT __u32 rk_mpp_get_cmd_butt(__u32 cmd)
 {
 	switch (cmd) {

@@ -334,6 +334,20 @@ static int rk_mpp_rkvenc2_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	return ret;
 }
 
+VISIBLE_IF_KUNIT bool rk_mpp_job_rkvenc_slice_ready(struct rk_mpp_job *job)
+{
+	guard(spinlock_irqsave)(&job->rkvenc2.slice_lock);
+
+	return !kfifo_is_empty(&job->rkvenc2.slice_fifo);
+}
+
+VISIBLE_IF_KUNIT bool rk_mpp_job_rkvenc_slice_done(struct rk_mpp_job *job)
+{
+	guard(spinlock_irqsave)(&job->rkvenc2.slice_lock);
+
+	return job->rkvenc2.slice_done;
+}
+
 /*
  * Queue one slice record, by the vendor driver's rule: the last free slot is
  * kept for the final record, of which there is one per frame, and a record that

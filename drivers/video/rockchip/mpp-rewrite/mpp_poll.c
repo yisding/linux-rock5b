@@ -10,7 +10,6 @@
 #include <kunit/visibility.h>
 
 #include "mpp.h"
-#include "mpp_ioctl.h"
 #include "mpp_job.h"
 #include "mpp_poll.h"
 #include "mpp_regio.h"
@@ -36,20 +35,6 @@ static bool rk_mpp_job_is_done(struct rk_mpp_job *job)
 	guard(mutex)(&job->session->lock);
 
 	return job->state == RK_MPP_JOB_DONE;
-}
-
-bool rk_mpp_job_rkvenc_slice_ready(struct rk_mpp_job *job)
-{
-	guard(spinlock_irqsave)(&job->rkvenc2.slice_lock);
-
-	return !kfifo_is_empty(&job->rkvenc2.slice_fifo);
-}
-
-bool rk_mpp_job_rkvenc_slice_done(struct rk_mpp_job *job)
-{
-	guard(spinlock_irqsave)(&job->rkvenc2.slice_lock);
-
-	return job->rkvenc2.slice_done;
 }
 
 /*
@@ -84,6 +69,15 @@ void rk_mpp_session_poll_notify(struct rk_mpp_session *session)
 {
 	atomic64_inc(&session->poll_seq);
 	wake_up_all(&session->wait);
+}
+
+/* An ioctl that has had an effect must not be restarted. */
+int rk_mpp_poll_interrupt_result(int ret, bool progressed)
+{
+	if (ret == -ERESTARTSYS && progressed)
+		return -EINTR;
+
+	return ret;
 }
 
 /* Wait for a change since @seq was read from poll_seq, if @flags allow it. */

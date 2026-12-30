@@ -11,8 +11,7 @@ struct rk_mpp_rkvenc_poll_slice_cfg {
 	s32 count_ret;
 };
 
-bool rk_mpp_job_rkvenc_slice_ready(struct rk_mpp_job *job);
-bool rk_mpp_job_rkvenc_slice_done(struct rk_mpp_job *job);
+int rk_mpp_poll_interrupt_result(int ret, bool progressed);
 void rk_mpp_session_poll_notify(struct rk_mpp_session *session);
 int rk_mpp_session_poll_job(struct rk_mpp_session *session, u32 flags);
 int rk_mpp_session_poll_irq(struct rk_mpp_session *session,

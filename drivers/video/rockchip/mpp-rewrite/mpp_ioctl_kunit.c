@@ -7,6 +7,7 @@
 #include "mpp_drv.h"
 #include "mpp_fixtures_kunit.h"
 #include "mpp_ioctl.h"
+#include "mpp_poll.h"
 #include "mpp_session.h"
 
 static void rk_mpp_kunit_batch_release(void *data)

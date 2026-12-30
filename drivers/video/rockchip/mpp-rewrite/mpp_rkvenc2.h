@@ -40,6 +40,8 @@ bool rk_mpp_job_rkvenc_slice_mode(struct rk_mpp_job *job);
 void rk_mpp_job_rkvenc_fixup_slice_flush(struct rk_mpp_job *job);
 u32
 rk_mpp_rkvenc2_watchdog_threshold(u32 watchdog, u32 resolution, u64 core_rate);
+bool rk_mpp_job_rkvenc_slice_ready(struct rk_mpp_job *job);
+bool rk_mpp_job_rkvenc_slice_done(struct rk_mpp_job *job);
 void rk_mpp_job_push_rkvenc_slice(struct rk_mpp_job *job, u32 value);
 bool rk_mpp_rkvenc2_read_slice_len(struct rk_mpp_hw *hw,
 				   struct rk_mpp_job *job,

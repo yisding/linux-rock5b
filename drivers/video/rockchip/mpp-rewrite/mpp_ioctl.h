@@ -72,7 +72,6 @@ struct rk_mpp_command {
 	bool restart_unsafe;
 };
 
-int rk_mpp_poll_interrupt_result(int ret, bool progressed);
 long rk_mpp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
 
 #if IS_ENABLED(CONFIG_KUNIT)
