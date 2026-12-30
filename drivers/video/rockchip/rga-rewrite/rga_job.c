@@ -290,7 +290,7 @@ int rk_rga_job_submit(struct rk_rga_session *session,
 		ret = acquired;
 		goto err_complete;
 	}
-	ret = rk_rga_job_validate_tasks(job);
+	ret = rk_rga_job_find_cores(job);
 	if (ret == -EOPNOTSUPP)
 		atomic_inc(&job->rga->stats.unsupported_count);
 	/* A job that has to wait is refused below, by way of its fence. */

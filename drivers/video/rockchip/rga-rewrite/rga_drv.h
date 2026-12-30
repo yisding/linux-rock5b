@@ -410,7 +410,7 @@ void rk_rga_session_cancel_waits(struct rk_rga_session *session, u32 core_mask,
 u32 rk_rga_available_core_mask(struct rk_rga_service *rga);
 u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
 			       const struct rk_rga_engine *engine);
-int rk_rga_job_validate_tasks(struct rk_rga_job *job);
+int rk_rga_job_find_cores(struct rk_rga_job *job);
 void rk_rga_sched_dispatch(struct rk_rga_hw *hw);
 void rk_rga_sched_run_done(struct rk_rga_hw *hw, struct rk_rga_job *job,
 			   int result);

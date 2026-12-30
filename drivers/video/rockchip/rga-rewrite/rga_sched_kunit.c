@@ -808,7 +808,7 @@ static void rk_rga_pending_multitask_core_mask_kunit(struct kunit *test)
 
 	/* The first task can use RGA3/core0; the later fill still needs RGA2. */
 	tasks[0].core = BIT(0);
-	KUNIT_ASSERT_EQ(test, rk_rga_job_validate_tasks(job), 0);
+	KUNIT_ASSERT_EQ(test, rk_rga_job_find_cores(job), 0);
 	KUNIT_EXPECT_FALSE(test, rk_rga_job_can_finish_on(job, BIT(0)));
 	KUNIT_EXPECT_TRUE(test, rk_rga_job_can_finish_on(job, BIT(0) | BIT(2)));
 
@@ -823,7 +823,7 @@ static void rk_rga_pending_multitask_core_mask_kunit(struct kunit *test)
 
 	/* A bad later task keeps the first one from running, too. */
 	tasks[1].core = BIT(0);
-	KUNIT_EXPECT_EQ(test, rk_rga_job_validate_tasks(job), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, rk_rga_job_find_cores(job), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, job->tasks[0].core_mask, 0U);
 }
 

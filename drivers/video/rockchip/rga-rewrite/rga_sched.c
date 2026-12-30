@@ -101,6 +101,71 @@ u32 rk_rga_find_free_core_mask(struct list_head *hw_list,
 	return free_mask & -free_mask;
 }
 
+/*
+ * Where in a page an import begins for either engine, and so what is known of
+ * its device address before a core is chosen.
+ */
+static u32 rk_rga_import_base_offset(const struct rk_rga_import *import)
+{
+	return import->type == RK_RGA_IMPORT_USERPTR ? import->page_offset : 0;
+}
+
+/*
+ * Predict rk_rga2_check_img_base_align() before a core is chosen.  Through
+ * RGA2's MMU an import starts at a page plus its offset in that page.
+ */
+static bool rk_rga2_img_base_aligned(const struct rga_img_info_t *img,
+				     struct rk_rga_import *const planes[RK_RGA_PLANES],
+				     bool write)
+{
+	struct rga_img_info_t placed = *img;
+	struct rk_rga_img_layout layout;
+	u64 base[RK_RGA_PLANES] = {};
+
+	if (!planes[0])
+		return true;
+	for (u32 p = 0; p < RK_RGA_PLANES; p++)
+		if (planes[p])
+			base[p] = rk_rga_import_base_offset(planes[p]);
+
+	return !rk_rga_img_layout(img, &layout) &&
+	       !rk_rga_img_place(&placed, &layout, planes, base) &&
+	       !rk_rga2_check_img_base_align(&placed, write);
+}
+
+/*
+ * A task RGA3 cannot fetch moves to RGA2 only if RGA2 will accept every one
+ * of its plane bases; otherwise both engines refuse it and RGA3 keeps it.
+ */
+static bool rk_rga2_task_bases_aligned(const struct rk_rga_task *task)
+{
+	const struct rga_req *req = task->req;
+
+	return rk_rga2_img_base_aligned(&req->src,
+					task->planes[RK_RGA_IMAGE_SRC], false) &&
+	       rk_rga2_img_base_aligned(&req->dst,
+					task->planes[RK_RGA_IMAGE_DST], true) &&
+	       rk_rga2_img_base_aligned(&req->pat,
+					task->planes[RK_RGA_IMAGE_PAT], false);
+}
+
+/* RGA3 cannot start a plane there.  RGA2's MMU maps to the byte. */
+static bool rk_rga_task_rga3_misaligned(const struct rk_rga_task *task)
+{
+	for (u32 i = 0; i < RK_RGA_IMAGES; i++) {
+		for (u32 p = 0; p < RK_RGA_PLANES; p++) {
+			const struct rk_rga_import *import = task->planes[i][p];
+
+			if (import &&
+			    !IS_ALIGNED(rk_rga_import_base_offset(import),
+					RK_RGA3_BASE_ALIGN))
+				return true;
+		}
+	}
+
+	return false;
+}
+
 VISIBLE_IF_KUNIT int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_index,
 					    u32 *core_mask)
 {
@@ -158,7 +223,8 @@ VISIBLE_IF_KUNIT int rk_rga_task_find_cores(struct rk_rga_job *job, u32 task_ind
 	return 0;
 }
 
-int rk_rga_job_validate_tasks(struct rk_rga_job *job)
+/* Set the core mask of every task, or say why one of them has no core. */
+int rk_rga_job_find_cores(struct rk_rga_job *job)
 {
 	int ret;
 

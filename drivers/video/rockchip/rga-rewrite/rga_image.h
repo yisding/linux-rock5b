@@ -107,8 +107,6 @@ int rk_rga_resolve_task_locked(struct rk_rga_session *session,
 			       struct rk_rga_task *task,
 			       struct rk_rga_import **imports,
 			       u32 *import_count);
-bool rk_rga2_task_bases_aligned(const struct rk_rga_task *task);
-bool rk_rga_task_rga3_misaligned(const struct rk_rga_task *task);
 
 /* rga_task.c */
 struct rga_img_info_t *rk_rga_req_image(struct rga_req *req,
