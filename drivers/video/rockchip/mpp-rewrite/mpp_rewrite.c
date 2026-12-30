@@ -2377,6 +2377,7 @@ MODULE_DEVICE_TABLE(of, rk_mpp_hw_of_match);
 #define RK_MPP_RKVENC_FMT_WORD			(0x0300 / sizeof(u32))
 #define RK_MPP_RKVENC_DCHS_WORD		(0x0304 / sizeof(u32))
 #define RK_MPP_RKVENC_START_BASE		0x0010
+#define RK_MPP_RKVENC_START_LINK_TABLE		BIT(9)
 #define RK_MPP_RKVENC_CLR_BASE			0x0014
 #define RK_MPP_RKVENC_INT_MASK_BASE		0x0024
 #define RK_MPP_RKVENC_INT_CLR_BASE		0x0028
@@ -12307,8 +12308,20 @@ static int rk_mpp_rkvenc2_validate(
 	if (ret)
 		return ret;
 
-	return rk_mpp_job_validate_write_regs(job, image,
-					      RK_MPP_RKVENC_START_BASE);
+	ret = rk_mpp_job_validate_write_regs(job, image,
+					     RK_MPP_RKVENC_START_BASE);
+	if (ret)
+		return ret;
+
+	/*
+	 * The encoder can also fetch whole register sets from a table in memory.
+	 * Nobody has checked the addresses in there.
+	 */
+	if (image->regs[RK_MPP_RKVENC_START_BASE / sizeof(u32)] &
+	    RK_MPP_RKVENC_START_LINK_TABLE)
+		return -EINVAL;
+
+	return 0;
 }
 
 static int rk_mpp_rkvenc2_publish_and_start(struct rk_mpp_job *job,
@@ -22157,6 +22170,51 @@ static void rk_mpp_rkvenc_slice_mode_kunit(struct kunit *test)
 			  RK_MPP_RKVENC_SLI_SPLIT_EN);
 }
 
+/* A register set that the encoder fetches by itself has not been checked. */
+static void rk_mpp_rkvenc2_link_table_kunit(struct kunit *test)
+{
+	static const struct {
+		u32 start;
+		int ret;
+	} cases[] = {
+		{ 0x100, 0 },		/* one frame, from the registers */
+		{ 0x201, -EINVAL },	/* start with a table of one frame */
+		{ 0x301, -EINVAL },	/* add a frame to the table */
+	};
+	u32 regs[RK_MPP_RKVENC_START_BASE / sizeof(u32) + 1] = {};
+	struct clk_bulk_data clk = { .id = "clk_core" };
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test, NULL, hw);
+	struct rk_mpp_reg_image *image = &job->reg_image;
+	u32 i;
+
+	/* Only looked up, never used. */
+	clk.clk = (struct clk *)hw;
+	hw->clks = &clk;
+	hw->num_clks = 1;
+	hw->regs[0] = (void __iomem *)regs;
+	hw->reg_size[0] = sizeof(regs);
+	job->client_type = RK_MPP_DEVICE_RKVENC;
+	image->regs = regs;
+	image->reg_words = ARRAY_SIZE(regs);
+	image->reg_bytes = sizeof(regs);
+	job->req_cnt = 1;
+	job->reqs[0].req.cmd = MPP_CMD_SET_REG_WRITE;
+	job->reqs[0].req.offset = RK_MPP_RKVENC_START_BASE;
+	job->reqs[0].req.size = sizeof(u32);
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		regs[RK_MPP_RKVENC_START_BASE / sizeof(u32)] = cases[i].start;
+		KUNIT_EXPECT_EQ(test, rk_mpp_rkvenc2_validate(job, image),
+				cases[i].ret);
+	}
+
+	/* The clock and the registers are on this stack. */
+	hw->clks = NULL;
+	hw->num_clks = 0;
+	hw->regs[0] = NULL;
+}
+
 static void rk_mpp_rkvenc_slice_fifo_kunit(struct kunit *test)
 {
 	struct rk_mpp_job *full_job;
@@ -24833,6 +24891,7 @@ static struct kunit_case rk_mpp_rewrite_test_cases[] = {
 	KUNIT_CASE(rk_mpp_rkvenc_slice_mode_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc_slice_fifo_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc_bs_overflow_kunit),
+	KUNIT_CASE(rk_mpp_rkvenc2_link_table_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc2_watchdog_threshold_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc2_dchs_remap_kunit),
 	KUNIT_CASE(rk_mpp_rkvenc2_dchs_independent_cores_kunit),
