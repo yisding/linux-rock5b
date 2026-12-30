@@ -1,230 +1,123 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rga_kunit.h"
 
-static void rk_rga_raster_stride_backend_mask_kunit(struct kunit *test)
+/*
+ * One copy at a limit of an engine or a step beyond it.  RGA2 covers most of
+ * what RGA3 refuses, and its emitter programs whatever the validator lets
+ * through, so beyond its limits (2x2, a written window of 4096x4096, 1/16 to
+ * 16x on each axis) nothing may choose it.
+ */
+static void rk_rga_engine_limits_kunit(struct kunit *test)
+{
+	static const u32 rga3 = RK_RGA_CORE_RGA3_MASK;
+	static const u32 rga2 = RK_RGA_CORE_RGA2_MASK;
+	static const u32 rgba = RK_RGA_FORMAT_RGBA_8888;
+	const struct {
+		u32 format;
+		u32 vir_w;
+		struct { u16 w, h; } src, dst;	/* windows as they are sent */
+		bool turned;	/* by 90 degrees; librga swaps dst for it */
+		u32 core;
+		u32 engines;	/* that can run it */
+		int ret;
+	} rows[] = {
+		/* A row has whole words for RGA2, 16 bytes at a time for RGA3, */
+		{ RK_RGA_FORMAT_RGB_888, 4, { 4, 4 }, { 4, 4 }, .engines = rga2 },
+		{ RK_RGA_FORMAT_RGB_888, 80, { 80, 4 }, { 80, 4 },
+		  .engines = rga2 | rga3 },
+		{ RK_RGA_FORMAT_YCBCR_420_SP, 18, { 18, 4 }, { 18, 4 },
+		  .ret = -EINVAL },
+		/* and at most 32 KiB for both. */
+		{ rgba, 8192, { 80, 16 }, { 80, 16 }, .engines = rga2 | rga3 },
+		{ rgba, 8208, { 80, 16 }, { 80, 16 }, .ret = -EINVAL },
+
+		/* The window that is written, */
+		{ rgba, 8192, { 4096, 16 }, { 4096, 16 }, .engines = rga2 | rga3 },
+		{ rgba, 8192, { 4112, 16 }, { 4112, 16 }, .engines = rga3 },
+		{ rgba, 8192, { 4112, 16 }, { 4112, 16 }, .core = BIT(2),
+		  .ret = -EOPNOTSUPP },
+		{ rgba, 8192, { 2, 2 }, { 2, 2 }, .engines = rga2 },
+		{ rgba, 8192, { 2, 2 }, { 2, 1 }, .ret = -EOPNOTSUPP },
+		{ rgba, 8192, { 1, 2 }, { 2, 2 }, .ret = -EOPNOTSUPP },
+
+		/* and the scale of each axis. */
+		{ rgba, 8192, { 1280, 16 }, { 80, 16 }, .engines = rga2 },
+		{ rgba, 8192, { 1280, 16 }, { 79, 16 }, .ret = -EOPNOTSUPP },
+		{ rgba, 8192, { 80, 16 }, { 1280, 16 }, .engines = rga2 },
+		{ rgba, 8192, { 80, 16 }, { 1281, 16 }, .ret = -EOPNOTSUPP },
+		{ rgba, 8192, { 80, 32 }, { 80, 2 }, .engines = rga2 },
+		{ rgba, 8192, { 80, 48 }, { 80, 2 }, .ret = -EOPNOTSUPP },
+
+		/* It goes by the windows as sent: on the canvas dst is 16x80. */
+		{ rgba, 8192, { 1280, 16 }, { 80, 16 }, .turned = true,
+		  .engines = rga2 },
+		{ rgba, 8192, { 1280, 16 }, { 79, 16 }, .turned = true,
+		  .ret = -EOPNOTSUPP },
+	};
+	struct rga_req task;
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
+	u32 engines;
+
+	for (u32 i = 0; i < ARRAY_SIZE(rows); i++) {
+		task = rk_rga_ffmpeg_bitblt_task(rows[i].format, rows[i].format);
+		task.yuv2rgb_mode = 0;
+		task.core = rows[i].core;
+		if (rows[i].turned) {
+			task.rotate_mode = 1;
+			task.sina = 65536;
+		}
+		task.src.act_w = rows[i].src.w;
+		task.src.act_h = rows[i].src.h;
+		task.dst.act_w = rows[i].dst.w;
+		task.dst.act_h = rows[i].dst.h;
+		task.src.vir_w = rows[i].vir_w;
+		task.dst.vir_w = rows[i].vir_w;
+		task.src.vir_h = 80;
+		task.dst.vir_h = 80;
+		KUNIT_EXPECT_EQ_MSG(test, rk_rga_kunit_engines(job, &engines),
+				    rows[i].ret, "row %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, engines, rows[i].engines, "row %u", i);
+	}
+}
+
+/* Compact 10-bit images give the stride in bytes, up to the same limit. */
+static void rk_rga_yuv10_stride_limit_kunit(struct kunit *test)
 {
 	struct rga_req task =
-		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGB_888,
-					  RK_RGA_FORMAT_RGB_888);
+		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP_10B,
+					  RK_RGA_FORMAT_RGBA_8888);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
-	u32 engines = 0;
+	u32 engines;
 
-	task.yuv2rgb_mode = 0;
-	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGB_888,
-				    4, 4);
-	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGB_888,
-				    4, 4);
-	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA2_MASK);
-
-	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGB_888,
-				    80, 4);
-	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGB_888,
-				    80, 4);
-	engines = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_MASK);
-
-	task.src = rk_rga_kunit_img(0x10000000,
-				    RK_RGA_FORMAT_YCBCR_420_SP, 18, 4);
-	task.dst = rk_rga_kunit_img(0x20000000,
-				    RK_RGA_FORMAT_YCBCR_420_SP, 18, 4);
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
-
-	/* Both backends accept the inclusive 32 KiB byte-stride boundary. */
-	task.src = rk_rga_kunit_img(0x10000000,
-				    RK_RGA_FORMAT_RGBA_8888, 80, 16);
-	task.dst = rk_rga_kunit_img(0x20000000,
-				    RK_RGA_FORMAT_RGBA_8888, 80, 16);
-	task.src.vir_w = 8192;
-	task.dst.vir_w = 8192;
-	engines = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_MASK);
-
-	/* 8208 RGBA pixels are 32,832 bytes and must reach neither backend. */
-	task.src.vir_w = 8208;
-	task.dst.vir_w = 8208;
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
-
-	/*
-	 * The compact-10 ABI carries vir_w as the byte stride itself, and
-	 * both backends now honor it — the inclusive boundary reaches all.
-	 */
-	task = rk_rga_ffmpeg_bitblt_task(
-		RK_RGA_FORMAT_YCBCR_420_SP_10B, RK_RGA_FORMAT_RGBA_8888);
 	task.src.vir_w = RK_RGA_MAX_BYTE_STRIDE;
-	engines = 0;
 	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_MASK);
 
 	task.src.vir_w = RK_RGA_MAX_BYTE_STRIDE + 4;
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EINVAL);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EINVAL);
 }
 
 /*
- * RGA2E is the fallback for everything RGA3 refuses, and its emitters program
- * whatever geometry validation lets through.  Pin the BSP rga2e_data envelope
- * (2x2 floor, 4096x4096 written window, 1/16x..16x per axis) as a type-mask
- * verdict, so an out-of-range request never selects an RGA2 core.
+ * Only RGA2 fills.  The limit is that of the window: one of 4096 pixels may
+ * still end at the edge of a canvas of 8192.
  */
-static void rk_rga2_envelope_backend_mask_kunit(struct kunit *test)
+static void rk_rga2_fill_limits_kunit(struct kunit *test)
 {
-	struct rga_req task =
-		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
-					  RK_RGA_FORMAT_RGBA_8888);
+	struct rga_req task = rk_rga_fill_task(0);
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
-	u32 engines = 0;
 
-	task.yuv2rgb_mode = 0;
-	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
-				    80, 16);
-	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_RGBA_8888,
-				    80, 16);
-	task.src.vir_w = 8192;
-	task.dst.vir_w = 8192;
-
-	/* A 4096-wide written window reaches both backends ... */
-	task.src.act_w = 4096;
-	task.dst.act_w = 4096;
-	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_MASK);
-
-	/* ... a wider one is RGA3-only instead of being load-balanced. */
-	task.src.act_w = 4112;
-	task.dst.act_w = 4112;
-	engines = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA3_MASK);
-
-	task.core = BIT(2);
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
-	task.core = 0;
-
-	/* 2x2 is below RGA3's 68x2 floor and exactly on RGA2E's. */
-	task.src.act_w = 2;
-	task.src.act_h = 2;
-	task.dst.act_w = 2;
-	task.dst.act_h = 2;
-	engines = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA2_MASK);
-
-	task.dst.act_h = 1;
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
-
-	task.dst.act_h = 2;
-	task.src.act_w = 1;
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
-
-	/* Horizontal: exactly 16x down and up stay on RGA2E, more does not. */
-	task.src.act_w = 1280;
-	task.src.act_h = 16;
-	task.dst.act_w = 80;
-	task.dst.act_h = 16;
-	engines = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA2_MASK);
-
-	task.dst.act_w = 79;
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
-
-	task.src.act_w = 80;
-	task.dst.act_w = 1280;
-	engines = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA2_MASK);
-
-	task.dst.act_w = 1281;
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
-
-	/* Vertical: 32 -> 2 is 16x, 48 -> 2 is not. */
-	task.dst.act_w = 80;
-	task.src.vir_h = 48;
-	task.src.act_h = 32;
-	task.dst.act_h = 2;
-	engines = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA2_MASK);
-
-	task.src.act_h = 48;
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
-
-	/*
-	 * librga submits a 90-degree destination window pre-swapped, and the
-	 * scaler pairs the source with that wire form: 1280 -> 80 is 16x here
-	 * even though the canvas-oriented destination is 16 pixels wide.
-	 */
-	task.rotate_mode = 1;
-	task.sina = 65536;
-	task.cosa = 0;
-	task.src.act_w = 1280;
-	task.src.act_h = 16;
-	task.dst.vir_h = 80;
-	task.dst.act_w = 80;
-	task.dst.act_h = 16;
-	engines = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA2_MASK);
-
-	task.dst.act_w = 79;
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
-
-	/*
-	 * Color fill has no RGA3 fallback.  Only the active window is capped:
-	 * a 4096-wide fill may still end at the 8192 canvas edge.
-	 */
-	task = rk_rga_fill_task(0);
 	task.dst.vir_w = 8192;
 	task.dst.x_offset = 4096;
 	task.dst.act_w = 4096;
-	engines = 0;
-	KUNIT_ASSERT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
-	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA2_MASK);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA2_MASK);
 
 	task.dst.x_offset = 0;
 	task.dst.act_w = 4100;
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 
 	task.dst.act_w = 64;
 	task.dst.act_h = 1;
-	engines = U32_MAX;
-	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, engines, 0U);
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), -EOPNOTSUPP);
 }
 
 static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
@@ -842,7 +735,6 @@ static void rk_rga_mixed_task_engine_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
 	job->current_task = 1;
-	engines = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA2_MASK);
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA2_MASK);
@@ -931,27 +823,23 @@ static void rk_rga_bitblt_engines_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
 	task.core = BIT(2);
-	engines = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA2_MASK);
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA2_MASK);
 
 	task.core = BIT(1);
-	engines = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA3_MASK);
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
 	task.core = 0;
 	task.dst.rd_mode = RK_RGA_FBC_MODE;
-	engines = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_RGA3_MASK);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
 					 RK_RGA_FORMAT_RGBA_8888);
 	task.src.rd_mode = RK_RGA_RKFBC_MODE;
-	engines = 0;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, engines, 0U);
@@ -969,13 +857,11 @@ static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					 RK_RGA_FORMAT_BGRA_8888);
 	task.core = invalid_core;
-	engines = U32_MAX;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, engines, 0U);
 
 	task = rk_rga_fill_task(invalid_core);
-	engines = U32_MAX;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, engines, 0U);
@@ -991,7 +877,6 @@ static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 					16, 16),
 		.palette_mode = 3,
 	};
-	engines = U32_MAX;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, engines, 0U);
@@ -1003,7 +888,6 @@ static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 					16, 16),
 		.palette_mode = 3,
 	};
-	engines = U32_MAX;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, engines, 0U);
@@ -1192,8 +1076,9 @@ static void rk_rga_priority_enqueue_kunit(struct kunit *test)
 }
 
 static struct kunit_case rk_rga_sched_test_cases[] = {
-	KUNIT_CASE(rk_rga_raster_stride_backend_mask_kunit),
-	KUNIT_CASE(rk_rga2_envelope_backend_mask_kunit),
+	KUNIT_CASE(rk_rga_engine_limits_kunit),
+	KUNIT_CASE(rk_rga_yuv10_stride_limit_kunit),
+	KUNIT_CASE(rk_rga2_fill_limits_kunit),
 	KUNIT_CASE(rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit),
 	KUNIT_CASE(rk_rga_hw_abort_queued_jobs_kunit),
 	KUNIT_CASE(rk_rga_queue_refused_kunit),
