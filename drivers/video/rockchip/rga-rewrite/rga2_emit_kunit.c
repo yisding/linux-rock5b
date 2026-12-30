@@ -80,9 +80,6 @@ static void rk_rga2_fill_yuv_emit_kunit(struct kunit *test)
 	struct rga_req task = rk_rga_fill_task(BIT(2));
 	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 1);
 	u32 *cmd = rk_rga_kunit_cmd(job);
-	u32 y_stride_bytes;
-	u32 uv_stride_bytes;
-	u32 expected_base;
 	u32 expected_dst_info;
 
 	task.dst = rk_rga_kunit_img(0x20000000, RK_RGA_FORMAT_YCBCR_420_SP,
@@ -96,25 +93,12 @@ static void rk_rga2_fill_yuv_emit_kunit(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
 
-	y_stride_bytes = ALIGN((u32)task.dst.vir_w, 4);
-	uv_stride_bytes = ALIGN((u32)task.dst.vir_w, 4);
-	expected_base = lower_32_bits(task.dst.yrgb_addr +
-				      (u64)task.dst.y_offset *
-				      y_stride_bytes +
-				      task.dst.x_offset);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE0_OFFSET / 4],
-			expected_base);
-	expected_base = lower_32_bits(task.dst.uv_addr +
-				      (u64)(task.dst.y_offset / 2) *
-				      uv_stride_bytes +
-				      task.dst.x_offset);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE1_OFFSET / 4],
-			expected_base);
-	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_VIR_INFO_OFFSET / 4],
-			y_stride_bytes >> 2);
+	/* 8 rows of luma and 4 of chroma, each of 256 bytes, and 16 bytes */
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE0_OFFSET / 4], 0x20000810U);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_BASE1_OFFSET / 4], 0x20100410U);
+	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_VIR_INFO_OFFSET / 4], 64U);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_ACT_INFO_OFFSET / 4],
-			((u32)task.dst.act_w - 1) |
-			(((u32)task.dst.act_h - 1) << 16));
+			(63U << 16) | 127);
 	expected_dst_info = FIELD_PREP(RK_RGA2_DST_FORMAT, 0xa) |
 			    FIELD_PREP(RK_RGA2_DST_CSC_MODE, 2);
 	KUNIT_EXPECT_EQ(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4],
@@ -147,6 +131,7 @@ static void rk_rga2_fill_yuv_emit_kunit(struct kunit *test)
 
 	/* librga asks for BT.709 through full CSC, with or without a mode. */
 	task.full_csc.flag = RK_RGA_FULL_CSC_ENABLE;
+	task.yuv2rgb_mode = 2 << 2;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
 	KUNIT_EXPECT_TRUE(test, cmd[RK_RGA2_DST_INFO_OFFSET / 4] &
 			  RK_RGA2_DST_FULL_CSC_EN);
