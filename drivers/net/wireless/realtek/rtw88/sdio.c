@@ -1100,6 +1100,21 @@ static void rtw_sdio_handle_interrupt(struct sdio_func *sdio_func)
 
 	hisr = rtw_read32(rtwdev, REG_SDIO_HISR);
 
+	/* On RTW_WCPU_3081, acknowledge the value just read before walking
+	 * the RX path. The hardware raises REG_SDIO_HISR_RX_REQUEST again
+	 * while rtw_sdio_rx_isr() drains the FIFO below; a write-back issued
+	 * after the drain would clear that new request too (HISR is write-1-
+	 * to-clear) and the interrupt line would drop with RX0_REQ_LEN still
+	 * nonzero, stalling RX on RTL8821CS.
+	 *
+	 * 8051 chips must keep the trailing write-back instead: their
+	 * rtw_sdio_rx_isr() rereads HISR to decide whether to keep draining,
+	 * so clearing it up front would stop the loop after the first
+	 * transfer.
+	 */
+	if (rtw_chip_wcpu_3081(rtwdev))
+		rtw_write32(rtwdev, REG_SDIO_HISR, hisr);
+
 	if (hisr & REG_SDIO_HISR_TXERR)
 		rtw_sdio_tx_err_isr(rtwdev);
 	if (hisr & REG_SDIO_HISR_RX_REQUEST) {
@@ -1107,7 +1122,8 @@ static void rtw_sdio_handle_interrupt(struct sdio_func *sdio_func)
 		rtw_sdio_rx_isr(rtwdev);
 	}
 
-	rtw_write32(rtwdev, REG_SDIO_HISR, hisr);
+	if (rtw_chip_wcpu_8051(rtwdev))
+		rtw_write32(rtwdev, REG_SDIO_HISR, hisr);
 
 	rtwsdio->irq_thread = NULL;
 }
