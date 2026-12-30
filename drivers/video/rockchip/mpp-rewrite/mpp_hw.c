@@ -530,8 +530,9 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 		return ret;
 	ret = rk_mpp_hw_publish(hw);
 	if (ret) {
-		rk_mpp_dma_group_unregister(hw);
+		/* In this order: dealing with a fault can need the group. */
 		rk_mpp_hw_unregister_fault_handler(hw);
+		rk_mpp_dma_group_unregister(hw);
 		return dev_err_probe(dev, ret,
 				     "duplicate, invalid, or exhausted core identity\n");
 	}
