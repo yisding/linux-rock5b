@@ -6,6 +6,7 @@
 #include "mpp_av1_afbc.h"
 #include "mpp_av1_regs.h"
 #include "mpp_fixtures_kunit.h"
+#include "mpp_power.h"
 #include "mpp_run.h"
 
 static void rk_mpp_av1_afbc_config_kunit(struct kunit *test)
@@ -244,16 +245,99 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 			1);
 }
 
-/* The compressor refuses a frame, and then nobody knows what the core does. */
-static void rk_mpp_av1_failed_start_kunit(struct kunit *test)
+/* An AV1 core that can start jobs. */
+static struct rk_mpp_hw *rk_mpp_kunit_alloc_av1(struct kunit *test,
+						struct rk_mpp_service *srv)
 {
 	static const u32 sizes[] = {
 		RK_MPP_AV1_VCD_MIN_REG_SIZE, RK_MPP_AV1_CACHE_MIN_REG_SIZE,
 		RK_MPP_AV1_AFBC_MIN_REG_SIZE,
 	};
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	void *regs;
+	u32 i;
+
+	hw->srv = srv;
+	hw->admit.online = true;
+	rk_mpp_kunit_set_match(hw, &rk_mpp_av1_core);
+	rk_mpp_kunit_add_power(test, hw, "mpp-av1");
+	KUNIT_ASSERT_EQ(test, hw->ops->init(hw), 0);
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		regs = kunit_kzalloc(test, sizes[i], GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, regs);
+		hw->regs[i] = (void __iomem *)regs;
+		hw->reg_size[i] = sizes[i];
+	}
+
+	return hw;
+}
+
+/* Only the interrupt for a whole frame ends a job well. */
+static void rk_mpp_av1_frame_ready_kunit(struct kunit *test)
+{
+	static const struct {
+		u32 status;
+		int result;
+	} cases[] = {
+		{ BIT(8) | RK_MPP_AV1_INT_READY, 0 },
+		{ BIT(8) | BIT(23), -EIO },	/* a tile */
+		{ BIT(8) | BIT(16), -EIO },	/* an error */
+		{ BIT(8) | BIT(16) | RK_MPP_AV1_INT_READY, -EIO },
+	};
+	const u32 start = RK_MPP_AV1_IRQ_BASE / sizeof(u32);
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_av1(test, srv);
+	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test,
+				rk_mpp_kunit_alloc_session(test, srv), hw);
+	struct rk_mpp_request *req = &job->reqs[0];
+	u32 results[2] = {};
+	u32 words[2] = {};
+	u32 i;
+
+	job->client_type = RK_MPP_DEVICE_AV1DEC;
+	job->reg_image.regs = words;
+	job->reg_image.reg_words = ARRAY_SIZE(words);
+	job->reg_image.reg_bytes = sizeof(words);
+	job->reg_result.regions[0].regs = results;
+	job->reg_result.regions[0].reg_words = ARRAY_SIZE(results);
+	job->reg_result.regions[0].reg_bytes = sizeof(results);
+	req->offset = RK_MPP_AV1_IRQ_BASE;
+	req->size = sizeof(u32);
+	job->reg_image.writes[0].req = req;
+	job->reg_image.writes[0].offset = req->offset;
+	job->reg_image.write_count = 1;
+
+	/* Userspace cannot ask for an interrupt in the middle of the frame. */
+	words[start] = BIT(0) | RK_MPP_AV1_TILE_INT_EN;
+	KUNIT_ASSERT_EQ(test, rk_mpp_hw_start_job(hw, job), 0);
+	KUNIT_EXPECT_EQ(test, readl(hw->regs[0] + RK_MPP_AV1_IRQ_BASE),
+			(u32)BIT(0));
+	/* Without a reason in the register it is not the frame that is over. */
+	KUNIT_EXPECT_EQ(test, hw->ops->irq(hw), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, readl(hw->regs[0] + RK_MPP_AV1_IRQ_BASE),
+			(u32)BIT(0));
+	scoped_guard(mutex, &hw->run_lock) {
+		rk_mpp_kunit_drop_job_locked(hw);
+		rk_mpp_hw_power_off(hw);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		bool stop = !cases[i].result;
+
+		KUNIT_EXPECT_EQ(test,
+				hw->ops->collect(hw, job, cases[i].status, &stop),
+				cases[i].result);
+		KUNIT_EXPECT_EQ(test, stop, cases[i].result != 0);
+		KUNIT_EXPECT_EQ(test, results[start], cases[i].status);
+	}
+}
+
+/* The compressor refuses a frame, and then nobody knows what the core does. */
+static void rk_mpp_av1_failed_start_kunit(struct kunit *test)
+{
 	struct rk_mpp_kunit_reset_trace *trace = rk_mpp_kunit_trace_resets(test);
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
-	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_hw(test, false);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_av1(test, srv);
 	struct rk_mpp_job *job = rk_mpp_kunit_alloc_job(test,
 				rk_mpp_kunit_alloc_session(test, srv), hw);
 	struct rk_mpp_job *next = rk_mpp_kunit_alloc_job(test, job->session, hw);
@@ -269,21 +353,8 @@ static void rk_mpp_av1_failed_start_kunit(struct kunit *test)
 		.import = &import,
 	};
 	u32 *words;
-	void *regs;
-	u32 i;
 
-	hw->srv = srv;
-	hw->admit.online = true;
-	rk_mpp_kunit_set_match(hw, &rk_mpp_av1_core);
-	rk_mpp_kunit_add_power(test, hw, "mpp-av1");
 	rk_mpp_kunit_add_reset(trace, hw);
-	KUNIT_ASSERT_EQ(test, hw->ops->init(hw), 0);
-	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
-		regs = kunit_kzalloc(test, sizes[i], GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, regs);
-		hw->regs[i] = (void __iomem *)regs;
-		hw->reg_size[i] = sizes[i];
-	}
 	/* A status that does not go away. */
 	writel(BIT(0), hw->regs[RK_MPP_AV1_AFBC_REGION] +
 	       RK_MPP_AV1_AFBC_ACKNOWLEDGE);
@@ -347,6 +418,7 @@ static void rk_mpp_av1_failed_start_kunit(struct kunit *test)
 static struct kunit_case rk_mpp_av1_test_cases[] = {
 	KUNIT_CASE(rk_mpp_av1_afbc_config_kunit),
 	KUNIT_CASE(rk_mpp_av1_afbc_status_observation_kunit),
+	KUNIT_CASE(rk_mpp_av1_frame_ready_kunit),
 	KUNIT_CASE(rk_mpp_av1_failed_start_kunit),
 	{}
 };

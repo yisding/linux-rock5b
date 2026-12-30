@@ -278,7 +278,8 @@ readback but are not written directly to the driver-owned AFBC block.
 
 An RKVENC2 start value (word 4) that makes the encoder fetch register sets from
 a link table in memory, bit 9, is refused with ``-EINVAL``: nobody could check
-the addresses in there.
+the addresses in there.  In the AV1 start value (word 1), bit 7 is ignored: a job
+ends with its frame, so an interrupt for each tile is of no use.
 
 Only the words inside a write span are programmed from userspace data, and a
 core's register file is not cleared between jobs, so an ordinary register that

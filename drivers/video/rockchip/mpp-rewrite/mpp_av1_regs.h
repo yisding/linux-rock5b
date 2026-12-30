@@ -12,6 +12,10 @@
 #define RK_MPP_AV1_CACHE_MIN_REG_SIZE	0x0298
 #define RK_MPP_AV1_AFBC_MIN_REG_SIZE	0x0350
 #define RK_MPP_AV1_IRQ_BASE		0x0004
+#define RK_MPP_AV1_TILE_INT_EN		BIT(7)
+/* That there is an interrupt, and why.  The bits below turn things on. */
+#define RK_MPP_AV1_INT_MASK		GENMASK(23, 8)
+#define RK_MPP_AV1_INT_READY		BIT(12)
 #define RK_MPP_AV1_ERR_MASK		0x0007e000
 #define RK_MPP_AV1_PP_CONFIG_WORD	321
 #define RK_MPP_AV1_PP_TILE_MASK		GENMASK(10, 9)

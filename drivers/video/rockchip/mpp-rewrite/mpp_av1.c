@@ -223,6 +223,8 @@ static int rk_mpp_av1_start(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 	ret = rk_mpp_job_write_regs(job, RK_MPP_AV1_IRQ_BASE, &start_value);
 	if (ret)
 		return ret;
+	/* An interrupt says that the frame is over, not one of its tiles. */
+	start_value &= ~RK_MPP_AV1_TILE_INT_EN;
 	rk_mpp_av1_program_afbc(hw, &job->av1.afbc);
 	if (vsi) {
 		ret = vsi_iommu_reserve_dma(hw->dev);
@@ -242,7 +244,7 @@ static irqreturn_t rk_mpp_av1_irq(struct rk_mpp_hw *hw)
 	u32 status;
 
 	status = readl_relaxed(hw->regs[0] + RK_MPP_AV1_IRQ_BASE);
-	if (!status)
+	if (!(status & RK_MPP_AV1_INT_MASK))
 		return IRQ_NONE;
 	atomic_inc(&hw->srv->counters.irq_count);
 	writel(0, hw->regs[0] + RK_MPP_AV1_IRQ_BASE);
@@ -275,7 +277,8 @@ static int rk_mpp_av1_collect(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 		rk_mpp_av1_afbc_ack(hw);
 	ret = rk_mpp_job_read_regs(job, RK_MPP_AV1_IRQ_BASE, status);
 
-	*stop = status & RK_MPP_AV1_ERR_MASK;
+	/* Any other interrupt does not prove that the decoder is done. */
+	*stop = (status & RK_MPP_AV1_ERR_MASK) || !(status & RK_MPP_AV1_INT_READY);
 	if (*stop && !ret)
 		ret = -EIO;
 
