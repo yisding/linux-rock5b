@@ -58,8 +58,7 @@ int rk_mpp_hw_retire(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
 		     const struct rk_mpp_end *end, bool stop);
 int rk_mpp_hw_end_job(struct rk_mpp_hw *hw, const struct rk_mpp_end *end);
 int rk_mpp_hw_end_job_nosync(struct rk_mpp_hw *hw, const struct rk_mpp_end *end);
-bool rk_mpp_hw_abort_job(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
-			 int result, bool queue_owner);
+bool rk_mpp_hw_abort_job(struct rk_mpp_job *job, enum rk_mpp_end_reason reason);
 void rk_mpp_hw_report_iommu_fault(struct rk_mpp_hw *hw);
 void rk_mpp_hw_flush_iommu_fault(struct rk_mpp_hw *hw);
 
@@ -69,8 +68,6 @@ void rk_mpp_slot_init(struct rk_mpp_hw *hw, struct rk_mpp_slot *slot);
 u64 rk_mpp_slot_install_locked(struct rk_mpp_slot *slot, struct rk_mpp_job *job);
 struct rk_mpp_job *rk_mpp_slot_clear(struct rk_mpp_hw *hw);
 bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw);
-bool rk_mpp_hw_abort_defers_to_frame(const struct rk_mpp_hw *hw,
-				     enum rk_mpp_end_reason reason);
 #endif
 
 #endif /* __MPP_RUN_H__ */

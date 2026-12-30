@@ -665,61 +665,43 @@ int rk_mpp_hw_end_job_nosync(struct rk_mpp_hw *hw, const struct rk_mpp_end *end)
 	return ret;
 }
 
-/*
- * A frame that merely is not wanted any more gets the time to finish.  Nothing
- * stops a core before its reset, so the reset would hit it while it uses the bus.
- * And where a reset cannot prove that DMA has ended, the core is cut off from memory
- * for all of its users until the next reboot.  So only a frame that is overdue is
- * reset, or one on a core that is offline or has failed, where nothing can be lost.
- */
-VISIBLE_IF_KUNIT bool
-rk_mpp_hw_abort_defers_to_frame(const struct rk_mpp_hw *hw,
-				enum rk_mpp_end_reason reason)
-{
-	if (reason != RK_MPP_END_SESSION_CLOSE &&
-	    reason != RK_MPP_END_SESSION_RESET)
-		return false;
-
-	return rk_mpp_hw_usable(hw);
-}
-
 /**
  * rk_mpp_hw_abort_job - make sure that a canceled job is over
- * @job: a job with job->canceled set, so it cannot start any more
- * @reason: why
- * @result: what userspace gets, unless something worse happened
- * @queue_owner: rk_mpp_job_dequeue() took the job off the queue for the caller
+ * @job: a job with job->canceled set, which is not queued
+ * @reason: whether its session was reset or closed
  *
- * Every job is completed by exactly one owner: by whoever took it off the queue
- * if it never reaches a core, else by whoever claims it there.  A job that is
- * neither ours nor on its core is with the scheduler, whose start fails.
+ * If @job is not on its core either, it is with the scheduler, whose start fails.
  *
  * Return: false if its core did not stop; it then keeps the job
  */
-bool rk_mpp_hw_abort_job(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
-			 int result, bool queue_owner)
+bool rk_mpp_hw_abort_job(struct rk_mpp_job *job, enum rk_mpp_end_reason reason)
 {
 	const struct rk_mpp_end end = {
-		.reason = reason, .result = result, .job = job,
+		.reason = reason, .result = -ECANCELED, .job = job,
 	};
 	struct rk_mpp_hw *hw = rk_mpp_job_get_hw(job);
-	int ret = -ENOENT;
+	int ret;
 
-	if (hw) {
-		/*
-		 * Its interrupt or its watchdog ends the frame and wakes the
-		 * session, and the cancellation still wins over a clean result.
-		 * If the wait expires, the frame is overdue.
-		 */
-		if (!queue_owner && rk_mpp_hw_abort_defers_to_frame(hw, reason))
-			wait_event_timeout(job->session->wait,
-					   READ_ONCE(job->state) == RK_MPP_JOB_DONE,
-					   msecs_to_jiffies(RK_MPP_ABORT_FRAME_WAIT_MS));
-		ret = rk_mpp_hw_end_job(hw, &end);
-		rk_mpp_hw_put(hw);
-	}
-	if (ret == -ENOENT && queue_owner)
-		rk_mpp_job_complete(job, RK_MPP_END_START_FAILURE, result);
+	if (!hw)
+		return true;
+
+	/*
+	 * A frame that merely is not wanted any more gets the time to finish.
+	 * Nothing stops a core before its reset, so the reset would hit it while
+	 * it uses the bus.  And where a reset cannot prove that DMA has ended,
+	 * the core is cut off from memory for all of its users until the next
+	 * reboot.  So only a frame that is overdue is reset, or one on a core
+	 * that is offline or has failed, where nothing can be lost.
+	 *
+	 * Its interrupt or its watchdog ends the frame and wakes the session,
+	 * and the cancellation still wins over a clean result.
+	 */
+	if (rk_mpp_hw_usable(hw))
+		wait_event_timeout(job->session->wait,
+				   READ_ONCE(job->state) == RK_MPP_JOB_DONE,
+				   msecs_to_jiffies(RK_MPP_ABORT_FRAME_WAIT_MS));
+	ret = rk_mpp_hw_end_job(hw, &end);
+	rk_mpp_hw_put(hw);
 
 	return !ret || ret == -ENOENT;
 }

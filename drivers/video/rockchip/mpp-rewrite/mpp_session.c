@@ -54,21 +54,24 @@ void rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
 	rk_mpp_session_poll_notify(session);
 
 	list_for_each_entry_safe(job, tmp, &aborted, session_link) {
-		bool queue_owner;
-		bool over;
-
 		list_del_init(&job->session_link);
 		if (job->state == RK_MPP_JOB_DONE) {
 			rk_mpp_job_put(job);
 			continue;
 		}
 		atomic_inc(&session->srv->counters.aborted_job_count);
-		queue_owner = rk_mpp_job_dequeue(job);
-		over = rk_mpp_hw_abort_job(job, reason, -ECANCELED,
-					   queue_owner);
+		/*
+		 * Every job is completed by exactly one owner: by whoever took
+		 * it off the queue if it never reaches a core, else by whoever
+		 * claims it there.
+		 */
+		if (rk_mpp_job_dequeue(job))
+			rk_mpp_job_complete(job, RK_MPP_END_START_FAILURE,
+					    -ECANCELED);
+		else
+			WARN_ON_ONCE(!rk_mpp_hw_abort_job(job, reason));
 		rk_mpp_debug_record_job(job, RK_MPP_DEBUG_ABORT, -ECANCELED,
 					0, 0);
-		WARN_ON_ONCE(!over);
 		rk_mpp_job_put(job);
 	}
 }

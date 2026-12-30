@@ -12,6 +12,7 @@
 #include "mpp_rkvenc2.h"
 #include "mpp_rkvenc2_regs.h"
 #include "mpp_run.h"
+#include "mpp_session.h"
 #include "mpp_slot.h"
 
 /* A core whose stop does what the case wants, and how often it was asked. */
@@ -978,111 +979,111 @@ static void rk_mpp_hw_failed_core_isolated_kunit(struct kunit *test)
 	hw->iommu.group = NULL;
 }
 
-static void rk_mpp_hw_abort_defers_to_frame_kunit(struct kunit *test)
-{
+struct rk_mpp_kunit_late_frame {
+	struct delayed_work work;
 	struct rk_mpp_hw *hw;
+};
 
-	hw = rk_mpp_kunit_alloc_hw(test, false);
-	hw->admit.online = true;
+static void rk_mpp_kunit_finish_frame(struct work_struct *work)
+{
+	struct rk_mpp_kunit_late_frame *late =
+		container_of(to_delayed_work(work),
+			     struct rk_mpp_kunit_late_frame, work);
 
-	/* The verdict never depends on match data a fixture may lack. */
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_hw_abort_defers_to_frame(hw,
-							  RK_MPP_END_SESSION_CLOSE));
-
-	/* No core has an engine stop, so a reusable reset defers as well. */
-	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_hw_abort_defers_to_frame(hw,
-							  RK_MPP_END_SESSION_CLOSE));
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_hw_abort_defers_to_frame(hw,
-							  RK_MPP_END_SESSION_RESET));
-	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvenc2_core);
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_hw_abort_defers_to_frame(hw,
-							  RK_MPP_END_SESSION_CLOSE));
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_hw_abort_defers_to_frame(hw,
-							  RK_MPP_END_SESSION_RESET));
-
-	/* Only administrative cancels spare the frame. */
-	rk_mpp_kunit_set_match(hw, &rk_mpp_av1_core);
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_hw_abort_defers_to_frame(hw,
-							  RK_MPP_END_SESSION_CLOSE));
-	KUNIT_EXPECT_TRUE(test,
-			  rk_mpp_hw_abort_defers_to_frame(hw,
-							  RK_MPP_END_SESSION_RESET));
-	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvdec2_core);
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_hw_abort_defers_to_frame(hw,
-							   RK_MPP_END_TIMEOUT));
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_hw_abort_defers_to_frame(hw,
-							   RK_MPP_END_IOMMU_FAULT));
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_hw_abort_defers_to_frame(hw,
-							   RK_MPP_END_REMOVE));
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_hw_abort_defers_to_frame(hw,
-							   RK_MPP_END_SHUTDOWN));
-
-	/* A core that has failed or is offline has no engine left to preserve. */
-	hw->admit.failed = true;
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_hw_abort_defers_to_frame(hw,
-							   RK_MPP_END_SESSION_CLOSE));
-	hw->admit.failed = false;
-	hw->admit.online = false;
-	KUNIT_EXPECT_FALSE(test,
-			   rk_mpp_hw_abort_defers_to_frame(hw,
-							   RK_MPP_END_SESSION_CLOSE));
+	late->hw->io.irq_status = RK_MPP_KUNIT_IRQ_DONE;
+	rk_mpp_hw_handle_irq(late->hw);
 }
 
-/* An abort is about one job, wherever that job is. */
+static int rk_mpp_kunit_collect_ok(struct rk_mpp_hw *hw, struct rk_mpp_job *job,
+				   u32 status, bool *stop)
+{
+	return 0;
+}
+
+/* A frame that nobody wants any more is stopped only if it does not finish. */
 static void rk_mpp_hw_abort_job_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
 	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_core(test, srv, "mpp-abort");
 	struct rk_mpp_job *running = rk_mpp_kunit_start_on(test, hw);
-	struct rk_mpp_job *dequeued;
+	struct rk_mpp_kunit_late_frame late = { .hw = hw };
+	struct rk_mpp_backend_ops ops = *hw->ops;
+	struct rk_mpp_session *session;
 	struct rk_mpp_job *starting;
+	struct rk_mpp_job *queued;
 	unsigned long start;
+	u32 i;
 
+	ops.collect = rk_mpp_kunit_collect_ok;
+	hw->ops = &ops;
+	rk_mpp_kunit_stops = 0;
 	/* However slow this machine is, only the test ends the frame. */
 	rk_mpp_hw_disarm_watchdog(hw);
-	dequeued = rk_mpp_kunit_alloc_job(test, running->session, hw);
-	rk_mpp_hw_get(hw);
-	starting = rk_mpp_kunit_alloc_job(test, running->session, hw);
 
 	/* It never reached the core, so there is no frame to wait for. */
+	session = rk_mpp_kunit_alloc_session(test, srv);
+	queued = rk_mpp_kunit_queue_job(test, session, hw);
+	rk_mpp_job_get(queued);
+	list_add_tail(&queued->session_link, &session->active_jobs);
 	start = jiffies;
-	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_abort_job(dequeued,
-						    RK_MPP_END_SESSION_CLOSE,
-						    -ECANCELED, true));
+	rk_mpp_session_abort_jobs(session, RK_MPP_END_SESSION_CLOSE);
 	KUNIT_EXPECT_TRUE(test, time_before(jiffies, start + HZ / 2));
-	KUNIT_EXPECT_EQ(test, dequeued->state,
+	KUNIT_EXPECT_EQ(test, queued->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
-	KUNIT_EXPECT_EQ(test, dequeued->result, -ECANCELED);
+	KUNIT_EXPECT_EQ(test, queued->result, -ECANCELED);
 	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_releases, 1U);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, running));
+
+	/* The core works, so its frame gets the time to finish. */
+	INIT_DELAYED_WORK_ONSTACK(&late.work, rk_mpp_kunit_finish_frame);
+	schedule_delayed_work(&late.work, msecs_to_jiffies(50));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_abort_job(running,
+						    RK_MPP_END_SESSION_CLOSE));
+	KUNIT_EXPECT_EQ(test, running->state,
+			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_stops, 0U);
+	flush_delayed_work(&late.work);
+	destroy_delayed_work_on_stack(&late.work);
+
+	/* There is nothing to lose on a core that has failed or is offline. */
+	for (i = 0; i < 2; i++) {
+		running = rk_mpp_kunit_start_on(test, hw);
+		rk_mpp_hw_disarm_watchdog(hw);
+		hw->admit.online = i;
+		hw->admit.failed = i;
+		start = jiffies;
+		KUNIT_EXPECT_TRUE(test,
+				  rk_mpp_hw_abort_job(running,
+						      RK_MPP_END_SESSION_RESET));
+		KUNIT_EXPECT_TRUE(test, time_before(jiffies, start + HZ / 2));
+		KUNIT_EXPECT_EQ(test, running->result, -ECANCELED);
+		KUNIT_EXPECT_EQ(test, rk_mpp_kunit_stops, i + 1);
+		hw->admit.online = true;
+		hw->admit.failed = false;
+	}
 
 	/* The scheduler has this one, and completes it. */
-	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_abort_job(starting, RK_MPP_END_REMOVE,
-						    -ENODEV, false));
+	running = rk_mpp_kunit_start_on(test, hw);
+	rk_mpp_hw_disarm_watchdog(hw);
+	starting = rk_mpp_kunit_alloc_job(test, running->session, hw);
+	rk_mpp_hw_get(hw);
+	hw->admit.online = false;
+	rk_mpp_kunit_releases = 0;
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_abort_job(starting,
+						    RK_MPP_END_SESSION_CLOSE));
 	KUNIT_EXPECT_NE(test, starting->state,
 			(enum rk_mpp_job_state)RK_MPP_JOB_DONE);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, running));
-	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_releases, 1U);
+	KUNIT_EXPECT_EQ(test, rk_mpp_kunit_releases, 0U);
 
 	rk_mpp_kunit_stop_ret = -EIO;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_abort_job(running, RK_MPP_END_REMOVE,
-						     -ENODEV, false));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_abort_job(running,
+						     RK_MPP_END_SESSION_CLOSE));
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_runs_job(hw, running));
 	rk_mpp_kunit_stop_ret = 0;
-	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_abort_job(running, RK_MPP_END_REMOVE,
-						    -ENODEV, false));
-	KUNIT_EXPECT_EQ(test, running->result, -ENODEV);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_abort_job(running,
+						    RK_MPP_END_SESSION_CLOSE));
+	KUNIT_EXPECT_EQ(test, running->result, -ECANCELED);
 }
 
 static atomic_t rk_mpp_kunit_kicks;
@@ -1237,7 +1238,6 @@ static struct kunit_case rk_mpp_run_test_cases[] = {
 	KUNIT_CASE_PARAM(rk_mpp_hw_end_matrix_kunit, rk_mpp_kunit_kind_gen_params),
 	KUNIT_CASE(rk_mpp_hw_end_at_the_pulse_kunit),
 	KUNIT_CASE(rk_mpp_hw_failed_core_isolated_kunit),
-	KUNIT_CASE(rk_mpp_hw_abort_defers_to_frame_kunit),
 	KUNIT_CASE(rk_mpp_hw_abort_job_kunit),
 	KUNIT_CASE(rk_mpp_hw_fault_without_job_kunit),
 	KUNIT_CASE(rk_mpp_hw_start_order_kunit),
