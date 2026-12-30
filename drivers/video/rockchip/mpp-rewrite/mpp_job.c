@@ -221,7 +221,7 @@ void rk_mpp_job_complete(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
 	rk_mpp_job_drop_hw(job);
 	scoped_guard(mutex, &session->lock) {
 		job->result = result;
-		job->state = RK_MPP_JOB_DONE;
+		WRITE_ONCE(job->state, RK_MPP_JOB_DONE);
 	}
 	atomic_inc(&session->srv->counters.completed_job_count);
 	if (result)

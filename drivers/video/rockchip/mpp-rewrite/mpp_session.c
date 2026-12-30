@@ -47,7 +47,7 @@ void rk_mpp_session_abort_jobs(struct rk_mpp_session *session,
 
 	list_for_each_entry_safe(job, tmp, &aborted, session_link) {
 		list_del_init(&job->session_link);
-		if (job->state == RK_MPP_JOB_DONE) {
+		if (READ_ONCE(job->state) == RK_MPP_JOB_DONE) {
 			rk_mpp_job_put(job);
 			continue;
 		}

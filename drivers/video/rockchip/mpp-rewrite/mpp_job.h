@@ -61,7 +61,8 @@ struct rk_mpp_outcome {
  * @hw: the core it was given to; holds a reference.  Changes under
  *	session->lock; rk_mpp_job_hw() reads it.
  * @outcome: under session->lock
- * @state: under session->lock
+ * @state: changes under session->lock.  An abort looks without the lock whether
+ *	   it is RK_MPP_JOB_DONE already, which is final.
  * @refs: reference count
  * @session_seq: session->state_seq when the job was built
  * @id: number in the session
