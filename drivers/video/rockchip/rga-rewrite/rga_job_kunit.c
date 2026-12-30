@@ -148,16 +148,27 @@ static void rk_rga_release_queued_job_kunit(struct kunit *test)
 	kunit_release_action(test, rk_rga_kunit_fence_put, release_fence);
 }
 
+static int rk_rga_kunit_try_create(struct rk_rga_session *session,
+				   const struct rga_user_request *user,
+				   const struct rga_req *task)
+{
+	struct rk_rga_job *job;
+
+	job = rk_rga_job_create(session, user,
+				kmemdup(task, sizeof(*task), GFP_KERNEL), false);
+	if (IS_ERR(job))
+		return PTR_ERR(job);
+	rk_rga_job_put(job);
+
+	return 0;
+}
+
 static void rk_rga_request_gauss_kunit(struct kunit *test)
 {
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
 	u32 coeffs[3] = { 1, 2, 3 };
-	u32 expected =
-		FIELD_PREP(RK_RGA2_GAUSS_COE0, 1) |
-		FIELD_PREP(RK_RGA2_GAUSS_COE1, 2) |
-		FIELD_PREP(RK_RGA2_GAUSS_COE2, 3);
 	struct rga_user_request user = {
 		.task_num = 1,
 		.id = 11,
@@ -196,8 +207,18 @@ static void rk_rga_request_gauss_kunit(struct kunit *test)
 				kmemdup(&task, sizeof(task), GFP_KERNEL),
 				true);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, job);
-	KUNIT_EXPECT_EQ(test, job->tasks[0].gauss, expected);
+	KUNIT_EXPECT_MEMEQ(test, job->tasks[0].gauss, coeffs, sizeof(coeffs));
 	rk_rga_job_put(job);
+
+	/* Three weights and where they are, or no blur. */
+	user.id = 0;
+	task.gauss_config.size = 5;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_try_create(&session, &user, &task),
+			-EINVAL);
+	task.gauss_config.size = 3;
+	task.gauss_config.coe_ptr = 0;
+	KUNIT_EXPECT_EQ(test, rk_rga_kunit_try_create(&session, &user, &task),
+			-EINVAL);
 
 	KUNIT_EXPECT_EQ(test, refcount_read(&src_import->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&dst_import->refs), 1);

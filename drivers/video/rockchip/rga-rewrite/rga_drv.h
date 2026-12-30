@@ -105,7 +105,7 @@ union rk_rga_profile {
 struct rk_rga_plan {
 	struct rga_req req;
 	union rk_rga_profile profile;
-	u32 gauss;	/* the weights of a blur, as RGA2 takes them */
+	u32 gauss[3];	/* the weights of a blur */
 	/* RGA2: of the page table per channel, 0: the channel has none */
 	u32 mmu_base[RK_RGA2_MMU_CHANNEL_COUNT];
 };
@@ -146,7 +146,7 @@ struct rk_rga_task {
 	const struct rga_req *req;
 	/* NULL where the task has no such image or plane.  The job counts them. */
 	struct rk_rga_import *planes[RK_RGA_IMAGES][RK_RGA_PLANES];
-	u32 gauss;	/* the weights of a blur, as RGA2 takes them */
+	u32 gauss[3];	/* the weights of a blur */
 	u32 core_mask;	/* that can run it; mapping may take RGA2 out */
 };
 

@@ -369,8 +369,7 @@ static int rk_rga2_validate_osd(const struct rga_req *task)
 
 static int rk_rga2_validate_gauss(const struct rga_req *task)
 {
-	if (task->gauss_config.size != 3 || !task->gauss_config.coe_ptr)
-		return -EINVAL;
+	/* The job has the weights, so they are three. */
 	if (task->alpha_rop_flag || task->PD_mode ||
 	    task->rop_code || task->alpha_rop_mode)
 		return -EOPNOTSUPP;

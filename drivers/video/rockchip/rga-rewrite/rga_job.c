@@ -15,7 +15,6 @@
 
 #include "rga_drv.h"
 #include <kunit/visibility.h>
-#include "rga2_regs.h"
 
 static void rk_rga_job_free(struct rk_rga_job *job)
 {
@@ -135,23 +134,15 @@ out_close_fds:
 /* The weights of a blur are not in the request; it points to them. */
 static int rk_rga_task_copy_gauss(struct rk_rga_task *task)
 {
-	const struct rga_req *req = task->req;
-	u32 weights[3];
+	const struct rga_gauss_config *config = &task->req->gauss_config;
 
-	if (!req->gauss_config.size)
+	if (!config->size)
 		return 0;
-	if (req->gauss_config.size != ARRAY_SIZE(weights) ||
-	    !req->gauss_config.coe_ptr)
+	if (config->size != ARRAY_SIZE(task->gauss) || !config->coe_ptr)
 		return -EINVAL;
-	if (copy_from_user(weights, u64_to_user_ptr(req->gauss_config.coe_ptr),
-			   sizeof(weights)))
-		return -EFAULT;
 
-	task->gauss = FIELD_PREP(RK_RGA2_GAUSS_COE0, weights[0]) |
-		      FIELD_PREP(RK_RGA2_GAUSS_COE1, weights[1]) |
-		      FIELD_PREP(RK_RGA2_GAUSS_COE2, weights[2]);
-
-	return 0;
+	return copy_from_user(task->gauss, u64_to_user_ptr(config->coe_ptr),
+			      sizeof(task->gauss)) ? -EFAULT : 0;
 }
 
 /*

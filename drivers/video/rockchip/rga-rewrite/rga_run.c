@@ -214,7 +214,7 @@ VISIBLE_IF_KUNIT void rk_rga_run_init_plan(struct rk_rga_run *run)
 	plan->req = *task->req;
 	/* Emitters see the destination as it lies in memory. */
 	plan->req.dst = rk_rga_canvas_dst(task->req);
-	plan->gauss = task->gauss;
+	memcpy(plan->gauss, task->gauss, sizeof(plan->gauss));
 }
 
 /* Add what @engine makes of the task to the plan, which has its addresses. */

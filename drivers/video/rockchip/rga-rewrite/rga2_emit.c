@@ -472,7 +472,10 @@ static void rk_rga2_emit_feature(u32 *cmd, const struct rk_rga_plan *plan)
 				 FIELD_PREP(RK_RGA2_ALPHA_SRC_GLOBAL,
 					    task->feature.global_alpha_en ?
 					    task->fg_global_alpha : 0xff));
-		rk_rga_cmd_write(cmd, RK_RGA2_GAUSS_COE_OFFSET, plan->gauss);
+		rk_rga_cmd_write(cmd, RK_RGA2_GAUSS_COE_OFFSET,
+				 FIELD_PREP(RK_RGA2_GAUSS_COE0, plan->gauss[0]) |
+				 FIELD_PREP(RK_RGA2_GAUSS_COE1, plan->gauss[1]) |
+				 FIELD_PREP(RK_RGA2_GAUSS_COE2, plan->gauss[2]));
 		break;
 	case RK_RGA2_FEATURE_QUANTIZE:
 		rk_rga_cmd_write(cmd, RK_RGA2_DST_QUANTIZE_SCALE_OFFSET,
