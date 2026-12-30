@@ -1,3 +1,5 @@
+.. SPDX-License-Identifier: GPL-2.0
+
 Rockchip MPP Rewrite ABI
 ========================
 
@@ -16,15 +18,14 @@ RKVDEC2        ``9``       VDPU381         ``0x53813f05``
 AV1 decoder    ``4``       RK3588 AV1      ``0x80019000``
 =============  =========  ==============  ==================
 
-This document describes the userspace contract.  Internal locking, recovery,
-KUnit coverage, and implementation history are intentionally kept out of it.
+This document describes the userspace contract.  How the driver keeps it is said
+in the source files.
 
-The read-only ``/proc/mpp_service/supports-cmd`` and compatibility alias
-``support_cmd`` enumerate the supported command values.  The read-only
-``supports-device`` entry uses the BSP text format to list each currently
-usable device type and its validated hardware ID.  Its contents track the same
-live support state reported by ``MPP_CMD_QUERY_HW_SUPPORT`` and
-``MPP_CMD_QUERY_HW_ID``.
+In ``/proc/mpp_service``, which is read-only, ``supports-cmd`` and its old name
+``support_cmd`` list the supported command values in hexadecimal, with the ends
+of the command groups, in the text format of the BSP that libmpp reads.
+``supports-device`` lists each currently usable device type and its validated
+hardware ID, as ``MPP_CMD_QUERY_HW_SUPPORT`` and ``MPP_CMD_QUERY_HW_ID`` do.
 
 Transport
 ---------
@@ -66,9 +67,8 @@ Flags
   accepted on every command.
 - ``MPP_FLAGS_REG_FD_NO_TRANS``, ``MPP_FLAGS_SCL_FD_NO_TRANS``, and
   ``MPP_FLAGS_REG_OFFSET_ALONE``/``MPP_FLAGS_REG_NO_OFFSET`` are accepted only
-  on send-register and poll commands.  ``MPP_FLAGS_SCL_FD_NO_TRANS`` is
-  retained for BSP transport
-  compatibility and has no separate fixed-backend behavior.
+  on send-register and poll commands.  ``MPP_FLAGS_SCL_FD_NO_TRANS`` is accepted
+  for compatibility with the BSP and has no effect.
 - ``MPP_FLAGS_POLL_NON_BLOCK`` is accepted only on poll commands.
 - ``MPP_FLAGS_SECURE_MODE`` is recognized but returns ``-EOPNOTSUPP`` before
   processing.
@@ -107,8 +107,8 @@ Supported commands
    * - ``MPP_CMD_SET_REG_ADDR_OFFSET``
      - Adds up to 80 ``{ u32 index, u32 offset }`` tuples.
    * - ``MPP_CMD_SET_RCB_INFO``
-     - Stores ``{ u32 index, u32 size }`` scratch descriptors; application is
-       filtered by the trusted hardware layout.
+     - Names the row buffers of this job and of later ones as
+       ``{ u32 index, u32 size }`` pairs; see `RCB scratch`_.
    * - ``MPP_CMD_SET_SESSION_FD``
      - Switches following messages to another open MPP session.
    * - ``MPP_CMD_POLL_HW_FINISH``
@@ -142,8 +142,8 @@ Register writes, read descriptors (including the retained userspace pointer),
 offsets, RCB descriptors, client type, translation table, and codec information
 are recorded in job state.  Successful ``INIT_CLIENT_TYPE``,
 ``INIT_TRANS_TABLE``, and ``SEND_CODEC_INFO`` changes split later messages into
-a new staged job, so they cannot alter earlier work.  ``SET_RCB_INFO`` belongs
-to the current staged job and is snapshotted on submission.
+a new staged job, so they cannot alter earlier work.  ``SET_RCB_INFO`` changes
+the current staged job and every job that the session begins afterwards.
 
 ``INIT_DRIVER_DATA``, ``RESET_SESSION``, ``TRANS_FD_TO_IOVA``,
 ``SEND_CODEC_INFO``, and ``SET_ERR_REF_HACK`` require an initialized session.
@@ -208,8 +208,9 @@ Explicit-IOVA jobs
   its cached mappings.
 
 The import cache is keyed by fd, IOMMU group, and DMA-BUF object.  Cores in one
-group share the mapping, so a buffer has one IOVA whichever of them runs the job.  The RKVDEC2 cores depend on it: they pair a reference with the frame
-still producing it by address.  Without an IOMMU the key is the DMA device.
+group share the mapping, so a buffer has one IOVA whichever of them runs the
+job.  The RKVDEC2 cores depend on it: they pair a reference with the frame still
+producing it by address.  Without an IOMMU the key is the DMA device.
 Reusing an integer fd for a different object cannot return the old mapping.
 ``RELEASE_FD`` is serialized with translation and cannot invalidate an IOVA
 already retained by a job.  Releasing the last cached explicit mapping clears
@@ -238,8 +239,9 @@ lookup is strict even for word 172; all other registers, RKVDEC2, and AV1 are
 strict as well.  A literal non-address register may receive an additive offset
 only when the ``u32`` value does not wrap.
 
-The driver neither waits on nor publishes DMA-BUF reservation fences and has
-no sync-file command.  External producers must finish before submission, and
+The driver neither waits on nor publishes DMA-BUF reservation fences, and it
+does not import or export sync-file fences: the RK3588 MPP UAPI has no command
+for them.  External producers must finish before submission, and
 userspace must not reuse codec buffers until the corresponding consuming poll
 has established completion.  An import is cleaned from the CPU cache when its
 fd is first mapped.  The driver additionally cleans an encoder's source frame
@@ -298,8 +300,12 @@ no write span in the cache class leaves that block untouched.
 RCB scratch
 -----------
 
-``SET_RCB_INFO`` applies to RKVENC2 and RKVDEC2.  It stores up to four encoder
-or sixteen decoder ``(register index, size)`` pairs and snapshots them per job.
+``SET_RCB_INFO`` applies to RKVENC2 and RKVDEC2.  It names up to four encoder
+or sixteen decoder ``(register index, size)`` pairs and replaces those named
+before.  The session keeps the list: a job without ``SET_RCB_INFO`` gets the one
+that was last named when the job began, also after ``RESET_SESSION``.  An empty
+list switches the row buffers off.
+
 A pair is used only when the index exists in the device-tree hardware RCB
 layout and the nonzero size does not exceed that entry's trusted maximum.
 Unknown, zero-sized, and oversized entries are ignored without consuming
@@ -385,8 +391,7 @@ HARD (``2``)
   must share one DMA/IOMMU domain (or all use no IOMMU), and each core must
   expose the required link window.  Otherwise decoder support fails closed.
 
-The shipped Rock 5B device tree selects SOFT mode.  HARD mode is implemented
-but remains a separate hardware-validation target.
+The shipped Rock 5B device tree selects SOFT mode.
 
 Completion, timeout, and removal
 --------------------------------
@@ -409,31 +414,15 @@ the job without a reset, so a hardware self-reset signalled that way is not
 followed by one.  Whether such a self-reset clears the IOMMU has not been
 measured.
 
-The driver does not export or import sync-file fences.  The RK3588 MPP UAPI has
-no fence command; userspace orders work through submission and poll.
-
-Validation status
------------------
-
-RKVENC2 and SOFT-CCU RKVDEC2 have historical Rock 5B runtime evidence, but the
-corrected working tree still requires a fresh booted qualification run.  HARD
-CCU and AV1 output-AFBC register handling are implemented, source-audited, and
-have compiled KUnit coverage, but remain separate hardware-validation targets.
-AV1 AFBC qualification also requires proof that downstream AFBC DMA has retired
-before completion is exposed.
-
-Discovery and debugging
------------------------
-
-``/proc/mpp_service/supports-cmd`` and its legacy alias ``support_cmd`` expose
-the read-only BSP-style labelled hexadecimal command table, including group
-boundary rows, used by libmpp.
+Debugging
+---------
 
 ``/sys/kernel/debug/rk_mpp_rewrite`` provides:
 
 ``state``
   Bound hardware, queue/active state, live import count, and aggregate/per-core
-  job, IRQ, timeout, fault, reset, rejection, and timing counters.
+  job, IRQ, timeout, fault, reset, rejection, and timing counters.  Reading it
+  returns ``-EBUSY`` if the driver holds a lock that the report needs; try again.
 
 ``events``
   The latest 64 request, queue, dispatch, start, IRQ, completion, timeout,
@@ -442,6 +431,12 @@ boundary rows, used by libmpp.
 ``trace_mask``
   Optional live tracing: bit 0 job lifecycle, bit 1 IRQ, bit 2
   rejection/error/recovery.  The default is zero.
+
+``hw_support``, ``bound_hw_count``
+  The answer to ``MPP_CMD_QUERY_HW_SUPPORT``, and how many cores can take jobs.
+
+``*_count``, ``*_ns*``
+  Each counter of ``state`` in a file of its own.
 
 Debugfs is diagnostic and is not a stable userspace ABI.
 
@@ -454,6 +449,5 @@ Recognized but unsupported
 - Dormant libmpp batch-server wait arrays containing multiple
   ``SET_SESSION_FD`` + nonblocking ``POLL_HW_FINISH|LAST_MSG`` groups; these
   return ``-EOPNOTSUPP`` without writing a batch status slot.
-- Sync-file fence import/export.
 - Client classes and register profiles other than RK3588 RKVENC2, RKVDEC2, and
   AV1 listed above.
