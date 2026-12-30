@@ -324,12 +324,12 @@ static void rk_rga_kunit_map_unwind(struct kunit *test,
 	KUNIT_EXPECT_EQ_MSG(test, dst_buf.attached, left, "%s", step->name);
 	KUNIT_EXPECT_EQ_MSG(test, dst_buf.mapped, left, "%s", step->name);
 	if (!step->ret)
-		rk_rga_run_to_device(hw, run);
+		KUNIT_EXPECT_EQ(test, rk_rga_run_to_device(hw, run), 0);
 	rk_rga_run_unmap(hw, run);
 	mutex_unlock(&hw->run_lock);
 
 	KUNIT_EXPECT_EQ(test, run->mem.count, 0U);
-	KUNIT_EXPECT_FALSE(test, run->mem.on_device);
+	KUNIT_EXPECT_FALSE(test, run->mem.maps[1].on_device);
 	KUNIT_EXPECT_NULL(test, run->mem.rga2_mmu);
 	KUNIT_EXPECT_EQ(test, src_buf.mapped + src_buf.attached, 0U);
 	KUNIT_EXPECT_EQ_MSG(test, dst_buf.mapped + dst_buf.attached, 0U,
@@ -572,7 +572,7 @@ static void rk_rga_map_guard_kunit(struct kunit *test)
 		mutex_lock(&hw->run_lock);
 		rk_rga_run_init_plan(run);
 		KUNIT_EXPECT_EQ(test, rk_rga_run_map(hw, run), 0);
-		rk_rga_run_to_device(hw, run);
+		KUNIT_EXPECT_EQ(test, rk_rga_run_to_device(hw, run), 0);
 		sink[PAGE_SIZE - 1] = 0;
 		rk_rga_run_unmap(hw, run);
 		mutex_unlock(&hw->run_lock);
@@ -667,8 +667,8 @@ static void rk_rga_kunit_user_memory(struct kunit *test,
 
 	rk_rga_run_init_plan(run);
 	KUNIT_ASSERT_EQ(test, rk_rga_run_map(hw, run), 0);
-	rk_rga_run_to_device(hw, run);
-	KUNIT_EXPECT_TRUE(test, run->mem.on_device);
+	KUNIT_ASSERT_EQ(test, rk_rga_run_to_device(hw, run), 0);
+	KUNIT_EXPECT_TRUE(test, map->on_device);
 	for (u32 i = 0; i < c->size; i++)
 		wrong += *rk_rga_kunit_engine_byte(map, i) != want[offset + i];
 	KUNIT_EXPECT_EQ_MSG(test, wrong, 0U, "%s", c->name);
@@ -714,7 +714,7 @@ static void rk_rga_kunit_user_memory(struct kunit *test,
 		put_page(own[i]);
 	}
 
-	KUNIT_EXPECT_FALSE(test, run->mem.on_device);
+	KUNIT_EXPECT_FALSE(test, run->mem.maps[1].on_device);
 	KUNIT_EXPECT_EQ(test, copy_from_user(seen, user, all), 0UL);
 	KUNIT_EXPECT_EQ_MSG(test, memcmp(seen, want, all), 0, "%s", c->name);
 

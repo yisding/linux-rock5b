@@ -12,6 +12,14 @@
  * rk_rga_userptr_to_device(), and again after rk_rga_userptr_to_cpu().  Every
  * other step finds them with the CPU, so unmapping never copies anything.
  *
+ * "Route B": dma_map_sgtable() may map a scattered buffer in pieces, but RGA3
+ * needs it in one.  When that happens we reserve one range of addresses, and
+ * link the pages into it for as long as they are the engine's: linking and
+ * unlinking also do the cache maintenance.  Such a mapping has map->iova_state
+ * and no map->sgt; view->sgt still lists the pages, but its DMA fields are void.
+ * debugfs route_b/ counts this, and force_remap there makes all user memory take
+ * this way.
+ *
  * A view belongs to one run; hw->run_lock is held for all of it.
  */
 
@@ -205,11 +213,75 @@ static void rk_rga_userptr_shadow_drain(struct rk_rga_mapping *map)
 	}
 }
 
+/* Route B: find addresses for the pages of @map->import. */
+static int rk_rga_userptr_reserve_iova(struct rk_rga_hw *hw,
+				       struct rk_rga_mapping *map)
+{
+	const struct rk_rga_import *import = map->import;
+	size_t size = (size_t)import->page_count << PAGE_SHIFT;
+
+	atomic_inc(&hw->rga->stats.route_b_attempt_count);
+	if (!device_iommu_mapped(hw->dev))
+		return -EOPNOTSUPP;
+	/* This minds dev->bus_dma_limit, which rk_rga3_init() has set. */
+	if (!dma_iova_try_alloc(hw->dev, &map->iova_state, 0, size))
+		return -ENOMEM;
+	map->iova = map->iova_state.addr + import->page_offset;
+
+	return 0;
+}
+
+/* Route B: put the pages there, clean for the engine. */
+static int rk_rga_userptr_link(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
+{
+	struct dma_iova_state *state = &map->iova_state;
+	struct rk_rga_stats *stats = &hw->rga->stats;
+	struct scatterlist *sg;
+	size_t linked = 0;
+	unsigned int i;
+	int ret;
+
+	/* Whole pages: a shorter piece could end up in a bounce buffer. */
+	for_each_sgtable_sg(&map->view->sgt, sg, i) {
+		size_t len = PAGE_ALIGN(sg->offset + sg->length);
+
+		ret = dma_iova_link(hw->dev, state, page_to_phys(sg_page(sg)),
+				    linked, len, map->dir, 0);
+		if (ret)
+			goto err_unlink;
+		linked += len;
+	}
+	ret = dma_iova_sync(hw->dev, state, 0, linked);
+	if (ret)
+		goto err_unlink;
+
+	atomic_inc(&stats->route_b_ok_count);
+	atomic_inc(&stats->route_b_active_count);
+
+	return 0;
+
+err_unlink:
+	/* The engine has not seen the pages: what the CPU has is right. */
+	if (linked)
+		dma_iova_unlink(hw->dev, state, 0, linked, map->dir,
+				DMA_ATTR_SKIP_CPU_SYNC);
+	return ret;
+}
+
+static void rk_rga_userptr_unlink(struct rk_rga_hw *hw,
+				  struct rk_rga_mapping *map)
+{
+	struct dma_iova_state *state = &map->iova_state;
+
+	dma_iova_unlink(hw->dev, state, 0, dma_iova_size(state), map->dir, 0);
+	atomic_dec(&hw->rga->stats.route_b_active_count);
+}
+
 /* Undo rk_rga_userptr_map(), also one that failed half way. */
 void rk_rga_userptr_unmap(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 {
-	if (map->iova_size)
-		rk_rga_userptr_iommu_unmap(hw, map);
+	if (dma_use_iova(&map->iova_state))
+		dma_iova_free(hw->dev, &map->iova_state);
 	else if (map->sgt)
 		dma_unmap_sgtable(hw->dev, map->sgt, map->dir,
 				  DMA_ATTR_SKIP_CPU_SYNC);
@@ -217,20 +289,26 @@ void rk_rga_userptr_unmap(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 }
 
 /* Give the pages to the engine, with what the user has put into them. */
-void rk_rga_userptr_to_device(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
+int rk_rga_userptr_to_device(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 {
+	int ret = 0;
+
 	rk_rga_userptr_shadow_fill(map);
-	if (map->iova_size)
-		rk_rga_userptr_iommu_sync(hw, map, true);
+	if (dma_use_iova(&map->iova_state))
+		ret = rk_rga_userptr_link(hw, map);
 	else
 		dma_sync_sgtable_for_device(hw->dev, map->sgt, map->dir);
+	map->on_device = !ret;
+
+	return ret;
 }
 
 /* Take the pages back, and give the user what the engine has put into them. */
 void rk_rga_userptr_to_cpu(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 {
-	if (map->iova_size)
-		rk_rga_userptr_iommu_sync(hw, map, false);
+	map->on_device = false;
+	if (dma_use_iova(&map->iova_state))
+		rk_rga_userptr_unlink(hw, map);
 	else
 		dma_sync_sgtable_for_cpu(hw->dev, map->sgt, map->dir);
 	/* A source's shadows only hold what the CPU put there. */
@@ -286,13 +364,13 @@ int rk_rga_userptr_map(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 	}
 
 	/*
-	 * Give up this mapping before the driver makes one of its own: a bounce
-	 * buffer that stays alive would be copied over the engine's output.
-	 * This is the one unmap that the pages come back with.
+	 * Give up this mapping before we make another one: a bounce buffer that
+	 * stays alive would be copied over the engine's output.  This is the
+	 * one unmap that the pages come back with.
 	 */
 	dma_unmap_sgtable(dev, sgt, map->dir, 0);
 	if (ret != -EOPNOTSUPP && ret != -EOVERFLOW)
 		return ret;
 
-	return rk_rga_userptr_iommu_map(hw, map);
+	return rk_rga_userptr_reserve_iova(hw, map);
 }

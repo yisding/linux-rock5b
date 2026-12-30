@@ -8,7 +8,7 @@
  *
  * A mapping is set up with user pages in the hands of the CPU.  They are the
  * engine's between rk_rga_run_to_device() and rk_rga_run_unmap(), as
- * run->mem.on_device says, so a run that fails before has nothing to copy back.
+ * map->on_device says, so a run that fails before has nothing to copy back.
  */
 
 #include "rga_drv.h"
@@ -19,12 +19,17 @@
  * Give userspace pages to the engine.  DMA-BUF mappings need nothing here:
  * their exporter did it when they were mapped.
  */
-void rk_rga_run_to_device(struct rk_rga_hw *hw, struct rk_rga_run *run)
+int rk_rga_run_to_device(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
-	for (u32 i = 0; i < run->mem.count; i++)
-		if (run->mem.maps[i].view)
-			rk_rga_userptr_to_device(hw, &run->mem.maps[i]);
-	run->mem.on_device = true;
+	for (u32 i = 0; i < run->mem.count; i++) {
+		struct rk_rga_mapping *map = &run->mem.maps[i];
+		int ret = map->view ? rk_rga_userptr_to_device(hw, map) : 0;
+
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 /* Undo what the fields of @map say was done. */
@@ -55,12 +60,9 @@ void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 
 	lockdep_assert_held(&hw->run_lock);
 
-	if (mem->on_device) {
-		for (u32 i = 0; i < mem->count; i++)
-			if (mem->maps[i].view)
-				rk_rga_userptr_to_cpu(hw, &mem->maps[i]);
-		mem->on_device = false;
-	}
+	for (u32 i = 0; i < mem->count; i++)
+		if (mem->maps[i].on_device)
+			rk_rga_userptr_to_cpu(hw, &mem->maps[i]);
 
 	/* RGA2's page tables refer to the mappings released below. */
 	if (hw->engine->unmap)

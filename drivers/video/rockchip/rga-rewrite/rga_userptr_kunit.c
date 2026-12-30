@@ -93,8 +93,8 @@ rk_rga_kunit_shadow(struct kunit *test, enum dma_data_direction dir)
 		.import = &s->import,
 		.dir = dir,
 		.view = &s->view,
-		/* Nothing behind it: there is no scatterlist to maintain. */
-		.iova_size = PAGE_SIZE,
+		/* It is empty: only the shadow is of interest here. */
+		.sgt = &s->view.sgt,
 	};
 	/*
 	 * Best effort: leave a recognisable pattern in the page the allocator
@@ -133,8 +133,8 @@ static void rk_rga_userptr_shadow_copy_kunit(struct kunit *test)
 	memset(original, 0xa5, PAGE_SIZE);
 	memset(copy, 0x5a, PAGE_SIZE);
 
-	rk_rga_run_to_device(s->hw, run);
-	KUNIT_EXPECT_TRUE(test, run->mem.on_device);
+	KUNIT_EXPECT_EQ(test, rk_rga_run_to_device(s->hw, run), 0);
+	KUNIT_EXPECT_TRUE(test, s->map->on_device);
 	KUNIT_EXPECT_EQ(test, atomic64_read(&stats->shadow_copy_to_bytes), 31LL);
 	KUNIT_EXPECT_EQ(test, copy[16], (u8)0x5a);
 	KUNIT_EXPECT_EQ(test, copy[17], (u8)0xa5);

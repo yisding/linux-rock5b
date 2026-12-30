@@ -288,8 +288,9 @@ static int rk_rga_run_prepare(struct rk_rga_hw *hw, struct rk_rga_run *run)
 	if (ret)
 		return ret;
 
-	rk_rga_run_to_device(hw, run);
-
+	ret = rk_rga_run_to_device(hw, run);
+	if (ret)
+		return ret;
 	ret = rk_rga_run_alloc_cmd(hw, run);
 	if (ret)
 		return ret;

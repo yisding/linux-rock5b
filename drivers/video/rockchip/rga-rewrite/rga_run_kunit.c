@@ -555,7 +555,7 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	rk_rga_kunit_install(hw, job);
 	run->powered = true;
 	run->mem.count = 1;
-	run->mem.on_device = true;
+	run->mem.maps[0].on_device = true;
 
 	KUNIT_EXPECT_EQ(test, rk_rga_sched_abort(hw, job->session, -ECANCELED),
 			-ETIMEDOUT);
@@ -569,7 +569,7 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, queued->result, -ENODEV);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, job);
 	KUNIT_EXPECT_EQ(test, run->mem.count, 1U);
-	KUNIT_EXPECT_TRUE(test, run->mem.on_device);
+	KUNIT_EXPECT_TRUE(test, run->mem.maps[0].on_device);
 	KUNIT_EXPECT_TRUE(test, run->powered);
 	KUNIT_EXPECT_EQ(test, hw->regs_live_count, 1U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 2);
@@ -578,7 +578,7 @@ static void rk_rga_abort_reset_failure_retains_dma_kunit(struct kunit *test)
 
 	/* The mapping was never made, so it only has to be forgotten. */
 	run->mem.count = 0;
-	run->mem.on_device = false;
+	run->mem.maps[0].on_device = false;
 	run->powered = false;
 	rk_rga_kunit_uninstall(hw);
 }

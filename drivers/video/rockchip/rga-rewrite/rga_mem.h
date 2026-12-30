@@ -2,7 +2,7 @@
 #ifndef __RGA_MEM_H__
 #define __RGA_MEM_H__
 
-#include <linux/dma-direction.h>
+#include <linux/dma-mapping.h>
 #include <linux/scatterlist.h>
 #include <linux/types.h>
 
@@ -92,8 +92,9 @@ struct rk_rga_import {
  * @extents: DMA-BUF: the physical memory behind @sgt, in order
  * @extent_count: how many
  * @view: user memory: its pages, and copies of some
- * @iova_size: user memory: of the IOVA that this driver has allocated instead
- *	of @sgt, see rga_userptr_iommu.c
+ * @iova_state: user memory: addresses reserved instead of @sgt, see "Route B"
+ *	in rga_userptr.c
+ * @on_device: user memory: its pages are not the CPU's now
  *
  * Every field but the first two is set when that step has been done, which is
  * how rk_rga_mapping_release() can also end a setup that has failed half way.
@@ -110,34 +111,27 @@ struct rk_rga_mapping {
 	u32 extent_count;
 
 	struct rk_rga_userptr_view *view;
-	size_t iova_size;
+	struct dma_iova_state iova_state;
+	bool on_device;
 };
 
 /* The memory of a run while it has a core. */
 struct rk_rga_run_mem {
 	struct rk_rga_mapping maps[RK_RGA_IMAGES * RK_RGA_PLANES];
 	u32 count;
-	bool on_device;			/* user pages: not the CPU's now */
 	struct rk_rga2_mmu *rga2_mmu;	/* RGA2: page tables, if it needs any */
 };
 
 /* rga_map.c */
-void rk_rga_run_to_device(struct rk_rga_hw *hw, struct rk_rga_run *run);
+int rk_rga_run_to_device(struct rk_rga_hw *hw, struct rk_rga_run *run);
 void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run);
 int rk_rga_run_map(struct rk_rga_hw *hw, struct rk_rga_run *run);
 
 /* rga_userptr.c */
 int rk_rga_userptr_map(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
 void rk_rga_userptr_unmap(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
-void rk_rga_userptr_to_device(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
+int rk_rga_userptr_to_device(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
 void rk_rga_userptr_to_cpu(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
-
-/* rga_userptr_iommu.c */
-int rk_rga_userptr_iommu_map(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
-void rk_rga_userptr_iommu_unmap(struct rk_rga_hw *hw,
-				struct rk_rga_mapping *map);
-void rk_rga_userptr_iommu_sync(struct rk_rga_hw *hw, struct rk_rga_mapping *map,
-			       bool for_device);
 
 /* rga_import.c */
 void rk_rga_import_put(struct rk_rga_import *import);
