@@ -137,4 +137,10 @@ void rk_rga_userptr_iommu_sync(struct rk_rga_hw *hw, struct rk_rga_mapping *map,
 		else
 			arch_sync_dma_for_cpu(sg_phys(sg), sg->length, map->dir);
 	}
+
+	/*
+	 * Since Linux 7.1 the two calls above only start the work on the caches
+	 * and leave the waiting to the caller.  The doorbell does not wait.
+	 */
+	mb();
 }
