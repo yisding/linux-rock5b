@@ -472,25 +472,36 @@ void rk_rga_sched_stop(struct rk_rga_hw *hw,
 	}
 }
 
-/* Stop what @session, which closes, has on any core. */
-void rk_rga_sched_stop_session(const struct rk_rga_session *session, int result)
+/* A core whose bit is not yet in @seen, with a reference, or NULL. */
+static struct rk_rga_hw *rk_rga_hw_get_next(struct rk_rga_service *rga,
+					    u32 *seen)
 {
-	struct rk_rga_hw *hws[RK_RGA_CORE_COUNTER_COUNT];
 	struct rk_rga_hw *hw;
-	u32 count = 0;
 
-	/* This can take for ever, so others must be able to use the list. */
-	scoped_guard(mutex, &session->rga->hw_lock) {
-		list_for_each_entry(hw, &session->rga->hw_list, node) {
-			if (WARN_ON_ONCE(count == ARRAY_SIZE(hws)))
-				break;
+	guard(mutex)(&rga->hw_lock);
+	list_for_each_entry(hw, &rga->hw_list, node) {
+		if (!(*seen & BIT(hw->index))) {
+			*seen |= BIT(hw->index);
 			refcount_inc(&hw->refs);
-			hws[count++] = hw;
+			return hw;
 		}
 	}
 
-	for (u32 i = 0; i < count; i++) {
-		rk_rga_sched_stop(hws[i], session, result, "close");
-		rk_rga_hw_put(hws[i]);
+	return NULL;
+}
+
+/*
+ * Stop what @session, which closes, has on any core.  A core that does not stop
+ * can keep us here for ever.  Hold only that one: the others may be unbound
+ * meanwhile, and that waits for our reference.
+ */
+void rk_rga_sched_stop_session(const struct rk_rga_session *session, int result)
+{
+	struct rk_rga_hw *hw;
+	u32 seen = 0;
+
+	while ((hw = rk_rga_hw_get_next(session->rga, &seen))) {
+		rk_rga_sched_stop(hw, session, result, "close");
+		rk_rga_hw_put(hw);
 	}
 }

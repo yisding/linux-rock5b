@@ -617,6 +617,7 @@ static void rk_rga_stop_session_kunit(struct kunit *test)
 	for (u32 i = 0; i < ARRAY_SIZE(hw); i++) {
 		hw[i] = rk_rga_kunit_fake_hw(test);
 		rk_rga_kunit_add_device(test, hw[i]);
+		hw[i]->index = i;
 		hw[i]->rga = hw[0]->rga;
 		list_add_tail(&hw[i]->node, &hw[0]->rga->hw_list);
 	}
@@ -646,6 +647,42 @@ static void rk_rga_stop_session_kunit(struct kunit *test)
 		rk_rga_kunit_expect_ended(test, kept[i], 0);
 		KUNIT_EXPECT_EQ(test, refcount_read(&hw[i]->refs), 1);
 	}
+}
+
+static void rk_rga_kunit_close_session(void *session)
+{
+	rk_rga_sched_stop_session(session, -EFAULT);
+}
+
+/* A core that does not stop keeps the close waiting, but no other core. */
+static void rk_rga_stop_session_retry_kunit(struct kunit *test)
+{
+	struct rk_rga_hw *stuck = rk_rga_kunit_fake_hw(test);
+	struct rk_rga_hw *healthy = rk_rga_kunit_fake_hw(test);
+	struct rk_rga_kunit_engine *engine = rk_rga_kunit_engine_of(stuck);
+	struct rk_rga_job *job = rk_rga_kunit_fenced_job(test);
+	struct rk_rga_kunit_racer *closer;
+
+	healthy->index = 1;
+	healthy->rga = stuck->rga;
+	list_add_tail(&stuck->node, &stuck->rga->hw_list);
+	list_add_tail(&healthy->node, &stuck->rga->hw_list);
+	rk_rga_kunit_install(stuck, job);
+	engine->reset_result = -ETIMEDOUT;
+	engine->failures = 1;
+
+	closer = rk_rga_kunit_racer(test, rk_rga_kunit_close_session,
+				    rk_rga_kunit_session(stuck));
+	rk_rga_kunit_go(closer);
+	while (!READ_ONCE(engine->resets))
+		schedule();
+	/* The next attempt comes in a second. */
+	KUNIT_EXPECT_EQ(test, refcount_read(&healthy->refs), 1);
+	rk_rga_kunit_join(closer);
+
+	KUNIT_EXPECT_EQ(test, engine->resets, 2U);
+	rk_rga_kunit_expect_ended(test, job, -EFAULT);
+	KUNIT_EXPECT_EQ(test, refcount_read(&stuck->refs), 1);
 }
 
 /* Whatever ends a job, the next one in the queue gets the core. */
@@ -1170,6 +1207,7 @@ static struct kunit_case rk_rga_sched_test_cases[] = {
 	KUNIT_CASE_SLOW(rk_rga_close_races_tasks_kunit),
 	KUNIT_CASE_SLOW(rk_rga_stop_tries_again_kunit),
 	KUNIT_CASE(rk_rga_stop_session_kunit),
+	KUNIT_CASE(rk_rga_stop_session_retry_kunit),
 	KUNIT_CASE(rk_rga_queue_goes_on_kunit),
 	KUNIT_CASE(rk_rga_start_failure_kunit),
 	KUNIT_CASE(rk_rga_pending_multitask_core_mask_kunit),
