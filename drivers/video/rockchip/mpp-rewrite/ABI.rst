@@ -276,6 +276,10 @@ logical side window above and return the three selected value words; that range
 is not ordinary writable MMIO.  AV1 AFBC request bytes may be retained for
 readback but are not written directly to the driver-owned AFBC block.
 
+An RKVENC2 start value (word 4) that makes the encoder fetch register sets from
+a link table in memory, bit 9, is refused with ``-EINVAL``: nobody could check
+the addresses in there.
+
 Only the words inside a write span are programmed from userspace data, and a
 core's register file is not cleared between jobs, so an ordinary register that
 no span carries keeps its previous hardware value.  The registers the driver

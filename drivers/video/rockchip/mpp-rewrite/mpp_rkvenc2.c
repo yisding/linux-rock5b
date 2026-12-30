@@ -185,10 +185,22 @@ static int rk_mpp_rkvenc2_program_watchdog(struct rk_mpp_hw *hw)
 
 static int rk_mpp_rkvenc2_validate(struct rk_mpp_job *job)
 {
+	u32 start;
+	int ret;
+
 	if (!rk_mpp_hw_find_clk(rk_mpp_job_hw(job), "clk_core"))
 		return -ENODEV;
+	ret = rk_mpp_job_validate_regs(job, RK_MPP_RKVENC_START_BASE);
+	if (ret)
+		return ret;
 
-	return rk_mpp_job_validate_regs(job, RK_MPP_RKVENC_START_BASE);
+	/*
+	 * The encoder can also fetch whole register sets from a table in memory.
+	 * Nobody has checked the addresses in there.
+	 */
+	start = job->reg_image.regs[RK_MPP_RKVENC_START_BASE / sizeof(u32)];
+
+	return start & RK_MPP_RKVENC_START_LINK_TABLE ? -EINVAL : 0;
 }
 
 /*
