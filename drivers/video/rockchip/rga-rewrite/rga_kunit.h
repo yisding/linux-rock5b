@@ -57,7 +57,7 @@ void rk_rga_kunit_set_tasks(struct kunit *test, struct rk_rga_job *job,
 			    const struct rga_req *reqs, u32 count);
 struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 				    const struct rga_req *reqs,
-				    u32 task_count, u32 import_count);
+				    u32 task_count);
 u32 *rk_rga_kunit_cmd(struct rk_rga_job *job);
 int rk_rga_kunit_plan(struct rk_rga_job *job,
 		      const struct rk_rga_engine *engine);

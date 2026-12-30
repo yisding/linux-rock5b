@@ -7,7 +7,7 @@ static void rk_rga3_yuv422_rotate_policy_kunit(struct kunit *test)
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YUYV_422,
 					  RK_RGA_FORMAT_BGRA_8888);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 
 	task.rotate_mode = 1;
 	task.sina = 65536;
@@ -30,7 +30,7 @@ static void rk_rga3_tile8x8_profile_kunit(struct kunit *test)
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
 					  RK_RGA_FORMAT_YCBCR_420_SP);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 	u32 *cmd = rk_rga_kunit_cmd(job);
 	u32 dst_tile_stride = ALIGN((u32)task.dst.vir_w * 8, 16) >> 2;
 	u32 dst_tile_uv_stride = ALIGN((u32)task.dst.vir_w * 8, 16) >> 3;
@@ -133,7 +133,7 @@ static void rk_rga3_tile8x8_alignment_kunit(struct kunit *test)
 
 	/* Dispatch selects RGA3 for the aligned tile input shape. */
 	{
-		struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+		struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 
 		KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 	}

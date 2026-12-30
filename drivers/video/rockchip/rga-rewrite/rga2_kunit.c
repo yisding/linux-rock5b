@@ -33,7 +33,7 @@ static void rk_rga2_line_irq_ack_kunit(struct kunit *test)
 static void rk_rga2_pre_intr_kunit(struct kunit *test)
 {
 	struct rga_req task = rk_rga_fill_task(BIT(2));
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 1);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 	struct rga_pre_intr_info intr = {
 		.enable = 1,
 		.read_intr_en = 1,
@@ -70,7 +70,6 @@ static void rk_rga2_pre_intr_kunit(struct kunit *test)
 					 RK_RGA_FORMAT_RGBA_8888);
 	task.core = BIT(2);
 	task.pre_intr_info = intr;
-	job->import_count = 2;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_emit_on(job, &rk_rga2_engine), 0);
 }
 

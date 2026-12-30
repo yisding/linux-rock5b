@@ -611,7 +611,7 @@ static void rk_rga_import_identity_kunit(struct kunit *test)
 	struct rga_req req = {
 		.render_mode = RK_RGA_RENDER_BITBLT,
 	};
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1);
 	struct rk_rga_task *task = &job->tasks[0];
 	struct rk_rga_import *fixture;
 	u32 engines;

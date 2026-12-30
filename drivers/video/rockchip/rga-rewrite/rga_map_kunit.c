@@ -18,7 +18,7 @@ static void rk_rga_run_map_kunit(struct kunit *test)
 		/* Filled in, but the task does not use it. */
 		.pat = rk_rga_kunit_img(0, RK_RGA_FORMAT_RGBA_8888, 128, 64),
 	};
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1);
 	struct rk_rga_task *task = &job->tasks[0];
 	struct rk_rga_hw *hw = rk_rga_kunit_alloc_hw(test);
 	struct rk_rga_run *run = rk_rga_job_run(job);
@@ -233,7 +233,7 @@ rk_rga_kunit_map_run(struct kunit *test, struct rk_rga_hw *hw,
 		     struct rga_req *req, struct rk_rga_import *src,
 		     struct rk_rga_import *dst)
 {
-	struct rk_rga_job *job = rk_rga_kunit_job(test, req, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, req, 1);
 	struct rk_rga_task *task = &job->tasks[0];
 
 	task->core_mask = RK_RGA_CORE_RGA2_MASK | RK_RGA_CORE_RGA3_MASK;

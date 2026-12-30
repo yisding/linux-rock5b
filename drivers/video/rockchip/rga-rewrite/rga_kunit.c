@@ -75,7 +75,7 @@ void rk_rga_kunit_set_tasks(struct kunit *test, struct rk_rga_job *job,
  */
 struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 				    const struct rga_req *reqs,
-				    u32 task_count, u32 import_count)
+				    u32 task_count)
 {
 	const size_t cmd_size = sizeof(u32) * max(RK_RGA2_CMD_REG_COUNT,
 						  RK_RGA3_CMD_REG_COUNT);
@@ -84,7 +84,6 @@ struct rk_rga_job *rk_rga_kunit_job(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, job);
 	rk_rga_job_init(job);
 	rk_rga_kunit_set_tasks(test, job, reqs, task_count);
-	job->import_count = import_count;
 	job->run.cmd = kunit_kzalloc(test, cmd_size, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, job->run.cmd);
 

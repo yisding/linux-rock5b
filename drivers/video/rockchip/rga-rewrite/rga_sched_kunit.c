@@ -6,7 +6,7 @@ static void rk_rga_raster_stride_backend_mask_kunit(struct kunit *test)
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGB_888,
 					  RK_RGA_FORMAT_RGB_888);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 	u32 engines = 0;
 
 	task.yuv2rgb_mode = 0;
@@ -82,7 +82,7 @@ static void rk_rga2_envelope_backend_mask_kunit(struct kunit *test)
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_RGBA_8888);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 	u32 engines = 0;
 
 	task.yuv2rgb_mode = 0;
@@ -242,7 +242,7 @@ static void rk_rga_rga3_misaligned_userptr_prefers_rga2_kunit(
 	struct rk_rga_import dst = {
 		.type = RK_RGA_IMPORT_DMABUF,
 	};
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &req, 1);
 	struct rk_rga_import **src_planes =
 		job->tasks[0].planes[RK_RGA_IMAGE_SRC];
 	struct rk_rga_import **dst_planes =
@@ -804,7 +804,7 @@ static void rk_rga_pending_multitask_core_mask_kunit(struct kunit *test)
 	};
 	struct rk_rga_job *job;
 
-	job = rk_rga_kunit_job(test, tasks, ARRAY_SIZE(tasks), 0);
+	job = rk_rga_kunit_job(test, tasks, ARRAY_SIZE(tasks));
 
 	/* The first task can use RGA3/core0; the later fill still needs RGA2. */
 	tasks[0].core = BIT(0);
@@ -835,7 +835,7 @@ static void rk_rga_mixed_task_engine_kunit(struct kunit *test)
 					  RK_RGA_FORMAT_RGB_888),
 		rk_rga_fill_task(0),
 	};
-	struct rk_rga_job *job = rk_rga_kunit_job(test, tasks, ARRAY_SIZE(tasks), 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, tasks, ARRAY_SIZE(tasks));
 
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_MASK);
@@ -900,7 +900,7 @@ static void rk_rga_bitblt_engines_kunit(struct kunit *test)
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_BGRA_8888);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines), 0);
 	KUNIT_EXPECT_EQ(test, engines, RK_RGA_CORE_MASK);
@@ -964,19 +964,17 @@ static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 	struct rga_req task;
 	struct rk_rga_job *job;
 
-	job = rk_rga_kunit_job(test, &task, 1, 0);
+	job = rk_rga_kunit_job(test, &task, 1);
 
 	task = rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					 RK_RGA_FORMAT_BGRA_8888);
 	task.core = invalid_core;
-	job->import_count = 2;
 	engines = U32_MAX;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, engines, 0U);
 
 	task = rk_rga_fill_task(invalid_core);
-	job->import_count = 1;
 	engines = U32_MAX;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
 			-EINVAL);
@@ -993,7 +991,6 @@ static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 					16, 16),
 		.palette_mode = 3,
 	};
-	job->import_count = 3;
 	engines = U32_MAX;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
 			-EINVAL);
@@ -1006,7 +1003,6 @@ static void rk_rga_task_core_invalid_mask_kunit(struct kunit *test)
 					16, 16),
 		.palette_mode = 3,
 	};
-	job->import_count = 1;
 	engines = U32_MAX;
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engines(job, &engines),
 			-EINVAL);

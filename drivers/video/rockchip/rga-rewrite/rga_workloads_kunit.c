@@ -6,7 +6,7 @@ static void rk_rga_ffmpeg_rga3_profiles_kunit(struct kunit *test)
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
 					  RK_RGA_FORMAT_RGB_888);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 
 	KUNIT_EXPECT_EQ(test, rk_rga_kunit_engine(job), RK_RGA_CORE_RGA3_MASK);
 
@@ -37,7 +37,7 @@ static void rk_rga_ffmpeg_rga3_profiles_kunit(struct kunit *test)
 static void rk_rga_gstreamer_legacy_convert_profiles_kunit(struct kunit *test)
 {
 	struct rga_req task;
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 	u32 *cmd = rk_rga_kunit_cmd(job);
 	u32 ctrl;
 
@@ -103,7 +103,7 @@ rk_rga_gstreamer_legacy_convert_matrix_case(struct kunit *test,
 			const struct rk_rga_gstreamer_format_case *profile)
 {
 	struct rga_req task;
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 	u32 *cmd = rk_rga_kunit_cmd(job);
 	u32 ctrl;
 
@@ -316,7 +316,7 @@ rk_rga_rknn_preprocess_profile_case(struct kunit *test,
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(profile->src_format,
 					  profile->dst_format);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 	u32 *cmd = rk_rga_kunit_cmd(job);
 	u16 src_w = profile->src_w ?: 80;
 	u16 src_h = profile->src_h ?: 80;
@@ -418,7 +418,7 @@ static void rk_rga_gstreamer_legacy_rotation_extrema_kunit(struct kunit *test)
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_BGRX_8888,
 					  RK_RGA_FORMAT_YCBCR_420_SP);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 	u32 *cmd = rk_rga_kunit_cmd(job);
 	u32 ctrl;
 
@@ -463,7 +463,7 @@ static void rk_rga_ffmpeg_fbc_profiles_kunit(struct kunit *test)
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_YCBCR_420_SP,
 					  RK_RGA_FORMAT_RGBA_8888);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 2);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 
 	task.src.rd_mode = RK_RGA_FBC_MODE;
 	task.src.vir_h = 1088;
@@ -503,7 +503,7 @@ static void rk_rga_ffmpeg_alpha_overlay_kunit(struct kunit *test)
 	struct rga_req task =
 		rk_rga_ffmpeg_bitblt_task(RK_RGA_FORMAT_RGBA_8888,
 					  RK_RGA_FORMAT_BGRA_8888);
-	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1, 3);
+	struct rk_rga_job *job = rk_rga_kunit_job(test, &task, 1);
 
 	task.src = rk_rga_kunit_img(0x10000000, RK_RGA_FORMAT_RGBA_8888,
 				    1280, 720);
