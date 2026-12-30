@@ -12,14 +12,11 @@
 #include "mpp_av1.h"
 #include "mpp_av1_afbc.h"
 #include "mpp_av1_regs.h"
-#include "mpp_debug.h"
 #include "mpp_image.h"
 #include "mpp_irq.h"
 #include "mpp_power.h"
 #include "mpp_regio.h"
-#include "mpp_reset.h"
 #include "mpp_run.h"
-#include "mpp_topology.h"
 
 static const struct rk_mpp_backend_ops rk_mpp_av1_backend_ops;
 

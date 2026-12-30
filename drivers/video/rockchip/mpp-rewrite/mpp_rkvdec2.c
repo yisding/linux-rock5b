@@ -9,7 +9,6 @@
 #include <kunit/visibility.h>
 
 #include "mpp.h"
-#include "mpp_debug.h"
 #include "mpp_image.h"
 #include "mpp_iommu.h"
 #include "mpp_power.h"

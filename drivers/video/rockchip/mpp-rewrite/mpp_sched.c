@@ -189,7 +189,6 @@ void rk_mpp_hw_abort_queued(struct rk_mpp_hw *hw, const struct rk_mpp_end *end)
 		if (!rk_mpp_hw_depends_on(rk_mpp_job_hw(job), hw))
 			continue;
 
-		WRITE_ONCE(job->canceled, true);
 		rk_mpp_job_unqueue_locked(job);
 		list_add_tail(&job->abort_link, &aborted);
 	}

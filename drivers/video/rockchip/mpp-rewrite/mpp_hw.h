@@ -36,8 +36,6 @@ struct rk_mpp_hw_sleep {
 	bool irq_disabled;
 };
 
-struct rk_mpp_end;
-
 extern const struct of_device_id rk_mpp_hw_of_match[];
 extern struct platform_driver rk_mpp_hw_driver;
 

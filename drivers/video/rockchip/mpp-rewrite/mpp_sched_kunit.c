@@ -4,7 +4,6 @@
 #include "mpp.h"
 #include "mpp_fixtures_kunit.h"
 #include "mpp_rkvenc2.h"
-#include "mpp_run.h"
 #include "mpp_sched.h"
 #include "mpp_topology.h"
 

@@ -25,10 +25,8 @@
 #include "mpp_ioctl.h"
 #include "mpp_iommu.h"
 #include "mpp_procfs.h"
-#include "mpp_reset.h"
 #include "mpp_sched.h"
 #include "mpp_session.h"
-#include "mpp_topology.h"
 
 static struct rk_mpp_service rk_mpp_srv;
 

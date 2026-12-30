@@ -16,7 +16,6 @@
 #include "mpp_iommu.h"
 #include "mpp_irq.h"
 #include "mpp_power.h"
-#include "mpp_reset.h"
 #include "mpp_rkvdec2.h"
 #include "mpp_rkvdec2_regs.h"
 #include "mpp_rkvenc2.h"

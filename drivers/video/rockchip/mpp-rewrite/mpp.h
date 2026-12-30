@@ -100,7 +100,6 @@ struct rk_mpp_import;
 struct rk_mpp_job;
 struct rk_mpp_reg_image;
 struct rk_mpp_reg_layout;
-struct rk_mpp_reg_result;
 struct rk_mpp_service;
 struct rk_mpp_session;
 
@@ -301,7 +300,7 @@ struct rk_mpp_hw {
  *	     @core_select_seq
  * @hw_list: all cores and coordinators
  * @hw_support: one bit for each client type that a core serves
- * @bound_hw_count: how many devices are bound
+ * @bound_hw_count: how many cores take jobs
  * @core_select_seq: where the search for an idle core starts, so that equal
  *		     cores take turns
  * @reset_lock: held around every move of a reset line, so that nothing ends the

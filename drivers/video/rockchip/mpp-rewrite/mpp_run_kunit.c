@@ -299,6 +299,8 @@ static void rk_mpp_iommu_fault_generation_kunit(struct kunit *test)
 	struct rk_mpp_slot *slot = hw->slot;
 	u64 generation;
 
+	hw->srv = rk_mpp_kunit_alloc_service(test);
+
 	/* Nothing was running, and this provider has nothing to repair then. */
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_mark_iommu_fault(hw));
 
@@ -334,6 +336,8 @@ static void rk_mpp_iommu_fault_generation_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, slot->fault_generation, 0ULL);
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_is_idle(hw));
 	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_mark_iommu_fault(hw));
+	KUNIT_EXPECT_EQ(test,
+			atomic_read(&hw->srv->counters.iommu_idle_fault_count), 1);
 	KUNIT_EXPECT_EQ(test, PTR_ERR(rk_mpp_slot_claim(hw, &fault)), -ENOENT);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_is_idle(hw));
 

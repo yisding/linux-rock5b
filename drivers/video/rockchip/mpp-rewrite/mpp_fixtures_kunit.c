@@ -10,7 +10,6 @@
 #include "mpp_import.h"
 #include "mpp_job.h"
 #include "mpp_reset.h"
-#include "mpp_rkvdec2.h"
 #include "mpp_run.h"
 #include "mpp_session.h"
 #include "mpp_slot.h"

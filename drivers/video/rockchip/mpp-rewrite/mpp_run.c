@@ -737,7 +737,7 @@ VISIBLE_IF_KUNIT bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw)
 
 	slot->fault_pending = true;
 	slot->fault_generation = job ? slot->generation : 0;
-	if (!job && hw->srv)
+	if (!job)
 		atomic_inc(&hw->srv->counters.iommu_idle_fault_count);
 
 	return true;

@@ -102,7 +102,7 @@ static void rk_mpp_rkvdec2_fix_core_rcb_regs(struct rk_mpp_hw *hw)
 	u32 irq_val;
 	u32 i;
 
-	if (!hw || !hw->rcb.size || !hw->rcb.count ||
+	if (!hw->rcb.size || !hw->rcb.count ||
 	    !rk_mpp_rkvdec2_link_regs_ready(hw, info))
 		return;
 

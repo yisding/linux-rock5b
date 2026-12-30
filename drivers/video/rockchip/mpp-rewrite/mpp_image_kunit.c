@@ -11,7 +11,6 @@
 #include "mpp_rkvdec2_regs.h"
 #include "mpp_rkvenc2.h"
 #include "mpp_rkvenc2_regs.h"
-#include "mpp_run.h"
 #include "mpp_session.h"
 
 static void rk_mpp_av1_reg_layout_kunit(struct kunit *test)

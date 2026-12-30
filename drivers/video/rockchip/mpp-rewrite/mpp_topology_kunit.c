@@ -3,7 +3,6 @@
 
 #include "mpp.h"
 #include "mpp_fixtures_kunit.h"
-#include "mpp_rkvdec2.h"
 #include "mpp_rkvenc2.h"
 #include "mpp_topology.h"
 

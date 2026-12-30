@@ -5,7 +5,6 @@
 
 #include "mpp.h"
 #include "mpp_fixtures_kunit.h"
-#include "mpp_power.h"
 #include "mpp_rkvenc2.h"
 #include "mpp_rkvenc2_dchs.h"
 #include "mpp_rkvenc2_regs.h"

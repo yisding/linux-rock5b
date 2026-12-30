@@ -6,7 +6,6 @@
 #include "mpp_iommu.h"
 #include "mpp_irq.h"
 #include "mpp_job.h"
-#include "mpp_reset.h"
 #include "mpp_rkvdec2.h"
 #include "mpp_rkvdec2_hard_ccu.h"
 #include "mpp_rkvdec2_link.h"
