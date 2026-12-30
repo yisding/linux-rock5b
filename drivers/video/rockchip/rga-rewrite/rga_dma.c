@@ -123,17 +123,8 @@ int rk_rga_mapping_find_iova(struct rk_rga_hw *hw, struct rk_rga_mapping *map,
 	return ret;
 }
 
+/* As sg_alloc_table_from_pages_segment() takes it.  No limit is SIZE_MAX. */
 unsigned int rk_rga_dma_max_segment_size(struct device *dev)
 {
-	size_t max_segment = dma_max_mapping_size(dev);
-
-	/*
-	 * A zero limit means the DMA backend did not publish one.  Keep the
-	 * scatterlist helper's historical unlimited behavior in that case, and
-	 * clamp the size_t API to the unsigned-int segment limit it accepts.
-	 */
-	if (!max_segment || max_segment > UINT_MAX)
-		return UINT_MAX;
-
-	return max_segment;
+	return min_t(size_t, dma_max_mapping_size(dev), UINT_MAX);
 }
