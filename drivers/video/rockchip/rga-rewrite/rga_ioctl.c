@@ -6,8 +6,9 @@
  * requests, and is held while a request is turned into a job.  Release closes
  * the session to new work first, then aborts and waits for what is left.
  *
- * Errnos are part of the ABI (ABI.rst): a failed submit is always -EFAULT, and
- * the real reason goes to the debugfs event ring.
+ * Errnos are part of the ABI (ABI.rst).  A modern request that is well formed
+ * and fails anyway always gets -EFAULT, from config as from submit; the real
+ * reason goes to the debugfs event ring.  A legacy blit gets the reason itself.
  */
 
 #include "rga_drv.h"
@@ -249,7 +250,7 @@ rk_rga_request_to_job(struct rk_rga_session *session,
 	if (!IS_ERR(job))
 		return job;
 
-	/* Only -EFAULT gets out (ABI.rst), so keep what it stands for. */
+	/* From here on only -EFAULT gets out, so keep what it stands for. */
 	rk_rga_debug_record(session->rga, RK_RGA_DEBUG_REJECT_CONFIG, NULL, 0,
 			    PTR_ERR(job), 0, 0);
 

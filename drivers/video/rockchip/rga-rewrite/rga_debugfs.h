@@ -12,10 +12,14 @@ struct rk_rga_service;
 /*
  * Why a request was refused.
  *
- * A failed submit always returns -EFAULT, as with the vendor driver (ABI.rst),
- * whichever of some hundred checks refused it.  The event ring keeps the real
- * errno and the task it was about.  When no core can run a task, it keeps the
- * verdict of each engine, because the two usually refuse for different reasons.
+ * A modern request that fails returns -EFAULT, as with the vendor driver
+ * (ABI.rst), whichever of some hundred checks refused it.  The event ring keeps
+ * the real errno and the task it was about.  When no core can run a task, it
+ * keeps the verdict of each engine, because the two usually refuse for different
+ * reasons.
+ *
+ * REJECT_CONFIG: the request could not be turned into a job, which a submit
+ * tries, too.  REJECT_SUBMIT: that job failed.
  */
 enum rk_rga_debug_event_type {
 	RK_RGA_DEBUG_REJECT_VALIDATE,
