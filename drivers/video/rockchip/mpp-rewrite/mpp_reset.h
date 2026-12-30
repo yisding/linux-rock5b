@@ -2,13 +2,7 @@
 #ifndef __MPP_RESET_H__
 #define __MPP_RESET_H__
 
-/*
- * Part of mpp.h: struct rk_mpp_hw and struct rk_mpp_service contain structures
- * from here by value.
- */
-#ifndef __MPP_H__
-#error "include mpp.h instead"
-#endif
+#include "mpp.h"
 
 /**
  * struct rk_mpp_reset_line - one device in a reset pulse

@@ -104,7 +104,6 @@ struct rk_mpp_session;
 #include "mpp_iommu.h"
 #include "mpp_irq.h"
 #include "mpp_power.h"
-#include "mpp_reset.h"
 #include "mpp_topology.h"
 
 /**
