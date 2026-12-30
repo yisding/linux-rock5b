@@ -381,11 +381,9 @@ static void rk_mpp_rkvdec2_hard_ccu_release(struct rk_mpp_job *job)
 	rk_mpp_rkvdec2_release(job);
 
 	/*
-	 * Only return the node to the pool.  The coordinator running list
-	 * owns every DMA chain rewrite: a per-core rewrite here would race
-	 * rk_mpp_hard_ccu_relink_locked() on the same next-table
-	 * words and could point a running cross-core chain at an unused
-	 * node, silently dropping the queued jobs behind it.
+	 * Only return the node.  What the next node of a chain is, is written by
+	 * rk_mpp_hard_ccu_relink_locked() alone, under the lock of the
+	 * coordinator's list.
 	 */
 	if (hard->has_desc && hw) {
 		WRITE_ONCE(hw->hard->running_desc, 0);
@@ -1010,10 +1008,9 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu)
 	rk_mpp_ccu_stop_collect(&stop, ccu);
 
 	/*
-	 * Once a previous terminal attempt drained coordinator power, MMIO is
-	 * no longer safe. Recheck every descriptor-bearing core group and the
-	 * coordinator power proof without touching registers. CCU-local state
-	 * alone is never an aggregate proof for the shared chain.
+	 * A stop that failed before has switched the coordinator off, so do not
+	 * touch its registers.  That it stands still says nothing about the cores:
+	 * each of them has to be isolated.
 	 */
 	if (READ_ONCE(ccu->power.terminally_drained) ||
 	    READ_ONCE(ccu->power.terminally_stopped)) {

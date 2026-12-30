@@ -212,10 +212,9 @@ int rk_mpp_job_iova_at_offset(const struct rk_mpp_job *job, u32 index,
 			      u32 offset, dma_addr_t *iova)
 {
 	/*
-	 * Only VEPU580's bitstream-top register is an end-exclusive limit.
-	 * libmpp through 1.0.11 programmed base + size there; broadening this
-	 * compatibility exception to ordinary address registers admitted a
-	 * one-past pointer that those engines can dereference directly.
+	 * The encoder writes its bitstream up to the address in this register
+	 * and not at it.  libmpp up to 1.0.11 sets it to the end of the buffer.
+	 * At any other address the hardware would read or write.
 	 */
 	if (job->client_type == RK_MPP_DEVICE_RKVENC &&
 	    index == RK_MPP_RKVENC_BS_TOP_WORD &&

@@ -732,31 +732,24 @@ int rk_mpp_job_translate_reg_image(struct rk_mpp_job *job)
 			return ret;
 	}
 
-	/*
-	 * SET_REG_ADDR_OFFSET is part of the register-image contract, not an
-	 * fd-translation side effect, so it applies to caller-supplied IOVAs
-	 * too. The forward port silently skipped it in NO_TRANS mode.
-	 */
+	/* Offsets apply to addresses that userspace supplied as well. */
 	ret = rk_mpp_job_apply_reg_offsets(job);
 	if (ret)
 		return ret;
 
 	/*
-	 * RCB has to land before the revalidation below, not after this whole
-	 * function. It is the only writer of image->regs[] whose index comes
-	 * from userspace, so running it afterwards left it able to rewrite any
-	 * word the revalidation had just approved -- including the format
-	 * selector that chooses which address table gets validated.
+	 * This writes registers that userspace names by number, so it has to
+	 * come before the check below: the word could be an address, or the
+	 * format selector that says which words are addresses.
 	 */
 	ret = rk_mpp_job_apply_rcb_info(job);
 	if (ret)
 		return ret;
 
 	/*
-	 * Offsets are applied after fd translation for BSP ABI compatibility.
-	 * Validate the final address-table values against retained imports, so
-	 * neither a caller-supplied IOVA nor an optional zero fd plus a later
-	 * offset can become an unretained literal DMA address.
+	 * Every address that the hardware gets has to lie in a buffer that the
+	 * job holds, whoever supplied it.  An offset can also turn a register
+	 * without a buffer into an address.
 	 */
 	if (no_trans || rk_mpp_job_has_reg_image(job))
 		return rk_mpp_job_validate_explicit_iovas(job);

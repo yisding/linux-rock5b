@@ -131,7 +131,7 @@ static int rk_mpp_av1_read_picture(const struct rk_mpp_job *job,
 	if (picture->width > GENMASK(14, 0) || picture->height > GENMASK(16, 0))
 		return -ERANGE;
 
-	/* Preserve the BSP's integer division before the 64-byte alignment. */
+	/* The BSP rounds the quotient down before it aligns; the sizes must match. */
 	picture->header_size = ALIGN(picture->width * (height + 28) / 16,
 				     RK_MPP_AV1_AFBC_HEADER_ALIGN);
 	/* Bits above 8 of luma and of chroma. */
