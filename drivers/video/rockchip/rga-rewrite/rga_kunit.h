@@ -11,11 +11,6 @@
 #include <linux/mman.h>
 #include <kunit/test.h>
 
-/* Linux 6.18 does not have it. */
-#ifndef kzalloc_obj
-#define kzalloc_obj(obj, flags)	kzalloc(sizeof(obj), flags)
-#endif
-
 /* What hw->engine points to in a core of rk_rga_kunit_fake_hw(). */
 struct rk_rga_kunit_engine {
 	struct rk_rga_engine ops;
