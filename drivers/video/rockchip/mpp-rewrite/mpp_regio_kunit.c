@@ -216,8 +216,9 @@ static void rk_mpp_job_write_regs_owned_words_kunit(struct kunit *test)
 
 	/*
 	 * Once the job programs the cache block, its addresses follow.  The
-	 * image now selects AFBC too, so the words that size it follow.
+	 * job now has AFBC output too, so the words that size it follow.
 	 */
+	job->av1.afbc.enabled = true;
 	rk_mpp_kunit_set_write(test, job, 1, RK_MPP_AV1_CACHE_ABI_OFFSET +
 			       RK_MPP_AV1_CACHE_STATUS0);
 	regs[RK_MPP_AV1_PP_CONFIG_WORD] = RK_MPP_AV1_PP_TILE_16X16;

@@ -217,8 +217,6 @@ static int rk_mpp_job_write_owned_regs(struct rk_mpp_job *job,
 				       struct rk_mpp_owned_write *owned)
 {
 	const struct rk_mpp_codec *codec = rk_mpp_codec_for_type(job->client_type);
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	u32 pp_config = 0;
 	int ret;
 
 	if (!codec)
@@ -247,9 +245,7 @@ static int rk_mpp_job_write_owned_regs(struct rk_mpp_job *job,
 	 * was checked against.
 	 */
 	rk_mpp_job_write_owned_word(job, RK_MPP_AV1_PP_CONFIG_WORD, owned);
-	if (image->reg_words > RK_MPP_AV1_PP_CONFIG_WORD)
-		pp_config = image->regs[RK_MPP_AV1_PP_CONFIG_WORD];
-	if ((pp_config & RK_MPP_AV1_PP_TILE_MASK) != RK_MPP_AV1_PP_TILE_16X16)
+	if (!job->av1.afbc.enabled)
 		return 0;
 
 	return rk_mpp_job_walk_table(job, &rk_mpp_av1_afbc_geometry,
