@@ -15,6 +15,7 @@ struct dma_buf_attachment;
 struct page;
 struct rk_rga2_mmu;
 struct rk_rga_hw;
+struct rk_rga_job;
 struct rk_rga_service;
 struct rk_rga_run;
 struct rk_rga_task;
@@ -145,8 +146,7 @@ bool rk_rga_extents_overlap(const struct rk_rga_extent *a, u32 a_count,
 int rk_rga_dmabuf_build_extents(struct rk_rga_hw *hw,
 				struct rk_rga_mapping *map);
 struct rk_rga_import *
-rk_rga_add_import(struct rk_rga_import **imports, u32 *import_count,
-		  struct rk_rga_import *import);
+rk_rga_job_add_import(struct rk_rga_job *job, struct rk_rga_import *import);
 bool
 rk_rga_userptr_backing_overlaps(const struct rk_rga_import *a,
 				const struct rk_rga_import *b);

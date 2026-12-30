@@ -241,15 +241,16 @@ static void rk_rga_cross_type_alias_kunit(struct kunit *test)
 		struct rk_rga_import *first = pair[i & 1];
 		struct rk_rga_import *second = pair[!(i & 1)];
 		struct rk_rga_import *imports[2] = { first };
-		u32 import_count = 1;
+		struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 
+		job->imports = imports;
+		job->import_count = 1;
 		userptr.userptr_anon_backed = i & 2;
 		refcount_inc(&second->refs);
 		KUNIT_EXPECT_PTR_EQ(test,
-				    rk_rga_add_import(imports, &import_count,
-						      second),
+				    rk_rga_job_add_import(job, second),
 				    i & 2 ? second : ERR_PTR(-EOPNOTSUPP));
-		KUNIT_EXPECT_EQ(test, import_count, i & 2 ? 2U : 1U);
+		KUNIT_EXPECT_EQ(test, job->import_count, i & 2 ? 2U : 1U);
 		KUNIT_EXPECT_EQ(test, refcount_read(&second->refs),
 				i & 2 ? 2 : 1);
 		if (i & 2)
@@ -287,15 +288,16 @@ static void rk_rga_distinct_dmabuf_provenance_kunit(struct kunit *test)
 		.size = 2 * PAGE_SIZE,
 	};
 	struct rk_rga_import *imports[3] = { &first };
-	u32 import_count = 1;
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 
+	job->imports = imports;
+	job->import_count = 1;
 	refcount_set(&first.refs, 1);
 	refcount_set(&candidate.refs, 2);
 
 	/* Object-level validation never infers backing from an attachment. */
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_add_import(imports, &import_count,
-					      &candidate),
+			    rk_rga_job_add_import(job, &candidate),
 			    &candidate);
 
 	/* Exact per-job targets accept disjoint mappings and reject any alias. */
@@ -317,12 +319,11 @@ static void rk_rga_distinct_dmabuf_provenance_kunit(struct kunit *test)
 
 	/* Only stable DMA-BUF object identity canonicalizes imports. */
 	candidate.dmabuf = &object_a;
-	import_count = 1;
+	job->import_count = 1;
 	KUNIT_EXPECT_PTR_EQ(test,
-			    rk_rga_add_import(imports, &import_count,
-					      &candidate),
+			    rk_rga_job_add_import(job, &candidate),
 			    &first);
-	KUNIT_EXPECT_EQ(test, import_count, 2U);
+	KUNIT_EXPECT_EQ(test, job->import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[1], &first);
 	KUNIT_EXPECT_EQ(test, refcount_read(&first.refs), 2);
 	KUNIT_EXPECT_EQ(test, refcount_read(&candidate.refs), 1);
@@ -352,10 +353,12 @@ static void rk_rga_handle_dmabuf_alias_kunit(struct kunit *test)
 		.size = 4096,
 	};
 	struct rk_rga_import *imports[2] = { &first };
-	u32 import_count = 1;
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 	struct rk_rga_import *found = NULL;
 	int handle;
 
+	job->imports = imports;
+	job->import_count = 1;
 	idr_init(&session.imports);
 	refcount_set(&first.refs, 1);
 	refcount_set(&duplicate.refs, 1);
@@ -363,11 +366,10 @@ static void rk_rga_handle_dmabuf_alias_kunit(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, handle, 1);
 
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_resolve_handle_locked(&session, handle, 64,
-						     imports, &import_count,
+			rk_rga_resolve_handle_locked(&session, job, handle, 64,
 						     &found),
 			0);
-	KUNIT_EXPECT_EQ(test, import_count, 2U);
+	KUNIT_EXPECT_EQ(test, job->import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[1], &first);
 	KUNIT_EXPECT_PTR_EQ(test, found, &first);
 	KUNIT_EXPECT_EQ(test, refcount_read(&first.refs), 2);
@@ -400,10 +402,11 @@ static void rk_rga_explicit_plane_dmabuf_alias_kunit(struct kunit *test)
 		.vir_w = 32,
 		.vir_h = 32,
 	};
-	u32 import_count = 0;
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 	int y_handle;
 	int uv_handle;
 
+	job->imports = imports;
 	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, session);
 	rk_rga_session_init(session, NULL);
@@ -422,59 +425,53 @@ static void rk_rga_explicit_plane_dmabuf_alias_kunit(struct kunit *test)
 	img.yrgb_addr = y_handle;
 	img.v_addr = 32 * 32;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_resolve_img_handles_locked(session, &img,
-							  imports,
-							  &import_count,
+			rk_rga_resolve_img_handles_locked(session, job, &img,
 							  planes),
 			0);
-	KUNIT_EXPECT_EQ(test, import_count, 1U);
+	KUNIT_EXPECT_EQ(test, job->import_count, 1U);
 	KUNIT_EXPECT_PTR_EQ(test, planes[0], &y);
 	KUNIT_EXPECT_PTR_EQ(test, planes[1], &y);
 	KUNIT_EXPECT_PTR_EQ(test, planes[2], NULL);
-	for (u32 i = 0; i < import_count; i++)
+	for (u32 i = 0; i < job->import_count; i++)
 		refcount_dec(&imports[i]->refs);
 
 	/* The same placeholder is valid for a single-handle FBC image. */
 	memset(imports, 0, sizeof(imports));
 	memset(planes, 0, sizeof(planes));
-	import_count = 0;
+	job->import_count = 0;
 	img.yrgb_addr = y_handle;
 	img.uv_addr = 0;
 	img.v_addr = 32 * 32;
 	img.format = RK_RGA_FORMAT_RGBA_8888;
 	img.rd_mode = RK_RGA_FBC_MODE;
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_resolve_img_handles_locked(session, &img,
-							  imports,
-							  &import_count,
+			rk_rga_resolve_img_handles_locked(session, job, &img,
 							  planes),
 			0);
-	KUNIT_EXPECT_EQ(test, import_count, 1U);
+	KUNIT_EXPECT_EQ(test, job->import_count, 1U);
 	KUNIT_EXPECT_PTR_EQ(test, planes[0], &y);
 	KUNIT_EXPECT_PTR_EQ(test, planes[1], &y);
 	KUNIT_EXPECT_PTR_EQ(test, planes[2], NULL);
-	for (u32 i = 0; i < import_count; i++)
+	for (u32 i = 0; i < job->import_count; i++)
 		refcount_dec(&imports[i]->refs);
 
 	/* Explicit planes cannot both start at offset zero in one object. */
 	memset(imports, 0, sizeof(imports));
 	memset(planes, 0, sizeof(planes));
-	import_count = 0;
+	job->import_count = 0;
 	img.yrgb_addr = y_handle;
 	img.uv_addr = uv_handle;
 	img.v_addr = 0;
 	img.format = RK_RGA_FORMAT_YCBCR_420_SP;
 	img.rd_mode = RK_RGA_RASTER_MODE;
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_resolve_img_handles_locked(session, &img,
-							  imports,
-							  &import_count,
+			rk_rga_resolve_img_handles_locked(session, job, &img,
 							  planes),
 			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, import_count, 2U);
+	KUNIT_EXPECT_EQ(test, job->import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[0], &y);
 	KUNIT_EXPECT_PTR_EQ(test, imports[1], &y);
-	for (u32 i = 0; i < import_count; i++)
+	for (u32 i = 0; i < job->import_count; i++)
 		refcount_dec(&imports[i]->refs);
 	KUNIT_EXPECT_EQ(test, refcount_read(&y.refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&uv.refs), 1);
@@ -516,10 +513,11 @@ static void rk_rga_explicit_plane_userptr_alias_kunit(struct kunit *test)
 		.vir_w = 32,
 		.vir_h = 32,
 	};
-	u32 import_count = 0;
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 	int y_handle;
 	int uv_handle;
 
+	job->imports = imports;
 	idr_init(&session.imports);
 	refcount_set(&y.refs, 1);
 	refcount_set(&uv.refs, 1);
@@ -531,15 +529,13 @@ static void rk_rga_explicit_plane_userptr_alias_kunit(struct kunit *test)
 	img.uv_addr = uv_handle;
 
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_resolve_img_handles_locked(&session, &img,
-							  imports,
-							  &import_count,
+			rk_rga_resolve_img_handles_locked(&session, job, &img,
 							  planes),
 			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, import_count, 2U);
+	KUNIT_EXPECT_EQ(test, job->import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[0], &y);
 	KUNIT_EXPECT_PTR_EQ(test, imports[1], &y);
-	for (u32 i = 0; i < import_count; i++)
+	for (u32 i = 0; i < job->import_count; i++)
 		refcount_dec(&imports[i]->refs);
 	KUNIT_EXPECT_EQ(test, refcount_read(&y.refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&uv.refs), 1);
@@ -571,10 +567,11 @@ static void rk_rga_explicit_plane_distinct_kunit(struct kunit *test)
 		.vir_w = 32,
 		.vir_h = 32,
 	};
-	u32 import_count = 0;
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 	int y_handle;
 	int uv_handle;
 
+	job->imports = imports;
 	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, session);
 	rk_rga_session_init(session, NULL);
@@ -588,17 +585,15 @@ static void rk_rga_explicit_plane_distinct_kunit(struct kunit *test)
 	img.uv_addr = uv_handle;
 
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_resolve_img_handles_locked(session, &img,
-							  imports,
-							  &import_count,
+			rk_rga_resolve_img_handles_locked(session, job, &img,
 							  planes),
 			0);
-	KUNIT_EXPECT_EQ(test, import_count, 2U);
+	KUNIT_EXPECT_EQ(test, job->import_count, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, imports[0], &y);
 	KUNIT_EXPECT_PTR_EQ(test, imports[1], &uv);
 	KUNIT_EXPECT_PTR_EQ(test, planes[0], &y);
 	KUNIT_EXPECT_PTR_EQ(test, planes[1], &uv);
-	for (u32 i = 0; i < import_count; i++)
+	for (u32 i = 0; i < job->import_count; i++)
 		refcount_dec(&imports[i]->refs);
 	KUNIT_EXPECT_EQ(test, refcount_read(&y.refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&uv.refs), 1);
@@ -765,28 +760,23 @@ static void rk_rga_direct_import_reuse_kunit(struct kunit *test)
 		},
 	};
 	struct rk_rga_task task = { .req = &req };
-	u32 import_count = 0;
+	struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
 
+	job->imports = imports;
 	refcount_set(&import.refs, 1);
 	idr_init(&session.imports);
 	KUNIT_ASSERT_EQ(test,
 			idr_alloc(&session.imports, &import, 1, 2, GFP_KERNEL),
 			1);
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_resolve_img_handles_locked(&session,
-							  &req.src,
-							  imports,
-							  &import_count,
+			rk_rga_resolve_img_handles_locked(&session, job, &req.src,
 							  task.planes[RK_RGA_IMAGE_SRC]),
 			0);
 	KUNIT_ASSERT_EQ(test,
-			rk_rga_resolve_img_handles_locked(&session,
-							  &req.dst,
-							  imports,
-							  &import_count,
+			rk_rga_resolve_img_handles_locked(&session, job, &req.dst,
 							  task.planes[RK_RGA_IMAGE_DST]),
 			0);
-	KUNIT_EXPECT_EQ(test, import_count, 2U);
+	KUNIT_EXPECT_EQ(test, job->import_count, 2U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import.refs), 3);
 	KUNIT_EXPECT_PTR_EQ(test, task.planes[RK_RGA_IMAGE_SRC][0], &import);
 	KUNIT_EXPECT_PTR_EQ(test, task.planes[RK_RGA_IMAGE_DST][0], &import);
@@ -804,16 +794,13 @@ static void rk_rga_direct_import_reuse_kunit(struct kunit *test)
 	import.size--;
 	req.src.yrgb_addr = 1;
 	req.src.uv_addr = 0;
-	import_count = 0;
+	job->import_count = 0;
 	memset(imports, 0, sizeof(imports));
 	KUNIT_EXPECT_EQ(test,
-			rk_rga_resolve_img_handles_locked(&session,
-							  &req.src,
-							  imports,
-							  &import_count,
+			rk_rga_resolve_img_handles_locked(&session, job, &req.src,
 							  task.planes[RK_RGA_IMAGE_SRC]),
 			-EINVAL);
-	KUNIT_EXPECT_EQ(test, import_count, 0U);
+	KUNIT_EXPECT_EQ(test, job->import_count, 0U);
 	KUNIT_EXPECT_EQ(test, refcount_read(&import.refs), 1);
 	idr_destroy(&session.imports);
 }

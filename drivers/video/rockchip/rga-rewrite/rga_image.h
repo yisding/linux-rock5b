@@ -7,6 +7,7 @@
 #include "rga_uapi.h"
 
 struct rk_rga_import;
+struct rk_rga_job;
 struct rk_rga_session;
 struct rk_rga_task;
 
@@ -104,9 +105,7 @@ void rk_rga_task_use_import_identities(struct rga_req *req,
 int rk_rga_preflight_direct_task(const struct rga_req *task);
 int rk_rga_validate_task_import_aliases(const struct rk_rga_task *task);
 int rk_rga_resolve_task_locked(struct rk_rga_session *session,
-			       struct rk_rga_task *task,
-			       struct rk_rga_import **imports,
-			       u32 *import_count);
+			       struct rk_rga_job *job, struct rk_rga_task *task);
 
 /* rga_task.c */
 struct rga_img_info_t *rk_rga_req_image(struct rga_req *req,
@@ -149,14 +148,12 @@ bool rk_rga_format_is_565(u32 format);
 #if IS_ENABLED(CONFIG_KUNIT)
 /* rga_resolve.c */
 int rk_rga_resolve_handle_locked(struct rk_rga_session *session,
+				 struct rk_rga_job *job,
 				 __u64 handle, size_t required_size,
-				 struct rk_rga_import **imports,
-				 u32 *import_count,
 				 struct rk_rga_import **out);
 int rk_rga_resolve_img_handles_locked(struct rk_rga_session *session,
+				      struct rk_rga_job *job,
 				      const struct rga_img_info_t *img,
-				      struct rk_rga_import **imports,
-				      u32 *import_count,
 				      struct rk_rga_import *planes[RK_RGA_PLANES]);
 #endif
 

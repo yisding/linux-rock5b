@@ -251,17 +251,18 @@ VISIBLE_IF_KUNIT bool rk_rga_import_same_memory(const struct rk_rga_import *a,
 }
 
 /*
- * Record @import, whose reference is taken over on every path, as used by the
- * job.  An import already recorded for the same memory is used in its place,
- * so that one import pointer always stands for one buffer.
+ * Record @import, whose reference is taken over on every path, as used by @job.
+ * An import already recorded for the same memory is used in its place, so that
+ * one import pointer always stands for one buffer.
  */
 struct rk_rga_import *
-rk_rga_add_import(struct rk_rga_import **imports, u32 *import_count,
-		  struct rk_rga_import *import)
+rk_rga_job_add_import(struct rk_rga_job *job, struct rk_rga_import *import)
 {
 	struct rk_rga_import *found = NULL;
 
-	for (u32 i = 0; i < *import_count; i++) {
+	for (u32 i = 0; i < job->import_count; i++) {
+		struct rk_rga_import *other = job->imports[i];
+
 		/*
 		 * DMA-BUF deliberately hides the attachment's struct pages from
 		 * importers, so mixed DMA-BUF/USERPTR physical aliasing cannot be
@@ -272,21 +273,21 @@ rk_rga_add_import(struct rk_rga_import **imports, u32 *import_count,
 		 * handled by exact per-job DMA targets or the explicitly pinned
 		 * USERPTR page lists.
 		 */
-		if (imports[i]->type != import->type &&
-		    !imports[i]->userptr_anon_backed &&
+		if (other->type != import->type &&
+		    !other->userptr_anon_backed &&
 		    !import->userptr_anon_backed) {
 			rk_rga_import_put(import);
 			return ERR_PTR(-EOPNOTSUPP);
 		}
-		if (!found && rk_rga_import_same_memory(imports[i], import))
-			found = imports[i];
+		if (!found && rk_rga_import_same_memory(other, import))
+			found = other;
 	}
 	if (found) {
 		refcount_inc(&found->refs);
 		rk_rga_import_put(import);
 		import = found;
 	}
-	imports[(*import_count)++] = import;
+	job->imports[job->import_count++] = import;
 
 	return import;
 }

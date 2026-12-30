@@ -113,9 +113,7 @@ static int rk_rga_job_prepare_locked(struct rk_rga_session *session,
 			ret = rk_rga_preflight_direct_task(&reqs[i]);
 
 	for (u32 i = 0; !ret && i < job->task_count; i++) {
-		ret = rk_rga_resolve_task_locked(session, &job->tasks[i],
-						 job->imports,
-						 &job->import_count);
+		ret = rk_rga_resolve_task_locked(session, job, &job->tasks[i]);
 		if (!ret)
 			ret = rk_rga_validate_task_import_aliases(&job->tasks[i]);
 		/* Last: both read what userspace wrote. */

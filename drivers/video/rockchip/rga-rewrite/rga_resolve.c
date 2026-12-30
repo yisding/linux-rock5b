@@ -133,9 +133,8 @@ static void rk_rga_img_set_one_import(const struct rga_img_info_t *img,
 
 /* rk_rga_preflight_direct_img() has accepted @img. */
 static int rk_rga_resolve_direct_img(struct rk_rga_service *rga,
+				     struct rk_rga_job *job,
 				     const struct rga_img_info_t *img,
-				     struct rk_rga_import **imports,
-				     u32 *import_count,
 				     struct rk_rga_import *planes[RK_RGA_PLANES])
 {
 	struct rga_external_buffer buffer = {
@@ -160,7 +159,7 @@ static int rk_rga_resolve_direct_img(struct rk_rga_service *rga,
 		rk_rga_import_put(import);
 		return -EINVAL;
 	}
-	import = rk_rga_add_import(imports, import_count, import);
+	import = rk_rga_job_add_import(job, import);
 	if (IS_ERR(import))
 		return PTR_ERR(import);
 	rk_rga_img_set_one_import(img, &layout, import, planes);
@@ -169,9 +168,8 @@ static int rk_rga_resolve_direct_img(struct rk_rga_service *rga,
 }
 
 VISIBLE_IF_KUNIT int rk_rga_resolve_handle_locked(struct rk_rga_session *session,
+						  struct rk_rga_job *job,
 						  __u64 handle, size_t required_size,
-						  struct rk_rga_import **imports,
-						  u32 *import_count,
 						  struct rk_rga_import **out)
 {
 	struct rk_rga_import *import = NULL;
@@ -182,7 +180,7 @@ VISIBLE_IF_KUNIT int rk_rga_resolve_handle_locked(struct rk_rga_session *session
 		return -EINVAL;
 
 	refcount_inc(&import->refs);
-	import = rk_rga_add_import(imports, import_count, import);
+	import = rk_rga_job_add_import(job, import);
 	if (IS_ERR(import))
 		return PTR_ERR(import);
 	*out = import;
@@ -191,9 +189,8 @@ VISIBLE_IF_KUNIT int rk_rga_resolve_handle_locked(struct rk_rga_session *session
 }
 
 VISIBLE_IF_KUNIT int rk_rga_resolve_img_handles_locked(struct rk_rga_session *session,
+						       struct rk_rga_job *job,
 						       const struct rga_img_info_t *img,
-						       struct rk_rga_import **imports,
-						       u32 *import_count,
 						       struct rk_rga_import *planes[RK_RGA_PLANES])
 {
 	const u64 handle[] = { img->yrgb_addr, img->uv_addr, img->v_addr };
@@ -214,9 +211,8 @@ VISIBLE_IF_KUNIT int rk_rga_resolve_img_handles_locked(struct rk_rga_session *se
 	 * handle only when uv_addr is one too.
 	 */
 	if (!img->uv_addr) {
-		ret = rk_rga_resolve_handle_locked(session, img->yrgb_addr,
-						   layout.total_size, imports,
-						   import_count, &import);
+		ret = rk_rga_resolve_handle_locked(session, job, img->yrgb_addr,
+						   layout.total_size, &import);
 		if (!ret)
 			rk_rga_img_set_one_import(img, &layout, import, planes);
 		return ret;
@@ -230,9 +226,8 @@ VISIBLE_IF_KUNIT int rk_rga_resolve_img_handles_locked(struct rk_rga_session *se
 	size[1] = layout.uv_size;
 	size[2] = layout.v_size;
 	for (u32 p = 0; p < RK_RGA_PLANES && size[p]; p++) {
-		ret = rk_rga_resolve_handle_locked(session, handle[p], size[p],
-						   imports, import_count,
-						   &planes[p]);
+		ret = rk_rga_resolve_handle_locked(session, job, handle[p],
+						   size[p], &planes[p]);
 		if (ret)
 			return ret;
 	}
@@ -355,12 +350,14 @@ int rk_rga_validate_task_import_aliases(const struct rk_rga_task *task)
 
 /* Find or make the imports that the images of @task name. */
 int rk_rga_resolve_task_locked(struct rk_rga_session *session,
-			       struct rk_rga_task *task,
-			       struct rk_rga_import **imports,
-			       u32 *import_count)
+			       struct rk_rga_job *job, struct rk_rga_task *task)
 {
 	const struct rga_req *req = task->req;
-	const struct rga_img_info_t *img[] = { &req->src, &req->dst, &req->pat };
+	const struct rga_img_info_t *img[RK_RGA_IMAGES] = {
+		[RK_RGA_IMAGE_SRC] = &req->src,
+		[RK_RGA_IMAGE_DST] = &req->dst,
+		[RK_RGA_IMAGE_PAT] = &req->pat,
+	};
 	u32 mask = rk_rga_task_img_mask(req);
 	int ret = mask ? 0 : -EINVAL;
 
@@ -368,13 +365,11 @@ int rk_rga_resolve_task_locked(struct rk_rga_session *session,
 		if (!(mask & BIT(i)))
 			continue;
 		if (req->handle_flag & RK_RGA_HANDLE_FLAG_ENABLE)
-			ret = rk_rga_resolve_img_handles_locked(
-				session, img[i], imports, import_count,
-				task->planes[i]);
+			ret = rk_rga_resolve_img_handles_locked(session, job, img[i],
+								task->planes[i]);
 		else
-			ret = rk_rga_resolve_direct_img(
-				session->rga, img[i], imports, import_count,
-				task->planes[i]);
+			ret = rk_rga_resolve_direct_img(session->rga, job, img[i],
+							task->planes[i]);
 	}
 
 	return ret;
