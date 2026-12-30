@@ -433,7 +433,7 @@ static int rk_mpp_hw_start_job_locked(struct rk_mpp_hw *hw,
 	ret = hw->ops->start(hw, job, group);
 	if (ret)
 		return rk_mpp_hw_undo_start(hw, job, ret);
-	rk_mpp_count_started_core(job);
+	rk_mpp_job_note_hw_start(job);
 
 	return 0;
 }

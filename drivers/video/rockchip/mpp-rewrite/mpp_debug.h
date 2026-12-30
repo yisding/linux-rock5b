@@ -127,11 +127,11 @@ rk_mpp_count_core(atomic_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
 				   [RK_MPP_MAX_CORES],
 		  const struct rk_mpp_hw *hw);
 void rk_mpp_atomic64_max(atomic64_t *counter, u64 value);
+void rk_mpp_job_note_hw_start(struct rk_mpp_job *job);
 void rk_mpp_job_note_hw_done(struct rk_mpp_job *job);
 void rk_mpp_job_record_hw_stats(struct rk_mpp_job *job);
 void rk_mpp_count_scheduled_core(struct rk_mpp_job *job);
 void rk_mpp_count_dispatched_core(struct rk_mpp_job *job);
-void rk_mpp_count_started_core(struct rk_mpp_job *job);
 void rk_mpp_count_spurious_irq(struct rk_mpp_hw *hw, u32 irq_status);
 
 #if IS_ENABLED(CONFIG_KUNIT)

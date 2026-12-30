@@ -3,7 +3,7 @@
  * The event ring and the counters.
  *
  * Locking: debug_lock (raw, innermost) protects the ring; counters are atomic.
- * Does not: change driver state.
+ * Does not: change anything that the driver decides by.
  */
 
 #include <kunit/visibility.h>
@@ -211,6 +211,20 @@ rk_mpp_count_core_ns(atomic64_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
 		atomic64_add(value, &counters[client][hw->core_id]);
 }
 
+/* The core works on @job now, for the first time or because it was restarted. */
+void rk_mpp_job_note_hw_start(struct rk_mpp_job *job)
+{
+	struct rk_mpp_service *srv = job->session->srv;
+
+	rk_mpp_job_note_hw_done(job);
+	job->hw_start_ns = ktime_get_ns();
+	atomic_inc(&srv->counters.started_job_count);
+	rk_mpp_count_core(srv->counters.started_core_count, rk_mpp_job_hw(job));
+	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_STARTED, 0, 0,
+				job->reg_image.reg_words);
+}
+
+/* The core has stopped working on @job; add the time to its statistics. */
 void rk_mpp_job_note_hw_done(struct rk_mpp_job *job)
 {
 	u64 elapsed;
@@ -254,16 +268,4 @@ void rk_mpp_count_dispatched_core(struct rk_mpp_job *job)
 
 	atomic_inc(&srv->counters.dispatched_job_count);
 	rk_mpp_count_core(srv->counters.dispatched_core_count, rk_mpp_job_hw(job));
-}
-
-void rk_mpp_count_started_core(struct rk_mpp_job *job)
-{
-	struct rk_mpp_service *srv = job->session->srv;
-
-	rk_mpp_job_note_hw_done(job);
-	job->hw_start_ns = ktime_get_ns();
-	atomic_inc(&srv->counters.started_job_count);
-	rk_mpp_count_core(srv->counters.started_core_count, rk_mpp_job_hw(job));
-	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_STARTED, 0, 0,
-				job->reg_image.reg_words);
 }

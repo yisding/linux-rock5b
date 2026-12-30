@@ -660,7 +660,7 @@ static int rk_mpp_hard_ccu_restart_job(struct rk_mpp_job *job)
 	if (rk_mpp_hard_ccu_job_was_started(hw, job))
 		ret = rk_mpp_hard_ccu_start_job(job);
 	if (!ret)
-		rk_mpp_count_started_core(job);
+		rk_mpp_job_note_hw_start(job);
 	mutex_unlock(&hw->run_lock);
 	rk_mpp_hw_put(hw);
 
