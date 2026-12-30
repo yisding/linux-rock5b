@@ -205,16 +205,27 @@ void rk_mpp_kunit_add_power(struct kunit *test, struct rk_mpp_hw *hw,
 						  hw->dev), 0);
 }
 
+static void rk_mpp_kunit_drop_ccu_node(void *data)
+{
+	struct device *dev = data;
+
+	dev->of_node = NULL;
+}
+
 struct device_node *rk_mpp_kunit_add_ccu_node(struct kunit *test,
 					      struct rk_mpp_hw *ccu)
 {
 	struct device_node *node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, node);
-	/* Unregistering the device prints its node, so make it a complete one. */
 	of_node_init(node);
 	node->full_name = "ccu";
 	ccu->dev->of_node = node;
+	/* The node is freed first, and unregistering the device prints it. */
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  rk_mpp_kunit_drop_ccu_node,
+						  ccu->dev), 0);
 
 	return node;
 }
