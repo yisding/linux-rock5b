@@ -41,8 +41,8 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 	dec0->ccu_node = &ccu0;
 	dec0->core_id = 0;
 	dec0->core_mask = 0x00010001;
-	list_add_tail(&enc0->admit.link, &srv->hw_list);
-	list_add_tail(&enc2->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, enc0);
+	rk_mpp_kunit_add_hw(srv, enc2);
 
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_alloc_core_id_locked(srv, &enc_match, -ENODEV),
@@ -55,7 +55,7 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 						    RK_MPP_MAX_CORES),
 			-ERANGE);
 
-	list_add_tail(&dec0->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, dec0);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_alloc_core_id_locked(srv, &enc_match, 1), 1);
 	/* Each kind has numbers of its own, and no more than there are. */
@@ -66,7 +66,7 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, id,
 				i < RK_MPP_MAX_CORES ? i : -ENOSPC);
 		av1->core_id = i % RK_MPP_MAX_CORES;
-		list_add_tail(&av1->admit.link, &srv->hw_list);
+		rk_mpp_kunit_add_hw(srv, av1);
 	}
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_validate_core_mask_locked(srv, &dec_match,
@@ -116,29 +116,29 @@ static void rk_mpp_job_hw_available_kunit(struct kunit *test)
 	core->admit.online = true;
 	ccu->dev = ccu_dev;
 	ccu->admit.online = true;
-	list_add_tail(&core->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, core);
 
 	guard(mutex)(&srv->hw_lock);
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_hw_available_locked(srv, job));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_job_hw_available_locked(job));
 	core->admit.failed = true;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
 	core->admit.failed = false;
 	core->admit.online = false;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
 	core->admit.online = true;
 	core->ccu_node = ccu_node;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
 
-	list_add_tail(&ccu->admit.link, &srv->hw_list);
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_hw_available_locked(srv, job));
+	rk_mpp_kunit_add_hw(srv, ccu);
+	KUNIT_EXPECT_TRUE(test, rk_mpp_job_hw_available_locked(job));
 	core->group_ops = &group_ops;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
 	core->group_ops = NULL;
 	ccu->admit.failed = true;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
 	ccu->admit.failed = false;
 	ccu->admit.online = false;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(srv, job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
 }
 
 static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
@@ -167,9 +167,9 @@ static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
 	rk_mpp_kunit_set_match(hw2, &rk_mpp_rkvenc2_core);
 	hw2->core_id = 2;
 	hw2->admit.online = true;
-	list_add_tail(&hw0->admit.link, &srv->hw_list);
-	list_add_tail(&hw1->admit.link, &srv->hw_list);
-	list_add_tail(&hw2->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, hw0);
+	rk_mpp_kunit_add_hw(srv, hw1);
+	rk_mpp_kunit_add_hw(srv, hw2);
 
 	selected = rk_mpp_hw_get_idlest(srv, session.client_type);
 	KUNIT_EXPECT_PTR_EQ(test, selected, hw0);

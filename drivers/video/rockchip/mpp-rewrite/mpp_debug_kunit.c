@@ -144,7 +144,7 @@ static void rk_mpp_debug_state_kunit(struct kunit *test)
 	hw->core_id = 1;
 	hw->admit.online = true;
 	hw->io.irq_status = 0x40;
-	list_add_tail(&hw->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, hw);
 
 	running = rk_mpp_kunit_alloc_job(test, session, hw);
 	running->id = 100;

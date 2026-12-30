@@ -313,12 +313,11 @@ VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_publish_and_start_core(struct rk_mpp_hw *hw,
 static int rk_mpp_rkvdec2_acquire_soft_ccu(struct rk_mpp_hw *hw,
 					   struct rk_mpp_job *job)
 {
-	struct rk_mpp_service *srv = job->session->srv;
 	struct rk_mpp_hw *ccu;
 	u32 ccu_cores = 0;
 	int ret;
 
-	ccu = rk_mpp_hw_get_ccu_for_core(srv, hw);
+	ccu = rk_mpp_hw_get_ccu_for_core(hw);
 	if (!ccu)
 		return -ENODEV;
 	job->rkvdec2.ccu = ccu;

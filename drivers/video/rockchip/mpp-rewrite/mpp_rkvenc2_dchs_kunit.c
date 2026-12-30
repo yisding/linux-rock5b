@@ -260,7 +260,7 @@ static void rk_mpp_rkvenc2_start_failure_kunit(struct kunit *test)
 
 	ccu->dev = rk_mpp_kunit_device(test, "mpp-enc-ccu");
 	ccu->admit.online = true;
-	list_add_tail(&ccu->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, ccu);
 
 	hw->srv = srv;
 	hw->ccu_node = rk_mpp_kunit_add_ccu_node(test, ccu);

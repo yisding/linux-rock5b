@@ -175,7 +175,7 @@ int rk_mpp_hw_install_job(struct rk_mpp_hw *hw, struct rk_mpp_job *job)
 	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
-	if (!rk_mpp_hw_ccu_online(job->session->srv, hw))
+	if (!rk_mpp_hw_ccu_online(hw))
 		return -ENODEV;
 
 	guard(raw_spinlock_irqsave)(&hw->io.lock);

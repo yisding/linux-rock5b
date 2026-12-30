@@ -101,7 +101,7 @@ int rk_mpp_job_submit(struct rk_mpp_job *job)
 	 * visible to its abort sweep.
 	 */
 	mutex_lock(&srv->hw_lock);
-	if (!rk_mpp_job_hw_available_locked(srv, job)) {
+	if (!rk_mpp_job_hw_available_locked(job)) {
 		ret = -ENODEV;
 		goto unlock_hw;
 	}

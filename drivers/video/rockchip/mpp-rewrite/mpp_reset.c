@@ -41,9 +41,9 @@ VISIBLE_IF_KUNIT int rk_mpp_reset_line_deassert(struct rk_mpp_hw *hw)
  * Pulse the resets of all @lines together.  Every register window closes before
  * the first line moves, so no interrupt handler can touch a core in reset.
  */
-void rk_mpp_reset_pulse(struct rk_mpp_service *srv,
-			struct rk_mpp_reset_line *lines, u32 count)
+void rk_mpp_reset_pulse(struct rk_mpp_reset_line *lines, u32 count)
 {
+	struct rk_mpp_service *srv = lines[0].hw->srv;
 	bool asserted = false;
 	u32 i;
 
@@ -107,7 +107,7 @@ static int rk_mpp_hw_reset(struct rk_mpp_hw *hw)
 		return -EOPNOTSUPP;
 
 	rk_mpp_count_core(hw->srv->counters.reset_core_count, hw);
-	rk_mpp_reset_pulse(hw->srv, &line, 1);
+	rk_mpp_reset_pulse(&line, 1);
 	ret = line.assert_ret ?: line.deassert_ret;
 	if (ret) {
 		dev_err_ratelimited(hw->dev, "hardware reset failed: %d\n", ret);

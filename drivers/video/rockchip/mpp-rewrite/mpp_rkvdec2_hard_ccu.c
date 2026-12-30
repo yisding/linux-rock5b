@@ -930,7 +930,7 @@ static int rk_mpp_ccu_stop_reset(const struct rk_mpp_ccu_stop *stop,
 	idle_ret[num_lines] = stop->work_ret ?: stop->status_ret;
 	lines[num_lines++].hw = stop->hws[0];
 
-	rk_mpp_reset_pulse(stop->hws[0]->srv, lines, num_lines);
+	rk_mpp_reset_pulse(lines, num_lines);
 	for (i = 0; i < num_lines; i++) {
 		ret = lines[i].assert_ret;
 		if (!ret)
@@ -1123,7 +1123,7 @@ static struct rk_mpp_hw *rk_mpp_hard_ccu_lock(struct rk_mpp_hw *hw)
 		ccu = hw;
 	} else {
 		ccu = rk_mpp_hw_get_active_ccu(hw) ?:
-		      rk_mpp_hw_get_ccu_for_core(hw->srv, hw);
+		      rk_mpp_hw_get_ccu_for_core(hw);
 	}
 	if (!ccu)
 		return NULL;

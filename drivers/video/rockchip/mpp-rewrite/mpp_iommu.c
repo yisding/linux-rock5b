@@ -185,7 +185,7 @@ void rk_mpp_dma_group_unregister(struct rk_mpp_hw *hw)
  * going back would let them write to memory again.  A later probe finds a domain
  * that is not the usual one and fails, until the next reboot.
  */
-static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
+static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw)
 {
 	struct rk_mpp_dma_group *dma_group = hw->iommu.group;
 	struct rk_mpp_hw *member;
@@ -210,7 +210,7 @@ static int rk_mpp_dma_group_isolate(struct rk_mpp_hw *hw, int error)
 	 * it holds until the empty domain is attached; then it can be ended.
 	 */
 	list_for_each_entry(member, &dma_group->members, iommu.group_link)
-		rk_mpp_hw_fail(member, error);
+		rk_mpp_hw_fail(member, -EIO);
 
 	ret = iommu_attach_group(dma_group->isolate_domain,
 				 dma_group->group);
@@ -265,7 +265,7 @@ int rk_mpp_hw_terminal_isolate(struct rk_mpp_hw *hw)
 	    READ_ONCE(hw->power.terminally_drained))
 		return 0;
 
-	dma_ret = rk_mpp_dma_group_isolate(hw, -EIO);
+	dma_ret = rk_mpp_dma_group_isolate(hw);
 	power_off = rk_mpp_hw_terminal_drain_power(hw);
 	/*
 	 * A core with an IOMMU group must remain blocked even if its shared

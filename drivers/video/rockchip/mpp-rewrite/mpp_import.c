@@ -442,12 +442,11 @@ static int rk_mpp_session_set_explicit_map_dev(struct rk_mpp_session *session,
 }
 
 /* Usability of the CCU/DMA state must be sampled under hw_lock. */
-static int rk_mpp_hw_check_serving(struct rk_mpp_service *srv,
-				   struct rk_mpp_hw *hw)
+static int rk_mpp_hw_check_serving(struct rk_mpp_hw *hw)
 {
-	guard(mutex)(&srv->hw_lock);
+	guard(mutex)(&hw->srv->hw_lock);
 
-	return rk_mpp_hw_serving_locked(srv, hw) ? 0 : -ENODEV;
+	return rk_mpp_hw_serving_locked(hw) ? 0 : -ENODEV;
 }
 
 int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
@@ -477,7 +476,7 @@ int rk_mpp_trans_fd_to_iova(struct rk_mpp_session *session,
 
 	ret = rk_mpp_session_map_fds(session, hw, state_seq, data, count);
 	if (!ret)
-		ret = rk_mpp_hw_check_serving(session->srv, hw);
+		ret = rk_mpp_hw_check_serving(hw);
 	/*
 	 * Publish the translated IOVAs with no driver-global lock held.  A
 	 * user page fault here is unbounded (uffd-wp, a FUSE-backed mapping, a

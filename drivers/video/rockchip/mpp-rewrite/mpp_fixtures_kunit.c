@@ -114,6 +114,12 @@ rk_mpp_kunit_alloc_hw(struct kunit *test, bool coordinator)
 	return hw;
 }
 
+void rk_mpp_kunit_add_hw(struct rk_mpp_service *srv, struct rk_mpp_hw *hw)
+{
+	hw->srv = srv;
+	list_add_tail(&hw->admit.link, &srv->hw_list);
+}
+
 struct rk_mpp_session *
 rk_mpp_kunit_alloc_session(struct kunit *test, struct rk_mpp_service *srv)
 {

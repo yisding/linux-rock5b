@@ -28,7 +28,7 @@ static void rk_mpp_scheduler_failed_core_kunit(struct kunit *test)
 	failed->srv = srv;
 	failed->match = &rk_mpp_rkvenc2_core;
 	failed->admit.online = true;
-	list_add_tail(&failed->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, failed);
 
 	other_jobs[0] = rk_mpp_kunit_queue_job(test, sessions[0], busy);
 	other_jobs[1] = rk_mpp_kunit_queue_job(test, sessions[1], offline);
@@ -157,13 +157,13 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	rk_mpp_kunit_set_match(other, &rk_mpp_rkvenc2_core);
 	other->core_id = 1;
 	other->admit.online = true;
-	list_add_tail(&other->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, other);
 
 	original->dev = map_dev;
 	rk_mpp_kunit_set_match(original, &rk_mpp_rkvenc2_core);
 	original->core_id = 0;
 	original->admit.online = true;
-	list_add_tail(&original->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, original);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), -ENODEV);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), NULL);
@@ -182,7 +182,7 @@ static void rk_mpp_explicit_iova_affinity_kunit(struct kunit *test)
 	rk_mpp_kunit_set_match(rebound, &rk_mpp_rkvenc2_core);
 	rebound->core_id = 2;
 	rebound->admit.online = true;
-	list_add_tail(&rebound->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, rebound);
 
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_select_hw(job), 0);
 	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_job_hw(job), rebound);

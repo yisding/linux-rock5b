@@ -67,8 +67,8 @@ static void rk_mpp_rkvdec2_hard_ccu_dma_domain_kunit(struct kunit *test)
 	rk_mpp_kunit_set_hard_ccu(core1);
 	core1->iommu.domain = domain0;
 	core1->admit.online = true;
-	list_add_tail(&core0->admit.link, &srv->hw_list);
-	list_add_tail(&core1->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, core0);
+	rk_mpp_kunit_add_hw(srv, core1);
 
 	mutex_lock(&srv->hw_lock);
 	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_group_ready_locked(core0));
@@ -304,7 +304,7 @@ static void rk_mpp_core_hold_kunit(struct kunit *test)
 						rk_mpp_kunit_pm_runtime_disable,
 						hws[i]->dev);
 		KUNIT_ASSERT_EQ(test, ret, 0);
-		list_add_tail(&hws[i]->admit.link, &srv->hw_list);
+		rk_mpp_kunit_add_hw(srv, hws[i]);
 	}
 	ccu = hws[0];
 	ccu->dev->of_node = ccu_node;
@@ -566,8 +566,8 @@ static void rk_mpp_rkvdec2_ccu_core_mask_kunit(struct kunit *test)
 	core1->core_mask = 0x00020002;
 	core1->admit.online = true;
 	INIT_LIST_HEAD(&ccu->admit.link);
-	list_add_tail(&core0->admit.link, &srv->hw_list);
-	list_add_tail(&core1->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, core0);
+	rk_mpp_kunit_add_hw(srv, core1);
 
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_rkvdec2_ccu_core_mask(core0, &mask), 0);
@@ -1076,7 +1076,7 @@ static struct rk_mpp_kunit_chain *rk_mpp_kunit_alloc_chain(struct kunit *test)
 						     "mpp-chain-ccu", true);
 	chain->ccu->dev->of_node = &chain->node;
 	chain->ccu->group_ops = &rk_mpp_rkvdec2_hard_ccu_group_ops;
-	list_add_tail(&chain->ccu->admit.link, &chain->srv->hw_list);
+	rk_mpp_kunit_add_hw(chain->srv, chain->ccu);
 	for (i = 0; i < ARRAY_SIZE(chain->cores); i++) {
 		hw = rk_mpp_kunit_alloc_stoppable_hw(test, chain->srv, chain->trace,
 						     names[i], false);
@@ -1095,7 +1095,7 @@ static struct rk_mpp_kunit_chain *rk_mpp_kunit_alloc_chain(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, hw->hard->nodes);
 		hw->hard->nodes_used = kunit_kzalloc(test, sizeof(long), GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, hw->hard->nodes_used);
-		list_add_tail(&hw->admit.link, &chain->srv->hw_list);
+		rk_mpp_kunit_add_hw(chain->srv, hw);
 		chain->cores[i] = hw;
 	}
 

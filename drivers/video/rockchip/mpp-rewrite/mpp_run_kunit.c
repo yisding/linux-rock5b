@@ -708,7 +708,7 @@ rk_mpp_kunit_alloc_real(struct kunit *test, struct rk_mpp_service *srv,
 		hw->regs[i] = (void __iomem *)regs;
 		hw->reg_size[i] = SZ_32K;
 	}
-	list_add_tail(&hw->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, hw);
 
 	return hw;
 }

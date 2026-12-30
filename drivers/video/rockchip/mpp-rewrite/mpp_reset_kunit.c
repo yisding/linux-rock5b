@@ -132,7 +132,7 @@ static void rk_mpp_reset_pulse_kunit(struct kunit *test)
 	}
 
 	/* All of them go into reset before the first one leaves it. */
-	rk_mpp_reset_pulse(srv, lines, ARRAY_SIZE(lines));
+	rk_mpp_reset_pulse(lines, ARRAY_SIZE(lines));
 	KUNIT_ASSERT_EQ(test, trace->count, 6U);
 	for (i = 0; i < trace->count; i++) {
 		KUNIT_EXPECT_PTR_EQ(test, trace->targets[i], lines[i % 3].hw);
@@ -147,7 +147,7 @@ static void rk_mpp_reset_pulse_kunit(struct kunit *test)
 
 	/* One that did not go into reset has none to leave. */
 	rk_mpp_kunit_restart_trace(trace, 1);
-	rk_mpp_reset_pulse(srv, lines, ARRAY_SIZE(lines));
+	rk_mpp_reset_pulse(lines, ARRAY_SIZE(lines));
 	KUNIT_ASSERT_EQ(test, trace->count, 5U);
 	KUNIT_EXPECT_PTR_EQ(test, trace->targets[3], lines[0].hw);
 	KUNIT_EXPECT_PTR_EQ(test, trace->targets[4], lines[2].hw);
@@ -159,7 +159,7 @@ static void rk_mpp_reset_pulse_kunit(struct kunit *test)
 
 	/* One that stays in reset does not keep the others there. */
 	rk_mpp_kunit_restart_trace(trace, 3);
-	rk_mpp_reset_pulse(srv, lines, ARRAY_SIZE(lines));
+	rk_mpp_reset_pulse(lines, ARRAY_SIZE(lines));
 	KUNIT_EXPECT_EQ(test, trace->count, 6U);
 	KUNIT_EXPECT_EQ(test, lines[0].deassert_ret, -EIO);
 	KUNIT_EXPECT_EQ(test, lines[1].assert_ret, 0);
@@ -172,7 +172,7 @@ static void rk_mpp_reset_pulse_kunit(struct kunit *test)
 	rk_mpp_kunit_restart_trace(trace, U32_MAX);
 	lines[1].hw->power.resets = NULL;
 	lines[1].hw->io.window_open = true;
-	rk_mpp_reset_pulse(srv, lines, ARRAY_SIZE(lines));
+	rk_mpp_reset_pulse(lines, ARRAY_SIZE(lines));
 	KUNIT_EXPECT_EQ(test, trace->count, 4U);
 	KUNIT_EXPECT_EQ(test, lines[0].assert_ret, 0);
 	KUNIT_EXPECT_EQ(test, lines[1].assert_ret, -ENODEV);

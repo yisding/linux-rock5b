@@ -226,7 +226,7 @@ static void rk_mpp_hw_going_away_kunit(struct kunit *test)
 					 "mpp-kunit-aux", hw), 0);
 	hw->irq.aux_line = aux_irq;
 	hw->irq.aux_registered = true;
-	list_add_tail(&hw->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, hw);
 
 	for (i = 0; i < ARRAY_SIZE(ways); i++) {
 		bool unbind = ways[i].unbind;
@@ -304,7 +304,7 @@ static void rk_mpp_hw_coordinator_going_away_kunit(struct kunit *test)
 	rk_mpp_kunit_set_match(ccu, &rk_mpp_rkvenc2_ccu);
 	ccu->dev = rk_mpp_kunit_device(test, "mpp-coordinator");
 	node = rk_mpp_kunit_add_ccu_node(test, ccu);
-	list_add_tail(&ccu->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, ccu);
 	for (i = 0; i < ARRAY_SIZE(hws); i++) {
 		hws[i] = rk_mpp_kunit_alloc_hw(test, false);
 		hws[i]->srv = srv;
@@ -313,7 +313,7 @@ static void rk_mpp_hw_coordinator_going_away_kunit(struct kunit *test)
 		hws[i]->ccu_node = i == 3 ? &other_node : node;
 		hws[i]->admit.online = i != 2;
 		rk_mpp_kunit_add_power(test, hws[i], names[i]);
-		list_add_tail(&hws[i]->admit.link, &srv->hw_list);
+		rk_mpp_kunit_add_hw(srv, hws[i]);
 	}
 
 	other = rk_mpp_kunit_queue_job(test, session, hws[3]);
@@ -417,7 +417,7 @@ static void rk_mpp_hw_sleep_kunit(struct kunit *test)
 	rk_mpp_kunit_add_power(test, hw, "mpp-sleep");
 	rk_mpp_kunit_request_irq(test, hw, irq);
 	dev_set_drvdata(hw->dev, hw);
-	list_add_tail(&hw->admit.link, &srv->hw_list);
+	rk_mpp_kunit_add_hw(srv, hw);
 	scoped_guard(mutex, &srv->hw_lock)
 		rk_mpp_refresh_hw_support_locked(srv);
 
@@ -540,7 +540,7 @@ static void rk_mpp_hw_sleep_during_start_kunit(struct kunit *test)
 		hws[i]->ops = &ops;
 		rk_mpp_kunit_add_power(test, hws[i], i ? "mpp-nap1" : "mpp-nap0");
 		dev_set_drvdata(hws[i]->dev, hws[i]);
-		list_add_tail(&hws[i]->admit.link, &srv->hw_list);
+		rk_mpp_kunit_add_hw(srv, hws[i]);
 	}
 	nap = kunit_kzalloc(test, sizeof(*nap), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, nap);

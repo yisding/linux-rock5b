@@ -441,6 +441,7 @@ static void rk_mpp_trans_fd_to_iova_kunit(struct kunit *test)
 
 	for (i = 0; i < ARRAY_SIZE(hws); i++) {
 		hws[i] = rk_mpp_kunit_alloc_hw(test, false);
+		hws[i]->srv = srv;
 		rk_mpp_kunit_set_match(hws[i], &rk_mpp_rkvenc2_core);
 		hws[i]->dev = rk_mpp_kunit_device(test, i ? "kunit-core1" :
 							    "kunit-core0");

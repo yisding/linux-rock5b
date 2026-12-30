@@ -31,9 +31,9 @@ bool rk_mpp_hw_depends_on(const struct rk_mpp_hw *core, const struct rk_mpp_hw *
 }
 
 /* The coordinator of @core, if it can be used now. */
-static struct rk_mpp_hw *rk_mpp_hw_find_ccu_locked(struct rk_mpp_service *srv,
-						   struct rk_mpp_hw *core)
+static struct rk_mpp_hw *rk_mpp_hw_find_ccu_locked(struct rk_mpp_hw *core)
 {
+	struct rk_mpp_service *srv = core->srv;
 	struct rk_mpp_hw *hw;
 
 	lockdep_assert_held(&srv->hw_lock);
@@ -45,10 +45,9 @@ static struct rk_mpp_hw *rk_mpp_hw_find_ccu_locked(struct rk_mpp_service *srv,
 	return NULL;
 }
 
-static bool rk_mpp_hw_ccu_online_locked(struct rk_mpp_service *srv,
-					struct rk_mpp_hw *core)
+static bool rk_mpp_hw_ccu_online_locked(struct rk_mpp_hw *core)
 {
-	return !core->ccu_node || rk_mpp_hw_find_ccu_locked(srv, core);
+	return !core->ccu_node || rk_mpp_hw_find_ccu_locked(core);
 }
 
 /* Can the engine that @hw is a part of work with the cores online now? */
@@ -58,41 +57,36 @@ bool rk_mpp_hw_group_ready_locked(struct rk_mpp_hw *hw)
 }
 
 /* @hw takes jobs now: usable itself, and so is the coordinator it needs. */
-bool rk_mpp_hw_serving_locked(struct rk_mpp_service *srv,
-			      struct rk_mpp_hw *hw)
+bool rk_mpp_hw_serving_locked(struct rk_mpp_hw *hw)
 {
 	return rk_mpp_hw_usable(hw) && !rk_mpp_hw_is_coordinator(hw) &&
-	       rk_mpp_hw_ccu_online_locked(srv, hw) &&
+	       rk_mpp_hw_ccu_online_locked(hw) &&
 	       rk_mpp_hw_group_ready_locked(hw);
 }
 
-bool
-rk_mpp_job_hw_available_locked(struct rk_mpp_service *srv,
-			       const struct rk_mpp_job *job)
+bool rk_mpp_job_hw_available_locked(const struct rk_mpp_job *job)
 {
 	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
 
-	return hw && rk_mpp_hw_serving_locked(srv, hw);
+	return hw && rk_mpp_hw_serving_locked(hw);
 }
 
-bool rk_mpp_hw_ccu_online(struct rk_mpp_service *srv,
-			  struct rk_mpp_hw *core)
+bool rk_mpp_hw_ccu_online(struct rk_mpp_hw *core)
 {
-	guard(mutex)(&srv->hw_lock);
-	return rk_mpp_hw_ccu_online_locked(srv, core);
+	guard(mutex)(&core->srv->hw_lock);
+	return rk_mpp_hw_ccu_online_locked(core);
 }
 
 /* The caller has to give the coordinator back with rk_mpp_hw_put(). */
-struct rk_mpp_hw *rk_mpp_hw_get_ccu_for_core(struct rk_mpp_service *srv,
-					     struct rk_mpp_hw *core)
+struct rk_mpp_hw *rk_mpp_hw_get_ccu_for_core(struct rk_mpp_hw *core)
 {
 	struct rk_mpp_hw *ccu;
 
 	if (!core->ccu_node)
 		return NULL;
 
-	guard(mutex)(&srv->hw_lock);
-	ccu = rk_mpp_hw_find_ccu_locked(srv, core);
+	guard(mutex)(&core->srv->hw_lock);
+	ccu = rk_mpp_hw_find_ccu_locked(core);
 	rk_mpp_hw_get(ccu);
 
 	return ccu;
@@ -105,7 +99,7 @@ void rk_mpp_refresh_hw_support_locked(struct rk_mpp_service *srv)
 	u32 count = 0;
 
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
-		if (rk_mpp_hw_serving_locked(srv, hw)) {
+		if (rk_mpp_hw_serving_locked(hw)) {
 			support |= BIT(hw->match->type);
 			count++;
 		}
@@ -161,7 +155,7 @@ rk_mpp_hw_get_idlest(struct rk_mpp_service *srv, u32 client_type)
 		u32 load;
 
 		if (hw->match->type != client_type ||
-		    !rk_mpp_hw_serving_locked(srv, hw))
+		    !rk_mpp_hw_serving_locked(hw))
 			continue;
 
 		load = rk_mpp_hw_load(hw);
@@ -190,7 +184,7 @@ rk_mpp_hw_get_first(struct rk_mpp_service *srv, u32 client_type,
 	guard(mutex)(&srv->hw_lock);
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (hw->match->type != client_type || (dev && hw->dev != dev) ||
-		    !rk_mpp_hw_serving_locked(srv, hw))
+		    !rk_mpp_hw_serving_locked(hw))
 			continue;
 
 		rk_mpp_hw_get(hw);

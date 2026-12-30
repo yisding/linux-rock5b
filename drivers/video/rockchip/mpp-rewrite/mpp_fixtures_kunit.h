@@ -56,6 +56,8 @@ void rk_mpp_kunit_set_match(struct rk_mpp_hw *hw,
 			    const struct rk_mpp_hw_match *match);
 struct rk_mpp_hw *
 rk_mpp_kunit_alloc_hw(struct kunit *test, bool coordinator);
+/* Make @hw one of the cores that @srv knows, like the end of probe. */
+void rk_mpp_kunit_add_hw(struct rk_mpp_service *srv, struct rk_mpp_hw *hw);
 struct rk_mpp_session *
 rk_mpp_kunit_alloc_session(struct kunit *test, struct rk_mpp_service *srv);
 struct rk_mpp_job *

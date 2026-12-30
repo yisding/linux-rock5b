@@ -34,15 +34,10 @@ bool rk_mpp_hw_is_coordinator(const struct rk_mpp_hw *hw);
 struct device_node *rk_mpp_hw_ccu_node(const struct rk_mpp_hw *hw);
 bool rk_mpp_hw_depends_on(const struct rk_mpp_hw *core, const struct rk_mpp_hw *hw);
 bool rk_mpp_hw_group_ready_locked(struct rk_mpp_hw *hw);
-bool rk_mpp_hw_serving_locked(struct rk_mpp_service *srv,
-			      struct rk_mpp_hw *hw);
-bool
-rk_mpp_job_hw_available_locked(struct rk_mpp_service *srv,
-			       const struct rk_mpp_job *job);
-bool rk_mpp_hw_ccu_online(struct rk_mpp_service *srv,
-			  struct rk_mpp_hw *core);
-struct rk_mpp_hw *rk_mpp_hw_get_ccu_for_core(struct rk_mpp_service *srv,
-					     struct rk_mpp_hw *core);
+bool rk_mpp_hw_serving_locked(struct rk_mpp_hw *hw);
+bool rk_mpp_job_hw_available_locked(const struct rk_mpp_job *job);
+bool rk_mpp_hw_ccu_online(struct rk_mpp_hw *core);
+struct rk_mpp_hw *rk_mpp_hw_get_ccu_for_core(struct rk_mpp_hw *core);
 void rk_mpp_refresh_hw_support_locked(struct rk_mpp_service *srv);
 u32 rk_mpp_get_hw_support(struct rk_mpp_service *srv);
 void rk_mpp_hw_get(struct rk_mpp_hw *hw);

@@ -205,7 +205,7 @@ static u32 *rk_mpp_kunit_add_regs(struct kunit *test, struct rk_mpp_hw *hw,
 	hw->reg_size[0] = size;
 	hw->admit.online = true;
 	rk_mpp_kunit_add_power(test, hw, name);
-	list_add_tail(&hw->admit.link, &hw->srv->hw_list);
+	rk_mpp_kunit_add_hw(hw->srv, hw);
 
 	return regs;
 }

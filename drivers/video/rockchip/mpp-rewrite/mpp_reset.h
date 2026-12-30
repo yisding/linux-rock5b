@@ -22,8 +22,7 @@ struct rk_mpp_reset_line {
 	int deassert_ret;
 };
 
-void rk_mpp_reset_pulse(struct rk_mpp_service *srv,
-			struct rk_mpp_reset_line *lines, u32 count);
+void rk_mpp_reset_pulse(struct rk_mpp_reset_line *lines, u32 count);
 int rk_mpp_hw_leave_reset(struct rk_mpp_hw *hw);
 void rk_mpp_hw_refresh_iommu(struct rk_mpp_hw *hw, bool core_reset);
 int rk_mpp_hw_stop_and_recover(struct rk_mpp_hw *hw);
