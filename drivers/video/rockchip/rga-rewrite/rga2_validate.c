@@ -43,11 +43,6 @@ int rk_rga2_check_img_base_align(const struct rga_img_info_t *img,
 	return 0;
 }
 
-static bool rk_rga2_is_raster(const struct rga_img_info_t *img)
-{
-	return !img->rd_mode || img->rd_mode == RK_RGA_RASTER_MODE;
-}
-
 static bool rk_rga2_global_alpha_is_opaque(const struct rga_req *task)
 {
 	return !task->feature.global_alpha_en ||
@@ -289,7 +284,7 @@ VISIBLE_IF_KUNIT int rk_rga2_validate_quantize(const struct rga_req *task)
 /* The pattern lies on the whole destination window. */
 static bool rk_rga2_pattern_covers_dst(const struct rga_req *task)
 {
-	return !task->pat.rotate_mode && rk_rga2_is_raster(&task->pat) &&
+	return !task->pat.rotate_mode && rk_rga_img_is_raster(&task->pat) &&
 	       task->pat.act_w == task->dst.act_w &&
 	       task->pat.act_h == task->dst.act_h;
 }
@@ -429,7 +424,7 @@ static int rk_rga2_validate_image(const struct rga_img_info_t *img, bool write,
 		return -EINVAL;
 	if (width > img->vir_w || height > img->vir_h)
 		return -EINVAL;
-	if (width > 8192 || height > 8192)
+	if (width > RK_RGA_CANVAS_MAX_SIZE || height > RK_RGA_CANVAS_MAX_SIZE)
 		return -EINVAL;
 
 	/*
@@ -507,7 +502,7 @@ static bool rk_rga2_is_plain_render(const struct rga_req *task)
 static bool rk_rga2_is_palette_table(const struct rga_img_info_t *img)
 {
 	return img->format == RK_RGA_FORMAT_RGBA_8888 &&
-	       rk_rga2_is_raster(img) && !img->x_offset && !img->y_offset &&
+	       rk_rga_img_is_raster(img) && !img->x_offset && !img->y_offset &&
 	       img->act_w == 16 && img->act_h == 16 &&
 	       img->vir_w >= 16 && img->vir_h >= 16;
 }
@@ -519,8 +514,7 @@ static int rk_rga2_validate_color_fill(const struct rga_req *task,
 
 	if (task->color_fill_mode || !rk_rga2_is_plain_render(task))
 		return -EOPNOTSUPP;
-	if (task->src.yrgb_addr || task->src.uv_addr || task->src.v_addr ||
-	    task->pat.yrgb_addr || task->pat.uv_addr || task->pat.v_addr)
+	if (rk_rga_img_has_addr(&task->src) || rk_rga_img_has_addr(&task->pat))
 		return -EOPNOTSUPP;
 	if (!rk_rga2_transform_is_identity(task))
 		return -EOPNOTSUPP;
@@ -530,7 +524,7 @@ static int rk_rga2_validate_color_fill(const struct rga_req *task,
 	ret = rk_rga2_validate_full_csc(task);
 	if (ret)
 		return ret;
-	if (!rk_rga2_is_raster(&task->dst))
+	if (!rk_rga_img_is_raster(&task->dst))
 		return -EOPNOTSUPP;
 
 	ret = rk_rga2_find_format(task->dst.format, true, &profile->dst.fmt);
@@ -566,7 +560,7 @@ static int rk_rga2_validate_color_palette(const struct rga_req *task,
 	if (!rk_rga2_is_plain_render(task) || task->rop_code ||
 	    task->alpha_rop_mode)
 		return -EOPNOTSUPP;
-	if (!rk_rga2_is_raster(&task->src) || !rk_rga2_is_raster(&task->dst))
+	if (!rk_rga_img_is_raster(&task->src) || !rk_rga_img_is_raster(&task->dst))
 		return -EOPNOTSUPP;
 	if (!rk_rga2_transform_is_identity(task))
 		return -EOPNOTSUPP;
@@ -605,8 +599,7 @@ static int rk_rga2_validate_update_palette(const struct rga_req *task)
 		return -EOPNOTSUPP;
 	if (!rk_rga_img_has_addr(&task->pat))
 		return -EINVAL;
-	if (task->src.yrgb_addr || task->src.uv_addr || task->src.v_addr ||
-	    task->dst.yrgb_addr || task->dst.uv_addr || task->dst.v_addr)
+	if (rk_rga_img_has_addr(&task->src) || rk_rga_img_has_addr(&task->dst))
 		return -EOPNOTSUPP;
 	if (!rk_rga2_is_plain_render(task) || task->rop_code ||
 	    task->alpha_rop_mode)
@@ -785,7 +778,7 @@ static int rk_rga2_validate_request(const struct rga_req *task,
 	ret = rk_rga2_validate_full_csc(task);
 	if (ret)
 		return ret;
-	if (!rk_rga2_is_raster(&task->src) || !rk_rga2_is_raster(&task->dst))
+	if (!rk_rga_img_is_raster(&task->src) || !rk_rga_img_is_raster(&task->dst))
 		return -EOPNOTSUPP;
 	if (task->interp.horiz > RK_RGA2_INTERP_AVERAGE ||
 	    task->interp.verti > RK_RGA2_INTERP_AVERAGE)

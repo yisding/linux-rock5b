@@ -42,8 +42,7 @@ static int rk_rga_preflight_direct_img(const struct rga_req *task,
 
 	/* Without its MMU flag an address is physical, which is unsupported. */
 	if (!(task->mmu_info.mmu_flag & mmu_flags))
-		return img->yrgb_addr || img->uv_addr || img->v_addr ?
-		       -EOPNOTSUPP : -EINVAL;
+		return rk_rga_img_has_addr(img) ? -EOPNOTSUPP : -EINVAL;
 	if (!img->yrgb_addr && !img->uv_addr)
 		return -EINVAL;
 
@@ -63,7 +62,7 @@ static int rk_rga_preflight_direct_img(const struct rga_req *task,
 	    check_add_overflow((u32)img->y_offset, (u32)img->act_h,
 			       &bottom) ||
 	    right > img->vir_w || bottom > img->vir_h ||
-	    right > 8192 || bottom > 8192)
+	    right > RK_RGA_CANVAS_MAX_SIZE || bottom > RK_RGA_CANVAS_MAX_SIZE)
 		return -EINVAL;
 	ret = rk_rga_validate_virtual_row_strides(img);
 	if (ret)

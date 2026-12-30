@@ -11,6 +11,8 @@ struct rk_rga_session;
 struct rk_rga_task;
 
 #define RK_RGA_MAX_BYTE_STRIDE			32768
+/* No window ends beyond this, on either axis. */
+#define RK_RGA_CANVAS_MAX_SIZE			8192
 
 /* struct rk_rga_format_info.flags */
 #define RK_RGA_FMT_YUV			BIT(0)
@@ -115,6 +117,7 @@ struct rga_img_info_t rk_rga_canvas_dst(const struct rga_req *task);
 int rk_rga_raster_layout(const struct rga_img_info_t *img, u32 align,
 			 struct rk_rga_img_layout *layout);
 bool rk_rga_img_has_addr(const struct rga_img_info_t *img);
+bool rk_rga_img_is_raster(const struct rga_img_info_t *img);
 u16 rk_rga_feature_flags(const struct rga_req *task);
 int rk_rga_decode_transform(const struct rga_req *task,
 			    enum rk_rga_mirror_rule rule,

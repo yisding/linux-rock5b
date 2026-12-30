@@ -125,6 +125,12 @@ int rk_rga_decode_transform(const struct rga_req *task,
 	return 0;
 }
 
+/* A mode of zero means raster, too. */
+bool rk_rga_img_is_raster(const struct rga_img_info_t *img)
+{
+	return !img->rd_mode || img->rd_mode == RK_RGA_RASTER_MODE;
+}
+
 bool rk_rga_img_rects_disjoint(const struct rga_img_info_t *a,
 			       const struct rga_img_info_t *b)
 {
@@ -154,7 +160,7 @@ bool rk_rga_same_surface_and_size(const struct rga_img_info_t *src,
 	return src->yrgb_addr && src->yrgb_addr == dst->yrgb_addr &&
 	       src->uv_addr == dst->uv_addr && src->v_addr == dst->v_addr &&
 	       src->format == dst->format && src->rd_mode == dst->rd_mode &&
-	       (!src->rd_mode || src->rd_mode == RK_RGA_RASTER_MODE) &&
+	       rk_rga_img_is_raster(src) &&
 	       src->vir_w == dst->vir_w && src->vir_h == dst->vir_h &&
 	       src->act_w == dst->act_w && src->act_h == dst->act_h;
 }

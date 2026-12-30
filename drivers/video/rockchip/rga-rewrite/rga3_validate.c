@@ -129,7 +129,7 @@ VISIBLE_IF_KUNIT int rk_rga3_validate_image(const struct rga_img_info_t *img, bo
 	ret = rk_rga_validate_virtual_row_strides(img);
 	if (ret)
 		return ret;
-	if (img->rd_mode && img->rd_mode != RK_RGA_RASTER_MODE)
+	if (!rk_rga_img_is_raster(img))
 		return rk_rga3_validate_tile_image(img, !write);
 
 	return rk_rga_raster_layout(img, 16, &layout);
