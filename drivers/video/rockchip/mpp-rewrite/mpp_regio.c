@@ -148,9 +148,8 @@ static void rk_mpp_job_write_word(struct rk_mpp_job *job, u32 region,
 	if (job->client_type == RK_MPP_DEVICE_AV1DEC &&
 	    region == RK_MPP_AV1_AFBC_REGION)
 		return;
-	if (job->client_type == RK_MPP_DEVICE_RKVENC &&
-	    offset == RK_MPP_RKVENC_DCHS_WORD * sizeof(u32) &&
-	    job->rkvenc2.dchs_override_valid)
+	if (job->rkvenc2.dchs_override_valid &&
+	    offset == RK_MPP_RKVENC_DCHS_WORD * sizeof(u32))
 		value = job->rkvenc2.dchs_value;
 
 	writel_relaxed(value, rk_mpp_job_hw(job)->regs[region] + offset);

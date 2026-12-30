@@ -28,14 +28,10 @@ static void rk_mpp_rkvenc_slice_mode_kunit(struct kunit *test)
 	regs[RK_MPP_RKVENC_SLI_SPLIT_WORD] = RK_MPP_RKVENC_SLI_SPLIT_EN;
 	KUNIT_EXPECT_TRUE(test, rk_mpp_job_rkvenc_slice_mode(job));
 
-	job->client_type = RK_MPP_DEVICE_RKVDEC;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_rkvenc_slice_mode(job));
-
 	/*
 	 * VEPU580 H.264 slice-flush erratum: the flush bit is cleared only
 	 * when an external line buffer is programmed and the stream is H.264.
 	 */
-	job->client_type = RK_MPP_DEVICE_RKVENC;
 	regs[RK_MPP_RKVENC_SLI_SPLIT_WORD] = RK_MPP_RKVENC_SLI_SPLIT_EN |
 					     RK_MPP_RKVENC_SLI_SPLIT_FLUSH;
 

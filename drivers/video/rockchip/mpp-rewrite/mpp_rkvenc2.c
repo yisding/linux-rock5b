@@ -116,8 +116,6 @@ VISIBLE_IF_KUNIT bool rk_mpp_job_rkvenc_slice_mode(struct rk_mpp_job *job)
 	u32 enc_pic;
 	u32 sli_split;
 
-	if (job->client_type != RK_MPP_DEVICE_RKVENC)
-		return false;
 	if (RK_MPP_RKVENC_ENC_PIC_WORD >= image->reg_words ||
 	    RK_MPP_RKVENC_SLI_SPLIT_WORD >= image->reg_words)
 		return false;
