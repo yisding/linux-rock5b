@@ -37,12 +37,14 @@ The native and compat entry points use the same fixed-width parser.
      - Reports ``1.3.11`` and returns positive success.  The misspelled public
        command name is retained.
    * - ``RGA_IOC_IMPORT_BUFFER``
-     - Imports session-owned DMA-BUF or userspace virtual buffers and returns
-       handles.
+     - Imports session-owned DMA-BUF or userspace virtual buffers.  Writes a
+       handle into each entry of the pool and returns the last one, which is
+       positive, or 0 for an empty pool.
    * - ``RGA_IOC_RELEASE_BUFFER``
      - Releases handles.  Requests and jobs keep their references.
    * - ``RGA_IOC_REQUEST_CREATE``
-     - Creates a session request and returns its positive ID.
+     - Creates a session request, writes its positive ID to the argument, and
+       returns 0.
    * - ``RGA_IOC_REQUEST_CONFIG``
      - Checks tasks and acquire fences without submitting work or exporting a
        release fence.
@@ -112,9 +114,10 @@ released.  A released handle may stay mapped while a request or job retains
 it.  Modern physical-address import types return ``-EOPNOTSUPP``.  A DMA-BUF
 fd value that cannot be represented losslessly returns ``-EINVAL``.
 
-The driver does not wait on or publish DMA-BUF reservation fences.  Callers
-must serialize buffer reuse themselves, using explicit RGA acquire/release
-sync files where applicable.
+The driver publishes no DMA-BUF reservation fences.  It waits for those of the
+exporter itself, for example while that moves the buffer, but not for those of
+other users.  Callers must serialize buffer reuse themselves, using explicit RGA
+acquire/release sync files where applicable.
 
 Handle-mode planes
 ------------------
@@ -141,7 +144,8 @@ result, and keeps nothing: buffers and fences are not held between the two
 calls.  It accepts a profile that no backend supports; profile validation
 occurs at submission.  The ID, task pointer, and task count must be nonzero or
 ``-EINVAL`` is returned.  At most 256 tasks are accepted; a larger request
-returns ``-EFBIG``.
+returns ``-EFBIG``.  ``sync_mode`` must be ``RGA_BLIT_SYNC`` or
+``RGA_BLIT_ASYNC``; anything else returns ``-EINVAL``.
 
 ``REQUEST_SUBMIT`` removes the ID under the same hold of the session lock that
 found it, so the ID may then be reused without the old submit removing the new
@@ -168,6 +172,9 @@ only a fatal signal ends that wait early.
 Asynchronous submission publishes its release fence while the acquire fence is
 pending and dispatches later.  An already-signaled successful acquire fence
 takes the ready path.  A negative acquire-fence result becomes the job result.
+A request that no core supports is refused by the submit.  If its acquire fence
+is still pending, though, it becomes a job that fails with ``-ENODEV``, which an
+asynchronous caller hears of from the release fence.
 Kernel-owned acquire fds are closed on both success and preparation failure.
 An acquire fd of zero means that no acquire fence was supplied, in the legacy
 ``RGA_BLIT_SYNC``/``RGA_BLIT_ASYNC`` ``in_fence_fd``, in the request-level
@@ -318,6 +325,9 @@ Not supported or guaranteed
 ---------------------------
 
 - Direct physical-address execution.
+- Waiting for a release fence, in another driver, while holding the reservation
+  lock of one of the job's DMA-BUFs.  The job needs that lock to unmap the
+  buffer before it signals.
 - Secure/protected-buffer semantics are not guaranteed.
 - Mixed DMA-BUF/USERPTR requests whose USERPTR side is not wholly anonymous.
 - Genuinely gapped RGA3 DMA-BUF attachments.
@@ -351,26 +361,21 @@ job are retained while stop is retried.  An async fence-copyout fault is the
 documented exception to submission rollback: no fd is installed, but already
 admitted work may execute.
 
-There is no per-session byte/count quota beyond the per-ioctl limits above.
-Imports, USERPTR pins, requests, acquire-blocked work, and unconsumed jobs can
-therefore grow until explicit release, cancel, completion, or close.
-
-Validation status
------------------
-
-The listed profiles and multi-SG paths are implemented, source-audited, and
-have compiled KUnit coverage.  They become hardware-qualified only after the
-corresponding booted KUnit and official librga runs complete on the target
-kernel and board.
+The USERPTR pages that all sessions together have pinned are limited to the
+module parameter ``userptr_pin_limit_mb``, 1024 MiB unless changed.  An import
+beyond that fails with ``-ENOMEM``.  There is no per-session quota, and nothing
+else is limited beyond the per-ioctl limits above: DMA-BUF imports, requests,
+acquire-blocked work, and unconsumed jobs can grow until explicit release,
+cancel, completion, or close.
 
 Debugging
 ---------
 
 ``/sys/kernel/debug/rk_rga_rewrite`` exposes counters, recent ``events``, and
-``trace_mask``.  Important live gauges include ``import_count`` for explicit
-session handle imports, command/fence/job counters, per-core scheduling and
-timing, IOMMU faults, timeouts, recovery failures, USERPTR boundary shadows,
-and ``route_b`` fallback activity.  Job-owned legacy/direct imports are not
-included in ``import_count``.
+``trace_mask``.  Important live gauges include ``import_count`` for all imports
+that exist, those behind handles as well as the temporary ones of jobs,
+command/fence/job counters, per-core scheduling and timing, IOMMU faults,
+timeouts, recovery failures, USERPTR boundary shadows, and ``route_b`` fallback
+activity.
 
 Debugfs is diagnostic and is not a stable userspace ABI.
