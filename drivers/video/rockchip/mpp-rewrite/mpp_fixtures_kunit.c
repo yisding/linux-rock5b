@@ -258,21 +258,6 @@ rk_mpp_kunit_alloc_service(struct kunit *test)
 	return srv;
 }
 
-void rk_mpp_kunit_vp9_cleanup(void *data)
-{
-	struct rk_mpp_kunit_vp9_cleanup *cleanup = data;
-	struct rk_mpp_reg_image *image = &cleanup->job->reg_image;
-
-	while (image->binding_count)
-		rk_mpp_import_put(image->bindings[--image->binding_count].import);
-	kfree(image->bindings);
-	image->bindings = NULL;
-	image->binding_capacity = 0;
-	if (!list_empty(&cleanup->import->link))
-		list_del_init(&cleanup->import->link);
-	rk_mpp_import_put(cleanup->import);
-}
-
 int rk_mpp_kunit_dmabuf_fd(struct kunit *test, size_t size,
 			   struct dma_buf **held_dmabuf)
 {

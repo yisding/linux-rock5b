@@ -111,8 +111,7 @@ static void rk_mpp_dma_contiguous_span_kunit(struct kunit *test)
 			rk_mpp_import_iova_at_offset(&import, 0x2000, &iova),
 			-ERANGE);
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 	job->client_type = RK_MPP_DEVICE_RKVENC;
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_job_iova_at_offset(

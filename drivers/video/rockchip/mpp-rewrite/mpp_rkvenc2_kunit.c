@@ -13,12 +13,9 @@ static void rk_mpp_rkvenc_slice_mode_kunit(struct kunit *test)
 	struct rk_mpp_session *session;
 	struct rk_mpp_job *job;
 
-	session = kunit_kzalloc(test, sizeof(*session), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, session);
+	session = rk_mpp_kunit_alloc_session(test, NULL);
 	session->client_type = RK_MPP_DEVICE_RKVENC;
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
-	job->session = session;
+	job = rk_mpp_kunit_alloc_job(test, session, NULL);
 	job->client_type = RK_MPP_DEVICE_RKVENC;
 	job->reg_image.regs = regs;
 	job->reg_image.reg_words = ARRAY_SIZE(regs);

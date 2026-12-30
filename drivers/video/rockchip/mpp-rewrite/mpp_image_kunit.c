@@ -337,8 +337,7 @@ static void rk_mpp_reg_offsets_kunit(struct kunit *test)
 		.size = 2 * sizeof(offsets[0]),
 	};
 
-	job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, job);
+	job = rk_mpp_kunit_alloc_job(test, NULL, NULL);
 
 	/* The offsets of a second message come on top. */
 	KUNIT_EXPECT_EQ(test,
@@ -548,6 +547,23 @@ static void rk_mpp_request_check_rkvdec_perf_span_kunit(struct kunit *test)
 			-EINVAL);
 }
 
+struct rk_mpp_kunit_vp9_cleanup {
+	struct rk_mpp_job *job;
+	struct rk_mpp_import *import;
+};
+
+static void rk_mpp_kunit_vp9_cleanup(void *data)
+{
+	struct rk_mpp_kunit_vp9_cleanup *cleanup = data;
+	struct rk_mpp_reg_image *image = &cleanup->job->reg_image;
+
+	while (image->binding_count)
+		rk_mpp_import_put(image->bindings[--image->binding_count].import);
+	kfree(image->bindings);
+	list_del_init(&cleanup->import->link);
+	rk_mpp_import_put(cleanup->import);
+}
+
 static void rk_mpp_rkvdec2_vp9_translate_validate_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv;
@@ -739,14 +755,10 @@ static void rk_mpp_explicit_iova_validation_kunit(struct kunit *test)
 	for (i = 0; i < ARRAY_SIZE(offset_jobs); i++) {
 		u32 *regs;
 
-		offset_jobs[i] = kunit_kzalloc(test, sizeof(*offset_jobs[i]),
-					       GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, offset_jobs[i]);
+		offset_jobs[i] = rk_mpp_kunit_alloc_job(test, session, hw);
 		regs = kunit_kcalloc(test, 200, sizeof(*regs), GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, regs);
-		offset_jobs[i]->session = session;
 		offset_jobs[i]->client_type = RK_MPP_DEVICE_RKVDEC;
-		offset_jobs[i]->hw = hw;
 		offset_jobs[i]->flags = MPP_FLAGS_REG_FD_NO_TRANS;
 		offset_jobs[i]->reg_image.regs = regs;
 		offset_jobs[i]->reg_image.reg_words = 200;

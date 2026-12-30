@@ -20,11 +20,6 @@
 #include "mpp_job.h"
 #include "mpp_session.h"
 
-struct rk_mpp_kunit_vp9_cleanup {
-	struct rk_mpp_job *job;
-	struct rk_mpp_import *import;
-};
-
 /**
  * struct rk_mpp_kunit_reset_trace - what a test sees instead of reset lines
  * @hws: the devices that have one, from rk_mpp_kunit_add_reset()
@@ -87,7 +82,6 @@ struct device_node *rk_mpp_kunit_add_ccu_node(struct kunit *test,
 void rk_mpp_kunit_cancel_service_work(void *data);
 struct rk_mpp_service *
 rk_mpp_kunit_alloc_service(struct kunit *test);
-void rk_mpp_kunit_vp9_cleanup(void *data);
 int rk_mpp_kunit_dmabuf_fd(struct kunit *test, size_t size,
 			   struct dma_buf **held_dmabuf);
 void __user *rk_mpp_kunit_user_payload(struct kunit *test,
