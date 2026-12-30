@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# In-tree build: copy src/ to drivers/net/wireless/swt6621s/ and add
+#   obj-$(CONFIG_SWT6621S) += swt6621s/
+# to drivers/net/wireless/Makefile.
+#
+# The vendor sub-Kconfigs (seekwaveplatform_lite/, swt6621s_wifi/, swtbt4l/)
+# are not sourced: their symbols are fixed in swt6621s-config.h, and setting
+# them from Kconfig too would redefine them.
+
+config SWT6621S
+	tristate "Seekwave SWT6621S (SV6160LITE) SDIO WiFi/BT"
+	depends on MMC && CFG80211 && BT
+	help
+	  WiFi (cfg80211) and Bluetooth (HCI) drivers for the Seekwave
+	  SWT6621S / SV6160LITE SDIO module.
+
+	  Builds three modules: skw_sdio_lite, swt6621s_wifi and skwbt.
+	  Firmware is looked up in the firmware root, then in seekwave/
+	  (armbian-firmware); module parameter firmware_dir restricts it to
+	  one subdirectory. The modules load automatically (SDIO/OF aliases).
