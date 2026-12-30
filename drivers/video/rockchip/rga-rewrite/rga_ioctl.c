@@ -420,9 +420,6 @@ VISIBLE_IF_KUNIT long rk_rga_ioctl(struct file *file, unsigned int cmd,
 {
 	struct rk_rga_session *session = file->private_data;
 
-	if (!session)
-		return -EINVAL;
-
 	atomic_inc(&session->rga->stats.ioctl_count);
 
 	switch (cmd) {
@@ -486,9 +483,6 @@ VISIBLE_IF_KUNIT int rk_rga_release(struct inode *inode, struct file *file)
 	struct rk_rga_session *session = file->private_data;
 	struct rk_rga_import *import;
 	int id;
-
-	if (!session)
-		return 0;
 
 	rk_rga_session_unlink(session);
 	rk_rga_session_end_jobs(session);

@@ -794,10 +794,6 @@ static void rk_rga_legacy_noop_ioctls_kunit(struct kunit *test)
 				base_count + (int)i + 1);
 	}
 
-	file.private_data = NULL;
-	KUNIT_EXPECT_EQ(test, rk_rga_ioctl(&file, RGA_FLUSH, 0), -EINVAL);
-	KUNIT_EXPECT_EQ(test, atomic_read(&session.rga->stats.ioctl_count),
-			base_count + (int)ARRAY_SIZE(cmds));
 	idr_destroy(&session.imports);
 	idr_destroy(&session.requests);
 }

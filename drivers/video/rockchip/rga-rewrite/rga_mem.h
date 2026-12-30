@@ -182,8 +182,6 @@ int rk_rga_userptr_shadow_layout(unsigned int page_offset, size_t size,
 				 struct rk_rga_userptr_shadow_layout *layout);
 int rk_rga_userptr_add_shadow(struct rk_rga_mapping *map, u32 page,
 			      size_t offset, size_t length, gfp_t gfp);
-void rk_rga_userptr_shadow_fill(struct rk_rga_mapping *map);
-void rk_rga_userptr_shadow_drain(struct rk_rga_mapping *map);
 
 /* rga_import.c */
 unsigned long rk_rga_userptr_pin_limit_pages(void);

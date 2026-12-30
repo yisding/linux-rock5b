@@ -159,7 +159,7 @@ static void rk_rga_userptr_view_release(struct rk_rga_hw *hw,
 	kfree(view);
 }
 
-VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_fill(struct rk_rga_mapping *map)
+static void rk_rga_userptr_shadow_fill(struct rk_rga_mapping *map)
 {
 	struct rk_rga_userptr_view *view = map->view;
 
@@ -183,7 +183,7 @@ VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_fill(struct rk_rga_mapping *map)
  * it: another job, or the CPU, can have written the rest since the shadow was
  * filled.  Bytes the engine rewrote with the value they had need no copy.
  */
-VISIBLE_IF_KUNIT void rk_rga_userptr_shadow_drain(struct rk_rga_mapping *map)
+static void rk_rga_userptr_shadow_drain(struct rk_rga_mapping *map)
 {
 	struct rk_rga_userptr_view *view = map->view;
 

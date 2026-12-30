@@ -355,16 +355,10 @@ VISIBLE_IF_KUNIT void rk_rga_hw_remove(struct platform_device *pdev)
 
 static bool rk_rga_hw_suspend_busy(struct rk_rga_hw *hw)
 {
-	unsigned long flags;
-	bool busy;
+	guard(mutex)(&hw->run_lock);
+	guard(spinlock_irqsave)(&hw->job_lock);
 
-	mutex_lock(&hw->run_lock);
-	spin_lock_irqsave(&hw->job_lock, flags);
-	busy = hw->active || hw->queued_jobs || hw->regs_live_count;
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-	mutex_unlock(&hw->run_lock);
-
-	return busy;
+	return hw->active || hw->queued_jobs || hw->regs_live_count;
 }
 
 static void rk_rga_hw_set_suspended(struct rk_rga_hw *hw, bool suspended)
