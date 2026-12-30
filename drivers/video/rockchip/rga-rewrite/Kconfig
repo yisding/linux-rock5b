@@ -16,7 +16,7 @@ config ROCKCHIP_RGA_REWRITE
 
 config ROCKCHIP_RGA_REWRITE_KUNIT_TEST
 	bool "KUnit tests for Rockchip RGA compatibility rewrite" if !KUNIT_ALL_TESTS
-	depends on ROCKCHIP_RGA_REWRITE=y && KUNIT
+	depends on ROCKCHIP_RGA_REWRITE=y && KUNIT=y
 	default KUNIT_ALL_TESTS
 	help
 	  Unit tests for the RGA driver.  They run at boot against cores and
