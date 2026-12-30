@@ -41,6 +41,7 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 	dec0->ccu_node = &ccu0;
 	dec0->core_id = 0;
 	dec0->core_mask = 0x00010001;
+	guard(mutex)(&srv->hw_lock);
 	rk_mpp_kunit_add_hw(srv, enc0);
 	rk_mpp_kunit_add_hw(srv, enc2);
 
@@ -87,7 +88,7 @@ static bool rk_mpp_kunit_cannot_serve(struct rk_mpp_hw *hw)
 	return false;
 }
 
-static void rk_mpp_job_hw_available_kunit(struct kunit *test)
+static void rk_mpp_hw_serving_kunit(struct kunit *test)
 {
 	static const struct rk_mpp_group_ops group_ops = {
 		.can_serve = rk_mpp_kunit_cannot_serve,
@@ -98,7 +99,6 @@ static void rk_mpp_job_hw_available_kunit(struct kunit *test)
 	struct device *core_dev;
 	struct rk_mpp_hw *core;
 	struct rk_mpp_hw *ccu;
-	struct rk_mpp_job *job;
 
 	srv = rk_mpp_kunit_alloc_service(test);
 	ccu_node = kunit_kzalloc(test, sizeof(*ccu_node), GFP_KERNEL);
@@ -109,7 +109,6 @@ static void rk_mpp_job_hw_available_kunit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, core_dev);
 	core = rk_mpp_kunit_alloc_hw(test, false);
 	ccu = rk_mpp_kunit_alloc_hw(test, true);
-	job = rk_mpp_kunit_alloc_job(test, NULL, core);
 
 	ccu_dev->of_node = ccu_node;
 	core->dev = core_dev;
@@ -119,26 +118,26 @@ static void rk_mpp_job_hw_available_kunit(struct kunit *test)
 	rk_mpp_kunit_add_hw(srv, core);
 
 	guard(mutex)(&srv->hw_lock);
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_hw_available_locked(job));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_serving_locked(core));
 	core->admit.failed = true;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_serving_locked(core));
 	core->admit.failed = false;
 	core->admit.online = false;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_serving_locked(core));
 	core->admit.online = true;
 	core->ccu_node = ccu_node;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_serving_locked(core));
 
 	rk_mpp_kunit_add_hw(srv, ccu);
-	KUNIT_EXPECT_TRUE(test, rk_mpp_job_hw_available_locked(job));
+	KUNIT_EXPECT_TRUE(test, rk_mpp_hw_serving_locked(core));
 	core->group_ops = &group_ops;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_serving_locked(core));
 	core->group_ops = NULL;
 	ccu->admit.failed = true;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_serving_locked(core));
 	ccu->admit.failed = false;
 	ccu->admit.online = false;
-	KUNIT_EXPECT_FALSE(test, rk_mpp_job_hw_available_locked(job));
+	KUNIT_EXPECT_FALSE(test, rk_mpp_hw_serving_locked(core));
 }
 
 static void rk_mpp_hw_select_rotation_kunit(struct kunit *test)
@@ -250,7 +249,7 @@ static void rk_mpp_hw_depends_on_kunit(struct kunit *test)
 
 static struct kunit_case rk_mpp_topology_test_cases[] = {
 	KUNIT_CASE(rk_mpp_core_identity_kunit),
-	KUNIT_CASE(rk_mpp_job_hw_available_kunit),
+	KUNIT_CASE(rk_mpp_hw_serving_kunit),
 	KUNIT_CASE(rk_mpp_hw_select_rotation_kunit),
 	KUNIT_CASE(rk_mpp_hw_depends_on_kunit),
 	{}

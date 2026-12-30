@@ -47,28 +47,27 @@ static struct rk_mpp_hw *rk_mpp_hw_find_ccu_locked(struct rk_mpp_hw *core)
 
 static bool rk_mpp_hw_ccu_online_locked(struct rk_mpp_hw *core)
 {
+	lockdep_assert_held(&core->srv->hw_lock);
+
 	return !core->ccu_node || rk_mpp_hw_find_ccu_locked(core);
 }
 
 /* Can the engine that @hw is a part of work with the cores online now? */
 bool rk_mpp_hw_group_ready_locked(struct rk_mpp_hw *hw)
 {
+	lockdep_assert_held(&hw->srv->hw_lock);
+
 	return !hw->group_ops || hw->group_ops->can_serve(hw);
 }
 
 /* @hw takes jobs now: usable itself, and so is the coordinator it needs. */
 bool rk_mpp_hw_serving_locked(struct rk_mpp_hw *hw)
 {
+	lockdep_assert_held(&hw->srv->hw_lock);
+
 	return rk_mpp_hw_usable(hw) && !rk_mpp_hw_is_coordinator(hw) &&
 	       rk_mpp_hw_ccu_online_locked(hw) &&
 	       rk_mpp_hw_group_ready_locked(hw);
-}
-
-bool rk_mpp_job_hw_available_locked(const struct rk_mpp_job *job)
-{
-	struct rk_mpp_hw *hw = rk_mpp_job_hw(job);
-
-	return hw && rk_mpp_hw_serving_locked(hw);
 }
 
 bool rk_mpp_hw_ccu_online(struct rk_mpp_hw *core)
@@ -98,6 +97,7 @@ void rk_mpp_refresh_hw_support_locked(struct rk_mpp_service *srv)
 	u32 support = 0;
 	u32 count = 0;
 
+	lockdep_assert_held(&srv->hw_lock);
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (rk_mpp_hw_serving_locked(hw)) {
 			support |= BIT(hw->match->type);
@@ -216,6 +216,7 @@ int rk_mpp_alloc_core_id_locked(struct rk_mpp_service *srv,
 	struct rk_mpp_hw *hw;
 	unsigned int id;
 
+	lockdep_assert_held(&srv->hw_lock);
 	list_for_each_entry(hw, &srv->hw_list, admit.link) {
 		if (hw->match->type == match->type)
 			__set_bit(hw->core_id, used);
@@ -239,6 +240,7 @@ rk_mpp_validate_core_mask_locked(struct rk_mpp_service *srv,
 {
 	struct rk_mpp_hw *hw;
 
+	lockdep_assert_held(&srv->hw_lock);
 	if (!match->requires_core_mask)
 		return 0;
 

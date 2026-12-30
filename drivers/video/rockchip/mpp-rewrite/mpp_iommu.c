@@ -86,6 +86,7 @@ rk_mpp_dma_group_create_locked(struct rk_mpp_hw *hw, struct iommu_group *group,
 	struct iommu_domain *isolate_domain;
 	int ret;
 
+	lockdep_assert_held(&srv->dma_group_lock);
 	ret = iommu_group_for_each_dev(group, NULL,
 				       rk_mpp_dma_group_validate_device);
 	if (ret)
@@ -123,6 +124,7 @@ static int rk_mpp_dma_group_join_locked(struct rk_mpp_hw *hw,
 	struct iommu_domain *domain = iommu_get_domain_for_dev(hw->dev);
 	struct rk_mpp_dma_group *dma_group;
 
+	lockdep_assert_held(&hw->srv->dma_group_lock);
 	if (!domain || (!iommu_is_dma_domain(domain) &&
 			domain->type != IOMMU_DOMAIN_IDENTITY))
 		return -EIO;

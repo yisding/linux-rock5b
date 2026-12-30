@@ -214,6 +214,7 @@ static void rk_mpp_job_queue_current_kunit(struct kunit *test)
 	job->session_seq = 6;
 	job->client_type = RK_MPP_DEVICE_RKVDEC;
 
+	guard(mutex)(&srv->hw_lock);
 	KUNIT_EXPECT_EQ(test, rk_mpp_job_queue_current_locked(job),
 			-ECANCELED);
 	KUNIT_EXPECT_TRUE(test, list_empty(&session->active_jobs));

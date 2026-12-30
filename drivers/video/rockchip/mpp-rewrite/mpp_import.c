@@ -110,6 +110,7 @@ rk_mpp_find_import_locked(struct rk_mpp_session *session, int fd,
 {
 	struct rk_mpp_import *import;
 
+	lockdep_assert_held(&session->lock);
 	list_for_each_entry(import, &session->imports, link) {
 		if (import->fd == fd && import->dmabuf == dmabuf &&
 		    rk_mpp_import_visible_to(import, hw))
@@ -126,6 +127,7 @@ rk_mpp_collect_stale_imports_locked(struct rk_mpp_session *session, int fd,
 {
 	struct rk_mpp_import *import, *tmp;
 
+	lockdep_assert_held(&session->lock);
 	list_for_each_entry_safe(import, tmp, &session->imports, link) {
 		if (import->fd == fd && import->dmabuf != dmabuf)
 			list_move_tail(&import->link, stale_imports);
@@ -229,6 +231,7 @@ rk_mpp_find_iova_import_locked(struct rk_mpp_session *session,
 {
 	struct rk_mpp_import *import;
 
+	lockdep_assert_held(&session->lock);
 	list_for_each_entry(import, &session->imports, link) {
 		dma_addr_t offset;
 
@@ -362,6 +365,7 @@ static int rk_mpp_release_fd_locked(struct rk_mpp_session *session, int fd)
 	LIST_HEAD(release_list);
 	bool found = false;
 
+	lockdep_assert_held(&session->explicit_map_lock);
 	mutex_lock(&session->lock);
 	list_for_each_entry_safe(import, tmp, &session->imports, link) {
 		if (import->fd != fd)

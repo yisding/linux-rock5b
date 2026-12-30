@@ -44,13 +44,14 @@ int rk_mpp_job_select_hw(struct rk_mpp_job *job)
 	return 0;
 }
 
-/* Caller serializes hardware availability with srv->hw_lock. */
+/* The core of @job is available, and stays so while hw_lock is held. */
 VISIBLE_IF_KUNIT int rk_mpp_job_queue_current_locked(struct rk_mpp_job *job)
 {
 	struct rk_mpp_service *srv = job->session->srv;
 	struct rk_mpp_session *session = job->session;
 	int ret = 0;
 
+	lockdep_assert_held(&srv->hw_lock);
 	mutex_lock(&session->lock);
 	if (job->session_seq != session->state_seq) {
 		ret = -ECANCELED;
@@ -101,7 +102,7 @@ int rk_mpp_job_submit(struct rk_mpp_job *job)
 	 * visible to its abort sweep.
 	 */
 	mutex_lock(&srv->hw_lock);
-	if (!rk_mpp_job_hw_available_locked(job)) {
+	if (!rk_mpp_hw_serving_locked(rk_mpp_job_hw(job))) {
 		ret = -ENODEV;
 		goto unlock_hw;
 	}
@@ -123,6 +124,7 @@ unlock_hw:
 
 static void rk_mpp_job_unqueue_locked(struct rk_mpp_job *job)
 {
+	lockdep_assert_held(&job->session->srv->sched_lock);
 	list_del_init(&job->sched_link);
 	atomic_dec(&rk_mpp_job_hw(job)->admit.queued);
 	atomic_dec(&job->session->srv->counters.queued_job_count);

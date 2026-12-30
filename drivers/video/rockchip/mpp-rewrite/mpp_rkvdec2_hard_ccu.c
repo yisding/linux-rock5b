@@ -963,6 +963,7 @@ static int rk_mpp_ccu_stop_locked(struct rk_mpp_ccu_stop *stop)
 	int reset_ret;
 	int ret;
 
+	lockdep_assert_held(&ccu->run_lock);
 	rk_mpp_ccu_stop_command(stop);
 	reset_ret = rk_mpp_ccu_stop_reset(stop, &ccu_line);
 	if (reset_ret) {
