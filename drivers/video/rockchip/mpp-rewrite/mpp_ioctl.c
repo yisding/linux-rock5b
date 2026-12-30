@@ -36,27 +36,15 @@
 					 MPP_FLAGS_SECURE_MODE)
 
 #define RK_MPP_CODEC_INFO_FLAG_NULL	0
-#define RK_MPP_MSG_V1_ABI_SIZE			24
-#define RK_MPP_MSG_V1_DATA_PTR_ABI_OFFSET	16
-#define RK_MPP_BAT_MSG_ABI_SIZE		16
-#define RK_MPP_BAT_MSG_RET_ABI_OFFSET		12
 
-static_assert(sizeof(struct rk_mpp_msg_v1) == RK_MPP_MSG_V1_ABI_SIZE);
-
-static_assert(offsetof(struct rk_mpp_msg_v1, data_ptr) ==
-	      RK_MPP_MSG_V1_DATA_PTR_ABI_OFFSET);
-
-static_assert(sizeof(struct mpp_bat_msg) == RK_MPP_BAT_MSG_ABI_SIZE);
-
-static_assert(offsetof(struct mpp_bat_msg, ret) ==
-	      RK_MPP_BAT_MSG_RET_ABI_OFFSET);
-
+/* The layout that userspace was built against. */
+static_assert(sizeof(struct mpp_request) == 24);
+static_assert(offsetof(struct mpp_request, data_ptr) == 16);
+static_assert(sizeof(struct mpp_bat_msg) == 16);
+static_assert(offsetof(struct mpp_bat_msg, ret) == 12);
 static_assert(_IOC_TYPE(MPP_IOC_CFG_V1) == MPP_IOC_MAGIC);
-
 static_assert(_IOC_NR(MPP_IOC_CFG_V1) == 1);
-
 static_assert(_IOC_DIR(MPP_IOC_CFG_V1) == _IOC_WRITE);
-
 static_assert(_IOC_SIZE(MPP_IOC_CFG_V1) == sizeof(unsigned int));
 
 /* It follows the table, and the table follows the functions it names. */
@@ -91,7 +79,7 @@ VISIBLE_IF_KUNIT __u32 rk_mpp_get_cmd_butt(__u32 cmd)
 	}
 }
 
-VISIBLE_IF_KUNIT void rk_mpp_msg_v1_to_request(const struct rk_mpp_msg_v1 *msg,
+VISIBLE_IF_KUNIT void rk_mpp_msg_v1_to_request(const struct mpp_request *msg,
 					       struct rk_mpp_request *req)
 {
 	req->cmd = msg->cmd;
@@ -643,7 +631,7 @@ VISIBLE_IF_KUNIT int rk_mpp_process_request(struct rk_mpp_session *session,
 }
 
 static bool
-rk_mpp_batch_server_wait_set_valid(const struct rk_mpp_msg_v1 *msg,
+rk_mpp_batch_server_wait_set_valid(const struct mpp_request *msg,
 				   u32 msg_idx,
 				   struct mpp_bat_msg __user *status_base)
 {
@@ -662,7 +650,7 @@ rk_mpp_batch_server_wait_set_valid(const struct rk_mpp_msg_v1 *msg,
 	return msg->data_ptr == expected;
 }
 
-static bool rk_mpp_batch_server_wait_poll_valid(const struct rk_mpp_msg_v1 *msg,
+static bool rk_mpp_batch_server_wait_poll_valid(const struct mpp_request *msg,
 						u32 msg_idx)
 {
 	u32 flags = MPP_FLAGS_MULTI_MSG | MPP_FLAGS_LAST_MSG |
@@ -678,7 +666,7 @@ static bool rk_mpp_batch_server_wait_poll_valid(const struct rk_mpp_msg_v1 *msg,
 
 VISIBLE_IF_KUNIT bool
 rk_mpp_is_batch_server_wait_ioctl(void __user *msg_base,
-				  const struct rk_mpp_msg_v1 *first)
+				  const struct mpp_request *first)
 {
 	struct mpp_bat_msg __user *status_base;
 	unsigned long base = (unsigned long)msg_base;
@@ -695,22 +683,22 @@ rk_mpp_is_batch_server_wait_ioctl(void __user *msg_base,
 		return false;
 
 	span = data - base;
-	if (span % sizeof(struct rk_mpp_msg_v1))
+	if (span % sizeof(struct mpp_request))
 		return false;
 
-	limit = span / sizeof(struct rk_mpp_msg_v1);
+	limit = span / sizeof(struct mpp_request);
 	if (limit < 2 || limit > RK_MPP_MAX_BATCH_MSGS || limit % 2)
 		return false;
 
 	status_base = (struct mpp_bat_msg __user *)(uintptr_t)first->data_ptr;
 	for (i = 0; i < limit; i++) {
-		struct rk_mpp_msg_v1 msg;
+		struct mpp_request msg;
 
 		if (i) {
 			void __user *src;
 
 			src = (u8 __user *)msg_base +
-			      i * sizeof(struct rk_mpp_msg_v1);
+			      i * sizeof(struct mpp_request);
 			if (copy_from_user(&msg, src, sizeof(msg)))
 				return false;
 		} else {
@@ -731,7 +719,7 @@ rk_mpp_is_batch_server_wait_ioctl(void __user *msg_base,
 }
 
 VISIBLE_IF_KUNIT int rk_mpp_switch_session(struct rk_mpp_batch_state *batch,
-					   const struct rk_mpp_msg_v1 *msg)
+					   const struct mpp_request *msg)
 {
 	struct mpp_bat_msg __user *ubat = u64_to_user_ptr(msg->data_ptr);
 	struct mpp_bat_msg bat;
@@ -766,8 +754,8 @@ VISIBLE_IF_KUNIT int rk_mpp_switch_session(struct rk_mpp_batch_state *batch,
 }
 
 /* Copy one message in and refuse what can be told from the message alone. */
-static int rk_mpp_read_msg(const struct rk_mpp_msg_v1 __user *umsg,
-			   struct rk_mpp_msg_v1 *msg)
+static int rk_mpp_read_msg(const struct mpp_request __user *umsg,
+			   struct mpp_request *msg)
 {
 	const struct rk_mpp_command *command;
 
@@ -782,8 +770,8 @@ static int rk_mpp_read_msg(const struct rk_mpp_msg_v1 __user *umsg,
 
 /* Run one message, or add it to a job, for the session that it is meant for. */
 static int rk_mpp_place_msg(struct rk_mpp_batch_state *batch,
-			    struct rk_mpp_msg_v1 __user *umsg,
-			    const struct rk_mpp_msg_v1 *msg)
+			    struct mpp_request __user *umsg,
+			    const struct mpp_request *msg)
 {
 	struct rk_mpp_request req;
 
@@ -800,20 +788,20 @@ static int rk_mpp_place_msg(struct rk_mpp_batch_state *batch,
 	return rk_mpp_process_request(batch->session, &req, batch);
 }
 
-static bool rk_mpp_msg_is_last(const struct rk_mpp_msg_v1 *msg)
+static bool rk_mpp_msg_is_last(const struct mpp_request *msg)
 {
 	return !(msg->flags & MPP_FLAGS_MULTI_MSG) ||
 	       msg->flags & MPP_FLAGS_LAST_MSG;
 }
 
 VISIBLE_IF_KUNIT int rk_mpp_collect_msgs(struct rk_mpp_session *session,
-					 struct rk_mpp_msg_v1 __user *umsg)
+					 struct mpp_request __user *umsg)
 {
 	struct rk_mpp_batch_state batch = {
 		.jobs = LIST_HEAD_INIT(batch.jobs),
 		.session = session,
 	};
-	struct rk_mpp_msg_v1 msg;
+	struct mpp_request msg;
 	u32 msg_count = 0;
 	int ret;
 

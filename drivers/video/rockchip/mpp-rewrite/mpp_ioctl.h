@@ -8,14 +8,6 @@
 #define RK_MPP_DEC_INFO_BUTT		6
 #define RK_MPP_CODEC_INFO_FLAG_BUTT	3
 
-struct rk_mpp_msg_v1 {
-	__u32 cmd;
-	__u32 flags;
-	__u32 size;
-	__u32 offset;
-	__u64 data_ptr;
-};
-
 struct rk_mpp_codec_info_elem {
 	__u32 type;
 	__u32 flag;
@@ -78,7 +70,7 @@ long rk_mpp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
 const struct rk_mpp_command *rk_mpp_find_command(u32 cmd);
 int rk_mpp_check_msg_flags(const struct rk_mpp_command *command, u32 flags);
 __u32 rk_mpp_get_cmd_butt(__u32 cmd);
-void rk_mpp_msg_v1_to_request(const struct rk_mpp_msg_v1 *msg,
+void rk_mpp_msg_v1_to_request(const struct mpp_request *msg,
 			      struct rk_mpp_request *req);
 void rk_mpp_batch_release_jobs(struct rk_mpp_batch_state *batch);
 struct rk_mpp_job *
@@ -90,11 +82,11 @@ int rk_mpp_process_request(struct rk_mpp_session *session,
 			   struct rk_mpp_batch_state *batch);
 bool
 rk_mpp_is_batch_server_wait_ioctl(void __user *msg_base,
-				  const struct rk_mpp_msg_v1 *first);
+				  const struct mpp_request *first);
 int rk_mpp_switch_session(struct rk_mpp_batch_state *batch,
-			  const struct rk_mpp_msg_v1 *msg);
+			  const struct mpp_request *msg);
 int rk_mpp_collect_msgs(struct rk_mpp_session *session,
-			struct rk_mpp_msg_v1 __user *umsg);
+			struct mpp_request __user *umsg);
 #endif
 
 #endif /* __MPP_IOCTL_H__ */

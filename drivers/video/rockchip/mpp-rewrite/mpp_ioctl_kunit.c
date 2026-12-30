@@ -118,7 +118,7 @@ static void rk_mpp_get_cmd_butt_kunit(struct kunit *test)
 
 static void rk_mpp_msg_v1_to_request_kunit(struct kunit *test)
 {
-	struct rk_mpp_msg_v1 msg = {
+	struct mpp_request msg = {
 		.cmd = MPP_CMD_SET_REG_WRITE,
 		.flags = MPP_FLAGS_MULTI_MSG | MPP_FLAGS_LAST_MSG,
 		.size = 128,
@@ -494,7 +494,7 @@ static void rk_mpp_switch_session_status_kunit(struct kunit *test)
 		.ret = 1234,
 	};
 	struct mpp_bat_msg out = {};
-	struct rk_mpp_msg_v1 msg = {};
+	struct mpp_request msg = {};
 	void __user *user;
 	unsigned long uncopied;
 
@@ -572,7 +572,7 @@ static int rk_mpp_kunit_open(struct kunit *test, struct rk_mpp_service *srv,
 static void rk_mpp_switch_session_files_kunit(struct kunit *test)
 {
 	struct {
-		struct rk_mpp_msg_v1 msgs[9];
+		struct mpp_request msgs[9];
 		struct mpp_bat_msg targets[4];
 		u16 table[5];
 	} user = {};
@@ -602,7 +602,7 @@ static void rk_mpp_switch_session_files_kunit(struct kunit *test)
 	base = (uintptr_t)umsgs;
 	/* Message i sends a table of i / 2 + 1 registers, so it can be told. */
 	for (i = 0; i < ARRAY_SIZE(user.msgs); i++) {
-		struct rk_mpp_msg_v1 *msg = &user.msgs[i];
+		struct mpp_request *msg = &user.msgs[i];
 
 		msg->flags = MPP_FLAGS_MULTI_MSG;
 		if (i % 2) {
@@ -638,7 +638,7 @@ static void rk_mpp_switch_session_files_kunit(struct kunit *test)
 static void rk_mpp_batch_server_wait_detect_kunit(struct kunit *test)
 {
 	struct {
-		struct rk_mpp_msg_v1 reqs[4];
+		struct mpp_request reqs[4];
 		struct mpp_bat_msg bat[2];
 	} layout = {};
 	void __user *user;
@@ -671,7 +671,7 @@ static void rk_mpp_batch_server_wait_detect_kunit(struct kunit *test)
 			  rk_mpp_is_batch_server_wait_ioctl(user,
 							    &layout.reqs[0]));
 
-	layout.reqs[2] = (struct rk_mpp_msg_v1){};
+	layout.reqs[2] = (struct mpp_request){};
 	uncopied = copy_to_user(user, &layout, sizeof(layout));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_FALSE(test,
@@ -679,7 +679,7 @@ static void rk_mpp_batch_server_wait_detect_kunit(struct kunit *test)
 							     &layout.reqs[0]));
 
 	layout.reqs[0].data_ptr = base +
-		(RK_MPP_MAX_BATCH_MSGS + 2) * sizeof(struct rk_mpp_msg_v1);
+		(RK_MPP_MAX_BATCH_MSGS + 2) * sizeof(struct mpp_request);
 	uncopied = copy_to_user(user, &layout, sizeof(layout));
 	KUNIT_ASSERT_EQ(test, uncopied, 0UL);
 	KUNIT_EXPECT_FALSE(test,
@@ -692,7 +692,7 @@ static void rk_mpp_batch_server_wait_collect_reject_kunit(struct kunit *test)
 	struct rk_mpp_service *srv;
 	struct rk_mpp_session session = {};
 	struct {
-		struct rk_mpp_msg_v1 reqs[2];
+		struct mpp_request reqs[2];
 		struct mpp_bat_msg bat[1];
 	} layout = {};
 	struct mpp_bat_msg out = {};
@@ -734,7 +734,7 @@ static void rk_mpp_collect_msg_limit_kunit(struct kunit *test)
 	struct rk_mpp_service *srv;
 	struct rk_mpp_session session = {};
 	struct {
-		struct rk_mpp_msg_v1 reqs[RK_MPP_MAX_BATCH_MSGS + 1];
+		struct mpp_request reqs[RK_MPP_MAX_BATCH_MSGS + 1];
 		struct mpp_bat_msg bat;
 	} *layout;
 	void __user *user;

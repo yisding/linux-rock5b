@@ -50,11 +50,7 @@
 #include <soc/rockchip/vsi_iommu.h>
 #include <uapi/linux/rk-mpp.h>
 
-/* The message layout that userspace was built against. */
-static_assert(sizeof(struct mpp_request) == 24);
-static_assert(offsetof(struct mpp_request, data_ptr) == 16);
-
-/* One decoded message.  In struct mpp_request, @data is a plain u64. */
+/* One message from userspace, struct mpp_request, inside the kernel. */
 struct rk_mpp_request {
 	u32 cmd;
 	u32 flags;
