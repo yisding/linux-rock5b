@@ -102,8 +102,12 @@ irqreturn_t rk_mpp_hw_aux_irq(int irq, void *data)
 	    unlikely(READ_ONCE(hw->admit.failed)))
 		return IRQ_HANDLED;
 
+	/*
+	 * Also while the job is being ended: the line stays up until somebody
+	 * acknowledges it, and the thread that ends the job may need this CPU.
+	 */
 	guard(raw_spinlock_irqsave)(&hw->io.lock);
-	if (!rk_mpp_hw_window_current_locked(hw))
+	if (!hw->io.window_open)
 		return IRQ_HANDLED;
 
 	return aux->desc->handler(hw);

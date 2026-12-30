@@ -134,6 +134,7 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	static const struct rk_mpp_aux_irq_desc desc = {
 		.handler = rk_mpp_av1_afbc_irq,
 	};
+	const struct rk_mpp_end end = { .reason = RK_MPP_END_IRQ };
 	struct rk_mpp_aux_irq aux = { .desc = &desc };
 	struct rk_mpp_service *srv;
 	struct rk_mpp_job *job;
@@ -216,6 +217,16 @@ static void rk_mpp_av1_afbc_status_observation_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_aux_irq(0, &aux), IRQ_HANDLED);
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.av1_afbc_irq_count), 1);
 	KUNIT_EXPECT_EQ(test, hw->av1->status_generation, generation);
+
+	/* The line is level triggered, so this goes on while the job is ended. */
+	mutex_lock(&hw->run_lock);
+	KUNIT_EXPECT_PTR_EQ(test, rk_mpp_slot_claim(hw, &end), job);
+	writel(RK_MPP_AV1_AFBC_CONTROL_STREAMS, afbc + RK_MPP_AV1_AFBC_CONTROL);
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_aux_irq(0, &aux), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, readl(afbc + RK_MPP_AV1_AFBC_CONTROL),
+			RK_MPP_AV1_AFBC_CONTROL_STREAMS | BIT(0));
+	rk_mpp_slot_unclaim(hw, &end);
+	mutex_unlock(&hw->run_lock);
 	rk_mpp_kunit_drop_job(test, hw, job);
 
 	hw->av1->armed_generation = 0;
