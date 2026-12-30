@@ -65,7 +65,7 @@ struct rk_mpp_outcome {
  * @refs: reference count
  * @session_seq: session->state_seq when the job was built
  * @id: number in the session
- * @client_type: the kind of core it is for
+ * @client_type: the session's when the job was built
  * @req_cnt: how many of @reqs are used
  * @set_cnt: how many of them set up registers; without any there is no job
  * @poll_cnt: 1 if the same batch also polls
@@ -76,7 +76,6 @@ struct rk_mpp_outcome {
  * @powered: its start has powered @hw.  Like the next one only for undoing a
  *	     start that failed.
  * @maybe_started: @hw may work on it all the same
- * @session_initialized: the session had a client type when the job was built
  * @queued_ns: when it was queued
  * @hw_start_ns: when it started; 0 while it is not on a core
  * @hw_elapsed_ns: how long earlier attempts took together
@@ -114,7 +113,6 @@ struct rk_mpp_job {
 	bool canceled;
 	bool powered;
 	bool maybe_started;
-	bool session_initialized;
 	u64 queued_ns;
 	u64 hw_start_ns;
 	u64 hw_elapsed_ns;

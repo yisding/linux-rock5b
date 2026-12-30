@@ -150,7 +150,6 @@ rk_mpp_batch_get_job(struct rk_mpp_batch_state *batch,
 	mutex_lock(&session->lock);
 	job->session_seq = session->state_seq;
 	job->client_type = session->client_type;
-	job->session_initialized = session->initialized;
 	job->trans_count = session->trans_count;
 	memcpy(job->trans_table, session->trans_table,
 	       job->trans_count * sizeof(job->trans_table[0]));
@@ -251,7 +250,7 @@ static int rk_mpp_job_session_status(struct rk_mpp_job *job)
 	struct rk_mpp_session *session = job->session;
 	int ret = 0;
 
-	if (!job->session_initialized)
+	if (job->client_type == RK_MPP_DEVICE_BUTT)
 		return -EINVAL;
 
 	mutex_lock(&session->lock);
@@ -392,13 +391,9 @@ VISIBLE_IF_KUNIT int rk_mpp_execute_jobs(struct rk_mpp_batch_state *batch)
 
 static bool rk_mpp_session_initialized(struct rk_mpp_session *session)
 {
-	bool initialized;
+	guard(mutex)(&session->lock);
 
-	mutex_lock(&session->lock);
-	initialized = session->initialized;
-	mutex_unlock(&session->lock);
-
-	return initialized;
+	return session->client_type != RK_MPP_DEVICE_BUTT;
 }
 
 static bool rk_mpp_client_type_supported(struct rk_mpp_service *srv, u32 type)
@@ -421,15 +416,13 @@ static int rk_mpp_query_hw_id(struct rk_mpp_session *session,
 			      struct rk_mpp_batch_state *batch)
 {
 	u32 __user *data = req->data;
-	bool initialized;
 	u32 type;
 
 	mutex_lock(&session->lock);
-	initialized = session->initialized;
 	type = session->client_type;
 	mutex_unlock(&session->lock);
 
-	if (!initialized && get_user(type, data))
+	if (type == RK_MPP_DEVICE_BUTT && get_user(type, data))
 		return -EFAULT;
 	if (!rk_mpp_client_type_supported(session->srv, type))
 		return -EINVAL;
@@ -463,10 +456,10 @@ static int rk_mpp_init_client_type(struct rk_mpp_session *session,
 		return -EINVAL;
 
 	guard(mutex)(&session->lock);
-	if (session->initialized && session->client_type != type)
+	if (session->client_type != RK_MPP_DEVICE_BUTT &&
+	    session->client_type != type)
 		return -EBUSY;
 	session->client_type = type;
-	session->initialized = true;
 
 	return 0;
 }

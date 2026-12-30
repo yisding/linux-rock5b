@@ -65,10 +65,6 @@ VISIBLE_IF_KUNIT int rk_mpp_job_queue_current_locked(struct rk_mpp_job *job)
 	int ret = 0;
 
 	mutex_lock(&session->lock);
-	if (!job->session_initialized) {
-		ret = -EINVAL;
-		goto unlock_session;
-	}
 	if (job->session_seq != session->state_seq) {
 		ret = -ECANCELED;
 		goto unlock_session;

@@ -174,7 +174,7 @@ static void rk_mpp_set_err_ref_hack_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch),
 			-EINVAL);
 
-	session.initialized = true;
+	session.client_type = RK_MPP_DEVICE_RKVDEC;
 	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch), 0);
 
 	req.size = 0;
@@ -236,7 +236,6 @@ static void rk_mpp_store_codec_info_kunit(struct kunit *test)
 
 	rk_mpp_session_init(&session, NULL);
 	session.client_type = RK_MPP_DEVICE_RKVDEC;
-	session.initialized = true;
 	memcpy(payload, elems, sizeof(elems));
 	req.data = rk_mpp_kunit_user_payload(test, payload, sizeof(payload));
 	KUNIT_ASSERT_NOT_NULL(test, req.data);
@@ -421,7 +420,6 @@ static void rk_mpp_command_effects_kunit(struct kunit *test)
 		}
 
 		session->client_type = RK_MPP_DEVICE_RKVDEC;
-		session->initialized = true;
 		KUNIT_EXPECT_EQ_MSG(test,
 				    rk_mpp_process_request(session, &req,
 							   &batch),
@@ -461,7 +459,6 @@ static void rk_mpp_batch_refused_job_kunit(struct kunit *test)
 		jobs[i] = kunit_kzalloc(test, sizeof(*jobs[i]), GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, jobs[i]);
 		jobs[i]->session = sessions[!!i];
-		jobs[i]->session_initialized = true;
 		refcount_set(&jobs[i]->refs, 2);
 	}
 	refused = jobs[0];
@@ -839,7 +836,6 @@ static void rk_mpp_batch_session_snapshot_kunit(struct kunit *test)
 	session = rk_mpp_kunit_alloc_session(test, srv);
 	batch = rk_mpp_kunit_alloc_batch(test);
 	session->client_type = RK_MPP_DEVICE_RKVDEC;
-	session->initialized = true;
 	session->state_seq = 7;
 	session->trans_count = 2;
 	session->rcb_count = 1;
@@ -851,7 +847,6 @@ static void rk_mpp_batch_session_snapshot_kunit(struct kunit *test)
 
 	job0 = rk_mpp_batch_get_job(batch, session);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(job0));
-	KUNIT_EXPECT_TRUE(test, job0->session_initialized);
 	KUNIT_EXPECT_EQ(test, job0->session_seq, 7ULL);
 	KUNIT_EXPECT_EQ(test, job0->client_type,
 			(enum rk_mpp_device_type)RK_MPP_DEVICE_RKVDEC);
@@ -901,10 +896,8 @@ static void rk_mpp_reset_session_staged_cancel_kunit(struct kunit *test)
 	session1 = rk_mpp_kunit_alloc_session(test, srv);
 	batch = rk_mpp_kunit_alloc_batch(test);
 	session0->client_type = RK_MPP_DEVICE_RKVDEC;
-	session0->initialized = true;
 	session0->state_seq = 10;
 	session1->client_type = RK_MPP_DEVICE_RKVENC;
-	session1->initialized = true;
 
 	job0 = rk_mpp_batch_get_job(batch, session0);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(job0));
@@ -957,7 +950,6 @@ static void rk_mpp_session_reinit_kunit(struct kunit *test)
 
 	batch.cur_job = sentinel;
 	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(&session, &req, &batch), 0);
-	KUNIT_EXPECT_TRUE(test, session.initialized);
 	KUNIT_EXPECT_EQ(test, session.client_type,
 			(enum rk_mpp_device_type)RK_MPP_DEVICE_RKVDEC);
 	KUNIT_EXPECT_PTR_EQ(test, batch.cur_job, NULL);

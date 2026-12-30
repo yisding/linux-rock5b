@@ -455,7 +455,6 @@ static void rk_mpp_trans_fd_to_iova_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rk_mpp_process_request(session, &req, &batch),
 			-EINVAL);
 	session->client_type = RK_MPP_DEVICE_RKVENC;
-	session->initialized = true;
 
 	/* After a failure userspace still has its fds, and no core is set. */
 	for (i = 0; i < ARRAY_SIZE(failures); i++) {

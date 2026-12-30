@@ -130,9 +130,7 @@ static void rk_mpp_session_abort_jobs_kunit(struct kunit *test)
 static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv;
-	struct rk_mpp_session session = {
-		.initialized = true,
-	};
+	struct rk_mpp_session session = {};
 	struct rk_mpp_batch_state batch = {};
 	struct rk_mpp_request req = {
 		.cmd = MPP_CMD_RESET_SESSION,
@@ -152,6 +150,7 @@ static void rk_mpp_reset_session_public_cleanup_kunit(struct kunit *test)
 					srv);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	rk_mpp_session_init(&session, srv);
+	session.client_type = RK_MPP_DEVICE_RKVDEC;
 	INIT_LIST_HEAD(&batch.jobs);
 	hw->srv = srv;
 
@@ -255,7 +254,7 @@ static void rk_mpp_reset_session_hw_active_import_kunit(struct kunit *test)
 	pm_runtime_enable(dev);
 	pm_runtime_get_noresume(dev);
 
-	session->initialized = true;
+	session->client_type = RK_MPP_DEVICE_RKVDEC;
 	refcount_set(&session->refs, 2);
 	INIT_LIST_HEAD(&batch.jobs);
 

@@ -18,7 +18,8 @@
  *	      can see.  A poller reads it before it checks under @lock and then
  *	      sleeps until it changes, so the wait condition needs no @lock.
  * @refs: the file holds one, and so does every job
- * @client_type: the kind of core, set by MPP_CMD_INIT_CLIENT_TYPE
+ * @client_type: the kind of core, set by MPP_CMD_INIT_CLIENT_TYPE;
+ *		 RK_MPP_DEVICE_BUTT before that
  * @trans_table: registers that hold a file descriptor, if userspace said so
  * @trans_count: how many there are
  * @id: number for logs and debugfs
@@ -32,7 +33,6 @@
  * @rcb_descs: row buffers for the next job
  * @rcb_count: how many there are
  * @codec_info: what userspace said about the stream
- * @initialized: @client_type is set
  */
 struct rk_mpp_session {
 	struct rk_mpp_service *srv;
@@ -54,7 +54,6 @@ struct rk_mpp_session {
 	struct rk_mpp_rcb_desc rcb_descs[RK_MPP_MAX_RCB_ELEMS];
 	u32 rcb_count;
 	u64 codec_info[RK_MPP_CODEC_INFO_MAX];
-	bool initialized;
 };
 
 void rk_mpp_session_get(struct rk_mpp_session *session);
