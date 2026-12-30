@@ -119,7 +119,7 @@ module_init(rk_mpp_init);
 module_exit(rk_mpp_exit);
 
 MODULE_IMPORT_NS("DMA_BUF");
-MODULE_DESCRIPTION("Minimal Rockchip MPP service compatibility rewrite");
+MODULE_DESCRIPTION("Rockchip MPP service for the video engines of the RK3588");
 MODULE_AUTHOR("Yi Ding <yi.s.ding@gmail.com>");
 MODULE_LICENSE("GPL");
 MODULE_VERSION(RK_MPP_REWRITE_VERSION);
