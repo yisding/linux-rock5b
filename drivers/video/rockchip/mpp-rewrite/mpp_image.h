@@ -164,7 +164,6 @@ int rk_mpp_job_walk_custom_addresses(struct rk_mpp_job *job,
 				     rk_mpp_reg_fn fn, void *ctx);
 int rk_mpp_job_walk_codec_addresses(struct rk_mpp_job *job,
 				    rk_mpp_reg_fn fn, void *ctx);
-void rk_mpp_job_sync_rkvenc_inputs(const struct rk_mpp_job *job);
 int rk_mpp_job_translate_reg_image(struct rk_mpp_job *job);
 int rk_mpp_job_materialize_request(struct rk_mpp_job *job,
 				   const struct rk_mpp_request *req,

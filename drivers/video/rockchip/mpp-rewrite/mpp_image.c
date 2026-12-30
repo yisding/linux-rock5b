@@ -16,7 +16,6 @@
 #include "mpp_import.h"
 #include "mpp_job.h"
 #include "mpp_rkvdec2_regs.h"
-#include "mpp_rkvenc2_regs.h"
 #include "mpp_session.h"
 
 /* What is particular to the client's kind of core; NULL for an unknown one. */
@@ -694,49 +693,6 @@ static int rk_mpp_job_walk_addresses(struct rk_mpp_job *job, rk_mpp_reg_fn fn,
 		return ret;
 
 	return rk_mpp_job_walk_codec_addresses(job, fn, ctx);
-}
-
-static void rk_mpp_import_sync_for_device(const struct rk_mpp_import *import)
-{
-	size_t offset;
-
-	/* One IOVA span over scattered pages, so clean them one by one. */
-	for (offset = 0; offset < import->dmabuf->size; offset += PAGE_SIZE)
-		dma_sync_single_for_device(import->dev, import->iova + offset,
-					   PAGE_SIZE, DMA_TO_DEVICE);
-}
-
-/*
- * Write the CPU's view of the source frame and of the OSD bitmaps drawn over it
- * back to memory for the encoder.
- *
- * An import is mapped, and so cleaned, only when its fd is first seen, but a
- * frame pool rewrites the same few buffers for every frame.  Mainline heaps
- * are cached, and a caller that never asked for a cacheable buffer has no
- * reason to issue DMA_BUF_IOCTL_SYNC.
- */
-void rk_mpp_job_sync_rkvenc_inputs(const struct rk_mpp_job *job)
-{
-	const struct rk_mpp_reg_image *image = &job->reg_image;
-	const struct rk_mpp_import *synced = NULL;
-	u32 i;
-
-	if (job->client_type != RK_MPP_DEVICE_RKVENC)
-		return;
-
-	for (i = 0; i < image->binding_count; i++) {
-		const struct rk_mpp_reg_binding *binding = &image->bindings[i];
-
-		if ((binding->index < RK_MPP_RKVENC_SRC0_WORD ||
-		     binding->index > RK_MPP_RKVENC_SRC2_WORD) &&
-		    binding->index < RK_MPP_RKVENC_OSD_BASE_WORDS)
-			continue;
-		/* Planes, and regions, are normally offsets into one buffer. */
-		if (!binding->import || binding->import == synced)
-			continue;
-		synced = binding->import;
-		rk_mpp_import_sync_for_device(synced);
-	}
 }
 
 VISIBLE_IF_KUNIT int rk_mpp_job_validate_explicit_iovas(struct rk_mpp_job *job)

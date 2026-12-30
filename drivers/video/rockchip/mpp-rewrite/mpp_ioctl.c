@@ -298,7 +298,6 @@ static int rk_mpp_batch_submit_job(struct rk_mpp_job *job)
 					(u32)job->reg_image.fail_index);
 		goto release_hw;
 	}
-	rk_mpp_job_sync_rkvenc_inputs(job);
 
 	ret = rk_mpp_job_submit(job);
 	if (ret) {

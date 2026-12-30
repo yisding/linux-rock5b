@@ -150,8 +150,8 @@ struct rk_mpp_hw_match {
  * struct rk_mpp_backend_ops - what one kind of core does its own way
  * @init: finish probing the core.  It may replace the core's @ops and set its
  *	  @group_ops.  May be NULL.
- * @prepare: complete a job's register image, before it is checked and queued.
- *	     May be NULL.
+ * @prepare: complete a job's register image and get its buffers ready, before
+ *	     it is checked and queued.  May be NULL.
  * @validate: refuse a register image that must not reach the hardware.  May keep
  *	      what it worked out in the job.
  * @start: start @job, on a core that is locked like @group, the engine that it is
