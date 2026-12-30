@@ -3,9 +3,12 @@
  * Memory from userspace that outlives a request: DMA-BUFs and pinned pages.
  *
  * An import is counted and does not change after it is made.  Nothing is mapped
- * for a device here (rga_map.c).  Pages are pinned for as long as userspace
- * keeps the handle, so they count against a limit for the whole driver, the
- * module parameter userptr_pin_limit_mb.
+ * for a device here (rga_map.c does that).  Pages are pinned for as long as
+ * userspace keeps the handle, so they count against a limit for the whole
+ * driver, the module parameter userptr_pin_limit_mb.
+ *
+ * To find buffers with memory in common, both kinds are also listed here as
+ * extents: pinned pages once and for all, a DMA-BUF each time it is mapped.
  */
 
 #include "rga_drv.h"

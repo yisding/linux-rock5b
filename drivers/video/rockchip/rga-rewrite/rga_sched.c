@@ -304,7 +304,11 @@ void rk_rga_sched_dispatch(struct rk_rga_hw *hw)
 	struct rk_rga_job *job;
 	int ret;
 
-	/* A loop, never recursion: userspace chooses the length of the queue. */
+	/*
+	 * A loop, because userspace chooses the length of the queue.  It nests
+	 * once at most: a job that RGA2 cannot map is queued on an RGA3, which
+	 * does not pass it on.
+	 */
 	do {
 		mutex_lock(&hw->run_lock);
 		job = rk_rga_sched_take_next(hw);
