@@ -37,7 +37,7 @@ struct rk_mpp_kunit_vp9_cleanup {
  * @at_pulse: called when a device goes into reset; may be NULL
  */
 struct rk_mpp_kunit_reset_trace {
-	struct rk_mpp_hw *hws[RK_MPP_RKVDEC_MAX_CCU_CORES + 1];
+	struct rk_mpp_hw *hws[RK_MPP_MAX_CORES + 1];
 	u32 num_hws;
 	struct rk_mpp_hw *targets[32];
 	bool deassert[32];

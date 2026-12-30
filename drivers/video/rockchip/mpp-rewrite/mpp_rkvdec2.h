@@ -24,7 +24,7 @@
  * itself.
  */
 struct rk_mpp_core_hold {
-	struct rk_mpp_hw *cores[RK_MPP_RKVDEC_MAX_CCU_CORES];
+	struct rk_mpp_hw *cores[RK_MPP_MAX_CORES];
 	u32 count;
 };
 

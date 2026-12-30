@@ -142,8 +142,8 @@ static u32 rk_mpp_hw_load(struct rk_mpp_hw *hw)
 /* How many other cores are due before @hw?  Equally busy ones take turns. */
 static u32 rk_mpp_hw_turn(const struct rk_mpp_hw *hw, u32 next_id)
 {
-	return (hw->core_id + RK_MPP_CORE_COUNTER_COUNT -
-		next_id % RK_MPP_CORE_COUNTER_COUNT) % RK_MPP_CORE_COUNTER_COUNT;
+	return (hw->core_id + RK_MPP_MAX_CORES -
+		next_id % RK_MPP_MAX_CORES) % RK_MPP_MAX_CORES;
 }
 
 /* The least loaded core of @client_type. */
@@ -211,14 +211,14 @@ u32 rk_mpp_get_hw_id(struct rk_mpp_service *srv, u32 client_type)
 }
 
 /*
- * A number for a new core of the kind @match, below RK_MPP_CORE_COUNTER_COUNT:
+ * A number for a new core of the kind @match, below RK_MPP_MAX_CORES:
  * @alias_id if the device tree has one, else the first free number.
  */
 int rk_mpp_alloc_core_id_locked(struct rk_mpp_service *srv,
 				const struct rk_mpp_hw_match *match,
 				int alias_id)
 {
-	DECLARE_BITMAP(used, RK_MPP_CORE_COUNTER_COUNT) = {};
+	DECLARE_BITMAP(used, RK_MPP_MAX_CORES) = {};
 	struct rk_mpp_hw *hw;
 	unsigned int id;
 
@@ -227,14 +227,14 @@ int rk_mpp_alloc_core_id_locked(struct rk_mpp_service *srv,
 			__set_bit(hw->core_id, used);
 	}
 
-	if (alias_id >= RK_MPP_CORE_COUNTER_COUNT)
+	if (alias_id >= RK_MPP_MAX_CORES)
 		return -ERANGE;
 	if (alias_id >= 0)
 		return test_bit(alias_id, used) ? -EEXIST : alias_id;
 
-	id = find_first_zero_bit(used, RK_MPP_CORE_COUNTER_COUNT);
+	id = find_first_zero_bit(used, RK_MPP_MAX_CORES);
 
-	return id < RK_MPP_CORE_COUNTER_COUNT ? id : -ENOSPC;
+	return id < RK_MPP_MAX_CORES ? id : -ENOSPC;
 }
 
 int

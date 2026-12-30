@@ -454,7 +454,7 @@ static void rk_mpp_hard_ccu_get_jobs_kunit(struct kunit *test)
 {
 	const struct rk_mpp_rkvdec2_link_info *info =
 		&rk_mpp_rkvdec2_vdpu381_link_info;
-	struct rk_mpp_job *jobs[RK_MPP_RKVDEC_MAX_CCU_CORES];
+	struct rk_mpp_job *jobs[RK_MPP_MAX_CORES];
 	struct rk_mpp_hw *ccu;
 	struct rk_mpp_job *job0;
 	struct rk_mpp_job *job1;

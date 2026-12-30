@@ -261,7 +261,7 @@ VISIBLE_IF_KUNIT void rk_mpp_hard_ccu_relink_unfinished(struct rk_mpp_hw *ccu)
  */
 VISIBLE_IF_KUNIT u32
 rk_mpp_hard_ccu_get_jobs(struct rk_mpp_hw *ccu, bool unfinished_only,
-			 struct rk_mpp_job *jobs[RK_MPP_RKVDEC_MAX_CCU_CORES])
+			 struct rk_mpp_job *jobs[RK_MPP_MAX_CORES])
 {
 	struct rk_mpp_job *job;
 	u32 count = 0;
@@ -270,7 +270,7 @@ rk_mpp_hard_ccu_get_jobs(struct rk_mpp_hw *ccu, bool unfinished_only,
 	list_for_each_entry(job, &ccu->hard->jobs, rkvdec2.hard.node) {
 		if (unfinished_only && rk_mpp_hard_ccu_frame_status(job))
 			continue;
-		if (WARN_ON_ONCE(count == RK_MPP_RKVDEC_MAX_CCU_CORES))
+		if (WARN_ON_ONCE(count == RK_MPP_MAX_CORES))
 			break;
 		rk_mpp_job_get(job);
 		jobs[count++] = job;
@@ -694,7 +694,7 @@ VISIBLE_IF_KUNIT bool rk_mpp_hard_ccu_usable(struct rk_mpp_hw *ccu)
 /* Send what is left in the stopped chain again.  All or nothing. */
 static int rk_mpp_hard_ccu_resend(struct rk_mpp_hw *ccu)
 {
-	struct rk_mpp_job *jobs[RK_MPP_RKVDEC_MAX_CCU_CORES];
+	struct rk_mpp_job *jobs[RK_MPP_MAX_CORES];
 	u32 count;
 	int ret = 0;
 	u32 i;
@@ -723,7 +723,7 @@ VISIBLE_IF_KUNIT int rk_mpp_hard_ccu_end_jobs(struct rk_mpp_hw *ccu,
 					      struct rk_mpp_hw *skip,
 					      const struct rk_mpp_end *end)
 {
-	struct rk_mpp_job *jobs[RK_MPP_RKVDEC_MAX_CCU_CORES];
+	struct rk_mpp_job *jobs[RK_MPP_MAX_CORES];
 	struct rk_mpp_end own = *end;
 	u32 count;
 	int error = 0;
@@ -776,7 +776,7 @@ VISIBLE_IF_KUNIT u32 rk_mpp_rkvdec2_stop_command(u32 core_work)
  * @status_ret: 0 if it says that the cores have stopped
  */
 struct rk_mpp_ccu_stop {
-	struct rk_mpp_hw *hws[RK_MPP_RKVDEC_MAX_CCU_CORES + 1];
+	struct rk_mpp_hw *hws[RK_MPP_MAX_CORES + 1];
 	u32 count;
 	u32 cores;
 	bool incomplete;
@@ -997,7 +997,7 @@ static int rk_mpp_ccu_stop_locked(struct rk_mpp_ccu_stop *stop)
  */
 VISIBLE_IF_KUNIT int rk_mpp_rkvdec2_force_stop_ccu(struct rk_mpp_hw *ccu)
 {
-	bool irq_paused[RK_MPP_RKVDEC_MAX_CCU_CORES + 1];
+	bool irq_paused[RK_MPP_MAX_CORES + 1];
 	struct rk_mpp_ccu_stop stop = {};
 	int ret;
 	u32 i;

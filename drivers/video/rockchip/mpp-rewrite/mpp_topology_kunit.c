@@ -52,20 +52,20 @@ static void rk_mpp_core_identity_kunit(struct kunit *test)
 			-EEXIST);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_alloc_core_id_locked(srv, &enc_match,
-						    RK_MPP_CORE_COUNTER_COUNT),
+						    RK_MPP_MAX_CORES),
 			-ERANGE);
 
 	list_add_tail(&dec0->admit.link, &srv->hw_list);
 	KUNIT_EXPECT_EQ(test,
 			rk_mpp_alloc_core_id_locked(srv, &enc_match, 1), 1);
 	/* Each kind has numbers of its own, and no more than there are. */
-	for (i = 0; i <= RK_MPP_CORE_COUNTER_COUNT; i++) {
+	for (i = 0; i <= RK_MPP_MAX_CORES; i++) {
 		av1 = rk_mpp_kunit_alloc_hw(test, false);
 		rk_mpp_kunit_set_match(av1, &av1_match);
 		id = rk_mpp_alloc_core_id_locked(srv, &av1_match, -ENODEV);
 		KUNIT_EXPECT_EQ(test, id,
-				i < RK_MPP_CORE_COUNTER_COUNT ? i : -ENOSPC);
-		av1->core_id = i % RK_MPP_CORE_COUNTER_COUNT;
+				i < RK_MPP_MAX_CORES ? i : -ENOSPC);
+		av1->core_id = i % RK_MPP_MAX_CORES;
 		list_add_tail(&av1->admit.link, &srv->hw_list);
 	}
 	KUNIT_EXPECT_EQ(test,

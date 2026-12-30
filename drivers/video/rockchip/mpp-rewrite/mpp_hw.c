@@ -547,7 +547,7 @@ static int rk_mpp_hw_probe(struct platform_device *pdev)
 static int rk_mpp_hw_end_running(struct rk_mpp_hw *hw,
 				 const struct rk_mpp_end *end)
 {
-	struct rk_mpp_hw *cores[RK_MPP_CORE_COUNTER_COUNT + 1] = { hw };
+	struct rk_mpp_hw *cores[RK_MPP_MAX_CORES + 1] = { hw };
 	struct rk_mpp_service *srv = hw->srv;
 	struct rk_mpp_hw *core;
 	u32 count = 1;

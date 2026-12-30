@@ -294,13 +294,13 @@ static void rk_mpp_debugfs_add_ns(struct dentry *dir, const char *name,
 static void
 rk_mpp_debugfs_add_core_counts(struct dentry *dir, const char *prefix,
 			       atomic_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
-						[RK_MPP_CORE_COUNTER_COUNT])
+						[RK_MPP_MAX_CORES])
 {
 	char name[48];
 	u32 client, core;
 
 	for (client = 0; client < RK_MPP_DEBUG_CLIENT_COUNT; client++) {
-		for (core = 0; core < RK_MPP_CORE_COUNTER_COUNT; core++) {
+		for (core = 0; core < RK_MPP_MAX_CORES; core++) {
 			snprintf(name, sizeof(name), "%s_%s_core%u_count",
 				 prefix, rk_mpp_core_files[client], core);
 			debugfs_create_atomic_t(name, 0444, dir,
@@ -312,13 +312,13 @@ rk_mpp_debugfs_add_core_counts(struct dentry *dir, const char *prefix,
 static void
 rk_mpp_debugfs_add_core_ns(struct dentry *dir, const char *prefix,
 			   atomic64_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
-					      [RK_MPP_CORE_COUNTER_COUNT])
+					      [RK_MPP_MAX_CORES])
 {
 	char name[48];
 	u32 client, core;
 
 	for (client = 0; client < RK_MPP_DEBUG_CLIENT_COUNT; client++) {
-		for (core = 0; core < RK_MPP_CORE_COUNTER_COUNT; core++) {
+		for (core = 0; core < RK_MPP_MAX_CORES; core++) {
 			snprintf(name, sizeof(name), "%s_%s_core%u", prefix,
 				 rk_mpp_core_files[client], core);
 			rk_mpp_debugfs_add_ns(dir, name,

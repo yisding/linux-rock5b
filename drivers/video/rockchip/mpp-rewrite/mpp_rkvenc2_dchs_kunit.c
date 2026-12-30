@@ -171,8 +171,8 @@ static void rk_mpp_rkvenc2_dchs_independent_cores_kunit(struct kunit *test)
 	struct rk_mpp_service *srv;
 	struct rk_mpp_session *session;
 	struct device_node *ccu_node;
-	struct rk_mpp_hw *hws[RK_MPP_CORE_COUNTER_COUNT];
-	struct rk_mpp_job *jobs[RK_MPP_CORE_COUNTER_COUNT];
+	struct rk_mpp_hw *hws[RK_MPP_MAX_CORES];
+	struct rk_mpp_job *jobs[RK_MPP_MAX_CORES];
 	u32 reg_words = RK_MPP_RKVENC_DCHS_WORD + 1;
 	u32 i;
 

@@ -76,7 +76,7 @@ int rk_mpp_hard_ccu_end_jobs(struct rk_mpp_hw *ccu, struct rk_mpp_hw *skip,
 void rk_mpp_rkvdec2_prepare_core_for_ccu(struct rk_mpp_hw *hw);
 u32
 rk_mpp_hard_ccu_get_jobs(struct rk_mpp_hw *ccu, bool unfinished_only,
-			 struct rk_mpp_job *jobs[RK_MPP_RKVDEC_MAX_CCU_CORES]);
+			 struct rk_mpp_job *jobs[RK_MPP_MAX_CORES]);
 void rk_mpp_hard_ccu_add_job(struct rk_mpp_job *job);
 bool rk_mpp_hard_ccu_remove_job(struct rk_mpp_job *job);
 struct rk_mpp_job *rk_mpp_hard_ccu_first_done(struct rk_mpp_hw *ccu);

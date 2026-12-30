@@ -14,11 +14,11 @@
 static void rk_mpp_core_counter_kunit(struct kunit *test)
 {
 	atomic_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
-			 [RK_MPP_CORE_COUNTER_COUNT];
+			 [RK_MPP_MAX_CORES];
 	atomic64_t counters_ns[RK_MPP_DEBUG_CLIENT_COUNT]
-			      [RK_MPP_CORE_COUNTER_COUNT];
+			      [RK_MPP_MAX_CORES];
 	atomic64_t max_ns[RK_MPP_DEBUG_CLIENT_COUNT]
-			 [RK_MPP_CORE_COUNTER_COUNT];
+			 [RK_MPP_MAX_CORES];
 	struct rk_mpp_hw *hw;
 	u32 client;
 	u32 i;
@@ -27,7 +27,7 @@ static void rk_mpp_core_counter_kunit(struct kunit *test)
 	rk_mpp_kunit_set_match(hw, &rk_mpp_rkvenc2_core);
 	hw->core_id = 1;
 	for (client = 0; client < RK_MPP_DEBUG_CLIENT_COUNT; client++) {
-		for (i = 0; i < RK_MPP_CORE_COUNTER_COUNT; i++) {
+		for (i = 0; i < RK_MPP_MAX_CORES; i++) {
 			atomic_set(&counters[client][i], 0);
 			atomic64_set(&counters_ns[client][i], 0);
 			atomic64_set(&max_ns[client][i], 0);

@@ -174,7 +174,7 @@ static int rk_mpp_debug_client_index(const struct rk_mpp_hw *hw)
 
 void
 rk_mpp_count_core(atomic_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
-				   [RK_MPP_CORE_COUNTER_COUNT],
+				   [RK_MPP_MAX_CORES],
 		  const struct rk_mpp_hw *hw)
 {
 	int client = rk_mpp_debug_client_index(hw);
@@ -198,7 +198,7 @@ void rk_mpp_atomic64_max(atomic64_t *counter, u64 value)
 
 VISIBLE_IF_KUNIT void
 rk_mpp_count_core_ns(atomic64_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
-					[RK_MPP_CORE_COUNTER_COUNT],
+					[RK_MPP_MAX_CORES],
 		     const struct rk_mpp_hw *hw, u64 value, bool max)
 {
 	int client = rk_mpp_debug_client_index(hw);

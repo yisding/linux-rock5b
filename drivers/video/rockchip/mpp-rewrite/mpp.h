@@ -66,12 +66,12 @@ struct rk_mpp_request {
 #define RK_MPP_REWRITE_VERSION		"rk3588-mpp-rewrite-0.2"
 #define RK_MPP_MAX_MSG_NUM		16
 #define RK_MPP_MAX_REG_TRANS_NUM	80
+#define RK_MPP_MAX_CORES		4	/* of one kind */
 #define RK_MPP_MAX_HW_REGS		4
 #define RK_MPP_MAX_REGIONS		RK_MPP_MAX_HW_REGS
 
 #define RK_MPP_MAX_JOB_PAYLOAD		(128 * 1024)
 #define RK_MPP_MAX_RCB_ELEMS		16
-#define RK_MPP_RKVDEC_MAX_CCU_CORES	4
 #define RK_MPP_RKVDEC_PERF_SEL_NUM	64
 #define RK_MPP_CODEC_INFO_MAX		11
 #define RK_MPP_DEC_INFO_WIDTH		1
@@ -248,7 +248,7 @@ struct rk_mpp_group_ops {
  * @reg_size: their sizes
  * @num_regs: how many there are
  * @core_id: number of the core among those of its kind, always below
- *	     RK_MPP_CORE_COUNTER_COUNT
+ *	     RK_MPP_MAX_CORES
  * @core_mask: the bit that means this core in the coordinator's registers
  * @hw_id: value of the version register
  * @run_lock: held to start or to end this core's job
@@ -361,7 +361,7 @@ struct rk_mpp_service {
 
 	/* Encoder jobs that hand rows to each other. */
 	struct mutex rkvenc_dchs_lock;
-	struct rk_mpp_job *rkvenc_dchs[RK_MPP_CORE_COUNTER_COUNT];
+	struct rk_mpp_job *rkvenc_dchs[RK_MPP_MAX_CORES];
 
 	/* For people. */
 	struct rk_mpp_counters counters;

@@ -10,7 +10,6 @@
 #error "include mpp.h instead"
 #endif
 
-#define RK_MPP_CORE_COUNTER_COUNT	4
 #define RK_MPP_DEBUG_EVENT_COUNT	64
 
 enum rk_mpp_debug_event_type {
@@ -101,19 +100,19 @@ struct rk_mpp_counters {
 	atomic64_t hw_max_ns;
 	/* The same, for each core. */
 	atomic_t scheduled_core_count[RK_MPP_DEBUG_CLIENT_COUNT]
-				     [RK_MPP_CORE_COUNTER_COUNT];
+				     [RK_MPP_MAX_CORES];
 	atomic_t dispatched_core_count[RK_MPP_DEBUG_CLIENT_COUNT]
-				      [RK_MPP_CORE_COUNTER_COUNT];
+				      [RK_MPP_MAX_CORES];
 	atomic_t started_core_count[RK_MPP_DEBUG_CLIENT_COUNT]
-				   [RK_MPP_CORE_COUNTER_COUNT];
+				   [RK_MPP_MAX_CORES];
 	atomic_t reset_core_count[RK_MPP_DEBUG_CLIENT_COUNT]
-				 [RK_MPP_CORE_COUNTER_COUNT];
+				 [RK_MPP_MAX_CORES];
 	atomic_t reset_deassert_core_count[RK_MPP_DEBUG_CLIENT_COUNT]
-					  [RK_MPP_CORE_COUNTER_COUNT];
+					  [RK_MPP_MAX_CORES];
 	atomic64_t hw_total_core_ns[RK_MPP_DEBUG_CLIENT_COUNT]
-				   [RK_MPP_CORE_COUNTER_COUNT];
+				   [RK_MPP_MAX_CORES];
 	atomic64_t hw_max_core_ns[RK_MPP_DEBUG_CLIENT_COUNT]
-				 [RK_MPP_CORE_COUNTER_COUNT];
+				 [RK_MPP_MAX_CORES];
 };
 
 const char *rk_mpp_debug_event_name(enum rk_mpp_debug_event_type type);
@@ -125,7 +124,7 @@ void rk_mpp_debug_record_active(struct rk_mpp_hw *hw,
 				int result, u32 irq_status, u64 data);
 void
 rk_mpp_count_core(atomic_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
-				   [RK_MPP_CORE_COUNTER_COUNT],
+				   [RK_MPP_MAX_CORES],
 		  const struct rk_mpp_hw *hw);
 void rk_mpp_atomic64_max(atomic64_t *counter, u64 value);
 void rk_mpp_job_note_hw_done(struct rk_mpp_job *job);
@@ -138,7 +137,7 @@ void rk_mpp_count_spurious_irq(struct rk_mpp_hw *hw, u32 irq_status);
 #if IS_ENABLED(CONFIG_KUNIT)
 void
 rk_mpp_count_core_ns(atomic64_t counters[RK_MPP_DEBUG_CLIENT_COUNT]
-					[RK_MPP_CORE_COUNTER_COUNT],
+					[RK_MPP_MAX_CORES],
 		     const struct rk_mpp_hw *hw, u64 value, bool max);
 #endif
 
