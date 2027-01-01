@@ -95,12 +95,7 @@ const struct rk_rga_engine rk_rga3_engine = {
 	.cmd_size = RK_RGA3_CMD_REG_COUNT * sizeof(u32),
 	.dma_mask = DMA_BIT_MASK(40),
 	.base_align = RK_RGA3_BASE_ALIGN,
-	/*
-	 * The core shares its level IRQ with its IOMMU.  The hard handler
-	 * clears the RGA status before it wakes the thread, so masking the
-	 * shared line until the thread is done is not needed, and it would
-	 * conflict with how rockchip-iommu requests the line.
-	 */
+	/* The core shares its level IRQ with its IOMMU. */
 	.irq_flags = IRQF_SHARED,
 	.init = rk_rga3_init,
 	.read_version = rk_rga3_read_version,

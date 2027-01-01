@@ -187,7 +187,6 @@ static const struct rk_rga_debugfs_counter rk_rga_debugfs_counters[] = {
 	RK_RGA_COUNTER(cmd_alloc_count),
 	RK_RGA_COUNTER(power_cycle_count),
 	RK_RGA_COUNTER(irq_count),
-	RK_RGA_COUNTER(irq_thread_count),
 	RK_RGA_COUNTER(irq_error_count),
 	RK_RGA_COUNTER(irq_spurious_count),
 	RK_RGA_COUNTER(misaligned_base_reject_count),

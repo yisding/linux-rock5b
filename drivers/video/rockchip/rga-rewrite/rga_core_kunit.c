@@ -51,7 +51,9 @@ static void rk_rga_iommu_refresh_kunit(struct kunit *test)
  */
 static void rk_rga_dead_core_line_masked_kunit(struct kunit *test)
 {
-	for (enum rk_rga_claim why = 0; why <= RK_RGA_CLAIM_ABORT; why++) {
+	enum { BY_IRQ, BY_FAULT, BY_ABORT, ENDS };
+
+	for (u32 why = 0; why < ENDS; why++) {
 		for (u32 stopped = 0; stopped < 2; stopped++) {
 			struct rk_rga_hw *hw = rk_rga_kunit_fake_hw(test);
 			struct rk_rga_job *job = rk_rga_kunit_bare_job(test);
@@ -68,27 +70,26 @@ static void rk_rga_dead_core_line_masked_kunit(struct kunit *test)
 			rk_rga_kunit_install(hw, job);
 
 			switch (why) {
-			case RK_RGA_CLAIM_IRQ:
+			case BY_IRQ:
 				KUNIT_EXPECT_EQ(test, rk_rga_irq_handler(0, hw),
-						IRQ_WAKE_THREAD);
-				rk_rga_irq_thread(0, hw);
+						IRQ_HANDLED);
+				flush_work(&hw->end_work.work);
 				break;
-			case RK_RGA_CLAIM_RECOVER:
+			case BY_FAULT:
 				rk_rga_hw_note_fault(hw);
-				flush_delayed_work(&hw->recover_work);
+				flush_work(&hw->end_work.work);
 				break;
-			case RK_RGA_CLAIM_ABORT:
+			default:
 				hw->removing = true;
 				rk_rga_sched_abort(hw, NULL, -ENODEV);
 			}
 
-			/* Only the interrupt thread cannot wait for itself. */
-			KUNIT_EXPECT_EQ(test, engine->reset_masked,
-					why != RK_RGA_CLAIM_IRQ);
+			/* The handler must not read a core in reset. */
+			KUNIT_EXPECT_TRUE(test, engine->reset_masked);
 			KUNIT_EXPECT_TRUE(test, hw->recovery_failed);
 			KUNIT_EXPECT_EQ(test, job->done, (bool)stopped);
 			KUNIT_EXPECT_TRUE_MSG(test, rk_rga_kunit_line_masked(hw),
-					      "reason %d stopped %u", why,
+					      "reason %u stopped %u", why,
 					      stopped);
 			KUNIT_EXPECT_EQ(test, rk_rga_irq_handler(0, hw),
 					IRQ_HANDLED);

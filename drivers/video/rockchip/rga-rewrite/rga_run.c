@@ -7,13 +7,16 @@
  * takes hw->run_lock and hw->job_lock, to read it either.  hw->job_lock also
  * protects what the hard interrupt and the fault hook record in the run.
  *
- * Interrupt thread, deadline, IOMMU fault, session close and unbind can all
- * want to end the same run: whoever takes its job out of the slot, by
- * rk_rga_run_claim(), does, by rk_rga_run_end().  Everybody else sees a run
- * only through the slot and under hw->job_lock, so it is never counted.
+ * hw->end_work, session close and unbind can all want to end the same run:
+ * whoever takes its job out of the slot, by rk_rga_run_claim(), does, by
+ * rk_rga_run_end().  Everybody else sees a run only through the slot and under
+ * hw->job_lock, so it is never counted.
  *
- * hw->recover_work watches the slot: it is armed when a run starts, sent off at
- * once by an IOMMU fault and disarmed by the claim.
+ * hw->end_work watches the slot: it is armed when a run has started, sent off at
+ * once by its interrupt or an IOMMU fault, and disarmed by the claim.  It is a
+ * worker and no interrupt thread, because the end of a run unmaps its buffers and
+ * starts the next one.  That takes milliseconds, which at the real-time priority
+ * of an interrupt thread would keep everything else off the CPU.
  *
  * Registers are behind hw->engine; no register name appears here.
  */
@@ -22,6 +25,65 @@
 #include <kunit/visibility.h>
 
 #define RK_RGA_JOB_TIMEOUT_MS		1000
+
+/* An interrupt while @run was in the core's slot; NULL if it was empty. */
+VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw,
+					   struct rk_rga_run *run)
+{
+	const struct rk_rga_engine *engine = hw->engine;
+	struct rk_rga_irq irq = {};
+
+	engine->read_irq(hw, &irq);
+	if (run)
+		engine->read_status(hw, &irq);
+	if (!irq.done && !irq.error && !irq.progress)
+		return IRQ_NONE;
+
+	if (!run) {
+		/* It belongs to nothing that still runs. */
+		engine->clear_irq(hw);
+		atomic_inc(&hw->rga->stats.irq_spurious_count);
+		return IRQ_HANDLED;
+	}
+	if (!irq.done && !irq.error) {
+		engine->ack_progress(hw);
+		return IRQ_HANDLED;
+	}
+
+	run->irq_seen = true;
+	engine->clear_irq(hw);
+	/*
+	 * RGA3 keeps running after an error, so a DONE can follow before the run
+	 * is ended.  It must not turn the failed task into a good one or skip
+	 * its recovery reset.
+	 */
+	if (!run->irq.error) {
+		run->irq = irq;
+		if (irq.error)
+			atomic_inc(&hw->rga->stats.irq_error_count);
+	}
+
+	return IRQ_HANDLED;
+}
+
+/*
+ * Is it time to end @run?  At its deadline, look at the engine as the interrupt
+ * would: the task can be done, and only its interrupt has not got through.
+ */
+static bool rk_rga_run_is_due(struct rk_rga_hw *hw, struct rk_rga_run *run)
+{
+	lockdep_assert_held(&hw->job_lock);
+
+	if (run->irq_seen || run->fault_seen)
+		return true;
+	if (time_before(jiffies, run->deadline))
+		return false;
+
+	atomic_inc(&hw->rga->stats.timeout_count);
+	rk_rga_hw_irq(hw, run);
+
+	return true;
+}
 
 /*
  * Take the active job off @hw if the event really concerns it.  An event that
@@ -33,7 +95,6 @@ struct rk_rga_job *rk_rga_run_claim(struct rk_rga_hw *hw,
 				    const struct rk_rga_session *session)
 {
 	struct rk_rga_job *job;
-	struct rk_rga_run *run;
 
 	lockdep_assert_held(&hw->run_lock);
 	guard(spinlock_irqsave)(&hw->job_lock);
@@ -41,15 +102,9 @@ struct rk_rga_job *rk_rga_run_claim(struct rk_rga_hw *hw,
 	job = hw->active;
 	if (!job)
 		return NULL;
-	run = &job->run;
 	switch (why) {
-	case RK_RGA_CLAIM_IRQ:
-		if (!run->irq_seen)
-			return NULL;
-		break;
-	case RK_RGA_CLAIM_RECOVER:
-		if (!run->fault_seen &&
-		    (run->irq_seen || time_before(jiffies, run->deadline)))
+	case RK_RGA_CLAIM_DUE:
+		if (!rk_rga_run_is_due(hw, &job->run))
 			return NULL;
 		break;
 	case RK_RGA_CLAIM_ABORT:
@@ -58,7 +113,7 @@ struct rk_rga_job *rk_rga_run_claim(struct rk_rga_hw *hw,
 		break;
 	}
 	hw->active = NULL;
-	cancel_delayed_work(&hw->recover_work);
+	cancel_delayed_work(&hw->end_work);
 
 	return job;
 }
@@ -155,57 +210,20 @@ VISIBLE_IF_KUNIT void rk_rga_run_forget_irq(struct rk_rga_hw *hw,
 	spin_unlock_irqrestore(&hw->job_lock, flags);
 }
 
-/* Watch @run, which is in the slot. */
+/*
+ * Watch @run, which has just been started.  Not before, because whoever starts it
+ * can lose the CPU for a long time, and the engine must not pay for that.  Nothing
+ * can end the run until the caller drops run_lock, so it does not run unwatched.
+ */
 static void rk_rga_run_arm_deadline(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
-	unsigned long timeout = msecs_to_jiffies(RK_RGA_JOB_TIMEOUT_MS);
+	const unsigned long timeout = msecs_to_jiffies(RK_RGA_JOB_TIMEOUT_MS);
 
 	guard(spinlock_irqsave)(&hw->job_lock);
-	/* First, so that the work never runs ahead of it. */
 	run->deadline = jiffies + timeout;
-	/* The IOMMU may have complained while the run was being prepared. */
-	mod_delayed_work(system_percpu_wq, &hw->recover_work,
-			 run->fault_seen ? 0 : timeout);
-}
-
-/* An interrupt while @run was in the core's slot; NULL if it was empty. */
-VISIBLE_IF_KUNIT irqreturn_t rk_rga_hw_irq(struct rk_rga_hw *hw,
-					   struct rk_rga_run *run)
-{
-	const struct rk_rga_engine *engine = hw->engine;
-	struct rk_rga_irq irq = {};
-
-	engine->read_irq(hw, &irq);
-	if (run)
-		engine->read_status(hw, &irq);
-	if (!irq.done && !irq.error && !irq.progress)
-		return IRQ_NONE;
-
-	if (!run) {
-		/* It belongs to nothing that still runs. */
-		engine->clear_irq(hw);
-		atomic_inc(&hw->rga->stats.irq_spurious_count);
-		return IRQ_HANDLED;
-	}
-	if (!irq.done && !irq.error) {
-		engine->ack_progress(hw);
-		return IRQ_HANDLED;
-	}
-
-	run->irq_seen = true;
-	engine->clear_irq(hw);
-	/*
-	 * RGA3 keeps running after an error, and its shared line stays enabled
-	 * until the thread runs, so a DONE can follow.  It must not turn the
-	 * failed task into a good one or skip its recovery reset.
-	 */
-	if (!run->irq.error) {
-		run->irq = irq;
-		if (irq.error)
-			atomic_inc(&hw->rga->stats.irq_error_count);
-	}
-
-	return IRQ_WAKE_THREAD;
+	/* An interrupt or a fault may have sent the work off already. */
+	if (!run->irq_seen && !run->fault_seen)
+		mod_delayed_work(rk_rga_wq, &hw->end_work, timeout);
 }
 
 /* Start the plan with the task.  Mapping replaces the addresses in it. */
@@ -241,22 +259,19 @@ VISIBLE_IF_KUNIT int rk_rga_run_go(struct rk_rga_hw *hw, struct rk_rga_run *run)
 
 	lockdep_assert_held(&hw->run_lock);
 
-	run->start_ns = ktime_get_ns();
-	/* The deadline runs before the engine does: no start is unwatched. */
-	rk_rga_run_arm_deadline(hw, run);
 	/* The engine fetches the command words as soon as start() rings. */
 	dma_wmb();
 	if (engine->pre_start) {
 		int ret = engine->pre_start(hw);
 
-		if (ret) {
-			run->start_ns = 0;
+		if (ret)
 			return ret;
-		}
 	}
 	/* Last, so that only what this run raises can end it. */
 	rk_rga_run_forget_irq(hw, run);
+	run->start_ns = ktime_get_ns();
 	engine->start(hw, run);
+	rk_rga_run_arm_deadline(hw, run);
 	atomic_inc(&hw->rga->stats.started_job_count);
 	atomic_inc(&hw->rga->stats.started_core_count[hw->index]);
 
@@ -329,62 +344,31 @@ int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job)
 irqreturn_t rk_rga_irq_handler(int irq, void *data)
 {
 	struct rk_rga_hw *hw = data;
+	struct rk_rga_run *run;
 	irqreturn_t ret;
-	unsigned long flags;
 
 	/* Remove unmasks the line of a dead core before it frees the interrupt. */
 	if (unlikely(READ_ONCE(hw->recovery_failed)))
 		return IRQ_HANDLED;
 
-	spin_lock_irqsave(&hw->job_lock, flags);
+	guard(spinlock_irqsave)(&hw->job_lock);
 	/*
 	 * A peer on the shared level line (the RGA3 IOMMU) can refire after
 	 * this core's clocks are gated, and probe registers the handler
 	 * before the first power-on.  An unpowered core cannot own the
 	 * interrupt, and reading its registers would stall the bus.
 	 */
-	if (!hw->regs_live_count) {
-		spin_unlock_irqrestore(&hw->job_lock, flags);
+	if (!hw->regs_live_count)
 		return IRQ_NONE;
-	}
-	ret = rk_rga_hw_irq(hw, hw->active ? &hw->active->run : NULL);
-	spin_unlock_irqrestore(&hw->job_lock, flags);
 
-	if (ret == IRQ_WAKE_THREAD)
+	run = hw->active ? &hw->active->run : NULL;
+	ret = rk_rga_hw_irq(hw, run);
+	if (ret == IRQ_HANDLED && run && run->irq_seen) {
 		atomic_inc(&hw->rga->stats.irq_count);
+		mod_delayed_work(rk_rga_wq, &hw->end_work, 0);
+	}
 
 	return ret;
-}
-
-irqreturn_t rk_rga_irq_thread(int irq, void *data)
-{
-	struct rk_rga_hw *hw = data;
-	struct rk_rga_job *job;
-	struct rk_rga_run *run;
-	bool stopped;
-	int result;
-	int ret;
-
-	atomic_inc(&hw->rga->stats.irq_thread_count);
-	mutex_lock(&hw->run_lock);
-	job = rk_rga_run_claim(hw, RK_RGA_CLAIM_IRQ, NULL);
-	if (!job) {
-		mutex_unlock(&hw->run_lock);
-		return IRQ_HANDLED;
-	}
-
-	run = &job->run;
-	result = run->fault_seen ? -EIO : run->irq.error;
-	if (run->irq.error && hw->engine->report_error)
-		hw->engine->report_error(hw, &run->irq);
-	/* After a task that went well the engine is idle. */
-	stopped = !result || !rk_rga_hw_reset_for_recovery(hw);
-	ret = rk_rga_run_end(hw, job, stopped);
-	mutex_unlock(&hw->run_lock);
-
-	rk_rga_sched_run_done(hw, stopped ? job : NULL, result ?: ret);
-
-	return IRQ_HANDLED;
 }
 
 /* In the hard interrupt of the IOMMU.  Without a job there is nothing to end. */
@@ -394,55 +378,45 @@ void rk_rga_hw_note_fault(struct rk_rga_hw *hw)
 	if (!hw->active)
 		return;
 	hw->active->run.fault_seen = true;
-	mod_delayed_work(system_percpu_wq, &hw->recover_work, 0);
+	mod_delayed_work(rk_rga_wq, &hw->end_work, 0);
 }
 
-/*
- * End the run whose deadline has passed or whose IOMMU has reported a fault.
- * Either way the engine is reset, because it may still be at work.
- */
-void rk_rga_hw_recover_work(struct work_struct *work)
+/* What the run that was claimed when it was due ends with. */
+static int rk_rga_run_result(struct rk_rga_hw *hw, const struct rk_rga_run *run)
+{
+	if (run->fault_seen) {
+		dev_err(hw->dev, "job failed on IOMMU fault\n");
+		return -EIO;
+	}
+	if (!run->irq_seen)
+		return -EBUSY;
+	if (run->irq.error && hw->engine->report_error)
+		hw->engine->report_error(hw, &run->irq);
+
+	return run->irq.error;
+}
+
+/* End the run that is done, has hit an IOMMU fault or is overdue. */
+void rk_rga_hw_end_work(struct work_struct *work)
 {
 	struct rk_rga_hw *hw = container_of(to_delayed_work(work),
-					    struct rk_rga_hw, recover_work);
-	struct rk_rga_irq irq = {};
+					    struct rk_rga_hw, end_work);
 	struct rk_rga_job *job;
-	unsigned long flags;
 	bool stopped;
 	int result;
 	int ret;
 
-	/* This waits for the interrupt thread, which takes run_lock. */
-	disable_irq(hw->irq);
 	mutex_lock(&hw->run_lock);
-	job = rk_rga_run_claim(hw, RK_RGA_CLAIM_RECOVER, NULL);
+	job = rk_rga_run_claim(hw, RK_RGA_CLAIM_DUE, NULL);
 	if (!job) {
-		enable_irq(hw->irq);
 		mutex_unlock(&hw->run_lock);
 		return;
 	}
 
-	spin_lock_irqsave(&hw->job_lock, flags);
-	hw->engine->read_irq(hw, &irq);
-	hw->engine->read_status(hw, &irq);
-	spin_unlock_irqrestore(&hw->job_lock, flags);
-
-	if (job->run.fault_seen) {
-		result = -EIO;
-		dev_err(hw->dev, "job failed on IOMMU fault\n");
-	} else {
-		atomic_inc(&hw->rga->stats.timeout_count);
-		/*
-		 * The task may have ended after all, with its interrupt held
-		 * back by the masked line.  Then report what the engine says;
-		 * the reset below clears the latch.
-		 */
-		result = irq.done ? irq.error : -EBUSY;
-	}
-
-	stopped = !rk_rga_hw_reset_for_recovery(hw);
+	result = rk_rga_run_result(hw, &job->run);
+	/* After a task that went well the engine is idle. */
+	stopped = !result || !rk_rga_hw_reset_for_recovery(hw);
 	ret = rk_rga_run_end(hw, job, stopped);
-	enable_irq(hw->irq);
 	mutex_unlock(&hw->run_lock);
 
 	rk_rga_sched_run_done(hw, stopped ? job : NULL, result ?: ret);

@@ -127,8 +127,7 @@ struct rk_rga_run {
 
 /* Who wants to end a run. */
 enum rk_rga_claim {
-	RK_RGA_CLAIM_IRQ,
-	RK_RGA_CLAIM_RECOVER,		/* the deadline or an IOMMU fault */
+	RK_RGA_CLAIM_DUE,		/* done, overdue or an IOMMU fault */
 	RK_RGA_CLAIM_ABORT,
 };
 
@@ -211,7 +210,7 @@ struct rk_rga_hw {
 	struct list_head node;		/* in rga->hw_list, under rga->hw_lock */
 
 	struct mutex run_lock;		/* one at a time starts or ends a run */
-	struct delayed_work recover_work;	/* the deadline or a fault */
+	struct delayed_work end_work;	/* ends the run in the slot */
 	bool irq_masked_for_sleep;	/* no lock: PM and driver callbacks */
 
 	spinlock_t job_lock;		/* all that follows */
@@ -370,6 +369,9 @@ static inline void rk_rga_cmd_write(u32 *cmd, u32 offset, u32 value)
 /* rga_ioctl.c */
 extern const struct file_operations rk_rga_fops;
 
+/* rga_drv.c */
+extern struct workqueue_struct *rk_rga_wq;
+
 /* rga_job.c */
 void rk_rga_job_put(struct rk_rga_job *job);
 struct rk_rga_job *
@@ -384,8 +386,6 @@ void rk_rga_session_end_jobs(struct rk_rga_session *session);
 void rk_rga_jobs_abort_stranded(struct rk_rga_service *rga, int result);
 
 /* rga_fence.c */
-int rk_rga_fence_init(void);
-void rk_rga_fence_exit(void);
 struct dma_fence *rk_rga_fence_create(struct rk_rga_service *rga);
 void rk_rga_fence_signal(struct dma_fence *fence, int result);
 int rk_rga_fence_create_fd(struct dma_fence *fence,
@@ -425,9 +425,8 @@ struct rk_rga_job *rk_rga_run_claim(struct rk_rga_hw *hw,
 int rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_job *job, bool stopped);
 int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job);
 irqreturn_t rk_rga_irq_handler(int irq, void *data);
-irqreturn_t rk_rga_irq_thread(int irq, void *data);
 void rk_rga_hw_note_fault(struct rk_rga_hw *hw);
-void rk_rga_hw_recover_work(struct work_struct *work);
+void rk_rga_hw_end_work(struct work_struct *work);
 
 /* rga_core.c */
 void rk_rga_hw_put(struct rk_rga_hw *hw);

@@ -13,9 +13,6 @@
 #include "rga_drv.h"
 #include <kunit/visibility.h>
 
-/* Our own, because unloading the module has to wait for what is on it. */
-static struct workqueue_struct *rk_rga_acquire_wq;
-
 static const char *rk_rga_fence_get_name(struct dma_fence *fence)
 {
 	return "rockchip-rga-rewrite";
@@ -170,7 +167,7 @@ static void rk_rga_acquire_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
 	struct rk_rga_acquire *aq = container_of(cb, struct rk_rga_acquire, cb);
 
-	queue_work(rk_rga_acquire_wq, &aq->work);
+	queue_work(rk_rga_wq, &aq->work);
 }
 
 /* Go on to the next fence that has not signalled.  False: there is none. */
@@ -237,7 +234,7 @@ static void rk_rga_job_cancel_wait_locked(struct rk_rga_job *job, u32 core_mask,
 		aq->error = result;
 	/* If the callback is not there any more, it has scheduled the work. */
 	if (dma_fence_remove_callback(aq->fences[aq->next], &aq->cb))
-		queue_work(rk_rga_acquire_wq, &aq->work);
+		queue_work(rk_rga_wq, &aq->work);
 }
 
 void rk_rga_session_cancel_waits(struct rk_rga_session *session, u32 core_mask,
@@ -264,7 +261,7 @@ void rk_rga_acquire_start(struct rk_rga_job *job)
 	scoped_guard(spinlock_irqsave, job_lock) {
 		aq->waiting = rk_rga_acquire_arm_locked(aq);
 		if (!aq->waiting)
-			queue_work(rk_rga_acquire_wq, &aq->work);
+			queue_work(rk_rga_wq, &aq->work);
 	}
 
 	/*
@@ -274,17 +271,4 @@ void rk_rga_acquire_start(struct rk_rga_job *job)
 	core_mask = rk_rga_available_core_mask(job->rga);
 	scoped_guard(spinlock_irqsave, job_lock)
 		rk_rga_job_cancel_wait_locked(job, core_mask, -ENODEV);
-}
-
-int rk_rga_fence_init(void)
-{
-	rk_rga_acquire_wq = alloc_workqueue("rk_rga_acquire",
-					    WQ_HIGHPRI | WQ_PERCPU, 0);
-
-	return rk_rga_acquire_wq ? 0 : -ENOMEM;
-}
-
-void rk_rga_fence_exit(void)
-{
-	destroy_workqueue(rk_rga_acquire_wq);
 }

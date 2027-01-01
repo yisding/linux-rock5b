@@ -160,7 +160,6 @@ VISIBLE_IF_KUNIT int rk_rga_hw_refresh_iommu(struct rk_rga_hw *hw)
 /*
  * Take @hw out of service for good.  Nobody is left to answer its interrupt, so
  * the line stays masked, by a disable of its own that only remove takes back.
- * It does not wait for the interrupt thread, which may be what calls this.
  */
 static void rk_rga_hw_mark_dead(struct rk_rga_hw *hw, int error)
 {
@@ -173,7 +172,7 @@ static void rk_rga_hw_mark_dead(struct rk_rga_hw *hw, int error)
 	spin_lock_irqsave(&hw->job_lock, flags);
 	WRITE_ONCE(hw->recovery_failed, true);
 	spin_unlock_irqrestore(&hw->job_lock, flags);
-	disable_irq_nosync(hw->irq);
+	disable_irq(hw->irq);
 
 	atomic_inc(&hw->rga->stats.recovery_failure_count);
 	dev_err(hw->dev,
@@ -200,12 +199,7 @@ VISIBLE_IF_KUNIT void rk_rga_hw_restore_iommu_after_reset(struct rk_rga_hw *hw)
 	rk_rga_hw_mark_dead(hw, ret);
 }
 
-/*
- * A nonzero return means the reset did not prove that the core's DMA stopped.
- * Zero means it did, although the core can be dead then, too, when its MMU could
- * not be restored.  The gate keeps other jobs off it; the caller need not care.
- */
-int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw)
+static int rk_rga_hw_stop_engine(struct rk_rga_hw *hw)
 {
 	int ret;
 
@@ -235,6 +229,25 @@ int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw)
 
 failed:
 	rk_rga_hw_mark_dead(hw, ret);
+
+	return ret;
+}
+
+/*
+ * A nonzero return means the reset did not prove that the core's DMA stopped.
+ * Zero means it did, although the core can be dead then, too, when its MMU could
+ * not be restored.  The gate keeps other jobs off it; the caller need not care.
+ *
+ * The line is masked meanwhile: the handler must not read a core in reset.
+ */
+int rk_rga_hw_reset_for_recovery(struct rk_rga_hw *hw)
+{
+	int ret;
+
+	lockdep_assert_held(&hw->run_lock);
+	disable_irq(hw->irq);
+	ret = rk_rga_hw_stop_engine(hw);
+	enable_irq(hw->irq);
 
 	return ret;
 }

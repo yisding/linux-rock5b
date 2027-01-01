@@ -77,7 +77,6 @@ struct rk_rga_stats {
 	atomic_t cmd_alloc_count;
 	atomic_t power_cycle_count;
 	atomic_t irq_count;
-	atomic_t irq_thread_count;
 	atomic_t irq_error_count;
 	atomic_t irq_spurious_count;
 	atomic_t rga2_config_error_count;

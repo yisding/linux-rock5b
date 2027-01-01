@@ -260,7 +260,6 @@ const struct rk_rga_engine rk_rga2_engine = {
 	.cmd_size = RK_RGA2_CMD_REG_COUNT * sizeof(u32),
 	.dma_mask = DMA_BIT_MASK(32),
 	.base_align = 1,
-	.irq_flags = IRQF_ONESHOT,
 	.scattered = true,
 	.init = rk_rga2_init,
 	.read_version = rk_rga2_read_version,

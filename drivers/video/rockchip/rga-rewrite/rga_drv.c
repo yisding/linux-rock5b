@@ -26,6 +26,12 @@
 /* One /dev/rga, however many cores the board has. */
 static struct rk_rga_service rk_rga;
 
+/*
+ * For what ends a run or a fence wait.  Both start the next task, so soon is good,
+ * on any CPU.  Our own, because unloading the module has to wait for what is on it.
+ */
+struct workqueue_struct *rk_rga_wq;
+
 VISIBLE_IF_KUNIT void rk_rga_service_state_init(struct rk_rga_service *rga)
 {
 	memset(rga, 0, sizeof(*rga));
@@ -148,7 +154,7 @@ VISIBLE_IF_KUNIT void rk_rga_hw_state_init(struct rk_rga_hw *hw)
 	init_waitqueue_head(&hw->idle);
 	spin_lock_init(&hw->job_lock);
 	mutex_init(&hw->run_lock);
-	INIT_DELAYED_WORK(&hw->recover_work, rk_rga_hw_recover_work);
+	INIT_DELAYED_WORK(&hw->end_work, rk_rga_hw_end_work);
 	INIT_LIST_HEAD(&hw->job_queue);
 	INIT_LIST_HEAD(&hw->node);
 }
@@ -281,10 +287,8 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 	/* The line may be shared, so the handler can run once it is there. */
 	rk_rga_hw_state_init(hw);
 	platform_set_drvdata(pdev, hw);
-	ret = devm_request_threaded_irq(dev, hw->irq, rk_rga_irq_handler,
-					rk_rga_irq_thread,
-					hw->engine->irq_flags, dev_name(dev),
-					hw);
+	ret = devm_request_irq(dev, hw->irq, rk_rga_irq_handler,
+			       hw->engine->irq_flags, dev_name(dev), hw);
 	if (ret)
 		return ret;
 
@@ -311,7 +315,7 @@ static int rk_rga_hw_probe(struct platform_device *pdev)
 
 err_unhook_faults:
 	rk_rga_hw_unhook_faults(hw);
-	cancel_delayed_work_sync(&hw->recover_work);
+	cancel_delayed_work_sync(&hw->end_work);
 err_disable_pm:
 	pm_runtime_disable(dev);
 
@@ -339,7 +343,7 @@ VISIBLE_IF_KUNIT void rk_rga_hw_remove(struct platform_device *pdev)
 	rk_rga_hw_stop(hw, -ENODEV, "unbind");
 
 	rk_rga_hw_unhook_faults(hw);
-	cancel_delayed_work_sync(&hw->recover_work);
+	cancel_delayed_work_sync(&hw->end_work);
 	wait_event(hw->idle, rk_rga_hw_unreferenced(hw));
 
 	/*
@@ -386,12 +390,12 @@ VISIBLE_IF_KUNIT int rk_rga_hw_suspend(struct device *dev)
 		goto restore_admission;
 	}
 
-	cancel_delayed_work_sync(&hw->recover_work);
+	cancel_delayed_work_sync(&hw->end_work);
 	if (hw->has_iommu) {
 		ret = rockchip_iommu_sync_fault_handler(hw->dev);
 		if (ret)
 			goto restore_admission;
-		cancel_delayed_work_sync(&hw->recover_work);
+		cancel_delayed_work_sync(&hw->end_work);
 	}
 	/* Look again: a callback in flight may have queued work meanwhile. */
 	if (rk_rga_hw_suspend_busy(hw)) {
@@ -455,7 +459,7 @@ VISIBLE_IF_KUNIT void rk_rga_hw_shutdown(struct platform_device *pdev)
 
 	rk_rga_hw_mask_line(hw);
 	rk_rga_hw_unhook_faults(hw);
-	cancel_delayed_work_sync(&hw->recover_work);
+	cancel_delayed_work_sync(&hw->end_work);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(rk_rga_hw_pm_ops,
@@ -477,9 +481,9 @@ static int __init rk_rga_init(void)
 	int ret;
 
 	rk_rga_service_state_init(&rk_rga);
-	ret = rk_rga_fence_init();
-	if (ret)
-		return ret;
+	rk_rga_wq = alloc_workqueue("rk_rga", WQ_HIGHPRI | WQ_UNBOUND, 0);
+	if (!rk_rga_wq)
+		return -ENOMEM;
 
 	/* Before the platform driver, so that a probe can already record. */
 	rk_rga_debugfs_init(&rk_rga);
@@ -505,7 +509,7 @@ err_platform:
 	platform_driver_unregister(&rk_rga_platform_driver);
 err_debugfs:
 	rk_rga_debugfs_exit(&rk_rga);
-	rk_rga_fence_exit();
+	destroy_workqueue(rk_rga_wq);
 
 	return ret;
 }
@@ -515,7 +519,7 @@ static void __exit rk_rga_exit(void)
 	misc_deregister(&rk_rga.miscdev);
 	platform_driver_unregister(&rk_rga_platform_driver);
 	/* The last job can be gone while its work is still returning. */
-	rk_rga_fence_exit();
+	destroy_workqueue(rk_rga_wq);
 	/* Last: until here a job could still record an event. */
 	rk_rga_debugfs_exit(&rk_rga);
 	/*

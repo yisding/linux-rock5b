@@ -378,6 +378,13 @@ struct rga_req rk_rga_ffmpeg_bitblt_task(u32 src_format,
 	};
 }
 
+static void rk_rga_kunit_disarm(void *data)
+{
+	struct rk_rga_hw *hw = data;
+
+	cancel_delayed_work_sync(&hw->end_work);
+}
+
 struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test)
 {
 	struct rk_rga_hw *hw = kunit_kzalloc(test, sizeof(*hw), GFP_KERNEL);
@@ -389,6 +396,9 @@ struct rk_rga_hw *rk_rga_kunit_alloc_hw(struct kunit *test)
 	hw->engine = &rk_rga3_engine;
 	/* Masking this one does nothing.  Zero would be somebody's interrupt. */
 	hw->irq = IRQ_NOTCONNECTED;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							rk_rga_kunit_disarm,
+							hw), 0);
 
 	return hw;
 }
@@ -513,8 +523,7 @@ void rk_rga_kunit_add_line(struct kunit *test, struct rk_rga_hw *hw)
 	KUNIT_ASSERT_GT(test, irq, 0);
 	irq_set_chip_and_handler(irq, &dummy_irq_chip, handle_simple_irq);
 	hw->irq = irq;
-	if (request_threaded_irq(irq, rk_rga_irq_handler, rk_rga_irq_thread,
-				 IRQF_SHARED, "rga-kunit", hw)) {
+	if (request_irq(irq, rk_rga_irq_handler, IRQF_SHARED, "rga-kunit", hw)) {
 		irq_free_desc(irq);
 		KUNIT_FAIL_AND_ABORT(test, "no interrupt line");
 	}
@@ -536,9 +545,8 @@ void rk_rga_kunit_bind(struct kunit *test, struct rk_rga_hw *hw)
 	hw->irq = peer->irq;
 	rk_rga_kunit_add_device(test, hw);
 	dev_set_drvdata(hw->dev, hw);
-	ret = devm_request_threaded_irq(hw->dev, hw->irq, rk_rga_irq_handler,
-					rk_rga_irq_thread, IRQF_SHARED,
-					"rga-kunit", hw);
+	ret = devm_request_irq(hw->dev, hw->irq, rk_rga_irq_handler, IRQF_SHARED,
+			       "rga-kunit", hw);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 }
 
@@ -618,8 +626,9 @@ rk_rga_kunit_owned_job(struct kunit *test, struct rk_rga_session *session,
 void rk_rga_kunit_interrupt(struct kunit *test, struct rk_rga_hw *hw)
 {
 	rk_rga_kunit_engine_of(hw)->irq.done = true;
-	KUNIT_ASSERT_EQ(test, rk_rga_irq_handler(0, hw), IRQ_WAKE_THREAD);
-	rk_rga_irq_thread(0, hw);
+	KUNIT_ASSERT_EQ(test, rk_rga_irq_handler(0, hw), IRQ_HANDLED);
+	/* This leaves the deadline of the next task alone. */
+	flush_work(&hw->end_work.work);
 }
 
 /*

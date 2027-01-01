@@ -506,14 +506,12 @@ VISIBLE_IF_KUNIT int rk_rga_sched_abort(struct rk_rga_hw *hw,
 
 	rk_rga_sched_fail_queue(hw, session, result);
 
-	disable_irq(hw->irq);
 	mutex_lock(&hw->run_lock);
 	active = rk_rga_run_claim(hw, RK_RGA_CLAIM_ABORT, session);
 	if (active) {
 		ret = rk_rga_hw_reset_for_recovery(hw);
 		rk_rga_run_end(hw, active, !ret);
 	}
-	enable_irq(hw->irq);
 	mutex_unlock(&hw->run_lock);
 
 	rk_rga_sched_run_done(hw, ret ? NULL : active, result);

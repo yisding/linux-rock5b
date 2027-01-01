@@ -357,7 +357,7 @@ static void rk_rga_job_holds_core_kunit(struct kunit *test)
 		/* The case's, and the one that its completion takes. */
 		KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 2);
 		KUNIT_EXPECT_FALSE(test, job->done);
-		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->recover_work));
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->end_work));
 
 		rk_rga_kunit_interrupt(test, hw);
 	}
@@ -366,7 +366,7 @@ static void rk_rga_job_holds_core_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, job->result, 0);
 	KUNIT_EXPECT_EQ(test, refcount_read(&hw->refs), 1);
 	KUNIT_EXPECT_EQ(test, refcount_read(&job->refs), 1);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->recover_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&hw->end_work));
 	KUNIT_EXPECT_EQ(test, hw->regs_live_count, 1U);
 	KUNIT_EXPECT_EQ(test, atomic_read(&hw->rga->stats.completed_job_count),
 			1);
@@ -401,8 +401,7 @@ static void rk_rga_kunit_run_tasks(void *data)
 
 	for (u32 i = 0; !READ_ONCE(cores->job->done); i++) {
 		hw = cores->hw[i % ARRAY_SIZE(cores->hw)];
-		if (rk_rga_irq_handler(0, hw) == IRQ_WAKE_THREAD)
-			rk_rga_irq_thread(0, hw);
+		rk_rga_irq_handler(0, hw);
 		cond_resched();
 	}
 }
@@ -620,7 +619,7 @@ static void rk_rga_queue_goes_on_kunit(struct kunit *test)
 	rk_rga_kunit_interrupt(test, hw);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, jobs[1]);
 	rk_rga_hw_note_fault(hw);
-	flush_delayed_work(&hw->recover_work);
+	flush_work(&hw->end_work.work);
 	KUNIT_EXPECT_PTR_EQ(test, hw->active, jobs[2]);
 	KUNIT_EXPECT_EQ(test, rk_rga_sched_abort(hw, sessions[1], -ECANCELED),
 			0);
