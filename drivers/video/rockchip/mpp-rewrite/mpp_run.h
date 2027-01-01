@@ -5,6 +5,9 @@
 #include "mpp.h"
 #include "mpp_job.h"
 
+/* How long a job may take, from its START. */
+#define RK_MPP_WORK_TIMEOUT_MS		500
+
 /**
  * struct rk_mpp_hw_activity - what a core is doing
  * @session_id: session of the running job; 0 without one

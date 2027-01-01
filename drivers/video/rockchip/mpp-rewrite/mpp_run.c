@@ -20,8 +20,6 @@
 #include "mpp_slot.h"
 #include "mpp_topology.h"
 
-#define RK_MPP_WORK_TIMEOUT_MS		500
-
 /*
  * Bound on how long a session close or reset lets an in-flight frame finish
  * before it resets the core.  It exceeds the watchdog window, so a wedged
@@ -241,9 +239,13 @@ void rk_mpp_hw_renew_job(struct rk_mpp_hw *hw)
 }
 
 /*
- * The job on @hw is about to start.  First the deadline, then the timer: the
- * expiry for an earlier job can come late, and then has to find a job that is
- * not overdue.
+ * The job on @hw has just been started.  Not before, because whoever starts it
+ * can lose the CPU for longer than a job may take, and the hardware must not pay
+ * for that.  Nothing can end the job until the caller drops run_lock, so it does
+ * not run unwatched.
+ *
+ * First the deadline, then the timer: the expiry for an earlier job can come
+ * late, and then has to find a job that is not overdue.
  */
 void rk_mpp_hw_arm_watchdog(struct rk_mpp_hw *hw)
 {
@@ -281,8 +283,8 @@ u64 rk_mpp_hw_generation(struct rk_mpp_hw *hw)
  * @value: what to write
  * @reg: the START register, as an offset into the first register block
  *
- * From the moment START is written, an interrupt can arrive and the watchdog
- * must be running, so both come first.
+ * From the moment START is written an interrupt can arrive, so the window opens
+ * first.
  *
  * Return: 0, or a negative error; then nothing was written and nothing is armed.
  */
@@ -291,15 +293,13 @@ int rk_mpp_hw_start(struct rk_mpp_hw *hw, u32 value, u32 reg)
 	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
-	rk_mpp_hw_arm_watchdog(hw);
 	ret = rk_mpp_hw_open_window(hw, rk_mpp_hw_generation(hw));
-	if (ret) {
-		rk_mpp_hw_disarm_watchdog(hw);
+	if (ret)
 		return ret;
-	}
-	/* Every register and the watchdog must be visible before START. */
+	/* Every register must be visible before START. */
 	wmb();
 	writel(value, hw->regs[0] + reg);
+	rk_mpp_hw_arm_watchdog(hw);
 
 	return 0;
 }

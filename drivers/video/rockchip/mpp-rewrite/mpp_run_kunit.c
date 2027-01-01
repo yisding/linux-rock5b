@@ -435,6 +435,64 @@ static void rk_mpp_old_timer_new_job_kunit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&srv->counters.timeout_count), 1);
 }
 
+struct rk_mpp_kunit_stall {
+	struct work_struct work;
+	struct rk_mpp_hw *hw;
+	unsigned long over;
+	bool begun;
+};
+
+/* Keep whoever starts a job on @stall->hw from getting to START. */
+static void rk_mpp_kunit_stall_start(struct work_struct *work)
+{
+	struct rk_mpp_kunit_stall *stall =
+		container_of(work, struct rk_mpp_kunit_stall, work);
+
+	guard(raw_spinlock_irqsave)(&stall->hw->io.lock);
+	WRITE_ONCE(stall->begun, true);
+	mdelay(30);
+	stall->over = jiffies;
+}
+
+/* The time that a start takes is not taken from the job. */
+static void rk_mpp_slow_start_kunit(struct kunit *test)
+{
+	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
+	struct rk_mpp_hw *hw = rk_mpp_kunit_alloc_core(test, srv, "mpp-slow");
+	const struct rk_mpp_end remove = {
+		.reason = RK_MPP_END_REMOVE, .result = -ENODEV,
+	};
+	struct delayed_work *timer = &hw->slot->timeout_work;
+	struct rk_mpp_kunit_stall stall = { .hw = hw };
+	u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "needs two CPUs");
+	hw->regs[0] = (void __iomem *)regs;
+	rk_mpp_kunit_start_on(test, hw);
+	rk_mpp_hw_disarm_watchdog(hw);
+
+	/* On another CPU, and without sleeping here, to run right into it. */
+	INIT_WORK_ONSTACK(&stall.work, rk_mpp_kunit_stall_start);
+	migrate_disable();
+	queue_work_on(cpumask_any_but(cpu_online_mask, smp_processor_id()),
+		      system_highpri_wq, &stall.work);
+	while (!READ_ONCE(stall.begun))
+		cpu_relax();
+	scoped_guard(mutex, &hw->run_lock)
+		KUNIT_EXPECT_EQ(test, rk_mpp_hw_start(hw, 1, 0), 0);
+	migrate_enable();
+	flush_work(&stall.work);
+	destroy_work_on_stack(&stall.work);
+
+	KUNIT_EXPECT_EQ(test, regs[0], 1U);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(timer));
+	KUNIT_EXPECT_TRUE(test, time_after_eq(hw->slot->deadline, stall.over +
+					      msecs_to_jiffies(RK_MPP_WORK_TIMEOUT_MS)));
+	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &remove), 0);
+}
+
 /* A core whose start fails, and how far it gets before that. */
 struct rk_mpp_kunit_bad_start {
 	const char *name;
@@ -1151,7 +1209,6 @@ static void rk_mpp_hw_fault_without_job_kunit(struct kunit *test)
 struct rk_mpp_kunit_start_watch {
 	struct rk_mpp_hw *hw;
 	u32 reg;
-	bool armed;
 	bool open;
 	struct completion ready;
 };
@@ -1165,8 +1222,6 @@ static int rk_mpp_kunit_watch_start(void *data)
 	complete(&watch->ready);
 	while (!readl(hw->regs[0] + watch->reg) && !kthread_should_stop())
 		cond_resched();
-	/* Not whether the timer is pending: on a busy machine it may be over. */
-	watch->armed = READ_ONCE(hw->slot->deadline);
 	watch->open = READ_ONCE(hw->io.window_open);
 	while (!kthread_should_stop())
 		schedule_timeout_interruptible(1);
@@ -1214,7 +1269,6 @@ static void rk_mpp_hw_start_order_kunit(struct kunit *test)
 		ret = rk_mpp_hw_start(hw, 1, watch.reg);
 		kthread_stop(task);
 		KUNIT_EXPECT_EQ(test, ret, 0);
-		KUNIT_EXPECT_TRUE(test, watch.armed);
 		KUNIT_EXPECT_TRUE(test, watch.open);
 
 		/* If the machine stalls, the timer may be over: end nothing. */
@@ -1233,6 +1287,7 @@ static struct kunit_case rk_mpp_run_test_cases[] = {
 	KUNIT_CASE(rk_mpp_iommu_fault_generation_kunit),
 	KUNIT_CASE(rk_mpp_hw_renew_job_kunit),
 	KUNIT_CASE(rk_mpp_old_timer_new_job_kunit),
+	KUNIT_CASE(rk_mpp_slow_start_kunit),
 	KUNIT_CASE(rk_mpp_hw_start_undo_kunit),
 	KUNIT_CASE(rk_mpp_hw_end_job_kunit),
 	KUNIT_CASE_PARAM(rk_mpp_hw_end_matrix_kunit, rk_mpp_kunit_kind_gen_params),

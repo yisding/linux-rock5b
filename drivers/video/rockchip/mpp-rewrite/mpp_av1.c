@@ -110,7 +110,6 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u32 start_value
 	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
-	rk_mpp_hw_arm_watchdog(hw);
 
 	raw_spin_lock_irqsave(&hw->io.lock, flags);
 	raw_spin_lock(&hw->irq.aux_lock);
@@ -124,7 +123,7 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u32 start_value
 		dev_err_ratelimited(hw->dev,
 				    "AFBC status did not deassert before START: %d (status %#x)\n",
 				    ret, status);
-		goto err_disarm;
+		return ret;
 	}
 	hw->av1->armed_generation = generation;
 	hw->av1->status_generation = 0;
@@ -136,7 +135,7 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u32 start_value
 		hw->av1->armed_generation = 0;
 		raw_spin_unlock(&hw->irq.aux_lock);
 		raw_spin_unlock_irqrestore(&hw->io.lock, flags);
-		goto err_disarm;
+		return ret;
 	}
 	/* Publish all decoder/AFBC registers and the owner before START. */
 	wmb();
@@ -145,12 +144,9 @@ VISIBLE_IF_KUNIT int rk_mpp_av1_start_afbc(struct rk_mpp_hw *hw, u32 start_value
 	readl(afbc + RK_MPP_AV1_AFBC_INT_ENABLE);
 	raw_spin_unlock(&hw->irq.aux_lock);
 	raw_spin_unlock_irqrestore(&hw->io.lock, flags);
+	rk_mpp_hw_arm_watchdog(hw);
 
 	return 0;
-
-err_disarm:
-	rk_mpp_hw_disarm_watchdog(hw);
-	return ret;
 }
 
 static void rk_mpp_av1_clear_cache(struct rk_mpp_hw *hw)

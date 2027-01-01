@@ -568,8 +568,8 @@ static int rk_mpp_hard_ccu_start_job(struct rk_mpp_job *job)
 	}
 
 	rk_mpp_hard_ccu_add_job(job);
-	rk_mpp_hw_arm_watchdog(hw);
 	rk_mpp_rkvdec2_write_ccu_doorbell(job, regs);
+	rk_mpp_hw_arm_watchdog(hw);
 
 	return 0;
 }
