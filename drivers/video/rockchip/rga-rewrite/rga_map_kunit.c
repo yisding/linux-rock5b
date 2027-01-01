@@ -223,6 +223,8 @@ rk_rga_kunit_map_hw(struct kunit *test, const struct rk_rga_engine *engine)
 	rk_rga_kunit_add_device(test, hw);
 	if (engine->init)
 		KUNIT_ASSERT_EQ(test, engine->init(hw), 0);
+	/* RGA3 sets one for its IOMMU, which this device does not have. */
+	hw->dev->bus_dma_limit = 0;
 
 	return hw;
 }
