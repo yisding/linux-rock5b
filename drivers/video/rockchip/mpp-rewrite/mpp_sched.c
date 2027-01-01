@@ -114,7 +114,7 @@ int rk_mpp_job_submit(struct rk_mpp_job *job)
 	rk_mpp_debug_record_job(job, RK_MPP_DEBUG_QUEUED, 0, 0,
 				atomic_read(&srv->counters.queued_job_count));
 
-	schedule_work(&srv->sched_work);
+	rk_mpp_sched_kick(srv);
 
 	return 0;
 unlock_hw:

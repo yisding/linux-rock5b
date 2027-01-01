@@ -227,5 +227,5 @@ void rk_mpp_job_complete(struct rk_mpp_job *job, enum rk_mpp_end_reason reason,
 	if (result)
 		atomic_inc(&session->srv->counters.failed_job_count);
 	rk_mpp_session_poll_notify(session);
-	schedule_work(&session->srv->sched_work);
+	rk_mpp_sched_kick(session->srv);
 }

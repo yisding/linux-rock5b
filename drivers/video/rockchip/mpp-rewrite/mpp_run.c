@@ -254,7 +254,7 @@ void rk_mpp_hw_arm_watchdog(struct rk_mpp_hw *hw)
 	lockdep_assert_held(&hw->run_lock);
 	scoped_guard(raw_spinlock_irqsave, &hw->slot->lock)
 		hw->slot->deadline = jiffies + timeout;
-	mod_delayed_work(system_percpu_wq, &hw->slot->timeout_work, timeout);
+	mod_delayed_work(system_dfl_wq, &hw->slot->timeout_work, timeout);
 }
 
 /* Does not wait: a watchdog that is running already finds no overdue job. */
@@ -643,7 +643,7 @@ int rk_mpp_hw_end_job(struct rk_mpp_hw *hw, const struct rk_mpp_end *end)
 		group_ops->unlock(group);
 	}
 	if (kick)
-		schedule_work(&hw->srv->sched_work);
+		rk_mpp_sched_kick(hw->srv);
 
 	return ret;
 }
@@ -729,7 +729,7 @@ VISIBLE_IF_KUNIT bool rk_mpp_hw_mark_iommu_fault(struct rk_mpp_hw *hw)
 void rk_mpp_hw_report_iommu_fault(struct rk_mpp_hw *hw)
 {
 	if (rk_mpp_hw_mark_iommu_fault(hw))
-		schedule_work(&hw->slot->fault_work);
+		queue_work(system_dfl_wq, &hw->slot->fault_work);
 }
 
 /* Wait until a fault that was reported on @hw has been dealt with. */

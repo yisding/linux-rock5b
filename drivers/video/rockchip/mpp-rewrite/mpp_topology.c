@@ -290,5 +290,5 @@ void rk_mpp_hw_fail(struct rk_mpp_hw *hw, int error)
 	atomic_inc(&srv->counters.recovery_failure_count);
 	dev_err(hw->dev, "%s core %d quarantined after recovery failure: %d\n",
 		hw->match->name, hw->core_id, error);
-	schedule_work(&srv->sched_work);
+	rk_mpp_sched_kick(srv);
 }

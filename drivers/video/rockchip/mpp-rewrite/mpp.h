@@ -369,6 +369,16 @@ struct rk_mpp_service {
 	u32 debug_trace_mask;
 };
 
+/*
+ * Let the scheduler start what can start now, on any CPU: the one that asks is often
+ * busy with the interrupts of the whole SoC, and a worker that is bound to it waits
+ * for them.
+ */
+static inline void rk_mpp_sched_kick(struct rk_mpp_service *srv)
+{
+	queue_work(system_dfl_wq, &srv->sched_work);
+}
+
 static inline bool rk_mpp_hw_usable(const struct rk_mpp_hw *hw)
 {
 	return READ_ONCE(hw->admit.online) && !READ_ONCE(hw->admit.failed);

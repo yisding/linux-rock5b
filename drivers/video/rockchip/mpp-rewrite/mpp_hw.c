@@ -694,7 +694,7 @@ static int rk_mpp_hw_reconnect(struct rk_mpp_hw *hw)
 static void rk_mpp_hw_awake(struct rk_mpp_hw *hw)
 {
 	if (enable_work(&hw->srv->sched_work))
-		schedule_work(&hw->srv->sched_work);
+		rk_mpp_sched_kick(hw->srv);
 }
 
 static int rk_mpp_hw_suspend(struct device *dev)
