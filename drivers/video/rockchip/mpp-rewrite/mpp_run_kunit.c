@@ -438,8 +438,8 @@ static void rk_mpp_old_timer_new_job_kunit(struct kunit *test)
 struct rk_mpp_kunit_stall {
 	struct work_struct work;
 	struct rk_mpp_hw *hw;
-	unsigned long over;
 	bool begun;
+	bool armed;
 };
 
 /* Keep whoever starts a job on @stall->hw from getting to START. */
@@ -450,11 +450,11 @@ static void rk_mpp_kunit_stall_start(struct work_struct *work)
 
 	guard(raw_spinlock_irqsave)(&stall->hw->io.lock);
 	WRITE_ONCE(stall->begun, true);
-	mdelay(30);
-	stall->over = jiffies;
+	mdelay(20);
+	stall->armed = delayed_work_pending(&stall->hw->slot->timeout_work);
 }
 
-/* The time that a start takes is not taken from the job. */
+/* The clock of a job does not run while its start is held up. */
 static void rk_mpp_slow_start_kunit(struct kunit *test)
 {
 	struct rk_mpp_service *srv = rk_mpp_kunit_alloc_service(test);
@@ -462,7 +462,6 @@ static void rk_mpp_slow_start_kunit(struct kunit *test)
 	const struct rk_mpp_end remove = {
 		.reason = RK_MPP_END_REMOVE, .result = -ENODEV,
 	};
-	struct delayed_work *timer = &hw->slot->timeout_work;
 	struct rk_mpp_kunit_stall stall = { .hw = hw };
 	u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
 
@@ -486,10 +485,9 @@ static void rk_mpp_slow_start_kunit(struct kunit *test)
 	flush_work(&stall.work);
 	destroy_work_on_stack(&stall.work);
 
+	KUNIT_EXPECT_FALSE(test, stall.armed);
 	KUNIT_EXPECT_EQ(test, regs[0], 1U);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(timer));
-	KUNIT_EXPECT_TRUE(test, time_after_eq(hw->slot->deadline, stall.over +
-					      msecs_to_jiffies(RK_MPP_WORK_TIMEOUT_MS)));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&hw->slot->timeout_work));
 	KUNIT_EXPECT_EQ(test, rk_mpp_hw_end_job(hw, &remove), 0);
 }
 
