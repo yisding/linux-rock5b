@@ -17,8 +17,9 @@
  * link the pages into it for as long as they are the engine's: linking and
  * unlinking also do the cache maintenance.  Such a mapping has map->iova_state
  * and no map->sgt; view->sgt still lists the pages, but its DMA fields are void.
- * debugfs route_b/ counts this, and force_remap there makes all user memory take
- * this way.
+ * debugfs route_b/ counts the mappings that needed a range, those that got one
+ * ("ok"), and those whose pages are linked now.  force_remap there makes all user
+ * memory take this way.
  *
  * A view belongs to one run; hw->run_lock is held for all of it.
  */
@@ -227,6 +228,8 @@ static int rk_rga_userptr_reserve_iova(struct rk_rga_hw *hw,
 	if (!dma_iova_try_alloc(hw->dev, &map->iova_state, 0, size))
 		return -ENOMEM;
 	map->iova = map->iova_state.addr + import->page_offset;
+	/* Not when the pages are linked: the job may yet be refused. */
+	atomic_inc(&hw->rga->stats.route_b_ok_count);
 
 	return 0;
 }
@@ -235,7 +238,6 @@ static int rk_rga_userptr_reserve_iova(struct rk_rga_hw *hw,
 static int rk_rga_userptr_link(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 {
 	struct dma_iova_state *state = &map->iova_state;
-	struct rk_rga_stats *stats = &hw->rga->stats;
 	struct scatterlist *sg;
 	size_t linked = 0;
 	unsigned int i;
@@ -255,8 +257,7 @@ static int rk_rga_userptr_link(struct rk_rga_hw *hw, struct rk_rga_mapping *map)
 	if (ret)
 		goto err_unlink;
 
-	atomic_inc(&stats->route_b_ok_count);
-	atomic_inc(&stats->route_b_active_count);
+	atomic_inc(&hw->rga->stats.route_b_active_count);
 
 	return 0;
 
