@@ -12,6 +12,7 @@
  */
 
 #include "rga_drv.h"
+#include <linux/dma-resv.h>
 #include <kunit/visibility.h>
 
 static unsigned int rk_rga_userptr_pin_limit_mb = 1024;
@@ -109,6 +110,20 @@ static struct rk_rga_import *rk_rga_import_alloc(struct rk_rga_service *rga,
 		rk_rga_import_init(import, rga, type);
 
 	return import;
+}
+
+/*
+ * Lock @dmabuf when its exporter has finished with it, for example with moving
+ * it.  Mapping ends with a wait for that, too, and a pending signal breaks it
+ * off.  But a job is often started by a thread of another process, whose signals
+ * must not fail it.  So wait before, without minding signals; the lock keeps new
+ * fences out.
+ */
+void rk_rga_dmabuf_lock(struct dma_buf *dmabuf)
+{
+	dma_resv_lock(dmabuf->resv, NULL);
+	dma_resv_wait_timeout(dmabuf->resv, DMA_RESV_USAGE_KERNEL, false,
+			      MAX_SCHEDULE_TIMEOUT);
 }
 
 static void rk_rga_extent_append(struct rk_rga_extent *extents, u32 *count,

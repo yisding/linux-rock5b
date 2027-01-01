@@ -78,6 +78,15 @@ DMA-BUF
   force that RGA2 core mask because a later RGA3 mapping rejection is not
   retried on RGA2.
 
+  RGA2 reaches only the first 4 GiB.  The kernel bounces what lies above, but
+  no piece larger than 256 KiB.  A task with a DMA-BUF that cannot be mapped for
+  RGA2 goes to an RGA3 core if its core mask and its profile allow that.
+  Otherwise RGA2 works on a copy, and when the task has ended, the driver writes
+  the cache lines that the engine has changed back into the DMA-BUF.  The copies
+  of one task may take 256 MiB; beyond that, or without free memory, the job
+  fails with ``-ENOMEM``.  It fails with ``-EIO`` if the exporter gives the CPU
+  no access to the memory, either.
+
 Userspace virtual address
   Pages are long-term pinned and synchronized around hardware access.  When
   the ordinary DMA mapping is gapped, an RGA3 core with an IOMMU may receive a
@@ -350,10 +359,11 @@ A rejected mixed-provenance modern preparation is therefore observed as
 ``-EFAULT``.  The underlying cause remains in rewrite debug events.
 
 Hardware/lifecycle results include ``-ENODEV`` for lost hardware, ``-EIO`` for
-IOMMU fault or work rejected by a quarantined core, ``-EBUSY`` for a watchdog
-timeout that did not latch completion, and ``-EACCES`` for decoded RGA2 command
-errors.  A watchdog that finds a latched completion returns that IRQ result.
-Session teardown signals unfinished async work with ``-EFAULT``.
+IOMMU fault, a DMA-BUF out of RGA2's reach or work rejected by a quarantined
+core, ``-EBUSY`` for a watchdog timeout that did not latch completion, and
+``-EACCES`` for decoded RGA2 command errors.  A watchdog that finds a latched
+completion returns that IRQ result.  Session teardown signals unfinished async
+work with ``-EFAULT``.
 
 Failure paths release resources only after the job is known not to be active.
 If reset does not prove DMA quiescence, DMA-visible resources and the active
@@ -375,7 +385,7 @@ Debugging
 ``trace_mask``.  Important live gauges include ``import_count`` for all imports
 that exist, those behind handles as well as the temporary ones of jobs,
 command/fence/job counters, per-core scheduling and timing, IOMMU faults,
-timeouts, recovery failures, USERPTR boundary shadows, and ``route_b`` fallback
-activity.
+timeouts, recovery failures, USERPTR boundary shadows, copies of DMA-BUFs for
+RGA2 (``stage_*``), and ``route_b`` fallback activity.
 
 Debugfs is diagnostic and is not a stable userspace ABI.

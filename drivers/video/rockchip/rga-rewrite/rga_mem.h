@@ -18,6 +18,7 @@ struct rk_rga_hw;
 struct rk_rga_job;
 struct rk_rga_service;
 struct rk_rga_run;
+struct rk_rga_stage;
 struct rk_rga_task;
 
 /*
@@ -89,12 +90,13 @@ struct rk_rga_import {
  * @iova: where the engine finds it, 0 if @scattered
  * @scattered: it has gaps, so only an engine with its own MMU can use it
  * @attach: DMA-BUF: the attachment of the core
+ * @stage: DMA-BUF: a copy of it in place of the attachment, see rga_stage.c
  * @extents: DMA-BUF: the physical memory behind @sgt, in order
  * @extent_count: how many
  * @view: user memory: its pages, and copies of some
  * @iova_state: user memory: addresses reserved instead of @sgt, see "Route B"
  *	in rga_userptr.c
- * @on_device: user memory: its pages are not the CPU's now
+ * @on_device: user memory or a copy: its pages are not the CPU's now
  *
  * Every field but the first two is set when that step has been done, which is
  * how rk_rga_mapping_release() can also end a setup that has failed half way.
@@ -107,6 +109,7 @@ struct rk_rga_mapping {
 	bool scattered;
 
 	struct dma_buf_attachment *attach;
+	struct rk_rga_stage *stage;
 	struct rk_rga_extent *extents;
 	u32 extent_count;
 
@@ -124,8 +127,15 @@ struct rk_rga_run_mem {
 
 /* rga_map.c */
 int rk_rga_run_to_device(struct rk_rga_hw *hw, struct rk_rga_run *run);
-void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run);
+int rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run);
 int rk_rga_run_map(struct rk_rga_hw *hw, struct rk_rga_run *run);
+
+/* rga_stage.c */
+int rk_rga_stage_map(struct rk_rga_hw *hw, const struct rk_rga_run_mem *mem,
+		     struct rk_rga_mapping *map);
+void rk_rga_stage_unmap(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
+int rk_rga_stage_to_device(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
+int rk_rga_stage_to_cpu(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
 
 /* rga_userptr.c */
 int rk_rga_userptr_map(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
@@ -135,6 +145,7 @@ void rk_rga_userptr_to_cpu(struct rk_rga_hw *hw, struct rk_rga_mapping *map);
 
 /* rga_import.c */
 void rk_rga_import_put(struct rk_rga_import *import);
+void rk_rga_dmabuf_lock(struct dma_buf *dmabuf);
 bool rk_rga_extents_overlap(const struct rk_rga_extent *a, u32 a_count,
 			    const struct rk_rga_extent *b, u32 b_count);
 int rk_rga_dmabuf_build_extents(struct rk_rga_hw *hw,

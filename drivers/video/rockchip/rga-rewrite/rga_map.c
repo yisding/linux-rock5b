@@ -6,9 +6,10 @@
  * power domain and forgets to flush its TLB when that is off.  The job holds
  * the core and the imports for longer than their mappings last.
  *
- * A mapping is set up with user pages in the hands of the CPU.  They are the
- * engine's between rk_rga_run_to_device() and rk_rga_run_unmap(), as
- * map->on_device says, so a run that fails before has nothing to copy back.
+ * A mapping is set up with user pages, and the copy of a DMA-BUF, in the hands
+ * of the CPU.  They are the engine's between rk_rga_run_to_device() and
+ * rk_rga_run_unmap(), as map->on_device says, so a run that fails before has
+ * nothing to copy back.
  */
 
 #include "rga_drv.h"
@@ -16,15 +17,19 @@
 #include <kunit/visibility.h>
 
 /*
- * Give userspace pages to the engine.  DMA-BUF mappings need nothing here:
- * their exporter did it when they were mapped.
+ * Give the memory to the engine.  The attachment of a DMA-BUF needs nothing
+ * here: its exporter did it when it was mapped.
  */
 int rk_rga_run_to_device(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
 	for (u32 i = 0; i < run->mem.count; i++) {
 		struct rk_rga_mapping *map = &run->mem.maps[i];
-		int ret = map->view ? rk_rga_userptr_to_device(hw, map) : 0;
+		int ret = 0;
 
+		if (map->view)
+			ret = rk_rga_userptr_to_device(hw, map);
+		else if (map->stage)
+			ret = rk_rga_stage_to_device(hw, map);
 		if (ret)
 			return ret;
 	}
@@ -38,31 +43,44 @@ static void rk_rga_mapping_release(struct rk_rga_hw *hw,
 {
 	if (map->view) {
 		rk_rga_userptr_unmap(hw, map);
+	} else if (map->stage) {
+		rk_rga_stage_unmap(hw, map);
 	} else if (map->attach) {
 		if (map->sgt)
 			dma_buf_unmap_attachment_unlocked(map->attach, map->sgt,
 							  map->dir);
 		dma_buf_detach(map->import->dmabuf, map->attach);
-		kvfree(map->extents);
 	}
+	kvfree(map->extents);
 	memset(map, 0, sizeof(*map));
 }
 
 /*
  * Undo rk_rga_run_map(), also one that failed, and rk_rga_run_to_device().  The
  * engine must have stopped, and the core must still have power, which its IOMMU
- * shares.  This is where copies go back to the user's pages (bounce buffers,
- * shadow pages), so it comes before the job is reported as complete.
+ * shares.  This is where copies go back to where they came from (bounce buffers,
+ * shadow pages, stages), so it comes before the job is reported as complete.  An
+ * error says that the output of the run did not get there.
  */
-void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
+int rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 {
 	struct rk_rga_run_mem *mem = &run->mem;
+	int ret = 0;
 
 	lockdep_assert_held(&hw->run_lock);
 
-	for (u32 i = 0; i < mem->count; i++)
-		if (mem->maps[i].on_device)
-			rk_rga_userptr_to_cpu(hw, &mem->maps[i]);
+	for (u32 i = 0; i < mem->count; i++) {
+		struct rk_rga_mapping *map = &mem->maps[i];
+		int error = 0;
+
+		if (!map->on_device)
+			continue;
+		if (map->view)
+			rk_rga_userptr_to_cpu(hw, map);
+		else
+			error = rk_rga_stage_to_cpu(hw, map);
+		ret = ret ?: error;
+	}
 
 	/* RGA2's page tables refer to the mappings released below. */
 	if (hw->engine->unmap)
@@ -71,6 +89,8 @@ void rk_rga_run_unmap(struct rk_rga_hw *hw, struct rk_rga_run *run)
 	for (u32 i = 0; i < mem->count; i++)
 		rk_rga_mapping_release(hw, &mem->maps[i]);
 	mem->count = 0;
+
+	return ret;
 }
 
 /*
@@ -118,25 +138,28 @@ static int rk_rga_run_map_userptr(struct rk_rga_hw *hw, struct rk_rga_run *run,
 }
 
 /*
- * Mapping ends with a wait for the fences of the exporter, for example while it
- * moves the buffer, and a pending signal breaks that off.  But a job is often
- * started by a thread of another process, whose signals must not fail it.  So
- * wait before, without minding signals; the lock keeps new fences out.
+ * RGA2 cannot map the DMA-BUF of @map.  RGA3 can, so leave the task to it, or
+ * give RGA2 a copy if RGA3 may not or cannot run it.
  */
-static struct sg_table *
-rk_rga_dmabuf_map_attachment(struct dma_buf_attachment *attach,
-			     enum dma_data_direction dir)
+static int rk_rga_run_map_unreachable(struct rk_rga_hw *hw,
+				      struct rk_rga_run *run,
+				      struct rk_rga_mapping *map)
 {
-	struct dma_resv *resv = attach->dmabuf->resv;
-	struct sg_table *sgt;
+	struct rk_rga_stats *stats = &hw->rga->stats;
+	int ret;
 
-	dma_resv_lock(resv, NULL);
-	dma_resv_wait_timeout(resv, DMA_RESV_USAGE_KERNEL, false,
-			      MAX_SCHEDULE_TIMEOUT);
-	sgt = dma_buf_map_attachment(attach, dir);
-	dma_resv_unlock(resv);
+	atomic_inc(&stats->dmabuf_rga2_map_failure_count);
+	if (rk_rga_run_task(run)->core_mask & RK_RGA_CORE_RGA3_MASK) {
+		rk_rga_run_exclude_rga2(run);
+		return -EIO;
+	}
 
-	return sgt;
+	dma_buf_detach(map->import->dmabuf, map->attach);
+	map->attach = NULL;
+	ret = rk_rga_stage_map(hw, &run->mem, map);
+	atomic_inc(ret ? &stats->stage_failure_count : &stats->stage_count);
+
+	return ret;
 }
 
 /*
@@ -155,21 +178,22 @@ static int rk_rga_run_map_dmabuf(struct rk_rga_hw *hw, struct rk_rga_run *run,
 		return PTR_ERR(attach);
 	map->attach = attach;
 
-	sgt = rk_rga_dmabuf_map_attachment(attach, map->dir);
-	if (IS_ERR(sgt)) {
-		ret = PTR_ERR(sgt);
-		if (ret == -EIO && hw->engine->scattered) {
-			rk_rga_run_exclude_rga2(run);
-			atomic_inc(&hw->rga->stats.dmabuf_rga2_map_failure_count);
-		}
+	rk_rga_dmabuf_lock(attach->dmabuf);
+	sgt = dma_buf_map_attachment(attach, map->dir);
+	dma_resv_unlock(attach->dmabuf->resv);
+	ret = PTR_ERR_OR_ZERO(sgt);
+	if (!ret)
+		map->sgt = sgt;
+	else if (ret == -EIO && hw->engine->scattered)
+		ret = rk_rga_run_map_unreachable(hw, run, map);
+	if (ret)
 		return ret;
-	}
-	map->sgt = sgt;
 
-	ret = rk_rga_mapping_find_iova(hw, map, sgt);
+	ret = rk_rga_mapping_find_iova(hw, map, map->sgt);
 	if (ret) {
 		/* Nothing is left to try, so now it is worth a line in the log. */
-		rk_rga_check_dma_sgt(sgt, map->import->size, &map->iova, true);
+		rk_rga_check_dma_sgt(map->sgt, map->import->size, &map->iova,
+				     true);
 		return ret;
 	}
 

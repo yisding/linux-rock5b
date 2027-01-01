@@ -95,6 +95,11 @@ struct rk_rga_stats {
 	atomic_t route_b_active_count;
 	atomic_t dmabuf_rga2_map_failure_count;
 	atomic_t dmabuf_rga2_reroute_count;
+	atomic_t stage_count;
+	atomic_t stage_failure_count;
+	atomic_t stage_active_count;
+	atomic64_t stage_copy_to_bytes;
+	atomic64_t stage_copy_from_bytes;
 	atomic_t userptr_rga2_map_attempt_count;
 	atomic_t userptr_rga2_map_failure_count;
 	atomic_t userptr_rga2_mmu_mapping_count;

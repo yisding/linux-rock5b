@@ -94,11 +94,13 @@ static void rk_rga_run_free_cmd(struct rk_rga_hw *hw, struct rk_rga_run *run)
  * Every run ends here, after its @job was claimed.  @stopped: the engine can no
  * longer write to memory.  If it is not, nothing that the engine could still
  * reach may go: the job returns to the slot with all that it has, and a later
- * claim tries again.
+ * claim tries again.  An error says that the output of a run which went well did
+ * not reach its buffer.
  */
-void rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_job *job, bool stopped)
+int rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_job *job, bool stopped)
 {
 	struct rk_rga_run *run = &job->run;
+	int ret;
 
 	lockdep_assert_held(&hw->run_lock);
 	if (!stopped) {
@@ -106,16 +108,18 @@ void rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_job *job, bool stopped)
 		/* This interrupt has been answered: only a new one counts. */
 		run->irq_seen = false;
 		hw->active = job;
-		return;
+		return 0;
 	}
 
 	rk_rga_run_note_hw_time(hw, job);
 	if (!run->powered)
-		return;
-	rk_rga_run_unmap(hw, run);
+		return 0;
+	ret = rk_rga_run_unmap(hw, run);
 	rk_rga_run_free_cmd(hw, run);
 	rk_rga_hw_power_off(hw);
 	run->powered = false;
+
+	return ret;
 }
 
 /* Memory for the command words, zeroed.  The end of the run frees it. */
@@ -359,6 +363,7 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 	struct rk_rga_run *run;
 	bool stopped;
 	int result;
+	int ret;
 
 	atomic_inc(&hw->rga->stats.irq_thread_count);
 	mutex_lock(&hw->run_lock);
@@ -374,10 +379,10 @@ irqreturn_t rk_rga_irq_thread(int irq, void *data)
 		hw->engine->report_error(hw, &run->irq);
 	/* After a task that went well the engine is idle. */
 	stopped = !result || !rk_rga_hw_reset_for_recovery(hw);
-	rk_rga_run_end(hw, job, stopped);
+	ret = rk_rga_run_end(hw, job, stopped);
 	mutex_unlock(&hw->run_lock);
 
-	rk_rga_sched_run_done(hw, stopped ? job : NULL, result);
+	rk_rga_sched_run_done(hw, stopped ? job : NULL, result ?: ret);
 
 	return IRQ_HANDLED;
 }
@@ -405,6 +410,7 @@ void rk_rga_hw_recover_work(struct work_struct *work)
 	unsigned long flags;
 	bool stopped;
 	int result;
+	int ret;
 
 	/* This waits for the interrupt thread, which takes run_lock. */
 	disable_irq(hw->irq);
@@ -435,9 +441,9 @@ void rk_rga_hw_recover_work(struct work_struct *work)
 	}
 
 	stopped = !rk_rga_hw_reset_for_recovery(hw);
-	rk_rga_run_end(hw, job, stopped);
+	ret = rk_rga_run_end(hw, job, stopped);
 	enable_irq(hw->irq);
 	mutex_unlock(&hw->run_lock);
 
-	rk_rga_sched_run_done(hw, stopped ? job : NULL, result);
+	rk_rga_sched_run_done(hw, stopped ? job : NULL, result ?: ret);
 }

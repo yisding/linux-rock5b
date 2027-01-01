@@ -422,7 +422,7 @@ void rk_rga_sched_stop_session(const struct rk_rga_session *session, int result)
 struct rk_rga_job *rk_rga_run_claim(struct rk_rga_hw *hw,
 				    enum rk_rga_claim why,
 				    const struct rk_rga_session *session);
-void rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_job *job, bool stopped);
+int rk_rga_run_end(struct rk_rga_hw *hw, struct rk_rga_job *job, bool stopped);
 int rk_rga_run_start(struct rk_rga_hw *hw, struct rk_rga_job *job);
 irqreturn_t rk_rga_irq_handler(int irq, void *data);
 irqreturn_t rk_rga_irq_thread(int irq, void *data);

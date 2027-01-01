@@ -7,7 +7,7 @@ rockchip-rga-rewrite-y := \
 	rga3.o rga3_emit.o rga3_format.o rga3_validate.o rga_core.o \
 	rga_debugfs.o rga_dma.o rga_drv.o rga_fence.o rga_format.o \
 	rga_import.o rga_ioctl.o rga_job.o rga_map.o rga_req.o \
-	rga_resolve.o rga_run.o rga_sched.o rga_userptr.o
+	rga_resolve.o rga_run.o rga_sched.o rga_stage.o rga_userptr.o
 
 rockchip-rga-rewrite-$(CONFIG_ROCKCHIP_RGA_REWRITE_KUNIT_TEST) += \
 	rga2_emit_kunit.o rga2_kunit.o rga2_mmu_kunit.o \
