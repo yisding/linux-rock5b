@@ -404,6 +404,9 @@ static void rk_rga_kunit_run_tasks(void *data)
 		rk_rga_irq_handler(0, hw);
 		cond_resched();
 	}
+	/* The work that ended a task can still be on its way out. */
+	for (u32 i = 0; i < ARRAY_SIZE(cores->hw); i++)
+		flush_work(&cores->hw[i]->end_work.work);
 }
 
 /*
